@@ -873,6 +873,16 @@ priv fn tokens_need_captures(tokens: [ReplaceToken]) -> bool {
     false
 }
 
+/// Returns `true` when `tokens` contains an `${}` enumeration token.
+priv fn tokens_have_enumerate(tokens: [ReplaceToken]) -> bool {
+    for i in 0u64..tokens.len() {
+        if tokens[i] is ReplaceToken.Enumerate {
+            return true
+        }
+    }
+    false
+}
+
 /// Emits one span-only replacement (no `$1..`/`${name}` capture refs) into `out`.
 priv fn emit_span_tokens(
     mut out: std.bytes.Bytes,
@@ -907,62 +917,83 @@ priv fn emit_span_tokens(
     false
 }
 
-/// Performs regex search-and-replace reusing a batch-wide `regex.Scratch` and `buf<regex.Span>`.
-/// Uses the allocation-free DFA span path when `tokens` has no `$1..`/`${name}` capture refs,
-/// and gates `captures_all`/`captures` with `is_match_bytes_at_scratch` otherwise.
+/// Emits one capture-referencing replacement (`$1..`/`${name}`) into `out`.
+priv fn emit_capture_tokens(
+    mut out: std.bytes.Bytes,
+    hay: [u8],
+    cap: regex.Captures,
+    tokens: [ReplaceToken],
+    counter_bytes: [u8],
+) -> bool {
+    for t_idx in 0u64..tokens.len() {
+        match tokens[t_idx] {
+            ReplaceToken.Literal(s) => {
+                let sb: [u8] = s
+                if push_bounded_bytes(mut out, sb) {
+                    return true
+                }
+            },
+            ReplaceToken.CaptureIndex(gidx) => {
+                if cap.get(gidx) is .Some(sp) && sp.hi <= hay.len() {
+                    if push_bounded_bytes(mut out, hay[sp.lo..sp.hi]) {
+                        return true
+                    }
+                }
+            },
+            ReplaceToken.CaptureName(gname) => {
+                if cap.name(gname) is .Some(sp) && sp.hi <= hay.len() {
+                    if push_bounded_bytes(mut out, hay[sp.lo..sp.hi]) {
+                        return true
+                    }
+                }
+            },
+            ReplaceToken.Enumerate => {
+                if push_bounded_bytes(mut out, counter_bytes) {
+                    return true
+                }
+            },
+        }
+    }
+    false
+}
+
+/// Performs regex search-and-replace reusing a batch-wide `regex.Scratch`.
+/// Uses the fast DFA `is_match` prefilter to skip non-matching segments, then takes leftmost-first
+/// spans from `captures` / `captures_all` so alternation semantics stay identical whether or not
+/// `$1..`/`${name}` appears in the replacement template.
 priv fn replace_regex_tokens_fast(
     segment: str,
     matcher: regex.Matcher,
     tokens: [ReplaceToken],
     needs_captures: bool,
+    has_enumerate: bool,
     counter: u64,
     match_all: bool,
     mut regex_scratch: regex.Scratch,
-    mut regex_spans: buf<regex.Span>,
 ) -> (str, bool, bool) {
     let hay: [u8] = segment
 
-    if !needs_captures {
-        if match_all {
-            regex_spans.clear()
-            matcher.find_all_bytes_into_scratch(hay, mut regex_scratch, mut regex_spans)
-            let span_count = regex_spans.len()
-            if span_count == 0u64 {
-                return (segment.clone(), false, false)
-            }
-            let counter_buf = std.bytes.Bytes.with_capacity(24u64)
-            counter_buf.push_u64(counter)
-            let counter_bytes = counter_buf.view_of()
-            let out = std.bytes.Bytes.with_capacity(std.num.min(hay.len(), MAX_REPLACEMENT_OUTPUT_BYTES))
-            let cursor: u64 = 0u64
-            let exceeded = for s_idx in 0u64..span_count {
-                let full = regex_spans.get(s_idx)
-                if full.lo > cursor && full.lo <= hay.len() {
-                    if push_bounded_bytes(mut out, hay[cursor..full.lo]) {
-                        break true
-                    }
-                }
-                if emit_span_tokens(mut out, hay, full, tokens, counter_bytes) {
-                    break true
-                }
-                cursor = full.hi
-            } else {
-                false
-            }
-            if !exceeded && cursor < hay.len() {
-                if push_bounded_bytes(mut out, hay[cursor..hay.len()]) {
-                    exceeded = true
-                }
-            }
-            return (out.into_str_lossy(), true, exceeded)
-        }
+    // Reject non-matching segments on the fast DFA path first.
+    if !matcher.is_match_bytes_at_scratch(hay, 0u64, mut regex_scratch) {
+        return (segment.clone(), false, false)
+    }
 
-        let .Some(full) = matcher.find_bytes_at_scratch(hay, 0u64, mut regex_scratch) else {
+    let counter_buf = if has_enumerate {
+        let b = std.bytes.Bytes.with_capacity(24u64)
+        b.push_u64(counter)
+        move b
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let counter_bytes = counter_buf.view_of()
+
+    if !match_all {
+        let .Some(cap) = matcher.captures(segment) else {
             return (segment.clone(), false, false)
         }
-        let counter_buf = std.bytes.Bytes.with_capacity(24u64)
-        counter_buf.push_u64(counter)
-        let counter_bytes = counter_buf.view_of()
+        let .Some(full) = cap.get(0u64) else {
+            return (segment.clone(), false, false)
+        }
         let out = std.bytes.Bytes.with_capacity(std.num.min(hay.len(), MAX_REPLACEMENT_OUTPUT_BYTES))
         let exceeded = false
         if full.lo > 0u64 && full.lo <= hay.len() {
@@ -970,8 +1001,15 @@ priv fn replace_regex_tokens_fast(
                 exceeded = true
             }
         }
-        if !exceeded && emit_span_tokens(mut out, hay, full, tokens, counter_bytes) {
-            exceeded = true
+        if !exceeded {
+            let emit_exc = if needs_captures {
+                emit_capture_tokens(mut out, hay, cap, tokens, counter_bytes)
+            } else {
+                emit_span_tokens(mut out, hay, full, tokens, counter_bytes)
+            }
+            if emit_exc {
+                exceeded = true
+            }
         }
         if !exceeded && full.hi < hay.len() {
             if push_bounded_bytes(mut out, hay[full.hi..hay.len()]) {
@@ -981,76 +1019,31 @@ priv fn replace_regex_tokens_fast(
         return (out.into_str_lossy(), true, exceeded)
     }
 
-    // Capture-referencing template: reject non-matching filenames on the fast DFA path first.
-    if !matcher.is_match_bytes_at_scratch(hay, 0u64, mut regex_scratch) {
-        return (segment.clone(), false, false)
-    }
-
-    let caps_list: Vec<regex.Captures> = if match_all {
-        matcher.captures_all(segment)
-    } else {
-        match matcher.captures(segment) {
-            .Some(c) => [move c],
-            .None => [],
-        }
-    }
+    let caps_list = matcher.captures_all(segment)
     if caps_list.is_empty() {
         return (segment.clone(), false, false)
     }
 
-    let counter_buf = std.bytes.Bytes.with_capacity(24u64)
-    counter_buf.push_u64(counter)
-    let counter_bytes = counter_buf.view_of()
-
     let out = std.bytes.Bytes.with_capacity(std.num.min(hay.len(), MAX_REPLACEMENT_OUTPUT_BYTES))
     let cursor: u64 = 0u64
-    let exceeded = false
-
-    for cap in caps_list {
+    let exceeded = for cap in caps_list {
         let .Some(full) = cap.get(0u64) else { continue }
         if full.lo > cursor && full.lo <= hay.len() {
             if push_bounded_bytes(mut out, hay[cursor..full.lo]) {
-                exceeded = true
-                break
+                break true
             }
         }
-        for t_idx in 0u64..tokens.len() {
-            match tokens[t_idx] {
-                ReplaceToken.Literal(s) => {
-                    let sb: [u8] = s
-                    if push_bounded_bytes(mut out, sb) {
-                        exceeded = true
-                        break
-                    }
-                },
-                ReplaceToken.CaptureIndex(gidx) => {
-                    if cap.get(gidx) is .Some(sp) && sp.hi <= hay.len() {
-                        if push_bounded_bytes(mut out, hay[sp.lo..sp.hi]) {
-                            exceeded = true
-                            break
-                        }
-                    }
-                },
-                ReplaceToken.CaptureName(gname) => {
-                    if cap.name(gname) is .Some(sp) && sp.hi <= hay.len() {
-                        if push_bounded_bytes(mut out, hay[sp.lo..sp.hi]) {
-                            exceeded = true
-                            break
-                        }
-                    }
-                },
-                ReplaceToken.Enumerate => {
-                    if push_bounded_bytes(mut out, counter_bytes) {
-                        exceeded = true
-                        break
-                    }
-                },
-            }
+        let emit_exc = if needs_captures {
+            emit_capture_tokens(mut out, hay, cap, tokens, counter_bytes)
+        } else {
+            emit_span_tokens(mut out, hay, full, tokens, counter_bytes)
         }
-        if exceeded {
-            break
+        if emit_exc {
+            break true
         }
         cursor = full.hi
+    } else {
+        false
     }
     if !exceeded && cursor < hay.len() {
         if push_bounded_bytes(mut out, hay[cursor..hay.len()]) {
@@ -1132,19 +1125,23 @@ priv struct ReadyNode {
     src_name: str,
     dst_name: str,
     src_key: str,
+    plain_src_key: Option<str>,
     dst_key: str,
+    plain_dst_key: Option<str>,
     done: bool,
 }
 
 /// Builds a cycle-free, chain-safe ordered step list and exact undo plan for all `Ready` items
-/// in O(N) time using an `out_node`/`in_node` tail walk (unique `src_key`/`dst_key` guarantees
-/// in-degree <= 1 and out-degree <= 1).
+/// in O(N) time using an `out_node`/`in_node` tail walk (unique unified canonical/plain source
+/// and destination keys guarantee in-degree <= 1 and out-degree <= 1).
 priv fn build_safe_steps(
     previews: [RenameItemPreview],
     item_dir_ids: [u32],
     dir_prefixes: [str],
     item_src_keys: [str],
+    item_plain_orig_keys: [Option<str>],
     item_dst_keys: [str],
+    item_plain_dst_keys: [Option<str>],
     ready_count: u64,
     mut used: std.SecureMap<str, bool>,
 ) -> (Vec<RenameStep>, Vec<RenameStep>) {
@@ -1152,34 +1149,61 @@ priv fn build_safe_steps(
         return ([], [])
     }
     let nodes: Vec<ReadyNode> = Vec.with_capacity(ready_count)
-    let src_to_node: std.SecureMap<str, u64> = new_secure_map_cap<u64>(ready_count)
+    let src_to_node: std.SecureMap<str, u64> = new_secure_map_cap<u64>(ready_count * 2u64)
 
     for i in 0u64..previews.len() {
         let p = previews[i]
         if p.status is RenameStatus.Ready {
             let sk = item_src_keys[i].clone()
+            let psk: Option<str> = match item_plain_orig_keys[i] {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
             let tk = item_dst_keys[i].clone()
+            let ptk: Option<str> = match item_plain_dst_keys[i] {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
             let node_idx = nodes.len()
+            src_to_node.insert(sk.clone(), node_idx)
+            if item_plain_orig_keys[i] is .Some(pk) {
+                if !src_to_node.contains_str(pk) {
+                    src_to_node.insert(pk.clone(), node_idx)
+                }
+            }
             nodes.push(ReadyNode {
                 index: p.index,
                 dir: p.dir.clone(),
                 dir_id: item_dir_ids[i],
                 src_name: p.original_name.clone(),
                 dst_name: p.proposed_name.clone(),
-                src_key: sk.clone(),
+                src_key: move sk,
+                plain_src_key: move psk,
                 dst_key: move tk,
+                plain_dst_key: move ptk,
                 done: false,
             })
-            src_to_node.insert(move sk, node_idx)
         }
     }
 
     let m = nodes.len()
     let ordered: Vec<RenameStep> = Vec.with_capacity(m)
 
-    // 1. Handle case-only renames directly (`src_key == dst_key`, e.g. `foo.txt` -> `Foo.txt`).
+    // 1. Handle self/case-only renames directly (canonical or plain destination matches self).
     for i in 0u64..m {
-        if nodes[i].src_key == nodes[i].dst_key {
+        let is_self = nodes[i].src_key == nodes[i].dst_key
+            || match nodes[i].plain_src_key {
+                .Some(ps) => ps == nodes[i].dst_key,
+                .None => false,
+            }
+            || match nodes[i].plain_dst_key {
+                .Some(pd) => pd == nodes[i].src_key || match nodes[i].plain_src_key {
+                    .Some(ps) => ps == pd,
+                    .None => false,
+                },
+                .None => false,
+            }
+        if is_self {
             ordered.push(RenameStep {
                 dir: nodes[i].dir.clone(),
                 from_name: nodes[i].src_name.clone(),
@@ -1190,9 +1214,9 @@ priv fn build_safe_steps(
         }
     }
 
-    // 2. Build the functional dependency graph ONCE (`out_node[i]` = unfinished node occupying
-    // `nodes[i].dst_key`; `in_node[j]` = unfinished node wanting `nodes[j].src_key`), then walk
-    // backward from every acyclic chain tail (`out_node[i].is_none()`) in O(N) with 0 hash probes.
+    // 2. Build the functional dependency graph ONCE checking both canonical and plain destination
+    // keys against the unified canonical+plain source map (excluding self-edges and duplicates),
+    // then walk backward from every acyclic chain tail (`out_node[i].is_none()`) in O(N).
     let out_node: Vec<Option<u64>> = Vec.with_capacity(m)
     let in_node: Vec<Option<u64>> = Vec.with_capacity(m)
     for _ in 0u64..m {
@@ -1203,11 +1227,19 @@ priv fn build_safe_steps(
         if nodes[i].done {
             continue
         }
-        if src_to_node.get_cloned_str(nodes[i].dst_key) is .Some(other_idx) {
-            if !nodes[other_idx].done {
-                out_node[i] = .Some(other_idx)
-                in_node[other_idx] = .Some(i)
-            }
+        let target_opt: Option<u64> = match src_to_node.get_cloned_str(nodes[i].dst_key) {
+            .Some(other_idx) if other_idx != i && !nodes[other_idx].done => .Some(other_idx),
+            _ => match nodes[i].plain_dst_key {
+                .Some(pd) => match src_to_node.get_cloned_str(pd) {
+                    .Some(other_idx) if other_idx != i && !nodes[other_idx].done => .Some(other_idx),
+                    _ => .None,
+                },
+                .None => .None,
+            },
+        }
+        if target_opt is .Some(other_idx) {
+            out_node[i] = .Some(other_idx)
+            in_node[other_idx] = .Some(i)
         }
     }
 
@@ -1308,6 +1340,7 @@ pub fn plan_batch_with_existing(
     let compiled_matcher: Option<regex.Matcher> = .None
     let regex_tokens: Vec<ReplaceToken> = []
     let regex_needs_captures = false
+    let regex_has_enumerate = false
     if opts.use_regex && !opts.search.is_empty() {
         let pattern = if opts.case_sensitive {
             opts.search.clone()
@@ -1323,30 +1356,42 @@ pub fn plan_batch_with_existing(
         }
         match move res {
             .Ok(m) => {
-                let parsed_tokens = parse_regex_template(opts.replace, opts.enumerate_items)
-                if validate_regex_capture_refs(m, parsed_tokens.view_of()) is .Some(cap_err) {
-                    let err_previews: Vec<RenameItemPreview> = Vec.with_capacity(items.len())
-                    for idx in 0u64..items.len() {
-                        err_previews.push(RenameItemPreview {
-                            index: idx,
-                            dir: items[idx].dir.clone(),
-                            original_name: items[idx].original_name.clone(),
-                            proposed_name: items[idx].original_name.clone(),
-                            changed: false,
-                            status: RenameStatus.RegexError(cap_err.clone()),
-                        })
+                let rep_bytes: [u8] = opts.replace
+                if std.bytes.find_byte_opt(rep_bytes, 36u8).is_none() {
+                    if !opts.replace.is_empty() {
+                        regex_tokens.push(ReplaceToken.Literal(opts.replace.clone()))
                     }
-                    return RenamePlan {
-                        previews: move err_previews,
-                        ordered_steps: [],
-                        undo_steps: [],
-                        ready_count: 0u64,
-                        error_count: items.len(),
+                    regex_needs_captures = false
+                    regex_has_enumerate = false
+                    compiled_matcher = .Some(move m)
+                } else {
+                    let parsed_tokens = parse_regex_template(opts.replace, opts.enumerate_items)
+                    if validate_regex_capture_refs(m, parsed_tokens.view_of()) is .Some(cap_err) {
+                        let err_previews: Vec<RenameItemPreview> = Vec.with_capacity(items.len())
+                        for idx in 0u64..items.len() {
+                            err_previews.push(RenameItemPreview {
+                                index: idx,
+                                dir: items[idx].dir.clone(),
+                                original_name: items[idx].original_name.clone(),
+                                proposed_name: items[idx].original_name.clone(),
+                                changed: false,
+                                status: RenameStatus.RegexError(cap_err.clone()),
+                            })
+                        }
+                        return RenamePlan {
+                            previews: move err_previews,
+                            ordered_steps: [],
+                            undo_steps: [],
+                            ready_count: 0u64,
+                            error_count: items.len(),
+                        }
                     }
+                    regex_needs_captures = tokens_need_captures(parsed_tokens.view_of())
+                    regex_has_enumerate = opts.enumerate_items
+                        && tokens_have_enumerate(parsed_tokens.view_of())
+                    compiled_matcher = .Some(move m)
+                    regex_tokens = move parsed_tokens
                 }
-                regex_needs_captures = tokens_need_captures(parsed_tokens.view_of())
-                compiled_matcher = .Some(move m)
-                regex_tokens = move parsed_tokens
             },
             .Err(err_msg) => {
                 let err_previews: Vec<RenameItemPreview> = Vec.with_capacity(items.len())
@@ -1371,7 +1416,7 @@ pub fn plan_batch_with_existing(
         }
     }
 
-    // Pre-lowercase literal search once per batch and allocate ONE reusable regex scratch + span buf.
+    // Pre-lowercase literal search once per batch and allocate ONE reusable regex scratch.
     let search_lower: str = if !opts.use_regex && !opts.case_sensitive && !opts.search.is_empty() {
         ascii_lower_str(opts.search)
     } else {
@@ -1389,7 +1434,6 @@ pub fn plan_batch_with_existing(
         .Some(m) => m.scratch(),
         .None => regex.Scratch.new(),
     }
-    let regex_spans: buf<regex.Span> = std.buf.new<regex.Span>()
 
     // Pass 1: Validate sources, intern directories, compute bounded proposed names, and validate destinations.
     let n_items = items.len()
@@ -1399,13 +1443,14 @@ pub fn plan_batch_with_existing(
     let item_src_keys: Vec<str> = Vec.with_capacity(n_items)
     let item_dst_keys: Vec<str> = Vec.with_capacity(n_items)
     let item_plain_orig_keys: Vec<Option<str>> = Vec.with_capacity(n_items)
+    let item_plain_dst_keys: Vec<Option<str>> = Vec.with_capacity(n_items)
     let item_source_valid: Vec<bool> = Vec.with_capacity(n_items)
     let enum_counter: u64 = 1u64
     let all_used_keys: std.SecureMap<str, bool> = new_secure_map_cap<bool>(
         n_items * 2u64 + existing_dir_entries.len(),
     )
-    let orig_counts: std.SecureMap<str, u64> = new_secure_map_cap<u64>(n_items)
-    let selected_plain_keys: std.SecureMap<str, bool> = new_secure_map_cap<bool>(0u64)
+    let source_alias_counts: std.SecureMap<str, u64> = new_secure_map_cap<u64>(n_items)
+    let has_any_plain_orig = false
 
     for idx in 0u64..n_items {
         let dir = items[idx].dir.clone()
@@ -1430,6 +1475,7 @@ pub fn plan_batch_with_existing(
             item_src_keys.push(orig_key.clone())
             item_dst_keys.push(move orig_key)
             item_plain_orig_keys.push(move distinct_plain_orig)
+            item_plain_dst_keys.push(.None)
             item_source_valid.push(false)
             previews.push(RenameItemPreview {
                 index: idx,
@@ -1444,14 +1490,19 @@ pub fn plan_batch_with_existing(
 
         item_source_valid.push(true)
         all_used_keys.insert(orig_key.clone(), true)
-        if distinct_plain_orig is .Some(pk) {
-            all_used_keys.insert(pk.clone(), true)
-            selected_plain_keys.insert(pk.clone(), true)
-        }
-        if orig_counts.index_of_str_opt(orig_key) is .Some(ci) {
-            orig_counts.with_value_mut(ci) { mut c => c = c + 1u64 }
+        if source_alias_counts.index_of_str_opt(orig_key) is .Some(ci) {
+            source_alias_counts.with_value_mut(ci) { mut c => c = c + 1u64 }
         } else {
-            orig_counts.insert(orig_key.clone(), 1u64)
+            source_alias_counts.insert(orig_key.clone(), 1u64)
+        }
+        if distinct_plain_orig is .Some(pk) {
+            has_any_plain_orig = true
+            all_used_keys.insert(pk.clone(), true)
+            if source_alias_counts.index_of_str_opt(pk) is .Some(ci) {
+                source_alias_counts.with_value_mut(ci) { mut c => c = c + 1u64 }
+            } else {
+                source_alias_counts.insert(pk.clone(), 1u64)
+            }
         }
         item_src_keys.push(orig_key.clone())
 
@@ -1470,10 +1521,10 @@ pub fn plan_batch_with_existing(
                             m,
                             regex_tokens.view_of(),
                             regex_needs_captures,
+                            regex_has_enumerate,
                             enum_counter,
                             opts.match_all,
                             mut regex_scratch,
-                            mut regex_spans,
                         ),
                         .None => (orig.clone(), false, false),
                     }
@@ -1499,10 +1550,10 @@ pub fn plan_batch_with_existing(
                             m,
                             regex_tokens.view_of(),
                             regex_needs_captures,
+                            regex_has_enumerate,
                             enum_counter,
                             opts.match_all,
                             mut regex_scratch,
-                            mut regex_spans,
                         ),
                         .None => (stem, false, false),
                     }
@@ -1529,10 +1580,10 @@ pub fn plan_batch_with_existing(
                             m,
                             regex_tokens.view_of(),
                             regex_needs_captures,
+                            regex_has_enumerate,
                             enum_counter,
                             opts.match_all,
                             mut regex_scratch,
-                            mut regex_spans,
                         ),
                         .None => (ext, false, false),
                     }
@@ -1555,8 +1606,10 @@ pub fn plan_batch_with_existing(
         }
 
         let changed = proposed != orig
-        let prop_key = if !changed {
-            orig_key.clone()
+        let prop_key: str = ""
+        let plain_prop_alias: Option<str> = .None
+        if !changed {
+            prop_key = orig_key.clone()
         } else {
             let plain_prop_key = make_dir_entry_key(dir_prefix, proposed)
             let matches_plain_orig = match distinct_plain_orig {
@@ -1564,14 +1617,18 @@ pub fn plan_batch_with_existing(
                 .None => plain_prop_key == orig_key,
             }
             if matches_plain_orig {
-                orig_key.clone()
+                prop_key = orig_key.clone()
+                if distinct_plain_orig is .Some(pk) {
+                    plain_prop_alias = .Some(pk.clone())
+                }
             } else {
                 all_used_keys.insert(plain_prop_key.clone(), true)
-                move plain_prop_key
+                prop_key = move plain_prop_key
             }
         }
         item_dst_keys.push(move prop_key)
         item_plain_orig_keys.push(move distinct_plain_orig)
+        item_plain_dst_keys.push(move plain_prop_alias)
 
         let status = if exceeded {
             RenameStatus.InvalidName("proposed filename exceeds maximum replacement length")
@@ -1599,7 +1656,6 @@ pub fn plan_batch_with_existing(
     let unselected_existing_keys: std.SecureMap<str, bool> = new_secure_map_cap<bool>(
         existing_dir_entries.len(),
     )
-    let has_selected_plain = !selected_plain_keys.is_empty()
     for e_idx in 0u64..existing_dir_entries.len() {
         let entry = existing_dir_entries[e_idx]
         if entry.original_name.is_empty() {
@@ -1609,8 +1665,7 @@ pub fn plan_batch_with_existing(
         let dir_prefix = interner.prefixes[dir_id.to_u64()]
         if entry.canonical_name_key.is_empty() {
             let ex_key = make_dir_entry_key(dir_prefix, entry.original_name)
-            let is_selected = orig_counts.contains_str(ex_key)
-                || (has_selected_plain && selected_plain_keys.contains_str(ex_key))
+            let is_selected = source_alias_counts.contains_str(ex_key)
             if !is_selected {
                 all_used_keys.insert(ex_key.clone(), true)
                 unselected_existing_keys.insert(move ex_key, true)
@@ -1622,9 +1677,8 @@ pub fn plan_batch_with_existing(
             if ex_plain != ex_key {
                 all_used_keys.insert(ex_plain.clone(), true)
             }
-            let is_selected = orig_counts.contains_str(ex_key)
-                || orig_counts.contains_str(ex_plain)
-                || (has_selected_plain && selected_plain_keys.contains_str(ex_plain))
+            let is_selected = source_alias_counts.contains_str(ex_key)
+                || source_alias_counts.contains_str(ex_plain)
             if !is_selected {
                 if ex_plain != ex_key {
                     unselected_existing_keys.insert(move ex_plain, true)
@@ -1634,15 +1688,53 @@ pub fn plan_batch_with_existing(
         }
     }
 
-    // Guard against duplicate case-folded source entries in the same directory.
+    // Guard against duplicate or ambiguous canonical/plain source aliases in the same directory.
     for i in 0u64..n_items {
         if !item_source_valid[i] {
             continue
         }
-        if (orig_counts.get_cloned_str(item_src_keys[i]) ?? 0u64) > 1u64
-            && previews[i].status is RenameStatus.Ready
-        {
+        let src_dup = (source_alias_counts.get_cloned_str(item_src_keys[i]) ?? 0u64) > 1u64
+        let plain_dup = match item_plain_orig_keys[i] {
+            .Some(pk) => (source_alias_counts.get_cloned_str(pk) ?? 0u64) > 1u64,
+            .None => false,
+        }
+        if (src_dup || plain_dup) && previews[i].status is RenameStatus.Ready {
             previews[i].status = RenameStatus.Collision("duplicate source filename in batch")
+        }
+    }
+
+    // Unify destinations targeting an unambiguous selected source's plain alias onto that source's
+    // canonical key (retaining the raw plain destination in `item_plain_dst_keys`) so collision
+    // detection, reverse propagation, and execution dependency edges agree on identity.
+    if has_any_plain_orig {
+        let plain_to_canon: std.SecureMap<str, str> = new_secure_map_cap<str>(8u64)
+        for i in 0u64..n_items {
+            if !item_source_valid[i] {
+                continue
+            }
+            if item_plain_orig_keys[i] is .Some(pk) {
+                let src_unique = (source_alias_counts.get_cloned_str(item_src_keys[i]) ?? 0u64) == 1u64
+                let plain_unique = (source_alias_counts.get_cloned_str(pk) ?? 0u64) == 1u64
+                if src_unique && plain_unique {
+                    plain_to_canon.insert(pk.clone(), item_src_keys[i].clone())
+                }
+            }
+        }
+        if !plain_to_canon.is_empty() {
+            for i in 0u64..n_items {
+                if !item_source_valid[i] || !(previews[i].status is RenameStatus.Ready) {
+                    continue
+                }
+                if item_plain_dst_keys[i].is_none() {
+                    if plain_to_canon.get_cloned_str(item_dst_keys[i]) is .Some(canon_target) {
+                        if canon_target != item_dst_keys[i] {
+                            let raw_dst = item_dst_keys[i].clone()
+                            item_dst_keys[i] = move canon_target
+                            item_plain_dst_keys[i] = .Some(move raw_dst)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1682,14 +1774,26 @@ pub fn plan_batch_with_existing(
             continue
         }
         let tk = item_dst_keys[i]
+        let hits_stationary = has_stationary && (
+            stationary_keys.contains_str(tk)
+                || match item_plain_dst_keys[i] {
+                    .Some(pdk) => stationary_keys.contains_str(pdk),
+                    .None => false,
+                }
+        )
+        let hits_unselected = has_unselected && (
+            unselected_existing_keys.contains_str(tk)
+                || match item_plain_dst_keys[i] {
+                    .Some(pdk) => unselected_existing_keys.contains_str(pdk),
+                    .None => false,
+                }
+        )
         if (target_counts.get_cloned_str(tk) ?? 0u64) > 1u64 {
             previews[i].status = RenameStatus.Collision(
                 "duplicate target filename: ${previews[i].proposed_name}",
             )
             queue.push(i)
-        } else if (has_stationary && stationary_keys.contains_str(tk))
-            || (has_unselected && unselected_existing_keys.contains_str(tk))
-        {
+        } else if hits_stationary || hits_unselected {
             previews[i].status = RenameStatus.Collision(
                 "collides with existing file: ${previews[i].proposed_name}",
             )
@@ -1701,10 +1805,15 @@ pub fn plan_batch_with_existing(
 
     if !queue.is_empty() && remaining_ready > 0u64 {
         // Every surviving Ready item after Round 1 has a strictly unique `dst_key`.
-        let ready_by_dst: std.SecureMap<str, u64> = new_secure_map_cap<u64>(remaining_ready)
+        let ready_by_dst: std.SecureMap<str, u64> = new_secure_map_cap<u64>(remaining_ready * 2u64)
         for i in 0u64..n_items {
             if previews[i].status is RenameStatus.Ready {
                 ready_by_dst.insert(item_dst_keys[i].clone(), i)
+                if item_plain_dst_keys[i] is .Some(pdk) {
+                    if !ready_by_dst.contains_str(pdk) {
+                        ready_by_dst.insert(pdk.clone(), i)
+                    }
+                }
             }
         }
         let head: u64 = 0u64
@@ -1750,7 +1859,9 @@ pub fn plan_batch_with_existing(
         item_dir_ids.view_of(),
         interner.prefixes.view_of(),
         item_src_keys.view_of(),
+        item_plain_orig_keys.view_of(),
         item_dst_keys.view_of(),
+        item_plain_dst_keys.view_of(),
         ready_count,
         mut all_used_keys,
     )

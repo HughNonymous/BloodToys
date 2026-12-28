@@ -629,11 +629,13 @@ priv fn build_markdown_preview(filename: str, bytes: [u8]) -> PeekPreview {
         }
         pos = next_cut
         if st.plain_lines.len() >= PEEK_MAX_PREVIEW_LINES && pos < n && stream.deferred_bytes() == 0u64 {
-            // Flush any completed tail block inside `0..pos`, then fast-scan `pos..n`.
+            // Flush any completed tail block inside `0..pos`, then fast-scan `pos..n` carrying
+            // exact CommonMark fence/blockquote state across the cut boundary.
             stream.finish() { batch, mut inlines =>
                 process_md_batch(batch, mut inlines, mut st)
             }
-            scan_md_tail(text_bytes[pos..n], mut st)
+            let fence = track_md_fence_state(text_bytes[0u64..pos])
+            scan_md_tail(text_bytes[pos..n], fence, mut st)
             switched_to_tail = true
             break
         }
@@ -1159,8 +1161,122 @@ priv fn frame_pcm_peak_range(
     std.f64.clamp(max_abs.to_f64() / full_scale, 0.0, 1.0)
 }
 
+/// Exact `floor((a * b) / d)` without `u64` multiplication overflow (`d > 0`, quotient fits in `u64`).
+priv fn mul_div_floor_u64(a: u64, b: u64, d: u64) -> u64 {
+    if a == 0u64 || b == 0u64 || d == 0u64 {
+        return 0u64
+    }
+    if a <= std.u64.MAX / b {
+        return (a * b) / d
+    }
+    let a_lo = a & 0xFFFF_FFFFu64
+    let a_hi = a >> 32u64
+    let b_lo = b & 0xFFFF_FFFFu64
+    let b_hi = b >> 32u64
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32u64) + (p1 & 0xFFFF_FFFFu64) + (p2 & 0xFFFF_FFFFu64)
+    let hi = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+    let lo = ((mid & 0xFFFF_FFFFu64) << 32u64) | (p0 & 0xFFFF_FFFFu64)
+    let rem = hi % d
+    let quot: u64 = 0u64
+    let bit: u64 = 64u64
+    while bit > 0u64 {
+        bit -= 1u64
+        let carry = (rem >> 63u64) != 0u64
+        let shifted = ((rem & 0x7FFF_FFFF_FFFF_FFFFu64) << 1u64) | ((lo >> bit) & 1u64)
+        if carry {
+            rem = shifted + (std.u64.MAX - d) + 1u64
+            quot |= 1u64 << bit
+        } else if shifted >= d {
+            rem = shifted - d
+            quot |= 1u64 << bit
+        } else {
+            rem = shifted
+        }
+    }
+    quot
+}
+
+/// Exact `ceil((a * b) / d)` without `u64` multiplication overflow (`d > 0`, quotient fits in `u64`).
+priv fn mul_div_ceil_u64(a: u64, b: u64, d: u64) -> u64 {
+    if a == 0u64 || b == 0u64 || d == 0u64 {
+        return 0u64
+    }
+    if a <= (std.u64.MAX - (d - 1u64)) / b {
+        return (a * b + (d - 1u64)) / d
+    }
+    let a_lo = a & 0xFFFF_FFFFu64
+    let a_hi = a >> 32u64
+    let b_lo = b & 0xFFFF_FFFFu64
+    let b_hi = b >> 32u64
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32u64) + (p1 & 0xFFFF_FFFFu64) + (p2 & 0xFFFF_FFFFu64)
+    let hi = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+    let lo = ((mid & 0xFFFF_FFFFu64) << 32u64) | (p0 & 0xFFFF_FFFFu64)
+    if lo == 0u64 {
+        hi -= 1u64
+        lo = std.u64.MAX
+    } else {
+        lo -= 1u64
+    }
+    let rem = hi % d
+    let quot: u64 = 0u64
+    let bit: u64 = 64u64
+    while bit > 0u64 {
+        bit -= 1u64
+        let carry = (rem >> 63u64) != 0u64
+        let shifted = ((rem & 0x7FFF_FFFF_FFFF_FFFFu64) << 1u64) | ((lo >> bit) & 1u64)
+        if carry {
+            rem = shifted + (std.u64.MAX - d) + 1u64
+            quot |= 1u64 << bit
+        } else if shifted >= d {
+            rem = shifted - d
+            quot |= 1u64 << bit
+        } else {
+            rem = shifted
+        }
+    }
+    quot + 1u64
+}
+
+/// Maps sample index `sample` in `[0, total_samples)` to its exact bucket `floor(sample * bar_count / total_samples)`.
+@inline
+priv fn flac_sample_to_bucket(sample: u64, total_samples: u64, bar_count: u64) -> u64 {
+    if bar_count == 0u64 || total_samples == 0u64 {
+        return 0u64
+    }
+    if sample >= total_samples {
+        return bar_count - 1u64
+    }
+    std.num.min<u64>(mul_div_floor_u64(sample, bar_count, total_samples), bar_count - 1u64)
+}
+
+/// Exact half-open bucket boundary `ceil(bar * total_samples / bar_count)` partitioning `[0, total_samples)`
+/// with zero gaps and zero overlaps (`bucket_start(0) == 0`, `bucket_start(bar_count) == total_samples`).
+@inline
+priv fn flac_bucket_start(bar: u64, total_samples: u64, bar_count: u64) -> u64 {
+    if bar == 0u64 || total_samples == 0u64 || bar_count == 0u64 {
+        return 0u64
+    }
+    if bar >= bar_count {
+        return total_samples
+    }
+    let q = total_samples / bar_count
+    let r = total_samples % bar_count
+    if r == 0u64 {
+        return bar * q
+    }
+    bar * q + mul_div_ceil_u64(bar, r, bar_count)
+}
+
 /// Accumulates one decoded FLAC frame's PCM samples directly into the overlapping `bar_count`
-/// waveform buckets without retaining any whole-track PCM buffer.
+/// waveform buckets using exact half-open boundaries `[bucket_start(b), bucket_start(b + 1))`.
 priv fn accumulate_frame_into_buckets(
     mut raw_peaks: Vec<f64>,
     pcm_le: [u8],
@@ -1173,22 +1289,20 @@ priv fn accumulate_frame_into_buckets(
     full_scale: f64,
 ) {
     let bar_count = raw_peaks.len()
-    if bar_count == 0u64 || frame_samples == 0u64 || total_samples == 0u64 {
+    if bar_count == 0u64 || frame_samples == 0u64 || total_samples == 0u64 || frame_start >= total_samples {
         return
     }
-    let frame_end = frame_start + frame_samples
-    let first_bar = std.num.min<u64>((frame_start * bar_count) / total_samples, bar_count - 1u64)
-    let last_bar = std.num.min<u64>(((frame_end - 1u64) * bar_count) / total_samples, bar_count - 1u64)
+    let clamped_end = std.num.min<u64>(frame_start + frame_samples, total_samples)
+    if clamped_end <= frame_start {
+        return
+    }
+    let first_bar = flac_sample_to_bucket(frame_start, total_samples, bar_count)
+    let last_bar = flac_sample_to_bucket(clamped_end - 1u64, total_samples, bar_count)
     for bar in first_bar..=last_bar {
-        let b_start = (bar * total_samples) / bar_count
-        let b_end_raw = ((bar + 1u64) * total_samples) / bar_count
-        let b_end = if b_end_raw <= b_start {
-            std.num.min<u64>(b_start + 1u64, total_samples)
-        } else {
-            b_end_raw
-        }
+        let b_start = flac_bucket_start(bar, total_samples, bar_count)
+        let b_end = flac_bucket_start(bar + 1u64, total_samples, bar_count)
         let ov_start = std.num.max<u64>(frame_start, b_start)
-        let ov_end = std.num.min<u64>(frame_end, b_end)
+        let ov_end = std.num.min<u64>(clamped_end, b_end)
         if ov_end > ov_start {
             let mag = frame_pcm_peak_range(
                 pcm_le,
@@ -1319,6 +1433,25 @@ priv fn decode_flac_frame_at(
     .Some((end_limit, .None, decoded_samples))
 }
 
+/// Observed verified FLAC frame boundary `(byte_off, sample_pos)`.
+@derive(Copy, Eq)
+priv struct FlacAnchor {
+    byte_off: u64
+    sample_pos: u64
+}
+
+/// One CRC-verified, decoded FLAC frame returned by sparse probing (`frame_pcm` holds its PCM).
+@derive(Copy)
+priv struct FlacProbedFrame {
+    byte_start: u64
+    byte_end: u64
+    sample_start: u64
+    sample_count: u64
+}
+
+/// Maximum bounded secant/binary refinement iterations per bucket in sparse FLAC sampling.
+priv const FLAC_SPARSE_MAX_REFINE_ITERS: u64 = 8u64
+
 /// Computes the exact starting sample index of `hdr`, guarding against fixed-block multiplication overflow.
 @inline
 priv fn flac_frame_start_sample(
@@ -1329,7 +1462,7 @@ priv fn flac_frame_start_sample(
     if sample_numbered {
         return .Some(hdr.number)
     }
-    if meta.min_block == 0u64 {
+    if meta.min_block == 0u64 || meta.min_block != meta.max_block {
         return .None
     }
     if meta.total_samples > 0u64 && hdr.number > meta.total_samples / meta.min_block {
@@ -1338,28 +1471,108 @@ priv fn flac_frame_start_sample(
     .Some(hdr.number * meta.min_block)
 }
 
-/// Estimates the byte offset for `target_sample` using `SEEKTABLE` interpolation (when present)
-/// or linear byte interpolation across `[audio_start..last_frame_pos)`.
-priv fn estimate_flac_sample_offset(
-    target_sample: u64,
-    meta: FlacHeaderMeta,
-    seek_points: [FlacSeekPoint],
-    last_frame_pos: u64,
-    last_frame_start_sample: u64,
-) -> u64 {
-    let audio_start = meta.audio_start
-    if last_frame_pos <= audio_start || last_frame_start_sample == 0u64 {
-        return audio_start
+/// Inserts a verified `(byte_off, sample_pos)` anchor sorted by `byte_off`, returning `false`
+/// if it contradicts monotonicity with any already-observed verified anchor.
+priv fn insert_flac_anchor(mut anchors: Vec<FlacAnchor>, a: FlacAnchor) -> bool {
+    let n = anchors.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if anchors[mid].byte_off < a.byte_off {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
     }
-    let audio_span = last_frame_pos - audio_start
+    if lo < n && anchors[lo].byte_off == a.byte_off {
+        return anchors[lo].sample_pos == a.sample_pos
+    }
+    if lo > 0u64 && anchors[lo - 1u64].sample_pos > a.sample_pos {
+        return false
+    }
+    if lo < n && a.sample_pos > anchors[lo].sample_pos {
+        return false
+    }
+    anchors.push(a)
+    let k = n
+    while k > lo {
+        anchors[k] = anchors[k - 1u64]
+        k -= 1u64
+    }
+    anchors[lo] = a
+    true
+}
 
-    let lo_sample: u64 = 0u64
-    let lo_off: u64 = 0u64
-    let hi_sample: u64 = last_frame_start_sample
-    let hi_off: u64 = audio_span
+/// Finds the tightest verified `(lo, hi)` bracket in `anchors` enclosing `[bucket_lo, bucket_hi)`,
+/// plus an optional verified frame boundary `inside_hint` already lying strictly inside `(bucket_lo, bucket_hi)`.
+priv fn bracket_flac_anchors(
+    anchors: [FlacAnchor],
+    bucket_lo: u64,
+    bucket_hi: u64,
+) -> Option<(FlacAnchor, FlacAnchor, Option<u64>)> {
+    let n = anchors.len()
+    if n < 2u64 {
+        return .None
+    }
+    let l: u64 = 0u64
+    let r: u64 = n
+    while l < r {
+        let mid = l + (r - l) / 2u64
+        if anchors[mid].sample_pos <= bucket_lo {
+            l = mid + 1u64
+        } else {
+            r = mid
+        }
+    }
+    if l == 0u64 {
+        return .None
+    }
+    let lo_idx = l - 1u64
 
-    if !seek_points.is_empty() {
-        // Binary search the last seekpoint with `sample_number <= target_sample`.
+    let l2: u64 = lo_idx + 1u64
+    let r2: u64 = n
+    while l2 < r2 {
+        let mid = l2 + (r2 - l2) / 2u64
+        if anchors[mid].sample_pos < bucket_hi {
+            l2 = mid + 1u64
+        } else {
+            r2 = mid
+        }
+    }
+    if l2 >= n {
+        return .None
+    }
+    let hi_idx = l2
+    let lo = anchors[lo_idx]
+    let hi = anchors[hi_idx]
+    if lo.byte_off >= hi.byte_off || lo.sample_pos >= hi.sample_pos {
+        return .None
+    }
+    let inside_hint: Option<u64> = if lo_idx + 1u64 < hi_idx {
+        .Some(anchors[lo_idx + 1u64].byte_off)
+    } else {
+        .None
+    }
+    .Some((lo, hi, inside_hint))
+}
+
+/// Estimates an initial byte offset for `target_sample` strictly inside verified bracket `[lo, hi)`,
+/// tightening with valid `SEEKTABLE` entries consistent with `[lo, hi]`.
+priv fn estimate_flac_bracket_offset(
+    target_sample: u64,
+    audio_start: u64,
+    seek_points: [FlacSeekPoint],
+    lo: FlacAnchor,
+    hi: FlacAnchor,
+) -> u64 {
+    let eff_lo_byte = lo.byte_off
+    let eff_lo_samp = lo.sample_pos
+    let eff_hi_byte = hi.byte_off
+    let eff_hi_samp = hi.sample_pos
+
+    if !seek_points.is_empty() && hi.byte_off >= audio_start {
+        let max_rel = hi.byte_off - audio_start
         let l: u64 = 0u64
         let r: u64 = seek_points.len()
         while l < r {
@@ -1372,53 +1585,63 @@ priv fn estimate_flac_sample_offset(
         }
         if l > 0u64 {
             let sp = seek_points[l - 1u64]
-            if sp.stream_offset <= audio_span && sp.sample_number <= last_frame_start_sample {
-                lo_sample = sp.sample_number
-                lo_off = sp.stream_offset
+            if sp.stream_offset <= max_rel {
+                let abs_off = audio_start + sp.stream_offset
+                if abs_off >= eff_lo_byte
+                    && abs_off < eff_hi_byte
+                    && sp.sample_number >= eff_lo_samp
+                    && sp.sample_number <= target_sample
+                    && sp.sample_number < eff_hi_samp
+                {
+                    eff_lo_byte = abs_off
+                    eff_lo_samp = sp.sample_number
+                }
             }
         }
         if l < seek_points.len() {
             let sp = seek_points[l]
-            if sp.stream_offset >= lo_off
-                && sp.stream_offset <= audio_span
-                && sp.sample_number >= lo_sample
-                && sp.sample_number <= last_frame_start_sample
-            {
-                hi_sample = sp.sample_number
-                hi_off = sp.stream_offset
+            if sp.stream_offset <= max_rel {
+                let abs_off = audio_start + sp.stream_offset
+                if abs_off > eff_lo_byte
+                    && abs_off <= eff_hi_byte
+                    && sp.sample_number >= target_sample
+                    && sp.sample_number > eff_lo_samp
+                    && sp.sample_number <= eff_hi_samp
+                {
+                    eff_hi_byte = abs_off
+                    eff_hi_samp = sp.sample_number
+                }
             }
         }
     }
 
-    if hi_sample <= lo_sample || target_sample <= lo_sample {
-        return audio_start + lo_off
+    if eff_hi_samp <= eff_lo_samp || eff_hi_byte <= eff_lo_byte || target_sample <= eff_lo_samp {
+        return eff_lo_byte
     }
-    if target_sample >= hi_sample {
-        return audio_start + hi_off
+    if target_sample >= eff_hi_samp {
+        return eff_hi_byte - 1u64
     }
-    let frac = (target_sample - lo_sample).to_f64() / (hi_sample - lo_sample).to_f64()
-    let interp = lo_off + (frac * (hi_off - lo_off).to_f64()).to_u64()
-    let clamped = std.num.min<u64>(interp, audio_span)
-    audio_start + clamped
+    let frac = (target_sample - eff_lo_samp).to_f64() / (eff_hi_samp - eff_lo_samp).to_f64()
+    let delta = (frac * (eff_hi_byte - eff_lo_byte).to_f64()).to_u64()
+    std.num.min<u64>(eff_lo_byte + delta, eff_hi_byte - 1u64)
 }
 
-/// Scans `[win_start..win_end)` for the first valid FLAC frame whose full payload decodes cleanly,
-/// returning its peak normalized magnitude in `[0.0, 1.0]`.
-priv fn sample_one_flac_frame_in_window(
+/// Scans `[win_start..win_end)` for the first valid FLAC frame whose exact sample range fits inside
+/// `[lo_sample, hi_sample]` and whose full payload decodes cleanly into `frame_pcm`.
+priv fn probe_one_flac_frame_in_window(
     flac_bytes: [u8],
     win_start: u64,
     win_end: u64,
-    last_frame_pos: u64,
+    lo_sample: u64,
+    hi_byte: u64,
+    hi_sample: u64,
     meta: FlacHeaderMeta,
     variable_mode: bool,
     sample_numbered: bool,
     mut dec: flac.Decoder,
     mut frame_pcm: Vec<u8>,
-    ch: u64,
-    sample_bytes: u64,
     frame_bytes: u64,
-    full_scale: f64,
-) -> Option<f64> {
+) -> Option<FlacProbedFrame> {
     let scan = win_start
     while scan < win_end {
         let .Some(rel) = std.bytes.find_byte_opt(flac_bytes[scan..win_end], 0xFFu8) else {
@@ -1438,7 +1661,12 @@ priv fn sample_one_flac_frame_in_window(
         let .Some(start_sample) = flac_frame_start_sample(hdr, meta, sample_numbered) else {
             continue
         }
-        if start_sample >= meta.total_samples || hdr.block > meta.total_samples - start_sample {
+        if start_sample < lo_sample
+            || start_sample >= hi_sample
+            || start_sample >= meta.total_samples
+            || hdr.block > hi_sample - start_sample
+            || hdr.block > meta.total_samples - start_sample
+        {
             continue
         }
         let next_expected = if sample_numbered {
@@ -1446,11 +1674,10 @@ priv fn sample_one_flac_frame_in_window(
         } else {
             hdr.number + 1u64
         }
-        let end_bound = if cand < last_frame_pos { last_frame_pos } else { flac_bytes.len() }
         if decode_flac_frame_at(
             flac_bytes,
             cand,
-            end_bound,
+            hi_byte,
             hdr,
             meta,
             variable_mode,
@@ -1458,26 +1685,143 @@ priv fn sample_one_flac_frame_in_window(
             mut dec,
             mut frame_pcm,
             frame_bytes,
-        ) is .Some((_, _, decoded_samples)) {
-            let pk = frame_pcm_peak_range(
-                frame_pcm.view_of(),
-                ch,
-                sample_bytes,
-                frame_bytes,
-                full_scale,
-                0u64,
-                decoded_samples,
-            )
-            return .Some(pk)
+        ) is .Some((next_pos, _, decoded_samples)) {
+            if decoded_samples == 0u64 || decoded_samples != hdr.block {
+                continue
+            }
+            if next_pos == hi_byte && start_sample + decoded_samples != hi_sample {
+                continue
+            }
+            return .Some(FlacProbedFrame {
+                byte_start: cand
+                byte_end: next_pos
+                sample_start: start_sample
+                sample_count: decoded_samples
+            })
         }
     }
     .None
 }
 
-/// Fast O(96-frame) waveform sampler for long known-length FLAC tracks (`est_frames > 192`).
-/// Validates Frame 0 AND the final frame reaching EOF (`start + block == total_samples`) so
-/// truncated or corrupt files fail closed to `.Corrupt`, then samples 1 frame per bar via
-/// `SEEKTABLE` / byte interpolation + local CRC-8 sync + full `decode_frame_into` verification.
+/// Probes for one verified FLAC frame near `probe_pos` strictly inside `[lo.byte_off, hi.byte_off)`.
+priv fn probe_flac_frame_near(
+    flac_bytes: [u8],
+    probe_pos: u64,
+    lo: FlacAnchor,
+    hi: FlacAnchor,
+    search_span: u64,
+    meta: FlacHeaderMeta,
+    variable_mode: bool,
+    sample_numbered: bool,
+    mut dec: flac.Decoder,
+    mut frame_pcm: Vec<u8>,
+    frame_bytes: u64,
+) -> Option<FlacProbedFrame> {
+    let fwd_start = std.num.clamp<u64>(probe_pos, lo.byte_off, hi.byte_off)
+    let fwd_end = if search_span < hi.byte_off - fwd_start {
+        fwd_start + search_span
+    } else {
+        hi.byte_off
+    }
+    if fwd_start < fwd_end {
+        if probe_one_flac_frame_in_window(
+            flac_bytes,
+            fwd_start,
+            fwd_end,
+            lo.sample_pos,
+            hi.byte_off,
+            hi.sample_pos,
+            meta,
+            variable_mode,
+            sample_numbered,
+            mut dec,
+            mut frame_pcm,
+            frame_bytes,
+        ) is .Some(fr) {
+            return .Some(fr)
+        }
+    }
+    if fwd_start <= lo.byte_off {
+        return .None
+    }
+    let max_back = std.num.min<u64>(search_span, fwd_start - lo.byte_off)
+    let steps: [u64; 4] = [512u64, 4_096u64, 32_768u64, max_back]
+    let prev_start = fwd_start
+    for s_idx in 0u64..4u64 {
+        let w = std.num.min<u64>(steps[s_idx], max_back)
+        let bwd_start = fwd_start - w
+        if bwd_start >= prev_start {
+            continue
+        }
+        if probe_one_flac_frame_in_window(
+            flac_bytes,
+            bwd_start,
+            prev_start,
+            lo.sample_pos,
+            hi.byte_off,
+            hi.sample_pos,
+            meta,
+            variable_mode,
+            sample_numbered,
+            mut dec,
+            mut frame_pcm,
+            frame_bytes,
+        ) is .Some(fr) {
+            return .Some(fr)
+        }
+        prev_start = bwd_start
+        if prev_start == lo.byte_off {
+            break
+        }
+    }
+    .None
+}
+
+/// Marks bars meaningfully covered by `[frame_start, frame_start + frame_samples)` as sampled,
+/// always marking `target_bar` if overlapped while avoiding marking neighboring bars on edge grazes.
+priv fn mark_frame_bars_hit(
+    mut bar_hit: Vec<bool>,
+    frame_start: u64,
+    frame_samples: u64,
+    total_samples: u64,
+    bar_count: u64,
+    target_bar: Option<u64>,
+) {
+    if bar_count == 0u64 || frame_samples == 0u64 || total_samples == 0u64 || frame_start >= total_samples {
+        return
+    }
+    let clamped_end = std.num.min<u64>(frame_start + frame_samples, total_samples)
+    if clamped_end <= frame_start {
+        return
+    }
+    let first_bar = flac_sample_to_bucket(frame_start, total_samples, bar_count)
+    let last_bar = flac_sample_to_bucket(clamped_end - 1u64, total_samples, bar_count)
+    for bar in first_bar..=last_bar {
+        let b_start = flac_bucket_start(bar, total_samples, bar_count)
+        let b_end = flac_bucket_start(bar + 1u64, total_samples, bar_count)
+        let ov_start = std.num.max<u64>(frame_start, b_start)
+        let ov_end = std.num.min<u64>(clamped_end, b_end)
+        if ov_end <= ov_start {
+            continue
+        }
+        let is_target = match target_bar {
+            .Some(tb) => tb == bar,
+            .None => false,
+        }
+        let ov = ov_end - ov_start
+        let b_len = b_end - b_start
+        if is_target || ov == frame_samples || ov >= b_len / 2u64 {
+            bar_hit[bar] = true
+        }
+    }
+}
+
+/// Verified temporal waveform sampler for long known-length FLAC tracks (`est_frames > 192`).
+/// Validates Frame 0 AND the final frame reaching EOF (`start + block == total_samples`), then
+/// probes each remaining bucket `[bucket_lo, bucket_hi)` using SEEKTABLE hints + verified
+/// `(byte_offset, sample_pos)` brackets with bounded secant/binary refinement (up to 8 iterations).
+/// Records ONLY verified overlapping sample slices; returns `.None` to fall back cleanly to exact
+/// sequential streaming if refinement cannot verify an overlapping frame for any bucket.
 priv fn sample_long_flac_waveform_peaks(
     flac_bytes: [u8],
     meta: FlacHeaderMeta,
@@ -1489,17 +1833,17 @@ priv fn sample_long_flac_waveform_peaks(
     frame_bytes: u64,
     full_scale: f64,
     bar_count: u64,
-) -> (FlacDecodeOutcome, u64, Vec<f32>) {
+) -> Option<(FlacDecodeOutcome, u64, Vec<f32>)> {
     let n = flac_bytes.len()
     let raw_peaks = Vec.filled<f64>(bar_count, 0.0)
     let bar_hit = Vec.filled<bool>(bar_count, false)
 
     // 1. Validate and decode Frame 0 at `meta.audio_start`.
     let .Some(hdr0) = parse_flac_frame_header(flac_bytes, meta.audio_start, meta) else {
-        return (.Corrupt, 0u64, [])
+        return .Some((.Corrupt, 0u64, []))
     }
-    if hdr0.number != 0u64 || hdr0.block > meta.total_samples {
-        return (.Corrupt, 0u64, [])
+    if hdr0.number != 0u64 || hdr0.block == 0u64 || hdr0.block > meta.total_samples {
+        return .Some((.Corrupt, 0u64, []))
     }
     let variable_mode = hdr0.variable
     let sample_numbered = variable_mode || meta.min_block != meta.max_block
@@ -1516,7 +1860,10 @@ priv fn sample_long_flac_waveform_peaks(
         mut frame_pcm,
         frame_bytes,
     ) else {
-        return (.Corrupt, 0u64, [])
+        return .Some((.Corrupt, 0u64, []))
+    }
+    if dec0_samples == 0u64 {
+        return .Some((.Corrupt, 0u64, []))
     }
     accumulate_frame_into_buckets(
         mut raw_peaks,
@@ -1529,7 +1876,7 @@ priv fn sample_long_flac_waveform_peaks(
         frame_bytes,
         full_scale,
     )
-    let f0_last_bar = std.num.min<u64>(((dec0_samples - 1u64) * bar_count) / meta.total_samples, bar_count - 1u64)
+    let f0_last_bar = flac_sample_to_bucket(dec0_samples - 1u64, meta.total_samples, bar_count)
     for b in 0u64..=f0_last_bar {
         bar_hit[b] = true
     }
@@ -1594,7 +1941,10 @@ priv fn sample_long_flac_waveform_peaks(
         }
     }
     if !found_last {
-        return (.Corrupt, dec0_samples, [])
+        if tail_start <= frame0_end || meta.max_frame > 0u64 {
+            return .Some((.Corrupt, dec0_samples, []))
+        }
+        return .None
     }
 
     accumulate_frame_into_buckets(
@@ -1608,88 +1958,164 @@ priv fn sample_long_flac_waveform_peaks(
         frame_bytes,
         full_scale,
     )
-    let fl_first_bar = std.num.min<u64>((last_frame_start_sample * bar_count) / meta.total_samples, bar_count - 1u64)
+    let fl_first_bar = flac_sample_to_bucket(last_frame_start_sample, meta.total_samples, bar_count)
     for b in fl_first_bar..bar_count {
         bar_hit[b] = true
     }
 
-    // 3. Sample 1 verified frame per remaining bar (at most 96 frames total!).
+    // Seed verified `(byte_off, sample_pos)` brackets from Frame 0 and Final Frame.
+    let anchors: Vec<FlacAnchor> = Vec.with_capacity<FlacAnchor>(256u64)
+    if !insert_flac_anchor(mut anchors, FlacAnchor { byte_off: meta.audio_start, sample_pos: 0u64 }) {
+        return .None
+    }
+    if !insert_flac_anchor(mut anchors, FlacAnchor { byte_off: frame0_end, sample_pos: dec0_samples }) {
+        return .None
+    }
+    if !insert_flac_anchor(mut anchors, FlacAnchor { byte_off: last_frame_pos, sample_pos: last_frame_start_sample }) {
+        return .None
+    }
+
+    // 3. Probe each remaining bucket with verified temporal overlap + bounded secant/binary refinement.
     let search_span = std.num.min<u64>(max_frame_est.saturating_mul(2u64), n - meta.audio_start)
     for bar in 0u64..bar_count {
         if bar_hit[bar] {
             continue
         }
-        let target_sample = ((bar * 2u64 + 1u64) * meta.total_samples) / (bar_count * 2u64)
-        let est_pos = estimate_flac_sample_offset(
-            target_sample,
-            meta,
-            seek_points,
-            last_frame_pos,
-            last_frame_start_sample,
-        )
-        let fwd_start = std.num.clamp<u64>(est_pos, frame0_end, last_frame_pos)
-        let fwd_end = if search_span < last_frame_pos - fwd_start {
-            fwd_start + search_span
-        } else {
-            last_frame_pos
+        let bucket_lo = flac_bucket_start(bar, meta.total_samples, bar_count)
+        let bucket_hi = flac_bucket_start(bar + 1u64, meta.total_samples, bar_count)
+        if bucket_lo >= bucket_hi {
+            continue
+        }
+        let target_sample = bucket_lo + (bucket_hi - bucket_lo) / 2u64
+        let .Some((lo_init, hi_init, inside_hint)) = bracket_flac_anchors(
+            anchors.view_of(),
+            bucket_lo,
+            bucket_hi,
+        ) else {
+            return .None
         }
 
-        let pk_opt = sample_one_flac_frame_in_window(
-            flac_bytes,
-            fwd_start,
-            fwd_end,
-            last_frame_pos,
-            meta,
-            variable_mode,
-            sample_numbered,
-            mut dec,
-            mut frame_pcm,
-            ch,
-            sample_bytes,
-            frame_bytes,
-            full_scale,
-        )
-        let final_pk = match pk_opt {
-            .Some(pk) => pk
-            .None => {
-                // Local backward fallback for VBR frames straddling `est_pos` near `last_frame_pos`.
-                let bwd_start = if search_span < fwd_start - frame0_end {
-                    fwd_start - search_span
+        let lo = lo_init
+        let hi = hi_init
+        let last_side: i32 = 0i32
+        let same_side: u64 = 0u64
+        let found_bar = false
+
+        for iter in 0u64..FLAC_SPARSE_MAX_REFINE_ITERS {
+            if lo.byte_off >= hi.byte_off || lo.sample_pos >= hi.sample_pos {
+                break
+            }
+            let byte_span = hi.byte_off - lo.byte_off
+            let mid_pos = lo.byte_off + byte_span / 2u64
+            let probe_pos: u64 = if iter == 0u64 {
+                match inside_hint {
+                    .Some(h) if h >= lo.byte_off && h < hi.byte_off => h,
+                    _ => estimate_flac_bracket_offset(
+                        target_sample,
+                        meta.audio_start,
+                        seek_points,
+                        lo,
+                        hi,
+                    ),
+                }
+            } else if (iter & 1u64) == 1u64 || same_side >= 2u64 {
+                mid_pos
+            } else {
+                let frac = if target_sample <= lo.sample_pos {
+                    0.0
+                } else if target_sample >= hi.sample_pos {
+                    1.0
                 } else {
-                    frame0_end
+                    (target_sample - lo.sample_pos).to_f64() / (hi.sample_pos - lo.sample_pos).to_f64()
                 }
-                let .Some(pk) = sample_one_flac_frame_in_window(
-                    flac_bytes,
-                    bwd_start,
-                    fwd_start,
-                    last_frame_pos,
-                    meta,
-                    variable_mode,
-                    sample_numbered,
-                    mut dec,
-                    mut frame_pcm,
-                    ch,
-                    sample_bytes,
-                    frame_bytes,
-                    full_scale,
-                ) else {
-                    return (.Corrupt, dec0_samples, [])
+                let sec_pos = std.num.min<u64>(
+                    lo.byte_off + (frac * byte_span.to_f64()).to_u64(),
+                    hi.byte_off - 1u64,
+                )
+                let margin = byte_span / 8u64
+                if margin > 0u64 && (sec_pos < lo.byte_off + margin || sec_pos > hi.byte_off - margin) {
+                    mid_pos
+                } else {
+                    sec_pos
                 }
-                pk
+            }
+
+            let .Some(fr) = probe_flac_frame_near(
+                flac_bytes,
+                probe_pos,
+                lo,
+                hi,
+                search_span,
+                meta,
+                variable_mode,
+                sample_numbered,
+                mut dec,
+                mut frame_pcm,
+                frame_bytes,
+            ) else {
+                break
+            }
+
+            let f_end = fr.sample_start + fr.sample_count
+            accumulate_frame_into_buckets(
+                mut raw_peaks,
+                frame_pcm.view_of(),
+                fr.sample_start,
+                fr.sample_count,
+                meta.total_samples,
+                ch,
+                sample_bytes,
+                frame_bytes,
+                full_scale,
+            )
+            mark_frame_bars_hit(
+                mut bar_hit,
+                fr.sample_start,
+                fr.sample_count,
+                meta.total_samples,
+                bar_count,
+                .Some(bar),
+            )
+            if !insert_flac_anchor(mut anchors, FlacAnchor { byte_off: fr.byte_start, sample_pos: fr.sample_start }) {
+                return .None
+            }
+            if !insert_flac_anchor(mut anchors, FlacAnchor { byte_off: fr.byte_end, sample_pos: f_end }) {
+                return .None
+            }
+
+            if f_end > bucket_lo && fr.sample_start < bucket_hi {
+                found_bar = true
+                break
+            }
+            if f_end <= bucket_lo {
+                if fr.byte_end <= lo.byte_off {
+                    break
+                }
+                lo = FlacAnchor { byte_off: fr.byte_end, sample_pos: f_end }
+                same_side = if last_side < 0i32 { same_side + 1u64 } else { 1u64 }
+                last_side = -1i32
+            } else {
+                if fr.byte_start >= hi.byte_off {
+                    break
+                }
+                hi = FlacAnchor { byte_off: fr.byte_start, sample_pos: fr.sample_start }
+                same_side = if last_side > 0i32 { same_side + 1u64 } else { 1u64 }
+                last_side = 1i32
             }
         }
-        if final_pk > raw_peaks[bar] {
-            raw_peaks[bar] = final_pk
+        if !found_bar {
+            return .None
         }
     }
 
-    (.Decoded, meta.total_samples, normalize_raw_peaks(raw_peaks.view_of()))
+    .Some((.Decoded, meta.total_samples, normalize_raw_peaks(raw_peaks.view_of())))
 }
 
 /// Streams a native `fLaC` track using `flac.Decoder.decode_frame_into` with a single reusable
 /// frame PCM buffer (~16-64 KiB) directly into `bar_count` whole-track waveform buckets.
 /// Uses exact sequential streaming for `<= 192` frames or unknown-length streams, and switches
-/// to verified 96-bar sparse sampling for long known-length tracks (`> 192` frames).
+/// to verified temporal sparse sampling for long known-length tracks (`> 192` frames), falling
+/// back cleanly to exact sequential streaming if any bucket cannot be temporally verified.
 priv fn stream_flac_waveform_peaks(
     flac_bytes: [u8],
     meta: FlacHeaderMeta,
@@ -1725,11 +2151,12 @@ priv fn stream_flac_waveform_peaks(
     let known_total = meta.total_samples > 0u64
     let frame_pcm: Vec<u8> = Vec.with_capacity<u8>(std.num.min<u64>(dec.max_frame_bytes(), 262_144u64))
 
-    // For long known-length tracks (> 192 frames), validate first + last frames and sample 1 frame/bar.
+    // For long known-length tracks (> 192 frames), validate first + last frames and probe verified
+    // overlapping frames per bucket, falling back cleanly to exact sequential streaming on `.None`.
     if known_total && meta.max_block > 0u64 {
         let est_frames = (meta.total_samples + meta.max_block - 1u64) / meta.max_block
         if est_frames > FLAC_SPARSE_FRAME_THRESHOLD {
-            return sample_long_flac_waveform_peaks(
+            if sample_long_flac_waveform_peaks(
                 flac_bytes,
                 meta,
                 seek_points,
@@ -1740,7 +2167,9 @@ priv fn stream_flac_waveform_peaks(
                 frame_bytes,
                 full_scale,
                 bar_count,
-            )
+            ) is .Some(res) {
+                return res
+            }
         }
     }
 
@@ -1845,8 +2274,8 @@ priv fn stream_flac_waveform_peaks(
                 continue
             }
             let f_end = fr.start_sample + fr.sample_count
-            let b0 = std.num.min<u64>((fr.start_sample * bar_count) / samples_decoded, bar_count - 1u64)
-            let b1 = std.num.min<u64>(((f_end - 1u64) * bar_count) / samples_decoded, bar_count - 1u64)
+            let b0 = flac_sample_to_bucket(fr.start_sample, samples_decoded, bar_count)
+            let b1 = flac_sample_to_bucket(f_end - 1u64, samples_decoded, bar_count)
             for bar in b0..=b1 {
                 if fr.peak > raw_peaks[bar] {
                     raw_peaks[bar] = fr.peak
@@ -2885,34 +3314,243 @@ priv fn count_md_inline_words_to_eol(tail: [u8], start: u64) -> (u32, u64) {
     (words, n)
 }
 
+/// CommonMark line-column cursor tracking byte offset, 4-column tab stops, and spare spaces.
+@derive(Copy)
+priv struct MdCol {
+    at: u64
+    col: u64
+    spare: u64
+}
+
+/// CommonMark fenced code block and enclosing blockquote state carried across the preview-to-tail cut.
+@derive(Copy)
+priv struct MdFenceState {
+    in_fence: bool
+    fence_char: u8
+    fence_len: u64
+    fence_quote_depth: u64
+}
+
+/// Outcome of evaluating one physical Markdown line against CommonMark fence & blockquote rules.
+@derive(Copy)
+priv enum MdFenceLineKind {
+    FenceDelim
+    FenceBody { content_start: u64 }
+    Outside { content_start: u64, indent: u64 }
+}
+
+/// Advances up to `limit` visual columns of spaces/tabs from `pos` (4-column tab stops).
+@inline
+priv fn md_advance_indent(line: [u8], pos: MdCol, limit: u64) -> MdCol {
+    let c = pos
+    let take = std.num.min<u64>(c.spare, limit)
+    c.spare -= take
+    c.col += take
+    while c.col - pos.col < limit && c.at < line.len() {
+        let b = line[c.at]
+        if b == ' ' {
+            c.at += 1u64
+            c.col += 1u64
+            c.spare = 0u64
+        } else if b == '\t' {
+            let width = 4u64 - (c.col & 3u64)
+            let n = std.num.min<u64>(width, limit - (c.col - pos.col))
+            c.at += 1u64
+            c.col += n
+            c.spare = width - n
+        } else {
+            break
+        }
+    }
+    c
+}
+
+/// Skips all leading spaces/tabs from `pos` (4-column tab stops).
+@inline
+priv fn md_skip_all_indent(line: [u8], pos: MdCol) -> MdCol {
+    let c = pos
+    c.col += c.spare
+    c.spare = 0u64
+    while c.at < line.len() {
+        let b = line[c.at]
+        if b == ' ' {
+            c.at += 1u64
+            c.col += 1u64
+        } else if b == '\t' {
+            c.at += 1u64
+            c.col += 4u64 - (c.col & 3u64)
+        } else {
+            break
+        }
+    }
+    c
+}
+
+/// Strips up to `max_quotes` leading CommonMark blockquote markers (`>` preceded by 0..=3 spaces
+/// and followed by an optional single space/tab column), returning `(quote_depth, cursor)`.
+@inline
+priv fn md_strip_quotes(line: [u8], max_quotes: u64) -> (u64, MdCol) {
+    let pos = MdCol { at: 0u64, col: 0u64, spare: 0u64 }
+    let depth: u64 = 0u64
+    while depth < max_quotes {
+        let q = md_advance_indent(line, pos, 3u64)
+        if q.spare > 0u64 || q.at >= line.len() || line[q.at] != '>' {
+            break
+        }
+        pos = md_advance_indent(
+            line,
+            MdCol { at: q.at + 1u64, col: q.col + 1u64, spare: 0u64 },
+            1u64,
+        )
+        depth += 1u64
+    }
+    (depth, pos)
+}
+
+/// Evaluates CommonMark blockquote + fenced-code rules on `line`, updating `fence` in place.
+priv fn md_eval_fence_line(line: [u8], mut fence: MdFenceState) -> MdFenceLineKind {
+    let n = line.len()
+    if fence.in_fence {
+        let (matched_quotes, after_fence_quotes) = md_strip_quotes(line, fence.fence_quote_depth)
+        if matched_quotes < fence.fence_quote_depth {
+            // Enclosing blockquote ended: close the fence immediately and re-evaluate outside it.
+            fence.in_fence = false
+        } else {
+            let first = md_skip_all_indent(line, after_fence_quotes)
+            let indent = first.col - after_fence_quotes.col
+            if first.at < n && indent <= 3u64 && line[first.at] == fence.fence_char {
+                let k = first.at
+                while k < n && line[k] == fence.fence_char {
+                    k += 1u64
+                }
+                if k - first.at >= fence.fence_len {
+                    let rest = k
+                    while rest < n && (line[rest] == ' ' || line[rest] == '\t') {
+                        rest += 1u64
+                    }
+                    if rest == n {
+                        fence.in_fence = false
+                        return .FenceDelim
+                    }
+                }
+            }
+            return .FenceBody { content_start: after_fence_quotes.at }
+        }
+    }
+
+    let (quote_depth, after_quotes) = md_strip_quotes(line, std.u64.MAX)
+    let first = md_skip_all_indent(line, after_quotes)
+    let indent = first.col - after_quotes.col
+    if first.at < n && indent <= 3u64 {
+        let b0 = line[first.at]
+        if b0 == '`' || b0 == '~' {
+            let k = first.at
+            while k < n && line[k] == b0 {
+                k += 1u64
+            }
+            if k - first.at >= 3u64 {
+                let valid_fence = if b0 == '`' {
+                    std.bytes.find_byte_opt(line[k..n], '`').is_none()
+                } else {
+                    true
+                }
+                if valid_fence {
+                    fence.in_fence = true
+                    fence.fence_char = b0
+                    fence.fence_len = k - first.at
+                    fence.fence_quote_depth = quote_depth
+                    return .FenceDelim
+                }
+            }
+        }
+    }
+    .Outside { content_start: first.at, indent }
+}
+
+/// Zero-allocation CommonMark fence & blockquote state tracker over the streamed preview prefix
+/// (`0..cut`) using the exact same `md_eval_fence_line` rules as `scan_md_tail`.
+priv fn track_md_fence_state(prefix: [u8]) -> MdFenceState {
+    let n = prefix.len()
+    let pos: u64 = 0u64
+    let fence = MdFenceState {
+        in_fence: false
+        fence_char: 0u8
+        fence_len: 0u64
+        fence_quote_depth: 0u64
+    }
+    while pos < n {
+        let b = prefix[pos]
+        if b == '\n' {
+            pos += 1u64
+            if fence.in_fence && fence.fence_quote_depth > 0u64 {
+                fence.in_fence = false
+            }
+            continue
+        }
+        if b == '\r' && pos + 1u64 < n && prefix[pos + 1u64] == '\n' {
+            pos += 2u64
+            if fence.in_fence && fence.fence_quote_depth > 0u64 {
+                fence.in_fence = false
+            }
+            continue
+        }
+        let line_end = match std.bytes.find_byte_opt(prefix[pos..n], '\n') {
+            .Some(rel) => pos + rel,
+            .None => n,
+        }
+        let le = if line_end > pos && prefix[line_end - 1u64] == '\r' {
+            line_end - 1u64
+        } else {
+            line_end
+        }
+        let ls = pos
+        pos = if line_end < n { line_end + 1u64 } else { n }
+
+        let need_eval = if fence.in_fence {
+            fence.fence_quote_depth > 0u64 || b == ' ' || b == fence.fence_char
+        } else {
+            b == ' ' || b == '>' || b == '`' || b == '~'
+        }
+        if need_eval {
+            let _ = md_eval_fence_line(prefix[ls..le], mut fence)
+        }
+    }
+    fence
+}
+
 /// Zero-allocation single-pass tail scanner over Markdown bytes past `PEEK_MAX_PREVIEW_LINES`:
-/// counts remaining headings (ATX & Setext, ignoring fenced code blocks), captures late H1/heading
-/// title if still empty, and counts words matching `md.EventStream` + `inlines.parse` in ONE SIMD pass.
-priv fn scan_md_tail(tail: [u8], mut st: MdPreviewState) {
+/// counts remaining headings (ATX & Setext, obeying CommonMark fenced/indented/blockquote rules),
+/// captures late H1/heading title if still empty, and counts words matching `md.EventStream` +
+/// `inlines.parse` in ONE SIMD pass.
+priv fn scan_md_tail(tail: [u8], initial_fence: MdFenceState, mut st: MdPreviewState) {
     let n = tail.len()
     let pos: u64 = 0u64
-    let in_fence = false
-    let fence_char: u8 = 0u8
-    let fence_len: u64 = 0u64
+    let fence = initial_fence
     let prev_para = false
     let prev_start: u64 = 0u64
     let prev_end: u64 = 0u64
 
     while pos < n {
         let first_b = tail[pos]
-        // Fast-skip empty blank lines (`\n` / `\r\n`).
+        // Fast-skip empty blank lines (`\n` / `\r\n`), closing any quoted fence whose quote ended.
         if first_b == '\n' {
             pos += 1u64
             prev_para = false
+            if fence.in_fence && fence.fence_quote_depth > 0u64 {
+                fence.in_fence = false
+            }
             continue
         }
         if first_b == '\r' && pos + 1u64 < n && tail[pos + 1u64] == '\n' {
             pos += 2u64
             prev_para = false
+            if fence.in_fence && fence.fence_quote_depth > 0u64 {
+                fence.in_fence = false
+            }
             continue
         }
 
-        if !in_fence {
+        if !fence.in_fence {
             // Fast single-pass path for normal ASCII-letter paragraph lines.
             if (first_b >= 'A' && first_b <= 'Z') || (first_b >= 'a' && first_b <= 'z') {
                 let (w, next_pos) = count_md_inline_words_to_eol(tail, pos)
@@ -3008,72 +3646,47 @@ priv fn scan_md_tail(tail: [u8], mut st: MdPreviewState) {
         let ls = pos
         pos = if line_end < n { line_end + 1u64 } else { n }
 
-        // Skip up to 3 leading spaces for CommonMark block structure.
-        let sp = ls
-        while sp < le && tail[sp] == ' ' && sp - ls < 3u64 {
-            sp += 1u64
-        }
-
-        if in_fence {
-            if sp < le && tail[sp] == fence_char {
-                let k = sp
-                while k < le && tail[k] == fence_char { k += 1u64 }
-                if k - sp >= fence_len {
-                    let rest = k
-                    while rest < le && (tail[rest] == ' ' || tail[rest] == '\t') { rest += 1u64 }
-                    if rest == le {
-                        in_fence = false
-                        prev_para = false
-                        continue
-                    }
+        let line = tail[ls..le]
+        let cur: u64 = le
+        let indent: u64 = 0u64
+        match md_eval_fence_line(line, mut fence) {
+            .FenceDelim => {
+                prev_para = false
+                continue
+            },
+            .FenceBody { content_start } => {
+                if content_start < line.len() {
+                    st.word_count += count_words_bytes(line[content_start..line.len()])
                 }
+                prev_para = false
+                continue
+            },
+            .Outside { content_start, indent: line_indent } => {
+                cur = ls + content_start
+                indent = line_indent
+            },
+        }
+
+        // Skip blank lines (including bare blockquote blank lines like `>   `).
+        if cur >= le {
+            prev_para = false
+            continue
+        }
+
+        // Treat `indent >= 4` (with tabs expanding to 4) as indented code: never opens/closes
+        // a fence, never counts as an ATX or Setext heading, never triggers list/rule markers.
+        if indent >= 4u64 {
+            if prev_para {
+                st.word_count += count_md_inline_words_fast(tail[cur..le])
+            } else {
+                st.word_count += count_words_bytes(tail[cur..le])
             }
-            st.word_count += count_words_bytes(tail[ls..le])
-            continue
-        }
-
-        // Skip blank lines.
-        let cur = sp
-        while cur < le && (tail[cur] == ' ' || tail[cur] == '\t') { cur += 1u64 }
-        if cur == le {
-            prev_para = false
-            continue
-        }
-
-        // Strip leading blockquote markers (`> `).
-        while cur < le && tail[cur] == '>' {
-            cur += 1u64
-            if cur < le && (tail[cur] == ' ' || tail[cur] == '\t') { cur += 1u64 }
-            while cur < le && tail[cur] == ' ' && cur - sp < 3u64 { cur += 1u64 }
-        }
-        if cur == le {
-            prev_para = false
             continue
         }
 
         let b0 = tail[cur]
 
-        // Opening fenced code block (``` or ~~~).
-        if b0 == '`' || b0 == '~' {
-            let k = cur
-            while k < le && tail[k] == b0 { k += 1u64 }
-            if k - cur >= 3u64 {
-                let valid_fence = if b0 == '`' {
-                    std.bytes.find_byte_opt(tail[k..le], '`').is_none()
-                } else {
-                    true
-                }
-                if valid_fence {
-                    in_fence = true
-                    fence_char = b0
-                    fence_len = k - cur
-                    prev_para = false
-                    continue
-                }
-            }
-        }
-
-        // ATX heading (`#`..`######` followed by space/tab/EOL).
+        // ATX heading (`#`..`######` followed by space/tab/EOL, only when `!in_fence && indent <= 3`).
         if b0 == '#' {
             let k = cur
             while k < le && tail[k] == '#' && k - cur < 7u64 { k += 1u64 }

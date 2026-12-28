@@ -5,3 +5,316 @@ test "utilities parses TOML config string" {
     let name = read_toml_str("profile = 'oled-48'\n", "profile")?
     assert name == .Some("oled-48")
 }
+
+test "rename preserves leftmost-first alternation parity with and without capture refs" {
+    // 1. `a|ab` on "ab" must match "a" (leftmost-first), never "ab" (leftmost-longest),
+    // identically whether or not capture refs appear in the replacement template.
+    let ab_items = [
+        RenameItemInput { dir: "C:\\Alt", original_name: "ab.txt" },
+        RenameItemInput { dir: "C:\\Alt", original_name: "zz.txt" },
+    ]
+    let ab_empty = plan_batch(
+        ab_items,
+        RenameOptions {
+            search: "a|ab",
+            replace: "",
+            use_regex: true,
+            case_sensitive: true,
+            match_all: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert !ab_empty.has_errors()
+    assert ab_empty.previews[0u64].proposed_name == "b.txt"
+    assert ab_empty.previews[1u64].status == RenameStatus.Unchanged
+
+    let ab_lit_first = plan_batch(
+        ab_items,
+        RenameOptions {
+            search: "a|ab",
+            replace: "X",
+            use_regex: true,
+            case_sensitive: true,
+            match_all: false,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert !ab_lit_first.has_errors()
+    assert ab_lit_first.previews[0u64].proposed_name == "Xb.txt"
+
+    let ab_dollar0 = plan_batch(
+        ab_items,
+        RenameOptions {
+            search: "a|ab",
+            replace: r#"[$0]"#,
+            use_regex: true,
+            case_sensitive: true,
+            match_all: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    let ab_dollar1 = plan_batch(
+        ab_items,
+        RenameOptions {
+            search: "(a|ab)",
+            replace: r#"[$1]"#,
+            use_regex: true,
+            case_sensitive: true,
+            match_all: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    let ab_named = plan_batch(
+        ab_items,
+        RenameOptions {
+            search: r#"(?P<hit>a|ab)"#,
+            replace: r#"[${hit}]"#,
+            use_regex: true,
+            case_sensitive: true,
+            match_all: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert ab_dollar0.previews[0u64].proposed_name == "[a]b.txt"
+    assert ab_dollar1.previews[0u64].proposed_name == "[a]b.txt"
+    assert ab_named.previews[0u64].proposed_name == "[a]b.txt"
+
+    // 2. `IMG|IMG_` -> "" on "IMG_001.jpg" must yield "_001.jpg" identically with or without
+    // capture references, for both match_all = true and match_all = false.
+    let img_items = [
+        RenameItemInput { dir: "C:\\Photos", original_name: "IMG_001.jpg" },
+        RenameItemInput { dir: "C:\\Photos", original_name: "IMG_001_IMG_002.jpg" },
+        RenameItemInput { dir: "C:\\Photos", original_name: "vacation.jpg" },
+    ]
+    let img_plain_all = plan_batch(
+        img_items,
+        RenameOptions {
+            search: "IMG|IMG_",
+            replace: "",
+            use_regex: true,
+            case_sensitive: true,
+            match_all: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    let img_plain_one = plan_batch(
+        img_items,
+        RenameOptions {
+            search: "IMG|IMG_",
+            replace: "",
+            use_regex: true,
+            case_sensitive: true,
+            match_all: false,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    let img_cap_all = plan_batch(
+        img_items,
+        RenameOptions {
+            search: "(IMG|IMG_)",
+            replace: r#"[$1]"#,
+            use_regex: true,
+            case_sensitive: true,
+            match_all: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    let img_span_all = plan_batch(
+        img_items,
+        RenameOptions {
+            search: "IMG|IMG_",
+            replace: r#"[$0]"#,
+            use_regex: true,
+            case_sensitive: true,
+            match_all: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert !img_plain_all.has_errors()
+    assert img_plain_all.previews[0u64].proposed_name == "_001.jpg"
+    assert img_plain_all.previews[1u64].proposed_name == "_001__002.jpg"
+    assert img_plain_all.previews[2u64].status == RenameStatus.Unchanged
+    assert img_plain_one.previews[0u64].proposed_name == "_001.jpg"
+    assert img_plain_one.previews[1u64].proposed_name == "_001_IMG_002.jpg"
+    assert img_cap_all.previews[0u64].proposed_name == "[IMG]_001.jpg"
+    assert img_cap_all.previews[1u64].proposed_name == "[IMG]_001_[IMG]_002.jpg"
+    assert img_span_all.previews[0u64].proposed_name == img_cap_all.previews[0u64].proposed_name
+    assert img_span_all.previews[1u64].proposed_name == img_cap_all.previews[1u64].proposed_name
+}
+
+test "rename orders plain-alias chains and cycles safely and rejects ambiguous aliases" {
+    // 1. Chain targeting another moving source's plain alias:
+    // `a.txt -> aa.txt` targets `aa.txt`'s plain alias while `aa.txt` has canonical key `CANON_AA.TXT`.
+    // `aa.txt -> aaa.txt` MUST execute strictly before `a.txt -> aa.txt`.
+    let chain_items = [
+        RenameItemInput { dir: "C:\\AliasChain", original_name: "a.txt" },
+        RenameItemInput {
+            dir: "C:\\AliasChain",
+            original_name: "aa.txt",
+            canonical_name_key: "CANON_AA.TXT",
+        },
+    ]
+    let chain_plan = plan_batch(
+        chain_items,
+        RenameOptions {
+            search: "^(a+)$",
+            replace: r#"${1}a"#,
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert !chain_plan.has_errors()
+    assert chain_plan.ready_count == 2u64
+    assert chain_plan.ordered_steps.len() == 2u64
+    assert chain_plan.ordered_steps[0u64].from_name == "aa.txt"
+    assert chain_plan.ordered_steps[0u64].to_name == "aaa.txt"
+    assert chain_plan.ordered_steps[1u64].from_name == "a.txt"
+    assert chain_plan.ordered_steps[1u64].to_name == "aa.txt"
+    let .Some(chain_fwd) = simulate_ntfs_steps(chain_items, chain_plan.ordered_steps.view_of()) else {
+        assert false
+        return
+    }
+    assert chain_fwd.lookup("c:\\aliaschain\naa.txt") == .Some(("aa.txt", 0u64))
+    assert chain_fwd.lookup("c:\\aliaschain\naaa.txt") == .Some(("aaa.txt", 1u64))
+
+    // 2. Swap cycle where both moving items carry distinct canonical keys:
+    // MUST detect the cycle through plain aliases and stage one item before swapping.
+    let cycle_items = [
+        RenameItemInput {
+            dir: "C:\\AliasCycle",
+            original_name: "alpha_beta.txt",
+            canonical_name_key: "CANON_AB.TXT",
+        },
+        RenameItemInput {
+            dir: "C:\\AliasCycle",
+            original_name: "beta_alpha.txt",
+            canonical_name_key: "CANON_BA.TXT",
+        },
+    ]
+    let cycle_plan = plan_batch(
+        cycle_items,
+        RenameOptions {
+            search: r#"([a-z]+)_([a-z]+)"#,
+            replace: r#"$2_$1"#,
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert !cycle_plan.has_errors()
+    assert cycle_plan.ready_count == 2u64
+    assert cycle_plan.ordered_steps.len() == 3u64
+    assert cycle_plan.ordered_steps[0u64].is_staging
+    for k in 0u64..=cycle_plan.ordered_steps.len() {
+        let seq: Vec<RenameStep> = []
+        for s_idx in 0u64..k {
+            seq.push(cycle_plan.ordered_steps[s_idx].clone())
+        }
+        for u in rollback_steps_for_completed(cycle_plan, k) {
+            seq.push(u.clone())
+        }
+        let .Some(restored) = simulate_ntfs_steps(cycle_items, seq.view_of()) else {
+            assert false
+            return
+        }
+        assert restored.lookup("c:\\aliascycle\nalpha_beta.txt") == .Some(("alpha_beta.txt", 0u64))
+        assert restored.lookup("c:\\aliascycle\nbeta_alpha.txt") == .Some(("beta_alpha.txt", 1u64))
+    }
+
+    // 3. Ambiguous plain/canonical source alias rejection:
+    // (a) One item's plain alias collides with another item's plain key (empty canonical key).
+    let ambig_plain = plan_batch(
+        [
+            RenameItemInput {
+                dir: "C:\\Ambig",
+                original_name: "alpha.txt",
+                canonical_name_key: "CANON_1.TXT",
+            },
+            RenameItemInput { dir: "C:\\Ambig", original_name: "ALPHA.TXT" },
+        ],
+        RenameOptions {
+            search: "^",
+            replace: "new_",
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert ambig_plain.has_errors()
+    assert ambig_plain.ready_count == 0u64
+    assert ambig_plain.error_count == 2u64
+    assert ambig_plain.ordered_steps.is_empty()
+    assert ambig_plain.previews[0u64].status is RenameStatus.Collision(_)
+    assert ambig_plain.previews[1u64].status is RenameStatus.Collision(_)
+
+    // (b) Two distinct canonical keys claiming the same folded plain filename.
+    let ambig_dual_canon = plan_batch(
+        [
+            RenameItemInput {
+                dir: "C:\\Ambig",
+                original_name: "alpha.txt",
+                canonical_name_key: "CANON_1.TXT",
+            },
+            RenameItemInput {
+                dir: "C:\\Ambig",
+                original_name: "ALPHA.TXT",
+                canonical_name_key: "CANON_2.TXT",
+            },
+        ],
+        RenameOptions {
+            search: "^",
+            replace: "new_",
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert ambig_dual_canon.has_errors()
+    assert ambig_dual_canon.ready_count == 0u64
+    assert ambig_dual_canon.ordered_steps.is_empty()
+
+    // (c) Cross alias: item 0's canonical key equals item 1's plain key.
+    let ambig_cross = plan_batch(
+        [
+            RenameItemInput {
+                dir: "C:\\Ambig",
+                original_name: "a.txt",
+                canonical_name_key: "B.TXT",
+            },
+            RenameItemInput {
+                dir: "C:\\Ambig",
+                original_name: "b.txt",
+                canonical_name_key: "C.TXT",
+            },
+        ],
+        RenameOptions {
+            search: "^",
+            replace: "out_",
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert ambig_cross.has_errors()
+    assert ambig_cross.ready_count == 0u64
+    assert ambig_cross.ordered_steps.is_empty()
+
+    // (d) Case-only canonical rename colliding with another item targeting its plain alias.
+    let case_alias_dup = plan_batch(
+        [
+            RenameItemInput {
+                dir: "C:\\Ambig",
+                original_name: "foo.txt",
+                canonical_name_key: "CANON_FOO.TXT",
+            },
+            RenameItemInput { dir: "C:\\Ambig", original_name: "bar.txt" },
+        ],
+        RenameOptions {
+            search: "bar",
+            replace: "foo",
+            case_mode: CaseMode.Upper,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert case_alias_dup.has_errors()
+    assert case_alias_dup.ready_count == 0u64
+    assert case_alias_dup.ordered_steps.is_empty()
+    assert case_alias_dup.previews[0u64].status is RenameStatus.Collision(_)
+    assert case_alias_dup.previews[1u64].status is RenameStatus.Collision(_)
+}
