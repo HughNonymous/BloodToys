@@ -1,0 +1,417 @@
+/// Zone layout definitions, Canvas/Grid resolution engine, and OLED-tuned built-in presets.
+namespace bloodtoys.zones
+
+/// Basis-points sum for FancyZones grid row/column percentages (100.00% = 10000).
+pub const BASIS_POINTS_TOTAL: u32 = 10_000u32
+
+/// Default edge sensitivity radius in pixels for multi-zone boundary snapping.
+pub const DEFAULT_SENSITIVITY_RADIUS: i32 = 20
+
+/// Default spacing in pixels between zones on built-in grid layouts.
+pub const DEFAULT_ZONE_SPACING: i32 = 16
+
+/// Canvas or Grid zone layout geometry definition (FancyZones parity).
+@derive(Eq, Show)
+pub enum LayoutKind {
+    Canvas {
+        ref_width: i32
+        ref_height: i32
+        zones: Vec<Rect>
+    }
+    Grid {
+        rows: u32
+        cols: u32
+        row_pct: Vec<u32>
+        col_pct: Vec<u32>
+        cell_child_map: Vec<Vec<u32>>
+        show_spacing: bool
+        spacing: i32
+    }
+}
+
+/// Named desktop zone layout with snap sensitivity metadata.
+@derive(Eq, Show)
+pub struct ZoneLayout {
+    pub id: str
+    pub name: str
+    pub kind: LayoutKind
+    pub sensitivity_radius: i32 = DEFAULT_SENSITIVITY_RADIUS
+}
+
+/// Cell bounding box `(min_row..=max_row, min_col..=max_col)` of one grid zone ID.
+@derive(Copy, Eq, Show)
+priv struct GridZoneBounds {
+    id: u32
+    min_row: u64
+    max_row: u64
+    min_col: u64
+    max_col: u64
+}
+
+/// Extracts all distinct zone IDs present in `cell_child_map`, sorted ascending with cell bounds.
+priv fn collect_grid_zone_bounds(
+    rows: u64,
+    cols: u64,
+    cell_child_map: Vec<Vec<u32>>,
+) -> Vec<GridZoneBounds> {
+    let ids: Vec<u32> = []
+    let r_lim = std.num.min(rows, cell_child_map.len())
+    for r in 0u64..r_lim {
+        let c_lim = std.num.min(cols, cell_child_map[r].len())
+        for c in 0u64..c_lim {
+            let zid = cell_child_map[r][c]
+            if !ids.contains(zid) {
+                ids.push(zid)
+            }
+        }
+    }
+    ids.sort()
+
+    let out: Vec<GridZoneBounds> = Vec.with_capacity(ids.len())
+    for zid in ids {
+        let min_r = rows
+        let max_r = 0u64
+        let min_c = cols
+        let max_c = 0u64
+        let found = false
+        for r in 0u64..r_lim {
+            let c_lim = std.num.min(cols, cell_child_map[r].len())
+            for c in 0u64..c_lim {
+                if cell_child_map[r][c] == zid {
+                    if !found {
+                        min_r = r
+                        max_r = r
+                        min_c = c
+                        max_c = c
+                        found = true
+                    } else {
+                        if r < min_r { min_r = r }
+                        if r > max_r { max_r = r }
+                        if c < min_c { min_c = c }
+                        if c > max_c { max_c = c }
+                    }
+                }
+            }
+        }
+        if found {
+            out.push(GridZoneBounds {
+                id: zid
+                min_row: min_r
+                max_row: max_r
+                min_col: min_c
+                max_col: max_c
+            })
+        }
+    }
+    out
+}
+
+/// Computes `(cell_starts, cell_ends)` in work-area coordinates along one grid axis,
+/// gracefully scaling down excessive spacing so every cell stays positive and inside `work_area`.
+priv fn compute_grid_axis_tracks(
+    wa_start: i64,
+    wa_len: i64,
+    count: u64,
+    pcts: Vec<u32>,
+    show_spacing: bool,
+    spacing: i32,
+) -> (Vec<i64>, Vec<i64>) {
+    let starts: Vec<i64> = Vec.with_capacity(count)
+    let ends: Vec<i64> = Vec.with_capacity(count)
+    if count == 0u64 || wa_len <= 0i64 {
+        return (starts, ends)
+    }
+
+    let n_i64 = count.to_i64()
+    let raw_s = if show_spacing && spacing > 0 { spacing.to_i64() } else { 0i64 }
+    let eff_s = if wa_len > n_i64 {
+        let max_s = (wa_len - n_i64) / (n_i64 + 1i64)
+        std.num.min(raw_s, max_s)
+    } else {
+        0i64
+    }
+
+    let avail = wa_len - (n_i64 + 1i64) * eff_s
+
+    // Build normalized cumulative weights; fall back to uniform weights if missing or zero-sum.
+    let weights: Vec<i64> = Vec.with_capacity(count)
+    let total_w = 0i64
+    let valid_pcts = pcts.len() == count
+    if valid_pcts {
+        for i in 0u64..count {
+            let w = pcts[i].to_i64()
+            weights.push(w)
+            total_w = total_w + w
+        }
+    }
+    if !valid_pcts || total_w <= 0i64 {
+        weights.clear()
+        total_w = n_i64
+        for _i in 0u64..count {
+            weights.push(1i64)
+        }
+    } else if total_w > 1_000_000_000i64 {
+        // Scale down adversarial huge weights so `next_cum * avail` stays strictly within i64.
+        let scaled_total = 0i64
+        for i in 0u64..count {
+            let sw = weights[i] / 1024i64
+            weights[i] = sw
+            scaled_total = scaled_total + sw
+        }
+        if scaled_total > 0i64 {
+            total_w = scaled_total
+        } else {
+            weights.clear()
+            total_w = n_i64
+            for _i in 0u64..count {
+                weights.push(1i64)
+            }
+        }
+    }
+
+    let cum = 0i64
+    let prev_pos = 0i64
+    for i in 0u64..count {
+        let next_cum = cum + weights[i]
+        let next_pos = if i + 1u64 == count {
+            avail
+        } else {
+            round_div_i64(next_cum * avail, total_w)
+        }
+        let gap_before = (i.to_i64() + 1i64) * eff_s
+        starts.push(wa_start + gap_before + prev_pos)
+        ends.push(wa_start + gap_before + next_pos)
+        cum = next_cum
+        prev_pos = next_pos
+    }
+    (starts, ends)
+}
+
+/// Resolves a `ZoneLayout` (Canvas or Grid, including merged multi-cell grid zones and
+/// outer/inner spacing) into concrete pixel rectangles strictly contained within `work_area`.
+pub fn resolve_zones(layout: ZoneLayout, work_area: Rect) -> Vec<Rect> {
+    if work_area.is_empty() {
+        return []
+    }
+    match layout.kind {
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            let out: Vec<Rect> = Vec.with_capacity(zones.len())
+            for z in zones {
+                out.push(scale_canvas_rect(z, ref_width, ref_height, work_area))
+            }
+            out
+        }
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
+            let r_count = std.num.min(rows.to_u64(), cell_child_map.len())
+            let max_row_w = 0u64
+            for r in 0u64..r_count {
+                if cell_child_map[r].len() > max_row_w {
+                    max_row_w = cell_child_map[r].len()
+                }
+            }
+            let c_count = std.num.min(cols.to_u64(), max_row_w)
+            if r_count == 0u64 || c_count == 0u64 {
+                return []
+            }
+            let bounds = collect_grid_zone_bounds(r_count, c_count, cell_child_map)
+            if bounds.is_empty() {
+                return []
+            }
+
+            let (col_starts, col_ends) = compute_grid_axis_tracks(
+                work_area.x.to_i64(),
+                work_area.w.to_i64(),
+                c_count,
+                col_pct,
+                show_spacing,
+                spacing,
+            )
+            let (row_starts, row_ends) = compute_grid_axis_tracks(
+                work_area.y.to_i64(),
+                work_area.h.to_i64(),
+                r_count,
+                row_pct,
+                show_spacing,
+                spacing,
+            )
+
+            let out: Vec<Rect> = Vec.with_capacity(bounds.len())
+            for b in bounds {
+                let x0 = col_starts[b.min_col]
+                let x1 = col_ends[b.max_col]
+                let y0 = row_starts[b.min_row]
+                let y1 = row_ends[b.max_row]
+                let raw = Rect {
+                    x: sat_i32(x0)
+                    y: sat_i32(y0)
+                    w: sat_i32(std.num.max(x1 - x0, 1i64))
+                    h: sat_i32(std.num.max(y1 - y0, 1i64))
+                }
+                out.push(rect_clamp_to_work_area(raw, work_area))
+            }
+            out
+        }
+    }
+}
+
+/// Returns the number of distinct zones defined by `layout`.
+pub fn zone_count(layout: ZoneLayout) -> u64 {
+    match layout.kind {
+        LayoutKind.Canvas { zones, .. } => zones.len()
+        LayoutKind.Grid { rows, cols, cell_child_map, .. } => {
+            collect_grid_zone_bounds(rows.to_u64(), cols.to_u64(), cell_child_map).len()
+        }
+    }
+}
+
+/// Built-in preset: `"1 Big + 2 Small"` (left primary hero + two stacked right zones,
+/// tuned for 48-inch 4K OLED `3840x2160 @ 125% = 3072x1728` logical).
+pub fn preset_big_left_two_small() -> ZoneLayout {
+    ZoneLayout {
+        id: "builtin-big-left-2-small"
+        name: "1 Big + 2 Small"
+        kind: LayoutKind.Canvas {
+            ref_width: 3072
+            ref_height: 1728
+            zones: [
+                Rect { x: 40, y: 35, w: 1621, h: 1636 },
+                Rect { x: 1713, y: 35, w: 1304, h: 806 },
+                Rect { x: 1713, y: 892, w: 1304, h: 779 },
+            ]
+        }
+        sensitivity_radius: DEFAULT_SENSITIVITY_RADIUS
+    }
+}
+
+/// Built-in preset: `"1 Big + 2 Small (Right)"` (right primary hero + two stacked left zones,
+/// tuned for 48-inch 4K OLED `3840x2160 @ 125% = 3072x1728` logical).
+pub fn preset_big_right_two_small() -> ZoneLayout {
+    ZoneLayout {
+        id: "builtin-big-right-2-small"
+        name: "1 Big + 2 Small (Right)"
+        kind: LayoutKind.Canvas {
+            ref_width: 3072
+            ref_height: 1728
+            zones: [
+                Rect { x: 1473, y: 65, w: 1537, h: 1601 },
+                Rect { x: 75, y: 65, w: 1328, h: 791 },
+                Rect { x: 75, y: 878, w: 1328, h: 788 },
+            ]
+        }
+        sensitivity_radius: DEFAULT_SENSITIVITY_RADIUS
+    }
+}
+
+/// Built-in preset: `"4 Grid"` (2x2 symmetric 50/50 grid with 16px spacing).
+pub fn preset_four_grid() -> ZoneLayout {
+    ZoneLayout {
+        id: "builtin-4-grid"
+        name: "4 Grid"
+        kind: LayoutKind.Grid {
+            rows: 2u32
+            cols: 2u32
+            row_pct: [5000u32, 5000u32]
+            col_pct: [5000u32, 5000u32]
+            cell_child_map: [
+                [0u32, 1u32],
+                [2u32, 3u32],
+            ]
+            show_spacing: true
+            spacing: DEFAULT_ZONE_SPACING
+        }
+        sensitivity_radius: DEFAULT_SENSITIVITY_RADIUS
+    }
+}
+
+/// Built-in preset: `"Priority Grid"` (3-column 25/50/25 OLED center-focus grid).
+pub fn preset_priority_grid() -> ZoneLayout {
+    ZoneLayout {
+        id: "builtin-priority-grid"
+        name: "Priority Grid"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 3u32
+            row_pct: [10_000u32]
+            col_pct: [2500u32, 5000u32, 2500u32]
+            cell_child_map: [
+                [0u32, 1u32, 2u32],
+            ]
+            show_spacing: true
+            spacing: DEFAULT_ZONE_SPACING
+        }
+        sensitivity_radius: DEFAULT_SENSITIVITY_RADIUS
+    }
+}
+
+/// Built-in preset: `"Columns (3)"` (3 balanced vertical columns with 16px spacing).
+pub fn preset_columns_three() -> ZoneLayout {
+    ZoneLayout {
+        id: "builtin-columns-3"
+        name: "Columns (3)"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 3u32
+            row_pct: [10_000u32]
+            col_pct: [3333u32, 3334u32, 3333u32]
+            cell_child_map: [
+                [0u32, 1u32, 2u32],
+            ]
+            show_spacing: true
+            spacing: DEFAULT_ZONE_SPACING
+        }
+        sensitivity_radius: DEFAULT_SENSITIVITY_RADIUS
+    }
+}
+
+/// Built-in preset: `"Focus"` (centered 64%-width hero canvas with balanced OLED margins).
+pub fn preset_focus() -> ZoneLayout {
+    ZoneLayout {
+        id: "builtin-focus"
+        name: "Focus"
+        kind: LayoutKind.Canvas {
+            ref_width: 3072
+            ref_height: 1728
+            zones: [
+                Rect { x: 553, y: 104, w: 1966, h: 1520 },
+            ]
+        }
+        sensitivity_radius: DEFAULT_SENSITIVITY_RADIUS
+    }
+}
+
+/// Default built-in OLED zone layout (`"1 Big + 2 Small"`).
+pub fn default_layout() -> ZoneLayout {
+    preset_big_left_two_small()
+}
+
+/// Returns all 6 built-in OLED and standard 16:9 zone presets.
+pub fn builtin_presets() -> Vec<ZoneLayout> {
+    [
+        preset_big_left_two_small(),
+        preset_big_right_two_small(),
+        preset_four_grid(),
+        preset_priority_grid(),
+        preset_columns_three(),
+        preset_focus(),
+    ]
+}
+
+/// Finds a built-in preset by exact display name.
+pub fn find_preset_by_name(name: str) -> Option<ZoneLayout> {
+    for p in move builtin_presets() {
+        if p.name == name {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// Finds a built-in preset by exact stable identifier.
+pub fn find_preset_by_id(id: str) -> Option<ZoneLayout> {
+    for p in move builtin_presets() {
+        if p.id == id {
+            return .Some(p)
+        }
+    }
+    .None
+}

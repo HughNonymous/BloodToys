@@ -1,7 +1,8 @@
-/// Pure window zone geometry types (placeholder bootstrap).
+/// Pure window zone geometry, DWM shadow compensation, layout resolution,
+/// PowerToys FancyZones JSON import, snap hit-testing, and editor operations.
 namespace bloodtoys.zones
 
-/// Logical integer rectangle in desktop screen coordinates.
+/// Legacy bootstrap rectangle alias kept compatible with workspace wiring checks.
 @derive(Copy, Eq, Show)
 pub struct ZoneRect {
     pub x: i32
@@ -14,4 +15,14 @@ pub struct ZoneRect {
 pub fn ZoneRect.area(r: ZoneRect) -> u64 {
     if r.w <= 0 || r.h <= 0 { return 0u64 }
     r.w.to_u64() * r.h.to_u64()
+}
+
+/// Converts a `ZoneRect` to a core `Rect`.
+pub fn ZoneRect.to_rect(r: ZoneRect) -> Rect {
+    Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+}
+
+/// Constructs a `ZoneRect` from a core `Rect`.
+pub fn ZoneRect.from_rect(r: Rect) -> ZoneRect {
+    ZoneRect { x: r.x, y: r.y, w: r.w, h: r.h }
 }

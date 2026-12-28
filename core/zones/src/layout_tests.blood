@@ -1,0 +1,226 @@
+/// Unit tests and `pkg/verify` proofs for `layout.blood`.
+namespace bloodtoys.zones
+
+test "builtin presets catalog lookup and exact oled canvas coords" {
+    let presets = builtin_presets()
+    assert presets.len() == 6u64
+    assert default_layout().name == "1 Big + 2 Small"
+
+    assert find_preset_by_name("1 Big + 2 Small").is_some()
+    assert find_preset_by_name("1 Big + 2 Small (Right)").is_some()
+    assert find_preset_by_name("4 Grid").is_some()
+    assert find_preset_by_name("Priority Grid").is_some()
+    assert find_preset_by_name("Columns (3)").is_some()
+    assert find_preset_by_name("Focus").is_some()
+    assert find_preset_by_name("Nonexistent").is_none()
+    assert find_preset_by_id("builtin-priority-grid").is_some()
+
+    // Exact 3072x1728 logical OLED coordinates for both Big + 2 Small presets.
+    let wa_3072 = Rect { x: 0, y: 0, w: 3072, h: 1728 }
+    let left_zones = resolve_zones(preset_big_left_two_small(), wa_3072)
+    assert left_zones == [
+        Rect { x: 40, y: 35, w: 1621, h: 1636 },
+        Rect { x: 1713, y: 35, w: 1304, h: 806 },
+        Rect { x: 1713, y: 892, w: 1304, h: 779 },
+    ]
+
+    let right_zones = resolve_zones(preset_big_right_two_small(), wa_3072)
+    assert right_zones == [
+        Rect { x: 1473, y: 65, w: 1537, h: 1601 },
+        Rect { x: 75, y: 65, w: 1328, h: 791 },
+        Rect { x: 75, y: 878, w: 1328, h: 788 },
+    ]
+}
+
+test "all builtin presets resolve cleanly across 4k logical qhd and fhd monitors" {
+    let monitors = [
+        Rect { x: 0, y: 0, w: 3840, h: 2160 },
+        Rect { x: 0, y: 0, w: 3072, h: 1728 },
+        Rect { x: 0, y: 0, w: 2560, h: 1440 },
+        Rect { x: 0, y: 0, w: 1920, h: 1080 },
+        Rect { x: -1920, y: 0, w: 1920, h: 1040 },
+    ]
+    let presets = builtin_presets()
+    for wa in monitors {
+        for p in presets {
+            let zones = resolve_zones(p, wa)
+            assert zones.len() == zone_count(p)
+            assert !zones.is_empty()
+            for z in zones {
+                assert z.w > 0 && z.h > 0
+                assert rect_contains_rect(wa, z)
+            }
+        }
+    }
+}
+
+test "4 grid priority grid columns 3 and focus geometry proportions on 4k" {
+    let wa_4k = Rect { x: 0, y: 0, w: 3840, h: 2160 }
+
+    // 4 Grid: 2x2 symmetric with 16px outer and inner spacing.
+    let g4 = resolve_zones(preset_four_grid(), wa_4k)
+    assert g4.len() == 4u64
+    assert g4[0u64] == Rect { x: 16, y: 16, w: 1896, h: 1056 }
+    assert g4[1u64] == Rect { x: 1928, y: 16, w: 1896, h: 1056 }
+    assert g4[2u64] == Rect { x: 16, y: 1088, w: 1896, h: 1056 }
+    assert g4[3u64] == Rect { x: 1928, y: 1088, w: 1896, h: 1056 }
+    assert g4[1u64].x - g4[0u64].right() == 16
+    assert g4[2u64].y - g4[0u64].bottom() == 16
+    assert wa_4k.right() - g4[1u64].right() == 16
+    assert wa_4k.bottom() - g4[3u64].bottom() == 16
+
+    // Priority Grid: 25/50/25 with 16px gaps.
+    let pg = resolve_zones(preset_priority_grid(), wa_4k)
+    assert pg.len() == 3u64
+    assert pg[0u64] == Rect { x: 16, y: 16, w: 944, h: 2128 }
+    assert pg[1u64] == Rect { x: 976, y: 16, w: 1888, h: 2128 }
+    assert pg[2u64] == Rect { x: 2880, y: 16, w: 944, h: 2128 }
+    assert pg[1u64].w == pg[0u64].w * 2
+
+    // Columns (3): balanced widths totaling 3840 - 4*16 = 3776.
+    let c3 = resolve_zones(preset_columns_three(), wa_4k)
+    assert c3.len() == 3u64
+    assert c3[0u64].w + c3[1u64].w + c3[2u64].w == 3776
+    assert c3[1u64].x - c3[0u64].right() == 16
+    assert c3[2u64].x - c3[1u64].right() == 16
+
+    // Focus: centered 64%-width hero zone.
+    let focus = resolve_zones(preset_focus(), wa_4k)
+    assert focus.len() == 1u64
+    let f = focus[0u64]
+    assert f.center() == wa_4k.center()
+    // 64% of 3840 = 2457.6 -> 2458.
+    assert f.w >= 2450 && f.w <= 2464
+}
+
+test "grid merged multi-cell zones absorb inner spacing and preserve outer spacing" {
+    let merged = ZoneLayout {
+        id: "test-merged-grid"
+        name: "Left Span + Right Stack"
+        kind: LayoutKind.Grid {
+            rows: 2u32
+            cols: 2u32
+            row_pct: [5000u32, 5000u32]
+            col_pct: [6000u32, 4000u32]
+            cell_child_map: [
+                [0u32, 1u32],
+                [0u32, 2u32],
+            ]
+            show_spacing: true
+            spacing: 20
+        }
+        sensitivity_radius: 20
+    }
+    let wa = Rect { x: 0, y: 0, w: 1060, h: 1060 }
+    let zones = resolve_zones(merged, wa)
+    assert zones.len() == 3u64
+    // Avail = 1060 - 3*20 = 1000. Cols: 600, 400. Rows: 500, 500.
+    // Zone 0 spans both rows: y=20..1040 -> h=1020 (500 + 20 inner gap + 500).
+    assert zones[0u64] == Rect { x: 20, y: 20, w: 600, h: 1020 }
+    assert zones[1u64] == Rect { x: 640, y: 20, w: 400, h: 500 }
+    assert zones[2u64] == Rect { x: 640, y: 540, w: 400, h: 500 }
+
+    // Same layout with show_spacing = false becomes flush.
+    let flush = ZoneLayout {
+        id: "test-merged-flush"
+        name: "Flush"
+        kind: LayoutKind.Grid {
+            rows: 2u32
+            cols: 2u32
+            row_pct: [5000u32, 5000u32]
+            col_pct: [6000u32, 4000u32]
+            cell_child_map: [
+                [0u32, 1u32],
+                [0u32, 2u32],
+            ]
+            show_spacing: false
+            spacing: 20
+        }
+        sensitivity_radius: 20
+    }
+    let fz = resolve_zones(flush, Rect { x: 0, y: 0, w: 1000, h: 1000 })
+    assert fz[0u64] == Rect { x: 0, y: 0, w: 600, h: 1000 }
+    assert fz[1u64] == Rect { x: 600, y: 0, w: 400, h: 500 }
+    assert fz[2u64] == Rect { x: 600, y: 500, w: 400, h: 500 }
+}
+
+test "verify: resolved grid zones stay positive and inside work_area under extreme spacing and tiny monitors" {
+    verify.property(seed: 303, trials: 400) { mut t =>
+        let rows = t.uint_span(1u64, 5u64).to_u32()
+        let cols = t.uint_span(1u64, 5u64).to_u32()
+        let row_pct: Vec<u32> = []
+        for _r in 0u64..rows.to_u64() {
+            row_pct.push(t.uint_span(0u64, 5000u64).to_u32())
+        }
+        let col_pct: Vec<u32> = []
+        for _c in 0u64..cols.to_u64() {
+            col_pct.push(t.uint_span(0u64, 5000u64).to_u32())
+        }
+        let cell_map: Vec<Vec<u32>> = []
+        let max_id = (rows * cols).to_u64()
+        for _r in 0u64..rows.to_u64() {
+            let row_cells: Vec<u32> = []
+            for _c in 0u64..cols.to_u64() {
+                row_cells.push(t.pick(max_id).to_u32())
+            }
+            cell_map.push(move row_cells)
+        }
+        let show_spacing = t.bool()
+        let spacing = t.int_span(-50, 10_000).to_i32()
+        let layout = ZoneLayout {
+            id: "prop-grid"
+            name: "Prop Grid"
+            kind: LayoutKind.Grid {
+                rows
+                cols
+                row_pct
+                col_pct
+                cell_child_map: cell_map
+                show_spacing
+                spacing
+            }
+            sensitivity_radius: 20
+        }
+
+        // Mix tiny monitors (1..20) and normal/large monitors up to 8K, with negative/positive origins.
+        let tiny = t.bool()
+        let wa = Rect {
+            x: t.int_span(-4000, 4000).to_i32()
+            y: t.int_span(-4000, 4000).to_i32()
+            w: if tiny { t.int_span(1, 20).to_i32() } else { t.int_span(21, 7680).to_i32() }
+            h: if tiny { t.int_span(1, 20).to_i32() } else { t.int_span(21, 4320).to_i32() }
+        }
+        let resolved = resolve_zones(layout, wa)
+        let ok = !resolved.is_empty()
+        for z in resolved {
+            if z.w <= 0 || z.h <= 0 || !rect_contains_rect(wa, z) {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+test "verify: resolved canvas and preset zones stay positive and inside work_area on any monitor" {
+    verify.property(seed: 404, trials: 300) { mut t =>
+        let tiny = t.bool()
+        let wa = Rect {
+            x: t.int_span(-3840, 3840).to_i32()
+            y: t.int_span(-2160, 2160).to_i32()
+            w: if tiny { t.int_span(1, 16).to_i32() } else { t.int_span(17, 7680).to_i32() }
+            h: if tiny { t.int_span(1, 16).to_i32() } else { t.int_span(17, 4320).to_i32() }
+        }
+        let presets = builtin_presets()
+        let ok = true
+        for p in presets {
+            let zones = resolve_zones(p, wa)
+            if zones.is_empty() { ok = false }
+            for z in zones {
+                if z.w <= 0 || z.h <= 0 || !rect_contains_rect(wa, z) {
+                    ok = false
+                }
+            }
+        }
+        ok
+    }
+}

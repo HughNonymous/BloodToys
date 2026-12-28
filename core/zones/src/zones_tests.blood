@@ -1,4 +1,4 @@
-/// Smoke tests for `bloodtoys.zones`.
+/// Smoke and end-to-end integration tests for `bloodtoys.zones`.
 namespace bloodtoys.zones
 
 test "zone rect area computes width times height" {
@@ -6,4 +6,54 @@ test "zone rect area computes width times height" {
     assert r.area() == 2_073_600u64
     let empty = ZoneRect { x: 0, y: 0, w: 0, h: 100 }
     assert empty.area() == 0u64
+}
+
+test "zone rect bridges cleanly to and from Rect" {
+    let zr = ZoneRect { x: 40, y: 35, w: 1621, h: 1636 }
+    let r = zr.to_rect()
+    assert r == Rect { x: 40, y: 35, w: 1621, h: 1636 }
+    assert ZoneRect.from_rect(r) == zr
+}
+
+test "end-to-end import resolve snap and dwm compensation on 4k oled" {
+    let json = r#"{
+        "custom-layouts": [
+            {
+                "uuid": "{10000000-0000-0000-0000-000000000001}",
+                "name": "1 Big + 2 Small",
+                "type": "canvas",
+                "info": {
+                    "ref-width": 3072,
+                    "ref-height": 1728,
+                    "zones": [
+                        { "X": 40, "Y": 35, "width": 1621, "height": 1636 },
+                        { "X": 1713, "Y": 35, "width": 1304, "height": 806 },
+                        { "X": 1713, "Y": 892, "width": 1304, "height": 779 }
+                    ],
+                    "sensitivity-radius": 20
+                }
+            }
+        ]
+    }"#
+    let layouts = import_custom_layouts_json(json)?
+    assert layouts.len() == 1u64
+
+    let work_area = Rect { x: 0, y: 0, w: 3840, h: 2160 }
+    let zones = resolve_zones(layouts[0u64], work_area)
+    assert zones.len() == 3u64
+
+    // Hit-test the main left hero zone.
+    let sel = hit_test(zones, Point { x: 500, y: 1000 }, 20, true)
+    assert sel is .Single { index: 0u64, .. }
+    let .Some(target) = sel.target_rect() else { assert false; return }
+
+    // Apply Windows 11 125% DPI invisible shadow insets and verify exact visible frame.
+    let raw_win = Rect { x: 91, y: 100, w: 1018, h: 809 }
+    let ext_frame = Rect { x: 100, y: 100, w: 1000, h: 800 }
+    let insets = dwm_shadow_insets(raw_win, ext_frame)
+    assert insets == Insets { left: 9, top: 0, right: 9, bottom: 9 }
+
+    let pos_rect = compensate_dwm_frame(target, insets)
+    assert visible_frame_from_window_rect(pos_rect, insets) == target
+    assert dwm_shadow_insets(pos_rect, target) == insets
 }

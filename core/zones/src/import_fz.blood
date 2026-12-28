@@ -1,0 +1,528 @@
+/// Read-only PowerToys FancyZones JSON importers (`custom-layouts.json` and `applied-layouts.json`).
+namespace bloodtoys.zones
+
+priv const U32_MAX_64: u64 = 4_294_967_295u64
+
+/// Failure reasons returned when parsing FancyZones JSON text.
+@derive(Eq, Show)
+pub enum ImportError {
+    InvalidJson { message: str, offset: u64 }
+    MissingField { path: str, field: str }
+    InvalidType { path: str, expected: str }
+    InvalidValue { path: str, message: str }
+}
+
+/// Monitor and virtual-desktop identity from PowerToys `applied-layouts.json`.
+@derive(Eq, Show)
+pub struct DeviceId {
+    pub monitor: str
+    pub monitor_instance: str
+    pub monitor_number: u32
+    pub serial_number: str
+    pub virtual_desktop: str
+}
+
+/// One monitor-to-layout assignment parsed from PowerToys `applied-layouts.json`.
+@derive(Eq, Show)
+pub struct AppliedBinding {
+    pub device: DeviceId
+    pub layout_uuid: str
+    pub layout_type: str
+    pub show_spacing: bool
+    pub spacing: i32
+    pub zone_count: u32
+    pub sensitivity_radius: i32
+}
+
+priv fn map_json_err(err: std.json.Bad) -> ImportError {
+    ImportError.InvalidJson { message: err.format(), offset: err.offset() }
+}
+
+priv fn strip_utf8_bom(json: str) -> view str {
+    if json.len() >= 3u64
+        && json.byte(0u64) == 0xEFu8
+        && json.byte(1u64) == 0xBBu8
+        && json.byte(2u64) == 0xBFu8
+    {
+        json[3u64..json.len()]
+    } else {
+        json[0u64..json.len()]
+    }
+}
+
+priv fn validate_root_object(json: str) -> std.json.Cursor fails { ImportError } {
+    let trimmed = strip_utf8_bom(json)
+    let root = std.json.Cursor.new(trimmed)
+    let check = root
+    let root_kind = try {
+        let k = check.kind()?
+        check.skip_value()?
+        k
+    } catch {
+        e => fail map_json_err(e)
+    }
+    if !check.at_end() {
+        fail ImportError.InvalidJson {
+            message: "trailing content after JSON document"
+            offset: check.offset()
+        }
+    }
+    if !(root_kind is .Object) {
+        fail ImportError.InvalidType { path: "$", expected: "object" }
+    }
+    root
+}
+
+priv fn require_field(obj: std.json.Cursor, path: str, key: str) -> std.json.Cursor fails { ImportError } {
+    let found = try {
+        obj.get_field(key)?
+    } catch {
+        e => fail map_json_err(e)
+    }
+    match found {
+        .Some(c) => c
+        .None => fail ImportError.MissingField { path: path.clone(), field: key.clone() }
+    }
+}
+
+priv fn get_opt_field(obj: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { ImportError } {
+    try {
+        obj.get_field(key)?
+    } catch {
+        e => fail map_json_err(e)
+    }
+}
+
+priv fn require_str(c: std.json.Cursor, path: str) -> str fails { ImportError } {
+    let k = try { c.kind()? } catch { e => fail map_json_err(e) }
+    if !(k is .Str) {
+        fail ImportError.InvalidType { path: path.clone(), expected: "string" }
+    }
+    try { c.as_str()? } catch { e => fail map_json_err(e) }
+}
+
+priv fn require_i32(c: std.json.Cursor, path: str) -> i32 fails { ImportError } {
+    let k = try { c.kind()? } catch { e => fail map_json_err(e) }
+    if !(k is .Number) {
+        fail ImportError.InvalidType { path: path.clone(), expected: "integer" }
+    }
+    let v = try {
+        c.as_i64()?
+    } catch {
+        std.json.Bad { .. } => fail ImportError.InvalidValue {
+            path: path.clone()
+            message: "expected integer within i32 range"
+        }
+    }
+    if v < I32_MIN_64 || v > I32_MAX_64 {
+        fail ImportError.InvalidValue {
+            path: path.clone()
+            message: "integer out of i32 range"
+        }
+    }
+    v.to_i32()
+}
+
+priv fn require_u32(c: std.json.Cursor, path: str) -> u32 fails { ImportError } {
+    let k = try { c.kind()? } catch { e => fail map_json_err(e) }
+    if !(k is .Number) {
+        fail ImportError.InvalidType { path: path.clone(), expected: "non-negative integer" }
+    }
+    let v = try {
+        c.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fail ImportError.InvalidValue {
+            path: path.clone()
+            message: "expected non-negative integer within u32 range"
+        }
+    }
+    if v > U32_MAX_64 {
+        fail ImportError.InvalidValue {
+            path: path.clone()
+            message: "integer out of u32 range"
+        }
+    }
+    v.to_u32()
+}
+
+priv fn opt_bool_field(obj: std.json.Cursor, path: str, key: str, fallback: bool) -> bool fails { ImportError } {
+    let f = get_opt_field(obj, key)?
+    match f {
+        .None => fallback
+        .Some(c) => {
+            let k = try { c.kind()? } catch { e => fail map_json_err(e) }
+            if k is .Null { return fallback }
+            if !(k is .Bool) {
+                fail ImportError.InvalidType { path: "$path.$key", expected: "boolean" }
+            }
+            try { c.as_bool()? } catch { e => fail map_json_err(e) }
+        }
+    }
+}
+
+priv fn opt_i32_field(obj: std.json.Cursor, path: str, key: str, fallback: i32) -> i32 fails { ImportError } {
+    let f = get_opt_field(obj, key)?
+    match f {
+        .None => fallback
+        .Some(c) => {
+            let k = try { c.kind()? } catch { e => fail map_json_err(e) }
+            if k is .Null { return fallback }
+            require_i32(c, "$path.$key")?
+        }
+    }
+}
+
+priv fn opt_u32_field(obj: std.json.Cursor, path: str, key: str, fallback: u32) -> u32 fails { ImportError } {
+    let f = get_opt_field(obj, key)?
+    match f {
+        .None => fallback
+        .Some(c) => {
+            let k = try { c.kind()? } catch { e => fail map_json_err(e) }
+            if k is .Null { return fallback }
+            require_u32(c, "$path.$key")?
+        }
+    }
+}
+
+priv fn opt_str_field(obj: std.json.Cursor, path: str, key: str, fallback: str) -> str fails { ImportError } {
+    let f = get_opt_field(obj, key)?
+    match f {
+        .None => fallback.clone()
+        .Some(c) => {
+            let k = try { c.kind()? } catch { e => fail map_json_err(e) }
+            if k is .Null { return fallback.clone() }
+            require_str(c, "$path.$key")?
+        }
+    }
+}
+
+priv fn require_coord_field(
+    obj: std.json.Cursor,
+    path: str,
+    primary_key: str,
+    alt_key: str,
+) -> i32 fails { ImportError } {
+    let first = get_opt_field(obj, primary_key)?
+    match first {
+        .Some(c) => require_i32(c, "$path.$primary_key")?
+        .None => {
+            let second = get_opt_field(obj, alt_key)?
+            match second {
+                .Some(c) => require_i32(c, "$path.$alt_key")?
+                .None => fail ImportError.MissingField {
+                    path: path.clone()
+                    field: primary_key.clone()
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_u32_array(c: std.json.Cursor, path: str) -> Vec<u32> fails { ImportError } {
+    let k = try { c.kind()? } catch { e => fail map_json_err(e) }
+    if !(k is .Array) {
+        fail ImportError.InvalidType { path: path.clone(), expected: "array" }
+    }
+    let iter = c
+    let out: Vec<u32> = []
+    let idx = 0u64
+    while true {
+        let next = try { iter.next_elem()? } catch { e => fail map_json_err(e) }
+        let .Some(elem) = next else { break }
+        out.push(require_u32(elem, "$path[$idx]")?)
+        idx = idx + 1u64
+    }
+    out
+}
+
+priv fn parse_canvas_info(info: std.json.Cursor, path: str) -> (LayoutKind, i32) fails { ImportError } {
+    let k = try { info.kind()? } catch { e => fail map_json_err(e) }
+    if !(k is .Object) {
+        fail ImportError.InvalidType { path: path.clone(), expected: "object" }
+    }
+    let ref_width = require_i32(require_field(info, path, "ref-width")?, "$path.ref-width")?
+    let ref_height = require_i32(require_field(info, path, "ref-height")?, "$path.ref-height")?
+    if ref_width <= 0 || ref_height <= 0 {
+        fail ImportError.InvalidValue {
+            path: path.clone()
+            message: "ref-width and ref-height must be positive"
+        }
+    }
+
+    let zones_c = require_field(info, path, "zones")?
+    let zk = try { zones_c.kind()? } catch { e => fail map_json_err(e) }
+    if !(zk is .Array) {
+        fail ImportError.InvalidType { path: "$path.zones", expected: "array" }
+    }
+
+    let zones: Vec<Rect> = []
+    let iter = zones_c
+    let idx = 0u64
+    while true {
+        let next = try { iter.next_elem()? } catch { e => fail map_json_err(e) }
+        let .Some(z_obj) = next else { break }
+        let z_path = "$path.zones[$idx]"
+        let ok = try { z_obj.kind()? } catch { e => fail map_json_err(e) }
+        if !(ok is .Object) {
+            fail ImportError.InvalidType { path: z_path, expected: "object" }
+        }
+        let x = require_coord_field(z_obj, z_path, "X", "x")?
+        let y = require_coord_field(z_obj, z_path, "Y", "y")?
+        let w = require_i32(require_field(z_obj, z_path, "width")?, "$z_path.width")?
+        let h = require_i32(require_field(z_obj, z_path, "height")?, "$z_path.height")?
+        if w <= 0 || h <= 0 {
+            fail ImportError.InvalidValue {
+                path: z_path
+                message: "zone width and height must be positive"
+            }
+        }
+        zones.push(Rect { x, y, w, h })
+        idx = idx + 1u64
+    }
+
+    let sensitivity = opt_i32_field(info, path, "sensitivity-radius", DEFAULT_SENSITIVITY_RADIUS)?
+    if sensitivity < 0 {
+        fail ImportError.InvalidValue {
+            path: "$path.sensitivity-radius"
+            message: "sensitivity-radius must be non-negative"
+        }
+    }
+
+    (LayoutKind.Canvas { ref_width, ref_height, zones }, sensitivity)
+}
+
+priv fn parse_grid_info(info: std.json.Cursor, path: str) -> (LayoutKind, i32) fails { ImportError } {
+    let k = try { info.kind()? } catch { e => fail map_json_err(e) }
+    if !(k is .Object) {
+        fail ImportError.InvalidType { path: path.clone(), expected: "object" }
+    }
+    let rows = require_u32(require_field(info, path, "rows")?, "$path.rows")?
+    let cols = require_u32(require_field(info, path, "columns")?, "$path.columns")?
+    if rows == 0u32 || cols == 0u32 {
+        fail ImportError.InvalidValue {
+            path: path.clone()
+            message: "rows and columns must be >= 1"
+        }
+    }
+
+    let row_pct = parse_u32_array(
+        require_field(info, path, "rows-percentage")?,
+        "$path.rows-percentage",
+    )?
+    let col_pct = parse_u32_array(
+        require_field(info, path, "columns-percentage")?,
+        "$path.columns-percentage",
+    )?
+    if row_pct.len() != rows.to_u64() {
+        fail ImportError.InvalidValue {
+            path: "$path.rows-percentage"
+            message: "rows-percentage length does not match rows"
+        }
+    }
+    if col_pct.len() != cols.to_u64() {
+        fail ImportError.InvalidValue {
+            path: "$path.columns-percentage"
+            message: "columns-percentage length does not match columns"
+        }
+    }
+    let row_pct_sum = 0u64
+    for p in row_pct { row_pct_sum = row_pct_sum + p.to_u64() }
+    let col_pct_sum = 0u64
+    for p in col_pct { col_pct_sum = col_pct_sum + p.to_u64() }
+    if row_pct_sum == 0u64 || col_pct_sum == 0u64 {
+        fail ImportError.InvalidValue {
+            path: path.clone()
+            message: "rows-percentage and columns-percentage sums must be positive"
+        }
+    }
+
+    let map_c = require_field(info, path, "cell-child-map")?
+    let mk = try { map_c.kind()? } catch { e => fail map_json_err(e) }
+    if !(mk is .Array) {
+        fail ImportError.InvalidType { path: "$path.cell-child-map", expected: "array" }
+    }
+    let cell_child_map: Vec<Vec<u32>> = []
+    let iter = map_c
+    let r_idx = 0u64
+    while true {
+        let next = try { iter.next_elem()? } catch { e => fail map_json_err(e) }
+        let .Some(row_c) = next else { break }
+        let row_vec = parse_u32_array(row_c, "$path.cell-child-map[$r_idx]")?
+        if row_vec.len() != cols.to_u64() {
+            fail ImportError.InvalidValue {
+                path: "$path.cell-child-map[$r_idx]"
+                message: "cell-child-map row width does not match columns"
+            }
+        }
+        cell_child_map.push(move row_vec)
+        r_idx = r_idx + 1u64
+    }
+    if cell_child_map.len() != rows.to_u64() {
+        fail ImportError.InvalidValue {
+            path: "$path.cell-child-map"
+            message: "cell-child-map row count does not match rows"
+        }
+    }
+
+    let show_spacing = opt_bool_field(info, path, "show-spacing", false)?
+    let spacing = opt_i32_field(info, path, "spacing", 0)?
+    if spacing < 0 {
+        fail ImportError.InvalidValue {
+            path: "$path.spacing"
+            message: "spacing must be non-negative"
+        }
+    }
+    let sensitivity = opt_i32_field(info, path, "sensitivity-radius", DEFAULT_SENSITIVITY_RADIUS)?
+    if sensitivity < 0 {
+        fail ImportError.InvalidValue {
+            path: "$path.sensitivity-radius"
+            message: "sensitivity-radius must be non-negative"
+        }
+    }
+
+    (
+        LayoutKind.Grid {
+            rows
+            cols
+            row_pct
+            col_pct
+            cell_child_map
+            show_spacing
+            spacing
+        },
+        sensitivity,
+    )
+}
+
+/// Parses PowerToys FancyZones `custom-layouts.json` text into pure `ZoneLayout` values.
+///
+/// Strictly read-only (`str -> Vec<ZoneLayout>`): never touches the filesystem or OS state.
+pub fn import_custom_layouts_json(json: str) -> Vec<ZoneLayout> fails { ImportError } {
+    let root = validate_root_object(json)?
+    let arr = require_field(root, "$", "custom-layouts")?
+    let ak = try { arr.kind()? } catch { e => fail map_json_err(e) }
+    if !(ak is .Array) {
+        fail ImportError.InvalidType { path: "$.custom-layouts", expected: "array" }
+    }
+
+    let layouts: Vec<ZoneLayout> = []
+    let iter = arr
+    let idx = 0u64
+    while true {
+        let next = try { iter.next_elem()? } catch { e => fail map_json_err(e) }
+        let .Some(item) = next else { break }
+        let item_path = "$.custom-layouts[$idx]"
+        let ik = try { item.kind()? } catch { e => fail map_json_err(e) }
+        if !(ik is .Object) {
+            fail ImportError.InvalidType { path: item_path, expected: "object" }
+        }
+
+        let uuid = require_str(require_field(item, item_path, "uuid")?, "$item_path.uuid")?
+        let name = require_str(require_field(item, item_path, "name")?, "$item_path.name")?
+        let kind_str = require_str(require_field(item, item_path, "type")?, "$item_path.type")?
+        let info = require_field(item, item_path, "info")?
+
+        let (kind, sensitivity_radius) = if kind_str == "canvas" {
+            parse_canvas_info(info, "$item_path.info")?
+        } else if kind_str == "grid" {
+            parse_grid_info(info, "$item_path.info")?
+        } else {
+            fail ImportError.InvalidValue {
+                path: "$item_path.type"
+                message: "unsupported layout type '$kind_str'"
+            }
+        }
+
+        layouts.push(ZoneLayout {
+            id: uuid
+            name
+            kind
+            sensitivity_radius
+        })
+        idx = idx + 1u64
+    }
+    layouts
+}
+
+/// Parses PowerToys FancyZones `applied-layouts.json` text into `AppliedBinding` records.
+///
+/// Strictly read-only (`str -> Vec<AppliedBinding>`): never touches the filesystem or OS state.
+pub fn import_applied_layouts_json(json: str) -> Vec<AppliedBinding> fails { ImportError } {
+    let root = validate_root_object(json)?
+    let arr = require_field(root, "$", "applied-layouts")?
+    let ak = try { arr.kind()? } catch { e => fail map_json_err(e) }
+    if !(ak is .Array) {
+        fail ImportError.InvalidType { path: "$.applied-layouts", expected: "array" }
+    }
+
+    let out: Vec<AppliedBinding> = []
+    let iter = arr
+    let idx = 0u64
+    while true {
+        let next = try { iter.next_elem()? } catch { e => fail map_json_err(e) }
+        let .Some(item) = next else { break }
+        let item_path = "$.applied-layouts[$idx]"
+        let ik = try { item.kind()? } catch { e => fail map_json_err(e) }
+        if !(ik is .Object) {
+            fail ImportError.InvalidType { path: item_path, expected: "object" }
+        }
+
+        let dev_c = require_field(item, item_path, "device")?
+        let dev_path = "$item_path.device"
+        let dk = try { dev_c.kind()? } catch { e => fail map_json_err(e) }
+        if !(dk is .Object) {
+            fail ImportError.InvalidType { path: dev_path, expected: "object" }
+        }
+
+        let device = DeviceId {
+            monitor: opt_str_field(dev_c, dev_path, "monitor", "")?
+            monitor_instance: opt_str_field(dev_c, dev_path, "monitor-instance", "")?
+            monitor_number: opt_u32_field(dev_c, dev_path, "monitor-number", 0u32)?
+            serial_number: opt_str_field(dev_c, dev_path, "serial-number", "")?
+            virtual_desktop: opt_str_field(dev_c, dev_path, "virtual-desktop", "")?
+        }
+
+        let app_c = require_field(item, item_path, "applied-layout")?
+        let app_path = "$item_path.applied-layout"
+        let apk = try { app_c.kind()? } catch { e => fail map_json_err(e) }
+        if !(apk is .Object) {
+            fail ImportError.InvalidType { path: app_path, expected: "object" }
+        }
+
+        let layout_uuid = require_str(require_field(app_c, app_path, "uuid")?, "$app_path.uuid")?
+        let layout_type = opt_str_field(app_c, app_path, "type", "custom")?
+        let show_spacing = opt_bool_field(app_c, app_path, "show-spacing", false)?
+        let spacing = opt_i32_field(app_c, app_path, "spacing", 0)?
+        if spacing < 0 {
+            fail ImportError.InvalidValue {
+                path: "$app_path.spacing"
+                message: "spacing must be non-negative"
+            }
+        }
+        let zc = opt_u32_field(app_c, app_path, "zone-count", 0u32)?
+        let sensitivity_radius = opt_i32_field(
+            app_c,
+            app_path,
+            "sensitivity-radius",
+            DEFAULT_SENSITIVITY_RADIUS,
+        )?
+        if sensitivity_radius < 0 {
+            fail ImportError.InvalidValue {
+                path: "$app_path.sensitivity-radius"
+                message: "sensitivity-radius must be non-negative"
+            }
+        }
+
+        out.push(AppliedBinding {
+            device
+            layout_uuid
+            layout_type
+            show_spacing
+            spacing
+            zone_count: zc
+            sensitivity_radius
+        })
+        idx = idx + 1u64
+    }
+    out
+}

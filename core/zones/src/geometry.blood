@@ -1,0 +1,327 @@
+/// Core desktop geometry primitives, canvas scaling, and DWM shadow compensation.
+namespace bloodtoys.zones
+
+/// Maximum invisible DWM shadow border thickness accepted per side (physical pixels).
+/// Real Windows 10/11 borders are ~7px at 100% DPI (~35px at 500% DPI); clamping at 64px
+/// protects against minimized/offscreen (-32000) or bogus custom-chrome frame reports.
+pub const MAX_DWM_SHADOW_INSET: i32 = 64
+
+priv const I32_MIN_64: i64 = -2_147_483_648i64
+priv const I32_MAX_64: i64 = 2_147_483_647i64
+
+/// Integer screen rectangle in physical or logical desktop coordinates.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Integer 2D screen point.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: i32
+    pub y: i32
+}
+
+/// Per-edge pixel insets (for example invisible DWM drop-shadow borders).
+@derive(Copy, Eq, Show)
+pub struct Insets {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+/// Saturates an `i64` into the valid `i32` range without wrapping or trapping.
+priv fn sat_i32(v: i64) -> i32 {
+    std.num.clamp(v, I32_MIN_64, I32_MAX_64).to_i32()
+}
+
+/// Rounds `num / den` half away from zero (`den > 0`).
+priv fn round_div_i64(num: i64, den: i64) -> i64 {
+    if den <= 0i64 { return 0i64 }
+    if num >= 0i64 {
+        (num + den / 2i64) / den
+    } else {
+        (num - den / 2i64) / den
+    }
+}
+
+/// Clamps a single 1D interval `[pos, pos + size)` inside `[wa_start, wa_start + wa_len)`,
+/// guaranteeing positive length `>= 1` whenever `wa_len >= 1`.
+priv fn clamp_axis_interval(pos: i64, size: i64, wa_start: i64, wa_len: i64) -> (i64, i64) {
+    if wa_len <= 0i64 {
+        return (wa_start, 0i64)
+    }
+    let wa_end = wa_start + wa_len
+    let raw_end = if size > 0i64 { pos + size } else { pos }
+    let c_start = std.num.clamp(pos, wa_start, wa_end - 1i64)
+    let c_end = std.num.clamp(raw_end, c_start + 1i64, wa_end)
+    (c_start, c_end - c_start)
+}
+
+/// Constructs a `Rect` from origin and dimensions.
+pub fn Rect.new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+/// Constructs a `Rect` from `(left, top, right, bottom)` edges, clamping negative extents to `0`.
+pub fn Rect.from_ltrb(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    let w64 = std.num.max(right.to_i64() - left.to_i64(), 0i64)
+    let h64 = std.num.max(bottom.to_i64() - top.to_i64(), 0i64)
+    Rect { x: left, y: top, w: sat_i32(w64), h: sat_i32(h64) }
+}
+
+/// Right edge `x + w` saturated to `i32`.
+pub fn Rect.right(r: Rect) -> i32 {
+    sat_i32(r.x.to_i64() + r.w.to_i64())
+}
+
+/// Bottom edge `y + h` saturated to `i32`.
+pub fn Rect.bottom(r: Rect) -> i32 {
+    sat_i32(r.y.to_i64() + r.h.to_i64())
+}
+
+/// Returns `true` when width or height is non-positive.
+pub fn Rect.is_empty(r: Rect) -> bool {
+    r.w <= 0 || r.h <= 0
+}
+
+/// Area in square pixels (`0` if empty).
+pub fn Rect.area(r: Rect) -> u64 {
+    if r.is_empty() { return 0u64 }
+    r.w.to_u64() * r.h.to_u64()
+}
+
+/// Center point of a rectangle (integer floor division).
+pub fn Rect.center(r: Rect) -> Point {
+    let cx = r.x.to_i64() + r.w.to_i64() / 2i64
+    let cy = r.y.to_i64() + r.h.to_i64() / 2i64
+    Point { x: sat_i32(cx), y: sat_i32(cy) }
+}
+
+/// Zero insets on all four sides.
+pub fn Insets.zero() -> Insets {
+    Insets { left: 0, top: 0, right: 0, bottom: 0 }
+}
+
+/// Clamps raw DWM shadow insets to the safe range `[0, MAX_DWM_SHADOW_INSET]` per side.
+pub fn clamp_dwm_insets(insets: Insets) -> Insets {
+    Insets {
+        left: std.num.clamp(insets.left, 0, MAX_DWM_SHADOW_INSET)
+        top: std.num.clamp(insets.top, 0, MAX_DWM_SHADOW_INSET)
+        right: std.num.clamp(insets.right, 0, MAX_DWM_SHADOW_INSET)
+        bottom: std.num.clamp(insets.bottom, 0, MAX_DWM_SHADOW_INSET)
+    }
+}
+
+/// Computes invisible DWM shadow border insets from `GetWindowRect` and `DWMWA_EXTENDED_FRAME_BOUNDS`.
+///
+/// Pathological negative, huge, empty, or disjoint rectangles are safely clamped so window
+/// placement never pushes windows offscreen or collapses their visible bounds.
+pub fn dwm_shadow_insets(window_rect: Rect, extended_frame_bounds: Rect) -> Insets {
+    if window_rect.is_empty() || extended_frame_bounds.is_empty() {
+        return Insets.zero()
+    }
+    let w_left = window_rect.x.to_i64()
+    let w_top = window_rect.y.to_i64()
+    let w_right = w_left + window_rect.w.to_i64()
+    let w_bottom = w_top + window_rect.h.to_i64()
+
+    let e_left = extended_frame_bounds.x.to_i64()
+    let e_top = extended_frame_bounds.y.to_i64()
+    let e_right = e_left + extended_frame_bounds.w.to_i64()
+    let e_bottom = e_top + extended_frame_bounds.h.to_i64()
+
+    // Disjoint bounds indicate minimized, cloaked, or mismatched DPI rects.
+    if e_right <= w_left || e_left >= w_right || e_bottom <= w_top || e_top >= w_bottom {
+        return Insets.zero()
+    }
+
+    let max_i = MAX_DWM_SHADOW_INSET.to_i64()
+    Insets {
+        left: std.num.clamp(e_left - w_left, 0i64, max_i).to_i32()
+        top: std.num.clamp(e_top - w_top, 0i64, max_i).to_i32()
+        right: std.num.clamp(w_right - e_right, 0i64, max_i).to_i32()
+        bottom: std.num.clamp(w_bottom - e_bottom, 0i64, max_i).to_i32()
+    }
+}
+
+/// Computes the exact `SetWindowPos` outer rectangle so a window's visible
+/// `DWMWA_EXTENDED_FRAME_BOUNDS` aligns pixel-perfectly with `target_zone`.
+pub fn compensate_dwm_frame(target_zone: Rect, insets: Insets) -> Rect {
+    let safe = clamp_dwm_insets(insets)
+    let left = safe.left.to_i64()
+    let top = safe.top.to_i64()
+    let right = safe.right.to_i64()
+    let bottom = safe.bottom.to_i64()
+
+    let tw = std.num.max(target_zone.w.to_i64(), 1i64)
+    let th = std.num.max(target_zone.h.to_i64(), 1i64)
+
+    Rect {
+        x: sat_i32(target_zone.x.to_i64() - left)
+        y: sat_i32(target_zone.y.to_i64() - top)
+        w: sat_i32(tw + left + right)
+        h: sat_i32(th + top + bottom)
+    }
+}
+
+/// Projects the visible `DWMWA_EXTENDED_FRAME_BOUNDS` rectangle from a `SetWindowPos` rect and insets.
+pub fn visible_frame_from_window_rect(window_rect: Rect, insets: Insets) -> Rect {
+    let safe = clamp_dwm_insets(insets)
+    let left = safe.left.to_i64()
+    let top = safe.top.to_i64()
+    let right = safe.right.to_i64()
+    let bottom = safe.bottom.to_i64()
+
+    let vis_w = std.num.max(window_rect.w.to_i64() - left - right, 0i64)
+    let vis_h = std.num.max(window_rect.h.to_i64() - top - bottom, 0i64)
+
+    Rect {
+        x: sat_i32(window_rect.x.to_i64() + left)
+        y: sat_i32(window_rect.y.to_i64() + top)
+        w: sat_i32(vis_w)
+        h: sat_i32(vis_h)
+    }
+}
+
+/// Returns the bounding union of two rectangles (ignoring an empty operand).
+pub fn rect_union(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+
+    let ax0 = a.x.to_i64()
+    let ay0 = a.y.to_i64()
+    let ax1 = ax0 + a.w.to_i64()
+    let ay1 = ay0 + a.h.to_i64()
+
+    let bx0 = b.x.to_i64()
+    let by0 = b.y.to_i64()
+    let bx1 = bx0 + b.w.to_i64()
+    let by1 = by0 + b.h.to_i64()
+
+    let left = std.num.min(ax0, bx0)
+    let top = std.num.min(ay0, by0)
+    let right = std.num.max(ax1, bx1)
+    let bottom = std.num.max(ay1, by1)
+
+    Rect {
+        x: sat_i32(left)
+        y: sat_i32(top)
+        w: sat_i32(right - left)
+        h: sat_i32(bottom - top)
+    }
+}
+
+/// Returns the bounding union of all non-empty rectangles in `rects`, or `.None` if none exist.
+pub fn rects_union(rects: [Rect]) -> Option<Rect> {
+    let acc: Option<Rect> = .None
+    for r in rects {
+        if !r.is_empty() {
+            acc = match acc {
+                .None => .Some(r)
+                .Some(cur) => .Some(rect_union(cur, r))
+            }
+        }
+    }
+    acc
+}
+
+/// Returns the non-empty intersection of two rectangles, or `.None` if disjoint/empty.
+pub fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
+    if a.is_empty() || b.is_empty() { return .None }
+    let left = std.num.max(a.x.to_i64(), b.x.to_i64())
+    let top = std.num.max(a.y.to_i64(), b.y.to_i64())
+    let right = std.num.min(a.x.to_i64() + a.w.to_i64(), b.x.to_i64() + b.w.to_i64())
+    let bottom = std.num.min(a.y.to_i64() + a.h.to_i64(), b.y.to_i64() + b.h.to_i64())
+    if right <= left || bottom <= top { return .None }
+    .Some(Rect {
+        x: sat_i32(left)
+        y: sat_i32(top)
+        w: sat_i32(right - left)
+        h: sat_i32(bottom - top)
+    })
+}
+
+/// Half-open point containment check (`x in [r.x, r.x + r.w)`, `y in [r.y, r.y + r.h)`).
+pub fn rect_contains(r: Rect, p: Point) -> bool {
+    if r.is_empty() { return false }
+    let px = p.x.to_i64()
+    let py = p.y.to_i64()
+    let x0 = r.x.to_i64()
+    let y0 = r.y.to_i64()
+    px >= x0 && px < x0 + r.w.to_i64() && py >= y0 && py < y0 + r.h.to_i64()
+}
+
+/// Returns `true` when `inner` is non-empty and fits completely within `outer`.
+pub fn rect_contains_rect(outer: Rect, inner: Rect) -> bool {
+    if outer.is_empty() || inner.is_empty() { return false }
+    let ox0 = outer.x.to_i64()
+    let oy0 = outer.y.to_i64()
+    let ox1 = ox0 + outer.w.to_i64()
+    let oy1 = oy0 + outer.h.to_i64()
+
+    let ix0 = inner.x.to_i64()
+    let iy0 = inner.y.to_i64()
+    let ix1 = ix0 + inner.w.to_i64()
+    let iy1 = iy0 + inner.h.to_i64()
+
+    ix0 >= ox0 && iy0 >= oy0 && ix1 <= ox1 && iy1 <= oy1
+}
+
+/// Clamps `r` inside `work_area` with guaranteed positive dimensions (`w >= 1, h >= 1`)
+/// whenever `work_area` itself is non-empty.
+pub fn rect_clamp_to_work_area(r: Rect, work_area: Rect) -> Rect {
+    if work_area.is_empty() {
+        return Rect { x: work_area.x, y: work_area.y, w: 0, h: 0 }
+    }
+    let (cx, cw) = clamp_axis_interval(r.x.to_i64(), r.w.to_i64(), work_area.x.to_i64(), work_area.w.to_i64())
+    let (cy, ch) = clamp_axis_interval(r.y.to_i64(), r.h.to_i64(), work_area.y.to_i64(), work_area.h.to_i64())
+    Rect {
+        x: sat_i32(cx)
+        y: sat_i32(cy)
+        w: sat_i32(cw)
+        h: sat_i32(ch)
+    }
+}
+
+/// Scales a canvas zone defined in `(ref_w, ref_h)` coordinates onto `work_area` using exact
+/// half-away-from-zero edge rounding, guaranteeing `w >= 1, h >= 1` strictly inside `work_area`.
+pub fn scale_canvas_rect(zone: Rect, ref_w: i32, ref_h: i32, work_area: Rect) -> Rect {
+    if work_area.is_empty() {
+        return Rect { x: work_area.x, y: work_area.y, w: 0, h: 0 }
+    }
+    let rw = if ref_w > 0 { ref_w.to_i64() } else { work_area.w.to_i64() }
+    let rh = if ref_h > 0 { ref_h.to_i64() } else { work_area.h.to_i64() }
+    let ww = work_area.w.to_i64()
+    let wh = work_area.h.to_i64()
+
+    let zx0 = zone.x.to_i64()
+    let zy0 = zone.y.to_i64()
+    let zx1 = if zone.w > 0 { zx0 + zone.w.to_i64() } else { zx0 }
+    let zy1 = if zone.h > 0 { zy0 + zone.h.to_i64() } else { zy0 }
+
+    // Pre-clamping to [0, ref] produces identical post-clamp coordinates while keeping
+    // the intermediate product strictly below 2^62 (zero i64 overflow risk).
+    let cx0 = std.num.clamp(zx0, 0i64, rw)
+    let cx1 = std.num.clamp(zx1, 0i64, rw)
+    let cy0 = std.num.clamp(zy0, 0i64, rh)
+    let cy1 = std.num.clamp(zy1, 0i64, rh)
+
+    let sx0 = work_area.x.to_i64() + round_div_i64(cx0 * ww, rw)
+    let sx1 = work_area.x.to_i64() + round_div_i64(cx1 * ww, rw)
+    let sy0 = work_area.y.to_i64() + round_div_i64(cy0 * wh, rh)
+    let sy1 = work_area.y.to_i64() + round_div_i64(cy1 * wh, rh)
+
+    let (fx, fw) = clamp_axis_interval(sx0, sx1 - sx0, work_area.x.to_i64(), ww)
+    let (fy, fh) = clamp_axis_interval(sy0, sy1 - sy0, work_area.y.to_i64(), wh)
+    Rect {
+        x: sat_i32(fx)
+        y: sat_i32(fy)
+        w: sat_i32(fw)
+        h: sat_i32(fh)
+    }
+}

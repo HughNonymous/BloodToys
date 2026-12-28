@@ -1,0 +1,171 @@
+/// Unit tests and `pkg/verify` proofs for `geometry.blood`.
+namespace bloodtoys.zones
+
+test "rect helpers handle basic and degenerate geometry" {
+    let r = Rect.from_ltrb(10, 20, 110, 220)
+    assert r == Rect { x: 10, y: 20, w: 100, h: 200 }
+    assert r.right() == 110
+    assert r.bottom() == 220
+    assert !r.is_empty()
+    assert r.area() == 20_000u64
+    assert r.center() == Point { x: 60, y: 120 }
+
+    let inv = Rect.from_ltrb(50, 60, 10, 20)
+    assert inv.is_empty()
+    assert inv.area() == 0u64
+}
+
+test "rect union intersection and containment" {
+    let a = Rect { x: 10, y: 20, w: 100, h: 80 }
+    let b = Rect { x: 60, y: 50, w: 120, h: 90 }
+    assert rect_union(a, b) == Rect { x: 10, y: 20, w: 170, h: 120 }
+    assert rect_intersection(a, b) == .Some(Rect { x: 60, y: 50, w: 50, h: 50 })
+
+    // Half-open point containment.
+    assert rect_contains(a, Point { x: 10, y: 20 })
+    assert rect_contains(a, Point { x: 109, y: 99 })
+    assert !rect_contains(a, Point { x: 110, y: 99 })
+    assert !rect_contains(a, Point { x: 109, y: 100 })
+    assert !rect_contains(a, Point { x: 9, y: 20 })
+
+    // Union ignores empty operand.
+    let empty = Rect { x: 999, y: 999, w: 0, h: 0 }
+    assert rect_union(empty, a) == a
+    assert rect_union(a, empty) == a
+    assert rects_union([empty, a, b]) == .Some(Rect { x: 10, y: 20, w: 170, h: 120 })
+    assert rects_union([empty]) == .None
+}
+
+test "dwm shadow compensation round-trips standard windows dpi borders" {
+    // 100% DPI standard Win11 border (7, 0, 7, 7)
+    let win100 = Rect { x: 93, y: 100, w: 1014, h: 707 }
+    let ext100 = Rect { x: 100, y: 100, w: 1000, h: 700 }
+    let in100 = dwm_shadow_insets(win100, ext100)
+    assert in100 == Insets { left: 7, top: 0, right: 7, bottom: 7 }
+
+    let zone = Rect { x: 40, y: 35, w: 1621, h: 1636 }
+    let placed = compensate_dwm_frame(zone, in100)
+    assert placed == Rect { x: 33, y: 35, w: 1635, h: 1643 }
+    assert visible_frame_from_window_rect(placed, in100) == zone
+    assert dwm_shadow_insets(placed, zone) == in100
+
+    // Negative secondary monitor origin (-1920, 0) with 150% DPI insets (11, 1, 11, 11).
+    let in150 = Insets { left: 11, top: 1, right: 11, bottom: 11 }
+    let left_mon_zone = Rect { x: -1904, y: 16, w: 936, h: 1048 }
+    let placed_left = compensate_dwm_frame(left_mon_zone, in150)
+    assert placed_left == Rect { x: -1915, y: 15, w: 958, h: 1060 }
+    assert visible_frame_from_window_rect(placed_left, in150) == left_mon_zone
+}
+
+test "dwm shadow insets clamp pathological negative huge and disjoint bounds" {
+    // Extended frame outside window_rect yields clamped zero insets.
+    let win = Rect { x: 100, y: 100, w: 500, h: 400 }
+    let wider_ext = Rect { x: 90, y: 95, w: 530, h: 420 }
+    assert dwm_shadow_insets(win, wider_ext) == Insets.zero()
+
+    // Huge insets clamp at MAX_DWM_SHADOW_INSET.
+    let giant_win = Rect { x: 0, y: 0, w: 2000, h: 2000 }
+    let tiny_ext = Rect { x: 500, y: 600, w: 200, h: 200 }
+    assert dwm_shadow_insets(giant_win, tiny_ext) == Insets {
+        left: MAX_DWM_SHADOW_INSET
+        top: MAX_DWM_SHADOW_INSET
+        right: MAX_DWM_SHADOW_INSET
+        bottom: MAX_DWM_SHADOW_INSET
+    }
+
+    // Disjoint offscreen/minimized rects return zero.
+    let min_win = Rect { x: -32000, y: -32000, w: 160, h: 28 }
+    let normal_ext = Rect { x: 100, y: 100, w: 800, h: 600 }
+    assert dwm_shadow_insets(min_win, normal_ext) == Insets.zero()
+
+    // Manual pathological Insets passed directly to compensate_dwm_frame are clamped safely.
+    let target = Rect { x: 100, y: 100, w: 800, h: 600 }
+    let bad = Insets { left: -50, top: 9999, right: -10, bottom: 500 }
+    let comp = compensate_dwm_frame(target, bad)
+    assert comp == Rect {
+        x: 100
+        y: 100 - MAX_DWM_SHADOW_INSET
+        w: 800
+        h: 600 + MAX_DWM_SHADOW_INSET * 2
+    }
+}
+
+test "rect clamp to work area handles all edges offscreen and tiny monitors" {
+    let wa = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    assert rect_clamp_to_work_area(Rect { x: -50, y: -20, w: 200, h: 100 }, wa) == Rect { x: 0, y: 0, w: 150, h: 80 }
+    assert rect_clamp_to_work_area(Rect { x: 1850, y: 1000, w: 200, h: 200 }, wa) == Rect { x: 1850, y: 1000, w: 70, h: 80 }
+    assert rect_clamp_to_work_area(Rect { x: -500, y: -500, w: 50, h: 50 }, wa) == Rect { x: 0, y: 0, w: 1, h: 1 }
+    assert rect_clamp_to_work_area(Rect { x: 5000, y: 5000, w: 50, h: 50 }, wa) == Rect { x: 1919, y: 1079, w: 1, h: 1 }
+
+    let tiny = Rect { x: -10, y: 5, w: 1, h: 1 }
+    assert rect_clamp_to_work_area(Rect { x: 100, y: -100, w: 0, h: -5 }, tiny) == Rect { x: -10, y: 5, w: 1, h: 1 }
+}
+
+test "scale canvas rect keeps adjacent zones flush across resolutions" {
+    let left = Rect { x: 0, y: 0, w: 1536, h: 1728 }
+    let right = Rect { x: 1536, y: 0, w: 1536, h: 1728 }
+
+    let wa_fhd = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let s_left = scale_canvas_rect(left, 3072, 1728, wa_fhd)
+    let s_right = scale_canvas_rect(right, 3072, 1728, wa_fhd)
+    assert s_left == Rect { x: 0, y: 0, w: 960, h: 1080 }
+    assert s_right == Rect { x: 960, y: 0, w: 960, h: 1080 }
+    assert s_left.right() == s_right.x
+
+    // Exact 1:1 on 3072x1728.
+    let wa_ref = Rect { x: 0, y: 0, w: 3072, h: 1728 }
+    let hero = Rect { x: 40, y: 35, w: 1621, h: 1636 }
+    assert scale_canvas_rect(hero, 3072, 1728, wa_ref) == hero
+
+    // Exact 1.25x upscale onto 3840x2160.
+    let wa_4k = Rect { x: 0, y: 0, w: 3840, h: 2160 }
+    let scaled_4k = scale_canvas_rect(hero, 3072, 1728, wa_4k)
+    assert scaled_4k == Rect { x: 50, y: 44, w: 2026, h: 2045 }
+}
+
+test "verify: compensate_dwm_frame round-trips visible extended frame to exact target_zone" {
+    verify.property(seed: 101, trials: 400) { mut t =>
+        let tx = t.int_span(-10_000, 10_000).to_i32()
+        let ty = t.int_span(-10_000, 10_000).to_i32()
+        let tw = t.int_span(1, 8000).to_i32()
+        let th = t.int_span(1, 8000).to_i32()
+        let target = Rect { x: tx, y: ty, w: tw, h: th }
+
+        let raw_insets = Insets {
+            left: t.int_span(-100, 300).to_i32()
+            top: t.int_span(-100, 300).to_i32()
+            right: t.int_span(-100, 300).to_i32()
+            bottom: t.int_span(-100, 300).to_i32()
+        }
+        let safe = clamp_dwm_insets(raw_insets)
+        let win = compensate_dwm_frame(target, raw_insets)
+        let visible = visible_frame_from_window_rect(win, raw_insets)
+        let measured = dwm_shadow_insets(win, target)
+
+        visible == target && measured == safe
+            && safe.left >= 0 && safe.left <= MAX_DWM_SHADOW_INSET
+            && safe.top >= 0 && safe.top <= MAX_DWM_SHADOW_INSET
+            && safe.right >= 0 && safe.right <= MAX_DWM_SHADOW_INSET
+            && safe.bottom >= 0 && safe.bottom <= MAX_DWM_SHADOW_INSET
+    }
+}
+
+test "verify: scale_canvas_rect always produces positive rect strictly inside work_area" {
+    verify.property(seed: 202, trials: 400) { mut t =>
+        let wx = t.int_span(-4000, 4000).to_i32()
+        let wy = t.int_span(-4000, 4000).to_i32()
+        let ww = t.int_span(1, 7680).to_i32()
+        let wh = t.int_span(1, 4320).to_i32()
+        let work_area = Rect { x: wx, y: wy, w: ww, h: wh }
+
+        let ref_w = t.int_span(-50, 6000).to_i32()
+        let ref_h = t.int_span(-50, 6000).to_i32()
+        let zx = t.int_span(-2000, 8000).to_i32()
+        let zy = t.int_span(-2000, 8000).to_i32()
+        let zw = t.int_span(-500, 8000).to_i32()
+        let zh = t.int_span(-500, 8000).to_i32()
+
+        let scaled = scale_canvas_rect(Rect { x: zx, y: zy, w: zw, h: zh }, ref_w, ref_h, work_area)
+        scaled.w >= 1 && scaled.h >= 1 && rect_contains_rect(work_area, scaled)
+    }
+}

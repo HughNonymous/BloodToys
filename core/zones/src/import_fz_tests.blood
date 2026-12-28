@@ -1,0 +1,190 @@
+/// Unit tests for PowerToys FancyZones JSON import (`import_fz.blood`).
+namespace bloodtoys.zones
+
+test "import custom-layouts.json parses canvas grid and merged-cell layouts with exact parity" {
+    let json = r#"{
+        "custom-layouts": [
+            {
+                "uuid": "{11111111-2222-3333-4444-555555555555}",
+                "name": "1 Big + 2 Small",
+                "type": "canvas",
+                "info": {
+                    "ref-width": 3072,
+                    "ref-height": 1728,
+                    "zones": [
+                        { "X": 40, "Y": 35, "width": 1621, "height": 1636 },
+                        { "X": 1713, "Y": 35, "width": 1304, "height": 806 },
+                        { "X": 1713, "Y": 892, "width": 1304, "height": 779 }
+                    ],
+                    "sensitivity-radius": 24
+                }
+            },
+            {
+                "uuid": "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+                "name": "OLED Merged Grid",
+                "type": "grid",
+                "info": {
+                    "rows": 2,
+                    "columns": 3,
+                    "rows-percentage": [5000, 5000],
+                    "columns-percentage": [2500, 5000, 2500],
+                    "cell-child-map": [
+                        [0, 1, 2],
+                        [0, 1, 3]
+                    ],
+                    "show-spacing": true,
+                    "spacing": 16,
+                    "sensitivity-radius": 20
+                }
+            }
+        ]
+    }"#
+
+    let layouts = import_custom_layouts_json(json)?
+    assert layouts.len() == 2u64
+
+    // Canvas layout matches built-in OLED preset geometry exactly.
+    let c = layouts[0u64]
+    assert c.id == "{11111111-2222-3333-4444-555555555555}"
+    assert c.name == "1 Big + 2 Small"
+    assert c.sensitivity_radius == 24
+    let wa = Rect { x: 0, y: 0, w: 3072, h: 1728 }
+    assert resolve_zones(c, wa) == resolve_zones(preset_big_left_two_small(), wa)
+
+    // Merged grid layout resolves 4 zones (zone 0 & 1 span both rows; zones 2 & 3 split col 2).
+    let g = layouts[1u64]
+    assert g.id == "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"
+    assert g.name == "OLED Merged Grid"
+    assert zone_count(g) == 4u64
+    let gz = resolve_zones(g, Rect { x: 0, y: 0, w: 3840, h: 2160 })
+    assert gz.len() == 4u64
+    assert gz[0u64].h == 2128
+    assert gz[1u64].h == 2128
+    assert gz[2u64].h == 1056
+    assert gz[3u64].h == 1056
+    assert gz[3u64].y - gz[2u64].bottom() == 16
+}
+
+test "import custom-layouts.json handles empty list and omitted optional fields" {
+    let empty = import_custom_layouts_json(r#"{ "custom-layouts": [] }"#)?
+    assert empty.is_empty()
+
+    let minimal = r#"{
+        "custom-layouts": [
+            {
+                "uuid": "{00000000-0000-0000-0000-000000000002}",
+                "name": "Minimal Grid",
+                "type": "grid",
+                "info": {
+                    "rows": 1,
+                    "columns": 2,
+                    "rows-percentage": [10000],
+                    "columns-percentage": [5000, 5000],
+                    "cell-child-map": [[0, 1]]
+                }
+            }
+        ]
+    }"#
+    let res = import_custom_layouts_json(minimal)?
+    assert res.len() == 1u64
+    assert res[0u64].sensitivity_radius == DEFAULT_SENSITIVITY_RADIUS
+    assert res[0u64].kind is LayoutKind.Grid { show_spacing: false, spacing: 0, .. }
+}
+
+test "import applied-layouts.json parses multi-monitor device bindings cleanly" {
+    let json = r#"{
+        "applied-layouts": [
+            {
+                "device": {
+                    "monitor": "MON0001",
+                    "monitor-instance": "4&00000001&0&UID1",
+                    "monitor-number": 1,
+                    "serial-number": "SN-00001",
+                    "virtual-desktop": "{00000000-0000-0000-0000-000000000000}"
+                },
+                "applied-layout": {
+                    "uuid": "{11111111-2222-3333-4444-555555555555}",
+                    "type": "custom",
+                    "show-spacing": true,
+                    "spacing": 16,
+                    "zone-count": 3,
+                    "sensitivity-radius": 20
+                }
+            },
+            {
+                "device": {
+                    "monitor": "MON0002"
+                },
+                "applied-layout": {
+                    "uuid": "{00000000-0000-0000-0000-000000000000}",
+                    "type": "priority-grid"
+                }
+            }
+        ]
+    }"#
+    let bindings = import_applied_layouts_json(json)?
+    assert bindings.len() == 2u64
+    assert bindings[0u64] == AppliedBinding {
+        device: DeviceId {
+            monitor: "MON0001"
+            monitor_instance: "4&00000001&0&UID1"
+            monitor_number: 1u32
+            serial_number: "SN-00001"
+            virtual_desktop: "{00000000-0000-0000-0000-000000000000}"
+        }
+        layout_uuid: "{11111111-2222-3333-4444-555555555555}"
+        layout_type: "custom"
+        show_spacing: true
+        spacing: 16
+        zone_count: 3u32
+        sensitivity_radius: 20
+    }
+    assert bindings[1u64].device.monitor == "MON0002"
+    assert bindings[1u64].device.monitor_number == 0u32
+    assert bindings[1u64].layout_type == "priority-grid"
+    assert bindings[1u64].sensitivity_radius == DEFAULT_SENSITIVITY_RADIUS
+}
+
+test "import rejects malformed json trailing data and invalid schemas" {
+    let bad_json = try import_custom_layouts_json("{ not json")
+    assert bad_json is .Err(ImportError.InvalidJson { .. })
+
+    let trailing = try import_custom_layouts_json(r#"{"custom-layouts": []} extra"#)
+    assert trailing is .Err(ImportError.InvalidJson { .. })
+
+    let missing_root = try import_custom_layouts_json(r#"{}"#)
+    assert missing_root is .Err(ImportError.MissingField { field: "custom-layouts", .. })
+
+    let unknown_type = try import_custom_layouts_json(r#"{
+        "custom-layouts": [{
+            "uuid": "u", "name": "n", "type": "spiral", "info": {}
+        }]
+    }"#)
+    assert unknown_type is .Err(ImportError.InvalidValue { .. })
+
+    let bad_grid = try import_custom_layouts_json(r#"{
+        "custom-layouts": [{
+            "uuid": "u", "name": "n", "type": "grid",
+            "info": {
+                "rows": 2, "columns": 2,
+                "rows-percentage": [10000],
+                "columns-percentage": [5000, 5000],
+                "cell-child-map": [[0, 1], [2, 3]]
+            }
+        }]
+    }"#)
+    assert bad_grid is .Err(ImportError.InvalidValue { .. })
+
+    let bad_applied = try import_applied_layouts_json(r#"{
+        "applied-layouts": [{ "device": {}, "applied-layout": {} }]
+    }"#)
+    assert bad_applied is .Err(ImportError.MissingField { field: "uuid", .. })
+}
+
+test "import handles windows utf-8 bom and trailing crlf whitespace" {
+    let bom_bytes: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    bom_bytes.push_str("{\"custom-layouts\": []}\r\n  ")
+    let bom_json = bom_bytes.into_str()?
+    let layouts = import_custom_layouts_json(bom_json)?
+    assert layouts.is_empty()
+}

@@ -1,0 +1,117 @@
+/// Unit tests and `pkg/verify` proofs for `editor.blood`.
+namespace bloodtoys.zones
+
+test "canvas split merge and resize enforce validation and reference bounds" {
+    let layout = preset_big_left_two_small()
+    assert zone_count(layout) == 3u64
+
+    // Split big left hero (0) horizontally into top and bottom halves.
+    split_zone(mut layout, 0u64, true)?
+    assert zone_count(layout) == 4u64
+    let wa = Rect { x: 0, y: 0, w: 3072, h: 1728 }
+    let z_after_split = resolve_zones(layout, wa)
+    assert z_after_split[0u64] == Rect { x: 40, y: 35, w: 1621, h: 818 }
+    assert z_after_split[1u64] == Rect { x: 40, y: 853, w: 1621, h: 818 }
+    assert rect_union(z_after_split[0u64], z_after_split[1u64]) == Rect { x: 40, y: 35, w: 1621, h: 1636 }
+
+    // Merge those two halves back into the original hero zone.
+    merge_zones(mut layout, 0u64, 1u64)?
+    assert zone_count(layout) == 3u64
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 40, y: 35, w: 1621, h: 1636 }
+
+    // Resize clamps to canvas bounds and rejects non-positive dimensions.
+    resize_canvas_zone(mut layout, 0u64, Rect { x: -100, y: 0, w: 1000, h: 2500 })?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 0, y: 0, w: 900, h: 1728 }
+
+    let bad_resize = try resize_canvas_zone(mut layout, 0u64, Rect { x: 10, y: 10, w: 0, h: 100 })
+    assert bad_resize is .Err(EditorError.InvalidRect { .. })
+
+    let bad_spacing = try set_spacing(mut layout, 16)
+    assert bad_spacing is .Err(EditorError.WrongLayoutKind { expected: "grid" })
+}
+
+test "grid split merge coalesces redundant tracks and rejects non-rectangular merges" {
+    let layout = preset_four_grid()
+    let original = layout.clone()
+
+    // Vertical split of zone 0 (top-left) adds a column while bottom-left spans both halves.
+    split_zone(mut layout, 0u64, false)?
+    assert zone_count(layout) == 5u64
+    validate_layout(layout)?
+
+    // Merging the two top-left halves back restores the exact 2x2 50/50 grid.
+    merge_zones(mut layout, 0u64, 1u64)?
+    assert layout == original
+
+    // Diagonal merge (0 = top-left, 3 = bottom-right) is non-rectangular and must fail cleanly.
+    let diag = try merge_zones(mut layout, 0u64, 3u64)
+    assert diag is .Err(EditorError.ZonesNotMergeable { .. })
+    assert layout == original
+
+    // Merging top-left (0) and bottom-left (2) forms a tall left column, then splitting it
+    // horizontally reuses the existing row boundary without adding a 3rd row.
+    merge_zones(mut layout, 0u64, 2u64)?
+    assert zone_count(layout) == 3u64
+    split_zone(mut layout, 0u64, true)?
+    assert zone_count(layout) == 4u64
+    assert layout.kind is LayoutKind.Grid { rows: 2u32, cols: 2u32, .. }
+}
+
+test "set spacing show_spacing and sensitivity validate bounds" {
+    let g = preset_four_grid()
+    set_spacing(mut g, 0)?
+    assert g.kind is LayoutKind.Grid { show_spacing: false, spacing: 0, .. }
+    set_spacing(mut g, 24)?
+    assert g.kind is LayoutKind.Grid { show_spacing: true, spacing: 24, .. }
+    set_show_spacing(mut g, false)?
+    assert g.kind is LayoutKind.Grid { show_spacing: false, spacing: 24, .. }
+    set_sensitivity(mut g, 32)?
+    assert g.sensitivity_radius == 32
+
+    assert (try set_spacing(mut g, -1)) is .Err(EditorError.InvalidSpacing { spacing: -1 })
+    assert (try set_spacing(mut g, MAX_ZONE_SPACING + 1)) is .Err(EditorError.InvalidSpacing { .. })
+    assert (try set_sensitivity(mut g, -5)) is .Err(EditorError.InvalidSensitivity { radius: -5 })
+    assert (try set_sensitivity(mut g, MAX_SENSITIVITY_RADIUS + 1)) is .Err(EditorError.InvalidSensitivity { .. })
+    assert (try resize_canvas_zone(mut g, 0u64, Rect { x: 0, y: 0, w: 100, h: 100 })) is .Err(EditorError.WrongLayoutKind { expected: "canvas" })
+}
+
+test "verify: arbitrary editor edit sequences preserve layout validity and zone containment" {
+    verify.property(seed: 707, trials: 150) { mut t =>
+        let layout = if t.bool() { preset_four_grid() } else { preset_big_left_two_small() }
+        let steps = t.uint_span(1u64, 8u64)
+        let ok = true
+
+        for _s in 0u64..steps {
+            let op = t.pick(4u64)
+            let n = zone_count(layout)
+            if op == 0u64 && n > 0u64 {
+                let idx = t.pick(n)
+                let horiz = t.bool()
+                let _ = try split_zone(mut layout, idx, horiz)
+            } else if op == 1u64 && n >= 2u64 {
+                let a = t.pick(n)
+                let b = t.pick(n)
+                let _ = try merge_zones(mut layout, a, b)
+            } else if op == 2u64 {
+                let sp = t.int_span(-10, 600).to_i32()
+                let _ = try set_spacing(mut layout, sp)
+            } else {
+                let rad = t.int_span(-10, 300).to_i32()
+                let _ = try set_sensitivity(mut layout, rad)
+            }
+
+            if (try validate_layout(layout)).is_err() {
+                ok = false
+            }
+            let wa = Rect { x: 0, y: 0, w: 3840, h: 2160 }
+            let resolved = resolve_zones(layout, wa)
+            if resolved.is_empty() { ok = false }
+            for z in resolved {
+                if z.w <= 0 || z.h <= 0 || !rect_contains_rect(wa, z) {
+                    ok = false
+                }
+            }
+        }
+        ok
+    }
+}

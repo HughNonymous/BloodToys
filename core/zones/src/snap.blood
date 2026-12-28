@@ -1,0 +1,367 @@
+/// Snap hit-testing, multi-zone spanning, and directional keyboard navigation.
+namespace bloodtoys.zones
+
+/// Result of hit-testing a cursor or resolving a multi-zone span against resolved zones.
+@derive(Eq, Show)
+pub enum SnapSelection {
+    None
+    Single {
+        index: u64
+        rect: Rect
+    }
+    Multi {
+        indices: Vec<u64>
+        rect: Rect
+    }
+}
+
+/// Interactive anchor-to-cursor multi-zone span state (Shift+Ctrl or middle-click drag).
+@derive(Copy, Eq, Show)
+pub struct SpanRange {
+    pub anchor_index: u64
+    pub current_index: u64
+}
+
+/// Cardinal keyboard navigation direction for zone stepping.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Left
+    Right
+    Up
+    Down
+}
+
+/// Returns `true` if no zone is selected.
+pub fn SnapSelection.is_none(s: SnapSelection) -> bool {
+    s is .None
+}
+
+/// Returns the combined target snap rectangle, or `.None` when nothing is selected.
+pub fn SnapSelection.target_rect(s: SnapSelection) -> Option<Rect> {
+    match s {
+        .None => .None
+        .Single { rect, .. } => .Some(rect)
+        .Multi { rect, .. } => .Some(rect)
+    }
+}
+
+/// Returns the number of zones included in this selection.
+pub fn SnapSelection.zone_count(s: SnapSelection) -> u64 {
+    match s {
+        .None => 0u64
+        .Single { .. } => 1u64
+        .Multi { indices, .. } => indices.len()
+    }
+}
+
+/// Returns `true` if `idx` is part of this selection.
+pub fn SnapSelection.contains_index(s: SnapSelection, idx: u64) -> bool {
+    match s {
+        .None => false
+        .Single { index, .. } => index == idx
+        .Multi { indices, .. } => indices.contains(idx)
+    }
+}
+
+/// Starts a new multi-zone span anchored at `anchor_index`.
+pub fn SpanRange.start(anchor_index: u64) -> SpanRange {
+    SpanRange { anchor_index, current_index: anchor_index }
+}
+
+/// Extends an existing multi-zone span to include up through `next_index`.
+pub fn SpanRange.extend(span: SpanRange, next_index: u64) -> SpanRange {
+    SpanRange { anchor_index: span.anchor_index, current_index: next_index }
+}
+
+/// Pixel distance from `p` to a non-empty rect's closed pixel span `[x, x + w - 1]` along X and Y.
+/// Yields `(0, 0)` iff `rect_contains(r, p)` holds.
+priv fn rect_axis_distance(r: Rect, p: Point) -> (i64, i64) {
+    let px = p.x.to_i64()
+    let py = p.y.to_i64()
+    let x0 = r.x.to_i64()
+    let x1 = x0 + r.w.to_i64() - 1i64
+    let y0 = r.y.to_i64()
+    let y1 = y0 + r.h.to_i64() - 1i64
+
+    let dx = if px < x0 {
+        x0 - px
+    } else if px > x1 {
+        px - x1
+    } else {
+        0i64
+    }
+    let dy = if py < y0 {
+        y0 - py
+    } else if py > y1 {
+        py - y1
+    } else {
+        0i64
+    }
+    (dx, dy)
+}
+
+/// Hit-tests `cursor` against resolved `zones`.
+///
+/// - When `allow_multi_zone` is `true`, selects all non-empty zones within `sensitivity_radius`
+///   of `cursor` (enabling boundary hovering across two or more adjacent zones) and returns
+///   their exact bounding union as `.Multi`, or `.Single` when only one zone matches.
+/// - When `allow_multi_zone` is `false`, returns at most one `.Single` zone: preferring the
+///   smallest containing zone if hovered directly, otherwise the closest zone within
+///   `sensitivity_radius`.
+pub fn hit_test(
+    zones: [Rect],
+    cursor: Point,
+    sensitivity_radius: i32,
+    allow_multi_zone: bool,
+) -> SnapSelection {
+    let n = zones.len()
+    if n == 0u64 { return .None }
+    let rad = std.num.max(sensitivity_radius, 0).to_i64()
+
+    if allow_multi_zone {
+        let matched: Vec<u64> = []
+        let combined: Option<Rect> = .None
+        for i in 0u64..n {
+            let z = zones[i]
+            if z.is_empty() { continue }
+            let (dx, dy) = rect_axis_distance(z, cursor)
+            if dx <= rad && dy <= rad {
+                matched.push(i)
+                combined = match combined {
+                    .None => .Some(z)
+                    .Some(acc) => .Some(rect_union(acc, z))
+                }
+            }
+        }
+        if matched.is_empty() {
+            return .None
+        }
+        if matched.len() == 1u64 {
+            let idx = matched[0u64]
+            return .Single { index: idx, rect: zones[idx] }
+        }
+        match combined {
+            .Some(u) => .Multi { indices: matched, rect: u }
+            .None => .None
+        }
+    } else {
+        let best_idx: Option<u64> = .None
+        let best_cheb = 0i64
+        let best_l1 = 0i64
+        let best_area = 0u64
+
+        for i in 0u64..n {
+            let z = zones[i]
+            if z.is_empty() { continue }
+            let (dx, dy) = rect_axis_distance(z, cursor)
+            if dx > rad || dy > rad { continue }
+            let cheb = std.num.max(dx, dy)
+            let l1 = dx + dy
+            let area = z.area()
+            let better = match best_idx {
+                .None => true
+                .Some(_) => {
+                    if cheb != best_cheb {
+                        cheb < best_cheb
+                    } else if l1 != best_l1 {
+                        l1 < best_l1
+                    } else {
+                        area < best_area
+                    }
+                }
+            }
+            if better {
+                best_idx = .Some(i)
+                best_cheb = cheb
+                best_l1 = l1
+                best_area = area
+            }
+        }
+        match best_idx {
+            .None => .None
+            .Some(idx) => .Single { index: idx, rect: zones[idx] }
+        }
+    }
+}
+
+/// Resolves a `SpanRange` (anchor zone to current zone) into a `SnapSelection`, automatically
+/// including any intermediate zones intersecting the anchor-to-current bounding box.
+pub fn resolve_span(zones: [Rect], span: SpanRange) -> SnapSelection {
+    let n = zones.len()
+    if n == 0u64 { return .None }
+
+    let a_ok = span.anchor_index < n && !zones[span.anchor_index].is_empty()
+    let c_ok = span.current_index < n && !zones[span.current_index].is_empty()
+    if !a_ok && !c_ok { return .None }
+    if a_ok && !c_ok {
+        return .Single { index: span.anchor_index, rect: zones[span.anchor_index] }
+    }
+    if !a_ok && c_ok {
+        return .Single { index: span.current_index, rect: zones[span.current_index] }
+    }
+    if span.anchor_index == span.current_index {
+        return .Single { index: span.anchor_index, rect: zones[span.anchor_index] }
+    }
+
+    let bbox = rect_union(zones[span.anchor_index], zones[span.current_index])
+    let indices: Vec<u64> = []
+    let combined = bbox
+    for i in 0u64..n {
+        let z = zones[i]
+        if z.is_empty() { continue }
+        if i == span.anchor_index || i == span.current_index || rect_intersection(bbox, z).is_some() {
+            indices.push(i)
+            combined = rect_union(combined, z)
+        }
+    }
+    if indices.len() == 1u64 {
+        let idx = indices[0u64]
+        return .Single { index: idx, rect: zones[idx] }
+    }
+    .Multi { indices, rect: combined }
+}
+
+/// Builds a `SnapSelection` from an explicit list of zone indices (deduplicated, sorted, bounds-checked).
+pub fn span_indices(zones: [Rect], raw_indices: [u64]) -> SnapSelection {
+    let n = zones.len()
+    if n == 0u64 { return .None }
+    let valid: Vec<u64> = []
+    for idx in raw_indices {
+        if idx < n && !zones[idx].is_empty() {
+            valid.push(idx)
+        }
+    }
+    if valid.is_empty() { return .None }
+    valid.sort_u64()
+    valid.dedup()
+    if valid.len() == 1u64 {
+        let idx = valid[0u64]
+        return .Single { index: idx, rect: zones[idx] }
+    }
+    let combined = zones[valid[0u64]]
+    for i in 1u64..valid.len() {
+        combined = rect_union(combined, zones[valid[i]])
+    }
+    .Multi { indices: valid, rect: combined }
+}
+
+/// Cycles forward to the next zone index (wrapping around). Returns `.None` only when `zones` is empty.
+pub fn next_zone(zones: [Rect], current_idx: Option<u64>) -> Option<u64> {
+    let n = zones.len()
+    if n == 0u64 { return .None }
+    match current_idx {
+        .None => .Some(0u64)
+        .Some(i) => {
+            if i >= n { .Some(0u64) } else { .Some((i + 1u64) % n) }
+        }
+    }
+}
+
+/// Cycles backward to the previous zone index (wrapping around). Returns `.None` only when `zones` is empty.
+pub fn prev_zone(zones: [Rect], current_idx: Option<u64>) -> Option<u64> {
+    let n = zones.len()
+    if n == 0u64 { return .None }
+    match current_idx {
+        .None => .Some(n - 1u64)
+        .Some(i) => {
+            if i == 0u64 || i >= n { .Some(n - 1u64) } else { .Some(i - 1u64) }
+        }
+    }
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+/// Moves from `current_idx` in cardinal `dir` using center-delta and perpendicular-overlap geometry.
+///
+/// Prefers candidates that share perpendicular overlap with the current zone (so asymmetric layouts
+/// like `"1 Big + 2 Small"` navigate predictably between main left and top/bottom right), falling
+/// back to a 90-degree directional cone only when no overlapping neighbor exists.
+pub fn move_direction(zones: [Rect], current_idx: u64, dir: Direction) -> Option<u64> {
+    let n = zones.len()
+    if n <= 1u64 || current_idx >= n { return .None }
+
+    let cur = zones[current_idx]
+    let cur_l = cur.x.to_i64()
+    let cur_t = cur.y.to_i64()
+    let cur_r = cur_l + cur.w.to_i64()
+    let cur_b = cur_t + cur.h.to_i64()
+    let cx2 = cur_l + cur_r
+    let cy2 = cur_t + cur_b
+
+    let best_overlap_idx: Option<u64> = .None
+    let best_overlap_score = 0i64
+
+    let best_cone_idx: Option<u64> = .None
+    let best_cone_score = 0i64
+
+    for i in 0u64..n {
+        if i == current_idx { continue }
+        let cand = zones[i]
+        if cand.is_empty() { continue }
+
+        let cl = cand.x.to_i64()
+        let ct = cand.y.to_i64()
+        let cr = cl + cand.w.to_i64()
+        let cb = ct + cand.h.to_i64()
+        let tx2 = cl + cr
+        let ty2 = ct + cb
+
+        let (primary, secondary, gap, perp_overlap) = match dir {
+            .Right => (
+                tx2 - cx2,
+                abs_i64(ty2 - cy2),
+                std.num.max(cl - cur_r, 0i64),
+                std.num.min(cur_b, cb) - std.num.max(cur_t, ct),
+            )
+            .Left => (
+                cx2 - tx2,
+                abs_i64(ty2 - cy2),
+                std.num.max(cur_l - cr, 0i64),
+                std.num.min(cur_b, cb) - std.num.max(cur_t, ct),
+            )
+            .Down => (
+                ty2 - cy2,
+                abs_i64(tx2 - cx2),
+                std.num.max(ct - cur_b, 0i64),
+                std.num.min(cur_r, cr) - std.num.max(cur_l, cl),
+            )
+            .Up => (
+                cy2 - ty2,
+                abs_i64(tx2 - cx2),
+                std.num.max(cur_t - cb, 0i64),
+                std.num.min(cur_r, cr) - std.num.max(cur_l, cl),
+            )
+        }
+
+        if primary <= 0i64 { continue }
+
+        if perp_overlap > 0i64 {
+            let score = gap * 8i64 + primary + secondary
+            let take = match best_overlap_idx {
+                .None => true
+                .Some(_) => score < best_overlap_score
+            }
+            if take {
+                best_overlap_idx = .Some(i)
+                best_overlap_score = score
+            }
+        } else if primary >= secondary {
+            let score = gap * 4i64 + primary * 2i64 + secondary
+            let take = match best_cone_idx {
+                .None => true
+                .Some(_) => score < best_cone_score
+            }
+            if take {
+                best_cone_idx = .Some(i)
+                best_cone_score = score
+            }
+        }
+    }
+
+    match best_overlap_idx {
+        .Some(idx) => .Some(idx)
+        .None => best_cone_idx
+    }
+}

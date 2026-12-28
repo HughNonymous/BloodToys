@@ -1,0 +1,464 @@
+/// Validated layout editor operations (split, merge, resize, spacing, sensitivity).
+namespace bloodtoys.zones
+
+/// Maximum grid spacing allowed by editor validation (pixels).
+pub const MAX_ZONE_SPACING: i32 = 512
+
+/// Maximum snap sensitivity radius allowed by editor validation (pixels).
+pub const MAX_SENSITIVITY_RADIUS: i32 = 256
+
+/// Validation and editing failure reasons for layout mutations.
+@derive(Eq, Show)
+pub enum EditorError {
+    ZoneOutOfRange { index: u64, count: u64 }
+    ZoneTooSmall { index: u64 }
+    SameZone { index: u64 }
+    ZonesNotMergeable { a: u64, b: u64, reason: str }
+    WrongLayoutKind { expected: str }
+    InvalidRect { message: str }
+    InvalidSpacing { spacing: i32 }
+    InvalidSensitivity { radius: i32 }
+    InvalidLayout { message: str }
+}
+
+/// Validates structural invariants of a `ZoneLayout` before persistence or editing.
+pub fn validate_layout(layout: ZoneLayout) fails { EditorError } {
+    if layout.sensitivity_radius < 0 || layout.sensitivity_radius > MAX_SENSITIVITY_RADIUS {
+        fail EditorError.InvalidSensitivity { radius: layout.sensitivity_radius }
+    }
+    match layout.kind {
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            if ref_width <= 0 || ref_height <= 0 {
+                fail EditorError.InvalidLayout { message: "canvas reference dimensions must be positive" }
+            }
+            if zones.is_empty() {
+                fail EditorError.InvalidLayout { message: "canvas layout must contain at least one zone" }
+            }
+            for z in zones {
+                if z.w <= 0 || z.h <= 0 {
+                    fail EditorError.InvalidRect { message: "canvas zone dimensions must be positive" }
+                }
+            }
+        }
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, spacing, .. } => {
+            if rows == 0u32 || cols == 0u32 {
+                fail EditorError.InvalidLayout { message: "grid rows and columns must be >= 1" }
+            }
+            if spacing < 0 || spacing > MAX_ZONE_SPACING {
+                fail EditorError.InvalidSpacing { spacing }
+            }
+            if row_pct.len() != rows.to_u64() {
+                fail EditorError.InvalidLayout { message: "row_pct length does not match rows" }
+            }
+            if col_pct.len() != cols.to_u64() {
+                fail EditorError.InvalidLayout { message: "col_pct length does not match cols" }
+            }
+            let r_sum = 0u64
+            for p in row_pct { r_sum = r_sum + p.to_u64() }
+            let c_sum = 0u64
+            for p in col_pct { c_sum = c_sum + p.to_u64() }
+            if r_sum == 0u64 || c_sum == 0u64 {
+                fail EditorError.InvalidLayout { message: "grid percentage sums must be positive" }
+            }
+            if cell_child_map.len() != rows.to_u64() {
+                fail EditorError.InvalidLayout { message: "cell_child_map row count does not match rows" }
+            }
+            for row in cell_child_map {
+                if row.len() != cols.to_u64() {
+                    fail EditorError.InvalidLayout { message: "cell_child_map column count does not match cols" }
+                }
+            }
+        }
+    }
+}
+
+/// Renumbers zone IDs densely `0..N` in row-major first-appearance order.
+priv fn renumber_grid_map(mut grid: Vec<Vec<u32>>) {
+    let mapping_old: Vec<u32> = []
+    for r in 0u64..grid.len() {
+        for c in 0u64..grid[r].len() {
+            let old_id = grid[r][c]
+            let mapped = for m in 0u64..mapping_old.len() {
+                if mapping_old[m] == old_id {
+                    break m.to_u32()
+                }
+            } else {
+                let next_id = mapping_old.len().to_u32()
+                mapping_old.push(old_id)
+                next_id
+            }
+            grid[r][c] = mapped
+        }
+    }
+}
+
+/// Coalesces adjacent identical rows and columns in a grid, summing their percentages.
+priv fn compact_grid(
+    mut rows: u32,
+    mut cols: u32,
+    mut row_pct: Vec<u32>,
+    mut col_pct: Vec<u32>,
+    mut grid: Vec<Vec<u32>>,
+) {
+    // Merge adjacent identical rows.
+    let r = 0u64
+    while r + 1u64 < grid.len() {
+        let same = if grid[r].len() != grid[r + 1u64].len() {
+            false
+        } else {
+            for c in 0u64..grid[r].len() {
+                if grid[r][c] != grid[r + 1u64][c] {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        if same {
+            let sum = std.num.min(row_pct[r].to_u64() + row_pct[r + 1u64].to_u64(), U32_MAX_64)
+            row_pct[r] = sum.to_u32()
+            let _ = row_pct.try_remove(r + 1u64)
+            let _ = grid.try_remove(r + 1u64)
+            rows = rows - 1u32
+        } else {
+            r = r + 1u64
+        }
+    }
+
+    // Merge adjacent identical columns.
+    let c = 0u64
+    while c + 1u64 < col_pct.len() {
+        let same = for row_i in 0u64..grid.len() {
+            if grid[row_i][c] != grid[row_i][c + 1u64] {
+                break false
+            }
+        } else {
+            true
+        }
+        if same {
+            let sum = std.num.min(col_pct[c].to_u64() + col_pct[c + 1u64].to_u64(), U32_MAX_64)
+            col_pct[c] = sum.to_u32()
+            let _ = col_pct.try_remove(c + 1u64)
+            for row_i in 0u64..grid.len() {
+                let _ = grid[row_i].try_remove(c + 1u64)
+            }
+            cols = cols - 1u32
+        } else {
+            c = c + 1u64
+        }
+    }
+}
+
+/// Splits zone `idx` in half.
+///
+/// - `horizontal == true`: horizontal cut producing top and bottom halves.
+/// - `horizontal == false`: vertical cut producing left and right halves.
+///
+/// Works on both Canvas and Grid layouts and preserves grid percentage sums (`10000`).
+pub fn split_zone(mut layout: ZoneLayout, idx: u64, horizontal: bool) fails { EditorError } {
+    validate_layout(layout)?
+    let next_kind = match layout.kind {
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            if idx >= zones.len() {
+                fail EditorError.ZoneOutOfRange { index: idx, count: zones.len() }
+            }
+            let z = zones[idx]
+            let (first, second) = if horizontal {
+                if z.h < 2 {
+                    fail EditorError.ZoneTooSmall { index: idx }
+                }
+                let top_h = z.h / 2
+                let bot_h = z.h - top_h
+                (
+                    Rect { x: z.x, y: z.y, w: z.w, h: top_h },
+                    Rect { x: z.x, y: sat_i32(z.y.to_i64() + top_h.to_i64()), w: z.w, h: bot_h },
+                )
+            } else {
+                if z.w < 2 {
+                    fail EditorError.ZoneTooSmall { index: idx }
+                }
+                let left_w = z.w / 2
+                let right_w = z.w - left_w
+                (
+                    Rect { x: z.x, y: z.y, w: left_w, h: z.h },
+                    Rect { x: sat_i32(z.x.to_i64() + left_w.to_i64()), y: z.y, w: right_w, h: z.h },
+                )
+            }
+            let updated: Vec<Rect> = Vec.with_capacity(zones.len() + 1u64)
+            for i in 0u64..zones.len() {
+                if i == idx {
+                    updated.push(first)
+                    updated.push(second)
+                } else {
+                    updated.push(zones[i])
+                }
+            }
+            LayoutKind.Canvas { ref_width, ref_height, zones: updated }
+        }
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
+            let next_map = cell_child_map.clone()
+            renumber_grid_map(mut next_map)
+            let bounds = collect_grid_zone_bounds(rows.to_u64(), cols.to_u64(), next_map)
+            if idx >= bounds.len() {
+                fail EditorError.ZoneOutOfRange { index: idx, count: bounds.len() }
+            }
+            let target = bounds[idx]
+            let new_id = bounds.len().to_u32()
+
+            let next_rows = rows
+            let next_cols = cols
+            let next_row_pct = row_pct.clone()
+            let next_col_pct = col_pct.clone()
+
+            if horizontal {
+                if target.max_row > target.min_row {
+                    let mid = target.min_row + (target.max_row - target.min_row) / 2u64
+                    for r in (mid + 1u64)..=target.max_row {
+                        for c in target.min_col..=target.max_col {
+                            next_map[r][c] = new_id
+                        }
+                    }
+                } else {
+                    let r0 = target.min_row
+                    let p = next_row_pct[r0]
+                    if p < 2u32 {
+                        fail EditorError.ZoneTooSmall { index: idx }
+                    }
+                    let top_p = p / 2u32
+                    let bot_p = p - top_p
+                    next_row_pct[r0] = top_p
+                    try {
+                        next_row_pct.insert(r0 + 1u64, bot_p)?
+                    } catch {
+                        std.NotFound => fail EditorError.InvalidLayout { message: "grid row insert index out of range" }
+                    }
+
+                    let dup_row = next_map[r0].clone()
+                    for c in target.min_col..=target.max_col {
+                        dup_row[c] = new_id
+                    }
+                    try {
+                        next_map.insert(r0 + 1u64, move dup_row)?
+                    } catch {
+                        std.NotFound => fail EditorError.InvalidLayout { message: "grid map row insert out of range" }
+                    }
+                    next_rows = next_rows + 1u32
+                }
+            } else {
+                if target.max_col > target.min_col {
+                    let mid = target.min_col + (target.max_col - target.min_col) / 2u64
+                    for r in target.min_row..=target.max_row {
+                        for c in (mid + 1u64)..=target.max_col {
+                            next_map[r][c] = new_id
+                        }
+                    }
+                } else {
+                    let c0 = target.min_col
+                    let p = next_col_pct[c0]
+                    if p < 2u32 {
+                        fail EditorError.ZoneTooSmall { index: idx }
+                    }
+                    let left_p = p / 2u32
+                    let right_p = p - left_p
+                    next_col_pct[c0] = left_p
+                    try {
+                        next_col_pct.insert(c0 + 1u64, right_p)?
+                    } catch {
+                        std.NotFound => fail EditorError.InvalidLayout { message: "grid col insert index out of range" }
+                    }
+
+                    for r in 0u64..next_map.len() {
+                        let fill = if r >= target.min_row && r <= target.max_row {
+                            new_id
+                        } else {
+                            next_map[r][c0]
+                        }
+                        try {
+                            next_map[r].insert(c0 + 1u64, fill)?
+                        } catch {
+                            std.NotFound => fail EditorError.InvalidLayout { message: "grid map col insert out of range" }
+                        }
+                    }
+                    next_cols = next_cols + 1u32
+                }
+            }
+
+            renumber_grid_map(mut next_map)
+            LayoutKind.Grid {
+                rows: next_rows
+                cols: next_cols
+                row_pct: next_row_pct
+                col_pct: next_col_pct
+                cell_child_map: next_map
+                show_spacing
+                spacing
+            }
+        }
+    }
+    layout.kind = next_kind
+}
+
+/// Merges two zones `a` and `b`.
+///
+/// - On Canvas layouts, replaces the lower-index zone with their bounding union and removes the other.
+/// - On Grid layouts, verifies that `a` and `b` together form an exact rectangle with no intruding
+///   third zone, merges their cells, compacts redundant identical rows/columns, and renumbers IDs.
+pub fn merge_zones(mut layout: ZoneLayout, a: u64, b: u64) fails { EditorError } {
+    validate_layout(layout)?
+    if a == b {
+        fail EditorError.SameZone { index: a }
+    }
+    let next_kind = match layout.kind {
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            let n = zones.len()
+            if a >= n { fail EditorError.ZoneOutOfRange { index: a, count: n } }
+            if b >= n { fail EditorError.ZoneOutOfRange { index: b, count: n } }
+            let lo = std.num.min(a, b)
+            let hi = std.num.max(a, b)
+            let merged = rect_union(zones[lo], zones[hi])
+            let updated: Vec<Rect> = Vec.with_capacity(n - 1u64)
+            for i in 0u64..n {
+                if i == lo {
+                    updated.push(merged)
+                } else if i != hi {
+                    updated.push(zones[i])
+                }
+            }
+            LayoutKind.Canvas { ref_width, ref_height, zones: updated }
+        }
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
+            let bounds = collect_grid_zone_bounds(rows.to_u64(), cols.to_u64(), cell_child_map)
+            let n = bounds.len()
+            if a >= n { fail EditorError.ZoneOutOfRange { index: a, count: n } }
+            if b >= n { fail EditorError.ZoneOutOfRange { index: b, count: n } }
+
+            let ba = bounds[a]
+            let bb = bounds[b]
+            let ur0 = std.num.min(ba.min_row, bb.min_row)
+            let ur1 = std.num.max(ba.max_row, bb.max_row)
+            let uc0 = std.num.min(ba.min_col, bb.min_col)
+            let uc1 = std.num.max(ba.max_col, bb.max_col)
+
+            for r in ur0..=ur1 {
+                for c in uc0..=uc1 {
+                    let cell = cell_child_map[r][c]
+                    if cell != ba.id && cell != bb.id {
+                        fail EditorError.ZonesNotMergeable {
+                            a
+                            b
+                            reason: "merged grid region must form a rectangle with no other zones inside"
+                        }
+                    }
+                }
+            }
+
+            let keep_id = std.num.min(ba.id, bb.id)
+            let drop_id = std.num.max(ba.id, bb.id)
+            let next_rows = rows
+            let next_cols = cols
+            let next_row_pct = row_pct.clone()
+            let next_col_pct = col_pct.clone()
+            let next_map = cell_child_map.clone()
+
+            for r in 0u64..next_map.len() {
+                for c in 0u64..next_map[r].len() {
+                    if next_map[r][c] == drop_id {
+                        next_map[r][c] = keep_id
+                    }
+                }
+            }
+
+            compact_grid(mut next_rows, mut next_cols, mut next_row_pct, mut next_col_pct, mut next_map)
+            renumber_grid_map(mut next_map)
+
+            LayoutKind.Grid {
+                rows: next_rows
+                cols: next_cols
+                row_pct: next_row_pct
+                col_pct: next_col_pct
+                cell_child_map: next_map
+                show_spacing
+                spacing
+            }
+        }
+    }
+    layout.kind = next_kind
+}
+
+/// Resizes one zone inside a Canvas layout, clamping the resulting rectangle into the canvas
+/// reference bounds `(0, 0, ref_width, ref_height)`.
+pub fn resize_canvas_zone(mut layout: ZoneLayout, idx: u64, new_rect: Rect) fails { EditorError } {
+    validate_layout(layout)?
+    if new_rect.w <= 0 || new_rect.h <= 0 {
+        fail EditorError.InvalidRect { message: "new zone width and height must be positive" }
+    }
+    let next_kind = match layout.kind {
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            if idx >= zones.len() {
+                fail EditorError.ZoneOutOfRange { index: idx, count: zones.len() }
+            }
+            let canvas_bounds = Rect { x: 0, y: 0, w: ref_width, h: ref_height }
+            let clamped = rect_clamp_to_work_area(new_rect, canvas_bounds)
+            let updated = zones.clone()
+            updated[idx] = clamped
+            LayoutKind.Canvas { ref_width, ref_height, zones: updated }
+        }
+        LayoutKind.Grid { .. } => {
+            fail EditorError.WrongLayoutKind { expected: "canvas" }
+        }
+    }
+    layout.kind = next_kind
+}
+
+/// Updates grid spacing (`0..=MAX_ZONE_SPACING`) and sets `show_spacing = spacing > 0`.
+pub fn set_spacing(mut layout: ZoneLayout, spacing: i32) fails { EditorError } {
+    if spacing < 0 || spacing > MAX_ZONE_SPACING {
+        fail EditorError.InvalidSpacing { spacing }
+    }
+    let next_kind = match layout.kind {
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, .. } => {
+            LayoutKind.Grid {
+                rows
+                cols
+                row_pct: row_pct.clone()
+                col_pct: col_pct.clone()
+                cell_child_map: cell_child_map.clone()
+                show_spacing: spacing > 0
+                spacing
+            }
+        }
+        LayoutKind.Canvas { .. } => {
+            fail EditorError.WrongLayoutKind { expected: "grid" }
+        }
+    }
+    layout.kind = next_kind
+}
+
+/// Toggles whether a Grid layout applies its configured spacing without losing the spacing value.
+pub fn set_show_spacing(mut layout: ZoneLayout, show: bool) fails { EditorError } {
+    let next_kind = match layout.kind {
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, spacing, .. } => {
+            LayoutKind.Grid {
+                rows
+                cols
+                row_pct: row_pct.clone()
+                col_pct: col_pct.clone()
+                cell_child_map: cell_child_map.clone()
+                show_spacing: show
+                spacing
+            }
+        }
+        LayoutKind.Canvas { .. } => {
+            fail EditorError.WrongLayoutKind { expected: "grid" }
+        }
+    }
+    layout.kind = next_kind
+}
+
+/// Updates a layout's snap sensitivity radius (`0..=MAX_SENSITIVITY_RADIUS`).
+pub fn set_sensitivity(mut layout: ZoneLayout, radius: i32) fails { EditorError } {
+    if radius < 0 || radius > MAX_SENSITIVITY_RADIUS {
+        fail EditorError.InvalidSensitivity { radius }
+    }
+    layout.sensitivity_radius = radius
+}

@@ -1,0 +1,205 @@
+/// Unit tests and `pkg/verify` proofs for `snap.blood`.
+namespace bloodtoys.zones
+
+test "hit test selects single zone or multi-zone union across shared boundaries" {
+    let wa = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let zones = resolve_zones(preset_four_grid(), wa)
+    // 4 Grid at 1920x1080 with 16px spacing:
+    // z0: (16, 16, 936, 516)  -> right=952, bottom=532
+    // z1: (968, 16, 936, 516) -> left=968, bottom=532
+    // z2: (16, 548, 936, 516) -> right=952, top=548
+    // z3: (968, 548, 936, 516)
+
+    // Deep interior of zone 0 -> Single(0).
+    let interior = hit_test(zones, Point { x: 300, y: 200 }, 20, true)
+    assert interior == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+    assert interior.zone_count() == 1u64
+    assert interior.contains_index(0u64)
+
+    // Shared vertical boundary between z0 and z1 -> Multi([0, 1], union).
+    let vert_edge = hit_test(zones, Point { x: 960, y: 250 }, 20, true)
+    assert vert_edge == SnapSelection.Multi {
+        indices: [0u64, 1u64]
+        rect: rect_union(zones[0u64], zones[1u64])
+    }
+
+    // Center 4-way intersection -> Multi([0, 1, 2, 3], full grid inner box).
+    let center = hit_test(zones, Point { x: 960, y: 540 }, 20, true)
+    assert center == SnapSelection.Multi {
+        indices: [0u64, 1u64, 2u64, 3u64]
+        rect: rect_union(zones[0u64], zones[3u64])
+    }
+
+    // With allow_multi_zone == false at the boundary, picks one single closest zone.
+    let single_only = hit_test(zones, Point { x: 955, y: 250 }, 20, false)
+    assert single_only == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+
+    // Outside sensitivity radius -> None.
+    assert hit_test(zones, Point { x: -50, y: -50 }, 20, true).is_none()
+}
+
+test "span range and span indices cover intermediate zones cleanly" {
+    let wa = Rect { x: 0, y: 0, w: 3840, h: 2160 }
+    let cols3 = resolve_zones(preset_columns_three(), wa)
+    let span = SpanRange.start(0u64).extend(2u64)
+    let sel = resolve_span(cols3, span)
+    assert sel == SnapSelection.Multi {
+        indices: [0u64, 1u64, 2u64]
+        rect: rect_union(cols3[0u64], cols3[2u64])
+    }
+
+    // Asymmetric OLED preset: spanning top-right (1) and bottom-right (2) unions right stack.
+    let oled = resolve_zones(preset_big_left_two_small(), Rect { x: 0, y: 0, w: 3072, h: 1728 })
+    let right_stack = resolve_span(oled, SpanRange.start(1u64).extend(2u64))
+    assert right_stack == SnapSelection.Multi {
+        indices: [1u64, 2u64]
+        rect: Rect { x: 1713, y: 35, w: 1304, h: 1636 }
+    }
+
+    // span_indices deduplicates, sorts, and drops OOB entries.
+    let deduped = span_indices(oled, [2u64, 99u64, 1u64, 2u64])
+    assert deduped == right_stack
+    assert span_indices(oled, [99u64]).is_none()
+}
+
+test "directional navigation feels intuitive on 1 Big + 2 Small and symmetric grids" {
+    let wa_3072 = Rect { x: 0, y: 0, w: 3072, h: 1728 }
+
+    // "1 Big + 2 Small": 0 = big left, 1 = top-right, 2 = bottom-right.
+    let left_oled = resolve_zones(preset_big_left_two_small(), wa_3072)
+    assert move_direction(left_oled, 0u64, .Right) == .Some(1u64)
+    assert move_direction(left_oled, 0u64, .Left) == .None
+    assert move_direction(left_oled, 0u64, .Up) == .None
+    assert move_direction(left_oled, 0u64, .Down) == .None
+    assert move_direction(left_oled, 1u64, .Left) == .Some(0u64)
+    assert move_direction(left_oled, 1u64, .Down) == .Some(2u64)
+    assert move_direction(left_oled, 1u64, .Up) == .None
+    assert move_direction(left_oled, 1u64, .Right) == .None
+    assert move_direction(left_oled, 2u64, .Left) == .Some(0u64)
+    assert move_direction(left_oled, 2u64, .Up) == .Some(1u64)
+    assert move_direction(left_oled, 2u64, .Down) == .None
+    assert move_direction(left_oled, 2u64, .Right) == .None
+
+    // "1 Big + 2 Small (Right)": 0 = big right, 1 = top-left, 2 = bottom-left.
+    let right_oled = resolve_zones(preset_big_right_two_small(), wa_3072)
+    assert move_direction(right_oled, 0u64, .Left) == .Some(1u64)
+    assert move_direction(right_oled, 0u64, .Right) == .None
+    assert move_direction(right_oled, 1u64, .Right) == .Some(0u64)
+    assert move_direction(right_oled, 1u64, .Down) == .Some(2u64)
+    assert move_direction(right_oled, 2u64, .Right) == .Some(0u64)
+    assert move_direction(right_oled, 2u64, .Up) == .Some(1u64)
+
+    // "4 Grid": 2x2 cardinal navigation.
+    let g4 = resolve_zones(preset_four_grid(), Rect { x: 0, y: 0, w: 1920, h: 1080 })
+    assert move_direction(g4, 0u64, .Right) == .Some(1u64)
+    assert move_direction(g4, 0u64, .Down) == .Some(2u64)
+    assert move_direction(g4, 0u64, .Left) == .None
+    assert move_direction(g4, 0u64, .Up) == .None
+    assert move_direction(g4, 3u64, .Left) == .Some(2u64)
+    assert move_direction(g4, 3u64, .Up) == .Some(1u64)
+
+    // Cycle next / prev wrap-around.
+    assert next_zone(left_oled, .None) == .Some(0u64)
+    assert next_zone(left_oled, .Some(0u64)) == .Some(1u64)
+    assert next_zone(left_oled, .Some(2u64)) == .Some(0u64)
+    assert prev_zone(left_oled, .None) == .Some(2u64)
+    assert prev_zone(left_oled, .Some(0u64)) == .Some(2u64)
+    assert prev_zone(left_oled, .Some(2u64)) == .Some(1u64)
+}
+
+test "verify: hit_test and resolve_span never produce out-of-bounds indices" {
+    verify.property(seed: 505, trials: 400) { mut t =>
+        let count = t.uint_span(0u64, 10u64)
+        let zones: Vec<Rect> = []
+        for _i in 0u64..count {
+            zones.push(Rect {
+                x: t.int_span(-1000, 3000).to_i32()
+                y: t.int_span(-1000, 2000).to_i32()
+                w: t.int_span(-5, 1000).to_i32()
+                h: t.int_span(-5, 1000).to_i32()
+            })
+        }
+        let cursor = Point {
+            x: t.int_span(-1500, 4500).to_i32()
+            y: t.int_span(-1500, 3500).to_i32()
+        }
+        let rad = t.int_span(-20, 200).to_i32()
+        let multi = t.bool()
+
+        let ok = true
+        let sel = hit_test(zones, cursor, rad, multi)
+        match sel {
+            .None => ()
+            .Single { index, rect } => {
+                if index >= count || rect != zones[index] { ok = false }
+            }
+            .Multi { indices, rect } => {
+                if !multi || indices.len() < 2u64 { ok = false }
+                for k in 0u64..indices.len() {
+                    let idx = indices[k]
+                    if idx >= count { ok = false }
+                    else if !rect_contains_rect(rect, zones[idx]) { ok = false }
+                    if k > 0u64 && indices[k] <= indices[k - 1u64] { ok = false }
+                }
+            }
+        }
+
+        let span = SpanRange {
+            anchor_index: t.uint_span(0u64, 15u64)
+            current_index: t.uint_span(0u64, 15u64)
+        }
+        let ssel = resolve_span(zones, span)
+        match ssel {
+            .None => ()
+            .Single { index, .. } => {
+                if index >= count { ok = false }
+            }
+            .Multi { indices, .. } => {
+                if indices.len() < 2u64 { ok = false }
+                for idx in indices {
+                    if idx >= count { ok = false }
+                }
+            }
+        }
+        ok
+    }
+}
+
+test "verify: directional navigation never produces out-of-bounds or self indices" {
+    verify.property(seed: 606, trials: 400) { mut t =>
+        let count = t.uint_span(0u64, 10u64)
+        let zones: Vec<Rect> = []
+        for _i in 0u64..count {
+            zones.push(Rect {
+                x: t.int_span(-2000, 4000).to_i32()
+                y: t.int_span(-2000, 4000).to_i32()
+                w: t.int_span(1, 1500).to_i32()
+                h: t.int_span(1, 1500).to_i32()
+            })
+        }
+        let cur = t.uint_span(0u64, 14u64)
+        let ok = true
+
+        let dirs = [Direction.Left, Direction.Right, Direction.Up, Direction.Down]
+        for d in dirs {
+            match move_direction(zones, cur, d) {
+                .None => ()
+                .Some(next) => {
+                    if cur >= count || next >= count || next == cur {
+                        ok = false
+                    }
+                }
+            }
+        }
+
+        match next_zone(zones, .Some(cur)) {
+            .None => { if count != 0u64 { ok = false } }
+            .Some(next) => { if next >= count { ok = false } }
+        }
+        match prev_zone(zones, .Some(cur)) {
+            .None => { if count != 0u64 { ok = false } }
+            .Some(prev) => { if prev >= count { ok = false } }
+        }
+        ok
+    }
+}
