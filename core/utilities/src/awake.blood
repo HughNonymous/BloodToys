@@ -241,3 +241,42 @@ pub fn AwakeState.shutdown(mut s: AwakeState) -> ExecutionFlags {
     s.pending_apply = true
     rel
 }
+
+/// Formats the local clock time when an Awake countdown expires from the current local
+/// `(local_hour, local_min, local_sec)` plus `remaining_secs`, e.g. `"11:42 PM"` on the same day
+/// or `"12:15 AM tomorrow"` when crossing midnight (rendered by the Awake panel after `"Until "`).
+pub fn format_awake_until_local(
+    remaining_secs: u64,
+    local_hour: u32,
+    local_min: u32,
+    local_sec: u32,
+) -> str {
+    let h = std.num.min<u32>(local_hour, 23u32).to_u64()
+    let m = std.num.min<u32>(local_min, 59u32).to_u64()
+    let s = std.num.min<u32>(local_sec, 59u32).to_u64()
+    let now_secs = h * 3600u64 + m * 60u64 + s
+    let capped_rem = std.num.min<u64>(remaining_secs, 86_400u64 * 365u64)
+    let end_total = now_secs + capped_rem
+    let day_offset = end_total / 86_400u64
+    let sec_of_day = end_total % 86_400u64
+    let end_hour24 = (sec_of_day / 3600u64).to_u32()
+    let end_min = ((sec_of_day % 3600u64) / 60u64).to_u32()
+    let is_pm = end_hour24 >= 12u32
+    let hour12 = if end_hour24 == 0u32 {
+        12u32
+    } else if end_hour24 > 12u32 {
+        end_hour24 - 12u32
+    } else {
+        end_hour24
+    }
+    let min_str = if end_min < 10u32 { "0${end_min}" } else { "${end_min}" }
+    let meridiem = if is_pm { "PM" } else { "AM" }
+    let clock = "${hour12}:${min_str} ${meridiem}"
+    if day_offset == 0u64 {
+        clock
+    } else if day_offset == 1u64 {
+        "${clock} tomorrow"
+    } else {
+        "${clock} (+${day_offset}d)"
+    }
+}

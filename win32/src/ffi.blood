@@ -197,6 +197,20 @@ pub struct WinFileTime {
     pub dw_high_date_time: u32 = 0u32
 }
 
+/// Win32 `SYSTEMTIME` (16 bytes, align 2 per Windows SDK `minwinbase.h`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WinSystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub milliseconds: u16 = 0u16
+}
+
 /// Converts a Win32 `FILETIME` into a single 64-bit count of 100-nanosecond intervals since 1601-01-01.
 pub fn WinFileTime.as_u64(ft: WinFileTime) -> u64 {
     (ft.dw_high_date_time.to_u64() << 32u64) | ft.dw_low_date_time.to_u64()
@@ -584,6 +598,7 @@ pub shareable extern service Win32Sys {
         mut info: ByHandleFileInformation,
     ) -> i32 = "GetFileInformationByHandle"
     fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn get_local_time(mut st: WinSystemTime) = "GetLocalTime"
     fn get_system_power_status(mut status: SystemPowerStatus) -> i32 = "GetSystemPowerStatus"
     fn set_thread_execution_state(flags: u32) -> u32 = "SetThreadExecutionState"
     fn move_file_ex_w(@ptr existing: [u16], @ptr new_name: [u16], flags: u32) -> i32 = "MoveFileExW"

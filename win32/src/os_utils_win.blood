@@ -430,6 +430,22 @@ pub fn shutdown_awake(
     session.shutdown(mut st)
 }
 
+/// Returns the current local wall-clock `(hour, minute, second)` via `kernel32!GetLocalTime`
+/// (`(0, 0, 0)` on non-Windows targets).
+pub fn get_local_time_hms() -> (u32, u32, u32) needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        let st = WinSystemTime {}
+        Win32Sys.get_local_time(mut st)
+        (
+            std.num.min<u32>(st.hour.to_u32(), 23u32),
+            std.num.min<u32>(st.minute.to_u32(), 59u32),
+            std.num.min<u32>(st.second.to_u32(), 59u32),
+        )
+    } else {
+        (0u32, 0u32, 0u32)
+    }
+}
+
 /// Launches `path` with optional `args` via `ShellExecuteW("open", ...)`.
 pub fn launch_path(path: str, args: str) -> bool needs { Win32Sys } {
     let trimmed = path.trim()

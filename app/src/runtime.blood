@@ -26,6 +26,10 @@ priv const WINDOW_INDEX_POLL_MS: u64 = 3_000u64
 priv const FOLDER_WATCH_POLL_MS: u64 = 500u64
 priv const DEFAULT_USER_FOLDER_LIMIT: u64 = 250u64
 
+/// Minimum height (logical pt) allowed for the Command Palette window so compact calculator
+/// answers (`220 pt`) resize cleanly without clipping or extra dead space.
+pub const PALETTE_MIN_H: f32 = 220.0
+
 /// Win32 `VK_CONTROL` virtual-key code (`0x11`) for FancyZones Ctrl-to-span multi-zone selection.
 priv const VK_CONTROL: i32 = 0x11i32
 
@@ -819,6 +823,7 @@ pub struct AppRuntime {
 
     pub hub_w: f32 = 1180.0
     pub hub_h: f32 = 760.0
+    pub last_palette_h: f32 = 0.0
     pub glass_attempted: [bool; 11] = [false; 11]
     pub glass_applied: [bool; 11] = [false; 11]
     pub last_cutout_rect: ui.Rect = ui.Rect.zero()
@@ -1023,6 +1028,9 @@ priv fn sync_hub_mirrors(mut s: AppRuntime) {
     if !s.awake_state.is_active() {
         s.awake.selected_mode = 0u64
     }
+    if s.awake_state.remaining_ms(s.awake.now_epoch_ms).is_none() {
+        s.awake.until_display = ""
+    }
     s.awake.awake = s.awake_state
     let aot_scale = if s.aot_frame.scale_milli >= 500u32 { s.aot_frame.scale_milli } else { s.scale_milli }
     s.aot_frame.thickness_pt = px_to_pt(s.config.aot.frame_thickness_px, aot_scale)
@@ -1053,6 +1061,40 @@ priv fn sync_panel_acrylic(mut s: AppRuntime) {
     s.power_rename.acrylic = panel_acrylic(s, .PowerRename)
     s.resizer.acrylic = panel_acrylic(s, .ImageResizer)
     s.awake.acrylic = panel_acrylic(s, .Awake)
+}
+
+/// Pure updater for `s.awake.until_display` from the active Awake countdown and local `(h, m, s)`.
+/// Clears `until_display` to `""` whenever Awake is Off, Indefinite, or no local clock is supplied.
+pub fn sync_awake_until_display_with(
+    mut s: AppRuntime,
+    local_hms: Option<(u32, u32, u32)>,
+) {
+    match s.awake_state.remaining_ms(s.awake.now_epoch_ms) {
+        .Some(rem_ms) => {
+            if local_hms is .Some((h, m, sec)) {
+                let rem_secs = if rem_ms == 0u64 { 0u64 } else { (rem_ms + 999u64) / 1000u64 }
+                s.awake.until_display = bloodtoys.utilities.format_awake_until_local(rem_secs, h, m, sec)
+            } else {
+                s.awake.until_display = ""
+            }
+        }
+        .None => {
+            s.awake.until_display = ""
+        }
+    }
+}
+
+/// Refreshes `s.awake.until_display` from Windows `GetLocalTime` when Awake is counting down,
+/// and clears it when Awake is Off or Indefinite.
+priv fn sync_awake_until_display_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    let local_hms: Option<(u32, u32, u32)> = if (std.os.target() is .Windows)
+        && s.awake_state.remaining_ms(s.awake.now_epoch_ms).is_some()
+    {
+        .Some(bloodtoys.win32.get_local_time_hms())
+    } else {
+        .None
+    }
+    sync_awake_until_display_with(mut s, local_hms)
 }
 
 /// Refreshes `s.zones_overlay` for `mon` (mixed-DPI work area, logical origin, and scale).
@@ -1510,6 +1552,7 @@ pub fn AppRuntime.init_live(opts: LaunchOptions) -> AppRuntime
     }
 
     sync_scale_milli(mut s, s.scale_milli)
+    sync_awake_until_display_live(mut s)
     sync_hub_mirrors(mut s)
     s
 }
@@ -1863,7 +1906,7 @@ pub fn apply_resizer_msg_pure(mut s: AppRuntime, msg: ResizerMsg) {
         .Close => {
             s.vis_resizer = false
         }
-        // Starting a job and picking files are the host's work. No file picker is bound yet.
+        // Starting a job and picking files require live Win32/FS host I/O (handled in update_app).
         .StartResize | .ChooseFiles => {}
     }
 }
@@ -1910,7 +1953,7 @@ pub fn apply_power_rename_msg_pure(mut s: AppRuntime, msg: PowerRenameMsg) {
         .Close => {
             s.vis_power_rename = false
         }
-        // Renaming and picking a folder are the host's work. No folder picker is bound yet.
+        // Renaming and picking a folder require live Win32/FS host I/O (handled in update_app).
         .ApplyRenames | .UndoLastBatch | .ChooseFolder => {}
     }
     if needs_replan {
@@ -2387,7 +2430,9 @@ pub fn open_peek_file_picker(mut rt: AppRuntime) -> bool
     ) else {
         return false
     }
-    open_peek_file(mut rt, chosen)
+    let opened = open_peek_file(mut rt, chosen)
+    rt.peek.acrylic = panel_acrylic(rt, .Peek)
+    opened
 }
 
 /// Opens the next built-in Peek sample (Code -> FLAC -> Image) so every showcase path is reachable.
@@ -2524,7 +2569,9 @@ pub fn open_power_rename_folder_picker(mut rt: AppRuntime) -> bool
     ) else {
         return false
     }
-    load_power_rename_dir(mut rt, dir, [])
+    let loaded = load_power_rename_dir(mut rt, dir, [])
+    rt.power_rename.acrylic = panel_acrylic(rt, .PowerRename)
+    loaded
 }
 
 /// Refreshes PowerRename strictly from a fresh live directory listing via
@@ -2799,7 +2846,9 @@ pub fn open_resizer_files_picker(mut rt: AppRuntime) -> u64
     if picked.is_empty() {
         return 0u64
     }
-    load_resizer_files(mut rt, picked.view_of())
+    let count = load_resizer_files(mut rt, picked.view_of())
+    rt.resizer.acrylic = panel_acrylic(rt, .ImageResizer)
+    count
 }
 
 /// Freezes a complete Image Resizer job snapshot when valid real paths and items are queued.
@@ -2999,6 +3048,7 @@ priv fn execute_launcher_action_live(
             let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, wall_epoch_ms())
             s.awake.selected_mode = if s.awake_state.is_active() { 1u64 } else { 0u64 }
             s.vis_awake = true
+            sync_awake_until_display_live(mut s)
             sync_hub_mirrors(mut s)
         }
         .OpenPowerRename => {
@@ -3502,6 +3552,7 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
         step_resizer_run_live(mut s)
     }
 
+    sync_awake_until_display_live(mut s)
     sync_hub_mirrors(mut s)
 }
 
@@ -3725,19 +3776,22 @@ pub fn window_spec_for(s: AppRuntime, id: WinId) -> ui.app.WindowSpec {
             motion
             capacity: 2048u64
         }
-        .Palette => ui.app.WindowSpec {
-            kind: .FloatingPanel {
-                size: app_size(720.0, 480.0)
-                origin: .Some(center_panel_origin_on_monitor(primary_mon, 720.0, 480.0, 0.24))
-                min: .Some(app_size(560.0, 360.0))
-                focus: .Activating
-                ignores_mouse: false
-                close: .Hide
-                visible: s.vis_palette
+        .Palette => {
+            let pal_h = palette_panel_h(s.palette)
+            ui.app.WindowSpec {
+                kind: .FloatingPanel {
+                    size: app_size(PALETTE_PANEL_W, pal_h)
+                    origin: .Some(center_panel_origin_on_monitor(primary_mon, PALETTE_PANEL_W, PALETTE_PANEL_H, 0.24))
+                    min: .Some(app_size(560.0, PALETTE_MIN_H))
+                    focus: .Activating
+                    ignores_mouse: false
+                    close: .Hide
+                    visible: s.vis_palette
+                }
+                theme: .Dark
+                motion
+                capacity: 1024u64
             }
-            theme: .Dark
-            motion
-            capacity: 1024u64
         }
         .ZonesOverlay => ui.app.WindowSpec {
             kind: .OverlayHud {
@@ -4360,7 +4414,10 @@ pub fn update_app(
                 }
                 .AwakeSelectMode(ix) => {
                     if apply_awake_hub_selection_pure(mut s, ix) {
-                        let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, wall_epoch_ms())
+                        let now_epoch = wall_epoch_ms()
+                        s.awake.now_epoch_ms = now_epoch
+                        let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, now_epoch)
+                        sync_awake_until_display_live(mut s)
                         sync_hub_mirrors(mut s)
                     }
                 }
@@ -4370,9 +4427,12 @@ pub fn update_app(
                     } else {
                         let next_keep = !s.awake_state.keep_screen_on
                         let cur_mode = s.awake_state.mode
+                        let now_epoch = wall_epoch_ms()
+                        s.awake.now_epoch_ms = now_epoch
                         s.config.awake.keep_screen_on = next_keep
                         let _ = s.awake_state.set_mode(cur_mode, next_keep)
-                        let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, wall_epoch_ms())
+                        let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, now_epoch)
+                        sync_awake_until_display_live(mut s)
                         sync_hub_mirrors(mut s)
                     }
                 }
@@ -4507,8 +4567,9 @@ pub fn update_app(
                         let _ = open_peek_file(mut s, s.peek_siblings[next].clone())
                     }
                 }
-                // Nothing to open until a file picker is bound.
-                .ChooseFile => {}
+                .ChooseFile => {
+                    let _ = open_peek_file_picker(mut s)
+                }
                 .OpenDefault => {
                     let _ = bloodtoys.win32.launch_path(s.peek.full_path, "")
                 }
@@ -4527,8 +4588,9 @@ pub fn update_app(
             match prmsg {
                 .ApplyRenames => apply_power_rename_live(mut s)
                 .UndoLastBatch => undo_power_rename_live(mut s)
-                // Nothing to open until a folder picker is bound. The plan stays as it is.
-                .ChooseFolder => {}
+                .ChooseFolder => {
+                    let _ = open_power_rename_folder_picker(mut s)
+                }
                 .Close => handle_window_closed(mut s, .PowerRename, mut cmds)
                 other => {
                     apply_power_rename_msg_pure(mut s, other)
@@ -4545,6 +4607,9 @@ pub fn update_app(
                 .StartResize => {
                     let _ = start_resizer_job_snapshot(mut s)
                 }
+                .ChooseFiles => {
+                    let _ = open_resizer_files_picker(mut s)
+                }
                 .Close => handle_window_closed(mut s, .ImageResizer, mut cmds)
                 other => apply_resizer_msg_pure(mut s, other)
             }
@@ -4553,7 +4618,10 @@ pub fn update_app(
             match awmsg {
                 .SelectMode(ix) => {
                     if apply_awake_panel_selection_pure(mut s, ix) {
-                        let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, wall_epoch_ms())
+                        let now_epoch = wall_epoch_ms()
+                        s.awake.now_epoch_ms = now_epoch
+                        let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, now_epoch)
+                        sync_awake_until_display_live(mut s)
                         sync_hub_mirrors(mut s)
                     }
                 }
@@ -4563,9 +4631,12 @@ pub fn update_app(
                     } else {
                         let next = !s.awake_state.keep_screen_on
                         let cur_mode = s.awake_state.mode
+                        let now_epoch = wall_epoch_ms()
+                        s.awake.now_epoch_ms = now_epoch
                         s.config.awake.keep_screen_on = next
                         let _ = s.awake_state.set_mode(cur_mode, next)
-                        let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, wall_epoch_ms())
+                        let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, now_epoch)
+                        sync_awake_until_display_live(mut s)
                         sync_hub_mirrors(mut s)
                     }
                 }
@@ -4800,7 +4871,25 @@ priv fn sync_runner_post_turn(
         }
     }
 
-    // 6. Focus the Command Palette search input when Palette opens.
+    // 6. Dynamically resize the Command Palette between full results (480 pt) and a lone
+    //    calculator answer (220 pt), honoring the lowered `PALETTE_MIN_H` floor.
+    if s.vis_palette && r.is_open(.Palette) {
+        let target_h = palette_panel_h(s.palette)
+        if std.f32.abs(target_h - s.last_palette_h) > 0.5 {
+            let resized = r.with_window(.Palette, |mut sh| {
+                let _ = sh.set_min_size(560.0, PALETTE_MIN_H)
+                sh.set_logical_size(PALETTE_PANEL_W.to_u32(), target_h.to_u32())
+            })
+            if resized {
+                s.last_palette_h = target_h
+                r.invalidate(.Palette)
+            }
+        }
+    } else {
+        s.last_palette_h = 0.0
+    }
+
+    // 7. Focus the Command Palette search input when Palette opens.
     if s.vis_palette && s.needs_palette_focus && r.is_open(.Palette) {
         let _ = r.send(mut s, .Palette, AppMsg.FocusPaletteInput, update_app)
     }

@@ -8,7 +8,7 @@ pub const AOT_DEFAULT_COLOR_RGBA: u32 = 0x0099_CCFFu32
 @derive(Eq, Show)
 pub struct AotConfig {
     pub frame_enabled: bool = true,
-    pub frame_thickness_px: i32 = 15,
+    pub frame_thickness_px: i32 = 5,
     pub round_corners: bool = true,
     pub use_accent_color: bool = true,
     pub custom_color_rgba: u32 = AOT_DEFAULT_COLOR_RGBA,

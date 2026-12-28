@@ -23,6 +23,9 @@ test "repr(C) Win32 structs match Win64 x86_64 SDK sizes and alignments" {
     assert std.mem.size_of<WinFileTime>() == 8u64
     assert std.mem.align_of<WinFileTime>() == 4u64
 
+    assert std.mem.size_of<WinSystemTime>() == 16u64
+    assert std.mem.align_of<WinSystemTime>() == 2u64
+
     assert std.mem.size_of<ByHandleFileInformation>() == 52u64
     assert std.mem.align_of<ByHandleFileInformation>() == 4u64
 

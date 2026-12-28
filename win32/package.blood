@@ -97,6 +97,7 @@ Package {
             "DeleteFileW",
             "GetFileInformationByHandle",
             "CloseHandle",
+            "GetLocalTime",
             "GetSystemPowerStatus",
             "SetThreadExecutionState",
             "MoveFileExW",

@@ -37,7 +37,7 @@ test "config defaults and SafeTest zero-collision hotkey map" {
     assert cfg.zones.spacing == 16
     assert cfg.zones.sensitivity_radius == 20
     assert cfg.zones.shift_drag
-    assert cfg.aot.frame_thickness_px == 15
+    assert cfg.aot.frame_thickness_px == 5
     assert cfg.aot.round_corners
     assert cfg.aot.suppress_in_game_mode
 

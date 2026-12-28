@@ -207,3 +207,23 @@ test "verify property: awake Off/expired states always release and failed OS cal
             && !st.pending_apply
     }
 }
+
+test "format_awake_until_local handles AM, PM, noon, midnight, and day rollover" {
+    // Same-day evening (matches showcase 11:42 PM).
+    assert format_awake_until_local(5058u64, 22u32, 17u32, 42u32) == "11:42 PM"
+    // Morning with single-digit zero-padded minute.
+    assert format_awake_until_local(180u64, 8u32, 2u32, 0u32) == "8:05 AM"
+    // Exact noon transition (12:00 PM).
+    assert format_awake_until_local(3600u64, 11u32, 0u32, 0u32) == "12:00 PM"
+    // Exact midnight at start of day (12:00 AM).
+    assert format_awake_until_local(0u64, 0u32, 0u32, 0u32) == "12:00 AM"
+    // Midnight rollover into next day (12:00 AM tomorrow and 12:15 AM tomorrow).
+    assert format_awake_until_local(1800u64, 23u32, 30u32, 0u32) == "12:00 AM tomorrow"
+    assert format_awake_until_local(1800u64, 23u32, 45u32, 0u32) == "12:15 AM tomorrow"
+    // Afternoon 12-hour conversion (13:35 -> 1:35 PM).
+    assert format_awake_until_local(1800u64, 13u32, 5u32, 0u32) == "1:35 PM"
+    // Multi-day rollover (+2d).
+    assert format_awake_until_local(2u64 * 86_400u64 + 600u64, 10u32, 0u32, 0u32) == "10:10 AM (+2d)"
+    // Defensive clamping of out-of-range clock inputs.
+    assert format_awake_until_local(0u64, 99u32, 99u32, 99u32) == "11:59 PM"
+}

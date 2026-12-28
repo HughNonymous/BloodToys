@@ -793,3 +793,93 @@ test "Awake Hub timed presets pass duration, reset segment on expiry, and Peek s
     assert !s.folder_watch_close_failed
     assert folder_watch_teardown_unresolved(s) is .None
 }
+
+priv fn assert_palette_spec_dims(s: AppRuntime, want_w: f32, want_h: f32, want_min_h: f32) {
+    let spec = window_spec_for(s, .Palette)
+    if spec.kind is .FloatingPanel { size, min, .. } {
+        assert size.w == want_w
+        assert size.h == want_h
+        if min is .Some(m) {
+            assert m.w == 560.0
+            assert m.h == want_min_h
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "dynamic Palette height shrinks to 220 pt for lone calc answers and returns to 480 pt" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.vis_palette = true
+
+    // Default / fuzzy query uses full 480 pt height with min height lowered to 220 pt.
+    assert palette_panel_h(s.palette) == PALETTE_PANEL_H
+    assert palette_panel_h(s.palette) == 480.0
+    assert_palette_spec_dims(s, 720.0, 480.0, 220.0)
+
+    // Pure calculator expression with no non-calc matches shrinks to compact 220 pt.
+    apply_palette_msg_pure(mut s, .QueryChanged("3840 / 1.25"), 1000u64)
+    assert s.palette.calc_preview is .Some(_)
+    assert palette_panel_h(s.palette) == 220.0
+    assert_palette_spec_dims(s, 720.0, 220.0, 220.0)
+
+    // Clearing or switching back to normal fuzzy results restores full 480 pt.
+    apply_palette_msg_pure(mut s, .ClearQuery, 1000u64)
+    assert palette_panel_h(s.palette) == 480.0
+    assert_palette_spec_dims(s, 720.0, 480.0, 220.0)
+}
+
+test "Awake until_display formats local end time for Timed/ExpireAt and clears on Off/Indefinite" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+
+    // Off starts empty.
+    sync_awake_until_display_with(mut s, .Some((22u32, 17u32, 42u32)))
+    assert s.awake.until_display == ""
+
+    // Timed countdown populates local end time (10:17:42 PM + 1h 24m 18s -> 11:42 PM).
+    let _ = s.awake_state.set_mode(.Timed { remaining_ms: 5_058_000u64 }, true)
+    sync_awake_until_display_with(mut s, .Some((22u32, 17u32, 42u32)))
+    assert s.awake.until_display == "11:42 PM"
+
+    // ExpireAt crossing midnight formats tomorrow cleanly.
+    s.awake.now_epoch_ms = 10_000u64
+    let _ = s.awake_state.set_mode(.ExpireAt { deadline_epoch_ms: 1_810_000u64 }, true)
+    sync_awake_until_display_with(mut s, .Some((23u32, 45u32, 0u32)))
+    assert s.awake.until_display == "12:15 AM tomorrow"
+
+    // Indefinite clears until_display via sync_hub_mirrors.
+    let _ = s.awake_state.set_mode(.Indefinite, true)
+    sync_hub_mirrors(mut s)
+    assert s.awake.until_display == ""
+
+    // Returning to Off also keeps until_display cleared.
+    let _ = s.awake_state.set_mode(.Timed { remaining_ms: 60_000u64 }, true)
+    sync_awake_until_display_with(mut s, .Some((11u32, 59u32, 0u32)))
+    assert s.awake.until_display == "12:00 PM"
+    let _ = s.awake_state.set_mode(.Off, true)
+    sync_hub_mirrors(mut s)
+    assert s.awake.until_display == ""
+}
+
+test "Resizer StepQuality freezes JPEG quality into job snapshot and AoT defaults to 5 px" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+
+    // Fresh installs default AlwaysOnTop border thickness to 5 px (4.0 pt at 125% DPI).
+    assert s.config.aot.frame_thickness_px == 5
+    assert s.aot_frame.thickness_pt == 4.0
+
+    // Resizer JPEG quality steps cleanly, clamps, freezes into job snapshot, and locks while running.
+    s.resizer_paths = ["C:\\Photos\\sample.png"]
+    s.resizer.items = [ResizerItem { stem: "sample", ext: "png", width: 2000u32, height: 1000u32 }]
+    apply_resizer_msg_pure(mut s, .SelectFormat(1u64))
+    assert s.resizer.opts.format == .Jpeg { quality: 90u8 }
+    apply_resizer_msg_pure(mut s, .StepQuality(-15))
+    assert s.resizer.opts.format == .Jpeg { quality: 75u8 }
+    assert start_resizer_job_snapshot(mut s)
+    assert s.resizer_job is .Some(job) && job.opts.format == .Jpeg { quality: 75u8 }
+    // Stepping while running is ignored.
+    apply_resizer_msg_pure(mut s, .StepQuality(-20))
+    assert s.resizer.opts.format == .Jpeg { quality: 75u8 }
+}
