@@ -1,0 +1,30 @@
+# Blood build outputs and caches
+.blood/
+.work/
+target/
+dist/
+out/
+build/
+
+# Native binaries and debug artifacts
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
+*.ilk
+*.o
+*.ll
+*.bc
+*.profraw
+*.profdata
+
+# Local state, logs, and OS junk
+*.log
+*.tmp
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+Thumbs.db
