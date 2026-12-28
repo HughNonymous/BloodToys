@@ -1,0 +1,69 @@
+/// Reusable headless D3D12 + DirectWrite PNG screenshot capture harness for
+/// automated visual verification across all BloodToys views.
+namespace bloodtoys.ui_kit
+
+/// Logical UI scale factor constants (`scale_milli` passed to `Window.set_ui_scale`).
+pub const SCALE_100_PCT: u64 = 1000u64
+pub const SCALE_125_PCT: u64 = 1250u64
+pub const SCALE_150_PCT: u64 = 1500u64
+pub const SCALE_200_PCT: u64 = 2000u64
+
+/// Default slab node capacity allocated by `render_view_to_png`.
+pub const DEFAULT_SHOT_NODE_CAP: u64 = 256u64
+
+/// Renders one `ui.View<Msg>` frame offscreen via D3D12 + DirectWrite at authentic
+/// logical `w x h` and `ui_scale_milli` (e.g. `1250` for 125% Windows DPI), saving
+/// straight-alpha sRGB PNG bytes to `out_path`.
+pub fn render_view_to_png<S, Msg: std.Storable>(
+    w: f32,
+    h: f32,
+    ui_scale_milli: u64,
+    title: str,
+    state: S,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    out_path: str,
+) -> bool needs { ui.WindowHost } {
+    render_view_to_png_with_cap(w, h, ui_scale_milli, DEFAULT_SHOT_NODE_CAP, title, state, draw, out_path)
+}
+
+/// Like `render_view_to_png`, with an explicit initial `ui.Scene` node capacity.
+pub fn render_view_to_png_with_cap<S, Msg: std.Storable>(
+    w: f32,
+    h: f32,
+    ui_scale_milli: u64,
+    node_cap: u64,
+    title: str,
+    state: S,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    out_path: str,
+) -> bool needs { ui.WindowHost } {
+    if !(w > 0.0) || !(h > 0.0) || !std.f32.is_finite(w) || !std.f32.is_finite(h) {
+        return false
+    }
+    if out_path.len() == 0u64 { return false }
+
+    // Windows `set_ui_scale` clamps `scale_milli` to [750, 1600]. For >= 1601 (e.g. 200%),
+    // open at Retina2x backing scale and divide the remaining UI scale factor by 2.
+    let use_2x = ui_scale_milli > 1600u64
+    let backing: ui.BackingScale = if use_2x { .Retina2x } else { .Scale1x }
+    let sh = ui.Window.open(w, h, title, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: backing })
+    if !sh.is_open() { return false }
+    defer sh.close()
+
+    if ui_scale_milli > 0u64 {
+        let target_milli = if use_2x { ui_scale_milli / 2u64 } else { ui_scale_milli }
+        if target_milli != SCALE_100_PCT {
+            let _ = sh.set_ui_scale(target_milli)
+        }
+    }
+
+    let cap = if node_cap >= 32u64 { node_cap } else { DEFAULT_SHOT_NODE_CAP }
+    let scene = ui.Scene.open<Msg>(cap, w, h)
+    defer scene.close()
+
+    let kind = scene.step_host_with(state, mut sh, draw)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present_offscreen(mut scene, kind, false)
+    }
+    sh.screenshot(out_path)
+}

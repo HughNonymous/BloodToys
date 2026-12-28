@@ -1,0 +1,208 @@
+/// Unified Windows 11 titlebar chrome and contextual bottom hotkey footer bar.
+namespace bloodtoys.ui_kit
+
+/// Standard unified BloodToys titlebar height in logical points (matches `blood_win_set_titlebar`).
+pub const TITLEBAR_HEIGHT: f32 = 44.0
+
+/// Reserved right-side logical width (3 x 46 pt) for Windows 11 native Fluent caption buttons.
+pub const WIN_CAPTION_RESERVE_W: f32 = 138.0
+
+/// Subtle OLED contextual bottom hotkey bar height in logical points.
+pub const HOTKEY_BAR_HEIGHT: f32 = 30.0
+
+/// Configuration for the unified BloodToys `TitlebarChrome`.
+@derive(Eq, Show)
+pub struct TitlebarChrome {
+    pub app_title: str = "BloodToys"
+    pub version: str = "v0.1.0"
+    /// `false` displays the amber `SAFE-TEST` pill; `true` displays the emerald `LIVE` pill.
+    pub live_mode: bool = false
+    /// Optional shortcut chord displayed on the right-side quick search button (e.g. `"Alt+Space"`).
+    pub search_shortcut: str = "Alt+Space"
+    /// Whether to reserve `WIN_CAPTION_RESERVE_W` on the right for native Win11 caption buttons.
+    pub reserve_win_captions: bool = true
+}
+
+/// Renders the 44 pt unified BloodToys titlebar with clickable search shortcut trigger
+/// (key `"search_trigger"` inside `key`, ready for `scene.rect_of` `HTCLIENT` titlebar cutouts)
+/// and reserved right-side clearance for native Win11 caption controls.
+pub fn titlebar_chrome<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    chrome: TitlebarChrome,
+    move on_search: Msg,
+) {
+    let p = OLED_DARK
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.bg_base)
+        pad: ui.Insets { left: SP_16, top: 0.0, right: SP_8, bottom: 0.0 }
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary)
+        font: font_subtitle()
+        text_trim: .Cap
+    })
+    let ver_st = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        font: font_tabular(11.0)
+        text_trim: .Cap
+    })
+    let trigger_id = v.scope_id().child(key).child("row").child("search_trigger")
+    let trigger_st = v.style(ui.Style {
+        bg: .Some(p.bg_surface)
+        hover_bg: .Some(p.bg_hover)
+        pressed_bg: .Some(p.bg_active)
+        border_w: 1.0
+        border: .Some(p.border_subtle)
+        hover_border: .Some(p.border_default)
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(10.0, 4.0)
+        focus_for: trigger_id
+    })
+    let search_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_secondary)
+        hover_color: .Some(p.text_primary)
+        inherit_hover: true
+        font: font_caption()
+        text_trim: .Cap
+    })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("row", ui.Box { w: .Fill, h: .Fixed { pt: TITLEBAR_HEIGHT }, gap: SP_10, align: .Center, style: bar_st }) { mut v =>
+            brand_mark(mut v, "brand", 22.0)
+            v.text("title", chrome.app_title, title_st)
+            if chrome.version.len() > 0u64 {
+                v.text("version", chrome.version, ver_st)
+            }
+            if chrome.live_mode {
+                status_pill(mut v, "mode", "LIVE", .Emerald)
+            } else {
+                status_pill(mut v, "mode", "SAFE-TEST", .Amber)
+            }
+            v.spacer("drag_space", .Fill, .Fixed { pt: 1.0 })
+            if chrome.search_shortcut.len() > 0u64 {
+                v.row("search_trigger", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: SP_8, align: .Center, style: trigger_st }) { mut v =>
+                    v.on_click(move on_search)
+                    v.text("lbl", "Command Palette", search_lbl_st)
+                    keycap_combo(mut v, "keys", chrome.search_shortcut)
+                }
+            }
+            if chrome.reserve_win_captions {
+                v.spacer("win_caption_reserve", .Fixed { pt: WIN_CAPTION_RESERVE_W }, .Fixed { pt: 1.0 })
+            }
+        }
+        divider_h(mut v, "bottom_rule")
+    }
+}
+
+/// Non-interactive variant of `titlebar_chrome` for panels or static previews without a search action.
+pub fn titlebar_chrome_static<Msg>(mut v: ui.View<Msg>, key: str, chrome: TitlebarChrome) {
+    let p = OLED_DARK
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.bg_base)
+        pad: ui.Insets { left: SP_16, top: 0.0, right: SP_8, bottom: 0.0 }
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary)
+        font: font_subtitle()
+        text_trim: .Cap
+    })
+    let ver_st = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        font: font_tabular(11.0)
+        text_trim: .Cap
+    })
+    let hint_box_st = v.style(ui.Style {
+        bg: .Some(p.bg_surface)
+        border_w: 1.0
+        border: .Some(p.border_subtle)
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let search_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_secondary)
+        font: font_caption()
+        text_trim: .Cap
+    })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("row", ui.Box { w: .Fill, h: .Fixed { pt: TITLEBAR_HEIGHT }, gap: SP_10, align: .Center, style: bar_st }) { mut v =>
+            brand_mark(mut v, "brand", 22.0)
+            v.text("title", chrome.app_title, title_st)
+            if chrome.version.len() > 0u64 {
+                v.text("version", chrome.version, ver_st)
+            }
+            if chrome.live_mode {
+                status_pill(mut v, "mode", "LIVE", .Emerald)
+            } else {
+                status_pill(mut v, "mode", "SAFE-TEST", .Amber)
+            }
+            v.spacer("drag_space", .Fill, .Fixed { pt: 1.0 })
+            if chrome.search_shortcut.len() > 0u64 {
+                v.row("search_hint", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: SP_8, align: .Center, style: hint_box_st }) { mut v =>
+                    v.decorative()
+                    v.text("lbl", "Command Palette", search_lbl_st)
+                    keycap_combo(mut v, "keys", chrome.search_shortcut)
+                }
+            }
+            if chrome.reserve_win_captions {
+                v.spacer("win_caption_reserve", .Fixed { pt: WIN_CAPTION_RESERVE_W }, .Fixed { pt: 1.0 })
+            }
+        }
+        divider_h(mut v, "bottom_rule")
+    }
+}
+
+/// One shortcut entry displayed inside `BottomHotkeyBar`.
+@derive(Eq, Show)
+pub struct HotkeyHint {
+    pub keys: str
+    pub label: str
+}
+
+/// Descriptor for the 30 pt contextual bottom hotkey footer bar.
+@derive(Eq, Show)
+pub struct BottomHotkeyBar {
+    pub right_status: str = ""
+}
+
+/// Renders the 30 pt OLED contextual hotkey footer bar with crisp keycap hints
+/// and optional right-aligned tabular-mono status readout.
+pub fn bottom_hotkey_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    hints: [HotkeyHint],
+    right_status: str,
+) {
+    let p = OLED_DARK
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.bg_void)
+        pad: ui.Insets.xy(SP_16, 0.0)
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(p.text_secondary)
+        font: font_caption()
+        text_trim: .Cap
+    })
+    let status_st = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        font: font_tabular(11.0)
+        text_trim: .Cap
+    })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        divider_h(mut v, "top_rule")
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: HOTKEY_BAR_HEIGHT }, gap: SP_16, align: .Center, style: bar_st }) { mut v =>
+            for i in 0u64..hints.len() {
+                v.row_ix(i, ui.Box { w: .Hug, h: .Hug, gap: SP_6, align: .Center }) { mut v =>
+                    keycap_combo(mut v, "keys", hints[i].keys)
+                    v.text("lbl", hints[i].label, lbl_st)
+                }
+            }
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            if right_status.len() > 0u64 {
+                v.text("right_status", right_status, status_st)
+            }
+        }
+    }
+}

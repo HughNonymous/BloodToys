@@ -1,0 +1,148 @@
+/// 120 Hz critically damped spring vocabulary and `SpringTrack` animation state
+/// wrapping `pkg/motion` with frame-hiccup `dt` clamping.
+namespace bloodtoys.ui_kit
+
+/// Maximum single-step delta time (50 ms = 20 Hz floor) so frame hiccups or
+/// window wakeups never jump or overshoot springs.
+pub const MAX_SPRING_DT: f32 = 0.05
+
+/// Default position convergence epsilon for normalized `0..1` UI tracks.
+pub const DEFAULT_SPRING_EPS: f32 = 0.001
+
+// ---------------------------------------------------------------------------
+// 120 Hz critically damped spring presets (bounce = 0.0: machined, zero jelly)
+// ---------------------------------------------------------------------------
+
+/// Fast 120 Hz hover, focus highlight, keycap response, and zone flash (~140 ms).
+pub const SPRING_SNAPPY: motion.Spring = motion.Spring { duration: 0.14, bounce: 0.0 }
+
+/// Smooth control transitions: toggles, active nav indicator, segmented plate (~220 ms).
+pub const SPRING_SMOOTH: motion.Spring = motion.Spring { duration: 0.22, bounce: 0.0 }
+
+/// Floating panel and overlay reveal/dismissal: Command Palette, Peek, Inspector (~260 ms).
+pub const SPRING_OVERLAY: motion.Spring = motion.Spring { duration: 0.26, bounce: 0.0 }
+
+/// Matching `motion.Token` pairs for `View.spring` and `Cmds.animate`.
+pub const TOKEN_SNAPPY: motion.Token = motion.Token {
+    enter: SPRING_SNAPPY
+    exit: motion.Spring { duration: 0.11, bounce: 0.0 }
+}
+
+pub const TOKEN_SMOOTH: motion.Token = motion.Token {
+    enter: SPRING_SMOOTH
+    exit: motion.Spring { duration: 0.18, bounce: 0.0 }
+}
+
+pub const TOKEN_OVERLAY: motion.Token = motion.Token {
+    enter: SPRING_OVERLAY
+    exit: motion.Spring { duration: 0.20, bounce: 0.0 }
+}
+
+/// Clamps frame delta time to `[0.0, MAX_SPRING_DT]`, mapping `NaN`, negative,
+/// and non-finite inputs safely to `0.0`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn clamp_dt(dt_sec: f32) -> f32 {
+    if !std.f32.is_finite(dt_sec) || !(dt_sec > 0.0) {
+        0.0
+    } else if dt_sec > MAX_SPRING_DT {
+        MAX_SPRING_DT
+    } else {
+        dt_sec
+    }
+}
+
+/// Stateful spring track wrapping `motion.Value` for smooth hover, selection,
+/// toggle, and panel-reveal transitions with velocity-preserving retargeting.
+@derive(Copy, Eq, Show)
+pub struct SpringTrack {
+    pub value: motion.Value
+    pub spring: motion.Spring
+    pub eps: f32
+}
+
+/// Starts a settled `SpringTrack` resting at `at` with spring `spring`.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.rest(at: f32, spring: motion.Spring) -> SpringTrack {
+    SpringTrack {
+        value: motion.rest(at)
+        spring
+        eps: DEFAULT_SPRING_EPS
+    }
+}
+
+/// Starts a settled `SPRING_SNAPPY` track at `at`.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.snappy(at: f32) -> SpringTrack {
+    SpringTrack.rest(at, SPRING_SNAPPY)
+}
+
+/// Starts a settled `SPRING_SMOOTH` track at `at`.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.smooth(at: f32) -> SpringTrack {
+    SpringTrack.rest(at, SPRING_SMOOTH)
+}
+
+/// Starts a settled `SPRING_OVERLAY` track at `at`.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.overlay(at: f32) -> SpringTrack {
+    SpringTrack.rest(at, SPRING_OVERLAY)
+}
+
+/// Returns a copy of `t` with a custom settle epsilon (clamped to `>= 0.0`).
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.with_eps(t: SpringTrack, eps: f32) -> SpringTrack {
+    let clean = if std.f32.is_finite(eps) && eps > 0.0 { eps } else { DEFAULT_SPRING_EPS }
+    SpringTrack { eps: clean, ..t }
+}
+
+/// Current animated position.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.position(t: SpringTrack) -> f32 { t.value.x }
+
+/// Current velocity in units per second.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.velocity(t: SpringTrack) -> f32 { t.value.v }
+
+/// Current target value.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.target(t: SpringTrack) -> f32 { t.value.to }
+
+/// Whether the spring is still in motion toward its target.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.is_moving(t: SpringTrack) -> bool { motion.moving(t.value) }
+
+/// Retargets the spring without resetting position or velocity.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.set_target(mut t: SpringTrack, target: f32) {
+    motion.retarget(mut t.value, target)
+}
+
+/// Immediately lands the track at `target` with zero velocity (for reduced motion or reset).
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.snap_to(mut t: SpringTrack, target: f32) {
+    t.value = motion.rest(target)
+}
+
+/// Advances the spring by `clamp_dt(dt_sec)` seconds using closed-form `motion.advance`.
+/// Returns `true` while still moving so callers know whether to request another frame.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.step(mut t: SpringTrack, dt_sec: f32) -> bool {
+    let dt = clamp_dt(dt_sec)
+    if dt == 0.0 { return motion.moving(t.value) }
+    motion.advance(mut t.value, t.spring, dt, t.eps)
+}
+
+/// Advances the spring, or snaps immediately to its target when `reduced_motion` is active.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.step_reduced(mut t: SpringTrack, dt_sec: f32, reduced_motion: bool) -> bool {
+    if reduced_motion {
+        t.value = motion.rest(t.value.to)
+        return false
+    }
+    t.step(dt_sec)
+}
