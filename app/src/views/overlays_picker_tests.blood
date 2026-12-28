@@ -1,0 +1,460 @@
+/// Tests for the zones overlay and editor, the Always on Top frame, and the Color Picker views.
+namespace bloodtoys.app
+
+/// Lays out one frame of `draw` without a GPU.
+priv fn view_scene<S, Msg: std.Storable>(state: S, size: ui.Size, draw: |S, mut ui.View<Msg>| -> ()) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(1024u64, size.w, size.h)
+    let sh = ui.FakeShell {}
+    let kind = scene.step_with(state, mut sh, ui.OutlineText {}, draw)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    scene
+}
+
+/// Strict layout findings plus, on an opaque ground, WCAG contrast; empty when the frame is clean.
+priv fn view_lint<Msg>(scene: ui.Scene<Msg>, contrast: bool) -> str {
+    assert ui.lint_layout(scene, ui.LayoutLintConfig.strict()).len() == 0u64
+    let found = ui.lint_layout(scene, ui.LayoutLintConfig { min_hit_pt: 24.0, ..ui.LayoutLintConfig.strict() })
+    if contrast { ui.lint_contrast(scene, ui.ContrastConfig {}, mut found) }
+    let report = ""
+    for f in found {
+        report.push("\n${f.rule.slug()}: ${f.detail}, ${f.measured} against ${f.limit} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}")
+    }
+    report
+}
+
+/// Resolves `editor/body/#2/zone`, where `#2` is the third indexed child.
+priv fn view_id(path: str) -> ui.Id {
+    let id = ui.Id.root()
+    for part in path.split("/") {
+        id = if part.byte(0u64) == '#' { id.index((part.byte(1u64) - '0').to_u64()) } else { id.child(part) }
+    }
+    id
+}
+
+/// `text` the way `speak` reports it, with every byte outside ASCII as `?`.
+priv fn spoken(text: str) -> str {
+    let out = ""
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        out.push_char(std.text.Char(if b < 128u8 { b.to_u32() } else { 63u32 }))
+    }
+    out
+}
+
+/// Every node that does not say what `want` says, as `path: what it says`.
+priv fn view_speech<Msg>(scene: ui.Scene<Msg>, want: [(str, str)]) -> str {
+    let out = ""
+    for (path, text) in want {
+        let said = scene.a11y.speak(view_id(path))
+        if said != spoken(text) { out.push("\n$path: $said") }
+    }
+    out
+}
+
+/// Whether two lengths match to a hundredth of a point.
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+/// Whether `pt` is a whole number of physical pixels at 125%.
+priv fn on_pixel(pt: f32) -> bool { near(pt * 1.25, std.f32.round(pt * 1.25)) }
+
+// ---------------------------------------------------------------------------
+// Zones overlay
+// ---------------------------------------------------------------------------
+
+priv fn sample_span() -> ZonesOverlayState {
+    let s = zones_overlay_showcase()
+    s.selection = bloodtoys.zones.span_indices(s.zones, [2u64, 1u64])
+    s
+}
+
+test "the zones overlay lights the hovered zone and names its size" {
+    let s = zones_overlay_showcase()
+    assert s.selection is .Single { index: 0u64, .. }
+    let scene = view_scene(s, ZONES_OVERLAY_SHOWCASE_SIZE, draw_zones_overlay)
+    assert view_lint(scene, true) == ""
+    let diff = view_speech(scene, [
+        ("overlay/target/badge/pill/size", "Zone 1  •  1621 × 1636, text"),
+        ("overlay/hud/pill/body/line/name", "1 Big + 2 Small, text"),
+        ("overlay/hud/pill/body/line/area", "3072 × 1728, text"),
+        ("overlay/hud/pill/body/line/hint", "Shift Drag  •  Ctrl to span, text"),
+    ])
+    assert diff == ""
+    // The lit area is the zone at half size, on whole pixels, and the zone is not drawn twice.
+    let .Some(lit) = scene.rect_of(view_id("overlay/target/fill/mark")) else { assert false; return }
+    assert on_pixel(lit.x) && on_pixel(lit.w) && (lit.w - 810.5).abs() < 0.8
+    assert scene.rect_of(view_id("overlay/zones/#0/zone")) is .None
+    assert scene.rect_of(view_id("overlay/zones/#1/zone")) is .Some(_)
+    let .Some(badge) = scene.rect_of(view_id("overlay/target/badge/pill")) else { assert false; return }
+    assert (badge.x + badge.w * 0.5 - (lit.x + lit.w * 0.5)).abs() <= 0.8
+}
+
+test "a span lights the union and lists its zones" {
+    let s = sample_span()
+    let scene = view_scene(s, ZONES_OVERLAY_SHOWCASE_SIZE, draw_zones_overlay)
+    assert view_lint(scene, true) == ""
+    assert scene.a11y.speak(view_id("overlay/target/badge/pill/size")) == spoken("Zones 2 + 3  •  1304 × 1636, text")
+    assert scene.rect_of(view_id("overlay/target/members/#1/zone")) is .Some(_)
+    assert scene.rect_of(view_id("overlay/target/members/#2/zone")) is .Some(_)
+}
+
+test "a live overlay paints no desktop and fits any monitor" {
+    for layout in move bloodtoys.zones.builtin_presets() {
+        let area = bloodtoys.zones.Rect.new(-3440, 0, 3440, 1400)
+        let s = new_zones_overlay(layout, area, 1000u32)
+        let idle = view_scene(s, ui.Size { w: 3440.0, h: 1400.0 }, draw_zones_overlay)
+        assert view_lint(idle, false) == ""
+        assert idle.rect_of(view_id("overlay/backdrop")) is .None
+        assert idle.rect_of(view_id("overlay/target")) is .None
+        // At 100% the overlay is one point per pixel, whichever monitor it is on.
+        assert idle.rect_of(view_id("overlay/zones/#0/zone")) is .Some(r) && near(r.x, (s.zones[0u64].x + 3440).to_f32()) && near(r.w, s.zones[0u64].w.to_f32())
+    }
+}
+
+test "the badge stays on screen when its zone is narrow" {
+    let area = bloodtoys.zones.Rect.new(0, 0, 800, 600)
+    let s = ZonesOverlayState { layout_name: "Edge", work_area: area, zones: [bloodtoys.zones.Rect.new(760, 0, 40, 600)] }
+    s.selection = bloodtoys.zones.span_indices(s.zones, [0u64])
+    let scene = view_scene(s, ui.Size { w: 800.0, h: 600.0 }, draw_zones_overlay)
+    assert view_lint(scene, false) == ""
+    assert scene.rect_of(view_id("overlay/target/badge/pill")) is .Some(r) && r.right() <= 800.0 && r.w > 40.0
+}
+
+test "selection labels count a wide span instead of listing it" {
+    let zones = [bloodtoys.zones.Rect.new(i.to_i32() * 100, 0, 100, 50) for i in 0..6]
+    assert selection_label(.None) == ""
+    assert selection_label(bloodtoys.zones.span_indices(zones, [3u64])) == "Zone 4  •  100 × 50"
+    assert selection_label(bloodtoys.zones.span_indices(zones, [0u64, 1u64, 2u64, 3u64, 4u64])) == "5 zones  •  500 × 50"
+}
+
+// ---------------------------------------------------------------------------
+// Zone editor
+// ---------------------------------------------------------------------------
+
+/// `new` with one imported layout whose name needs several lines.
+priv fn sample_import() -> ZoneEditorState {
+    let screen = bloodtoys.zones.Rect.new(0, 0, 3840, 2160)
+    let imported = bloodtoys.zones.preset_four_grid()
+    imported.name = "Living room wall, four equal zones for guests"
+    new_zone_editor([imported], screen, screen, 1250u32)
+}
+
+priv fn on_editor(mut s: ZoneEditorState, move msg: ZoneEditorMsg, move cmds: ui.Cmds<ZoneEditorMsg>) -> ui.Cmds<ZoneEditorMsg> {
+    apply_zone_editor(mut s, msg)
+    cmds
+}
+
+test "the zone editor is clean and says what every control does" {
+    let scene = view_scene(zone_editor_showcase(), ZONE_EDITOR_SIZE, draw_zone_editor_view)
+    assert view_lint(scene, true) == ""
+    let main = "editor/body/main"
+    let diff = view_speech(scene, [
+        ("editor/body/header/title", "Window Zones Editor, heading"),
+        ("editor/body/header/monitor/txt", "3840 × 2160 @ 125%, text"),
+        ("editor/body/header/import/action", "Import PowerToys, button"),
+        ("editor/body/header/apply/action", "Apply layout, button"),
+        ("editor/body/header/close/action", "Close editor, button"),
+        ("$main/gallery/list/#0/action", "1 Big + 2 Small, button, 3 zones"),
+        ("$main/gallery/list/#3/action", "Priority Grid, button, 3 zones, selected"),
+        ("$main/gallery/list/#5/action", "Focus, button, 1 zone"),
+        ("$main/workspace/strip/heading/name", "Priority Grid, heading"),
+        ("$main/workspace/stage/monitor/#0/zone/action", "Zone 1, button, 944 × 2128"),
+        ("$main/workspace/stage/monitor/#1/zone/action", "Zone 2, button, 1888 × 2128, selected"),
+        ("$main/workspace/bar/body/edit/split_h/action", "Split horizontal, button"),
+        ("$main/workspace/bar/body/edit/split_v/action", "Split vertical, button"),
+        ("$main/workspace/bar/body/edit/merge/action", "Merge, button"),
+        ("$main/workspace/bar/body/settings/spacing/inc/action", "Increase spacing, button"),
+        ("$main/workspace/bar/body/settings/spacing/value/num", "16, text"),
+        ("$main/workspace/bar/body/settings/reach/dec/action", "Decrease sensitivity, button"),
+        ("$main/workspace/bar/body/settings/reach/value/num", "20, text"),
+        ("$main/workspace/bar/body/settings/show/action", "Show spacing, switch, checked"),
+    ])
+    assert diff == ""
+}
+
+test "the editor stays clean for every layout, while merging and after a refusal" {
+    let s = sample_import()
+    for ix in 0u64..s.layouts.len() {
+        apply_zone_editor(mut s, .PickLayout { ix })
+        assert view_lint(view_scene(s, ZONE_EDITOR_SIZE, draw_zone_editor_view), true) == ""
+    }
+    let main = "editor/body/main"
+    apply_zone_editor(mut s, .Merge)
+    let merging = view_scene(s, ZONE_EDITOR_SIZE, draw_zone_editor_view)
+    assert view_lint(merging, true) == ""
+    assert merging.a11y.speak(view_id("$main/workspace/strip/heading/hint")) == "Pick the zone to merge with zone 1, text"
+    assert merging.a11y.speak(view_id("$main/workspace/bar/body/edit/merge/action")) == "Cancel merge, button"
+    let calm = merging.rect_of(view_id("$main/workspace/stage/monitor"))
+
+    // Zones 1 and 4 sit on a diagonal.
+    apply_zone_editor(mut s, .PickZone { ix: 3u64 })
+    let refused = view_scene(s, ZONE_EDITOR_SIZE, draw_zone_editor_view)
+    assert view_lint(refused, true) == ""
+    assert s.error == "Zones 1 and 4 don't form a rectangle together."
+    assert refused.a11y.speak(view_id("$main/workspace/strip/refused/actions/dismiss/action")) == "Dismiss, button"
+    // The banner takes the heading's place, so the monitor does not move.
+    let kept = refused.rect_of(view_id("$main/workspace/stage/monitor"))
+    assert calm is .Some(a) && kept is .Some(b) && a.y == b.y && a.h == b.h
+}
+
+test "the monitor keeps its proportions and leaves room for the taskbar" {
+    let s = new_zone_editor([], bloodtoys.zones.Rect.new(0, 0, 3440, 1440), bloodtoys.zones.Rect.new(0, 0, 3440, 1380), 1000u32)
+    apply_zone_editor(mut s, .PickLayout { ix: 2u64 })
+    let scene = view_scene(s, ZONE_EDITOR_SIZE, draw_zone_editor_view)
+    assert view_lint(scene, true) == ""
+    let stage = "editor/body/main/workspace/stage/monitor"
+    let .Some(frame) = scene.rect_of(view_id(stage)) else { assert false; return }
+    assert (frame.w / frame.h - 3440.0 / 1440.0).abs() < 0.02
+    // 60 px of taskbar plus 16 px of spacing at the bottom.
+    assert scene.rect_of(view_id("$stage/#3/zone")) is .Some(low) && frame.bottom() - 8.0 - low.bottom() > (frame.h - 16.0) * 0.045
+}
+
+test "clicks in the editor edit the draft" {
+    let app = zone_editor_showcase()
+    let scene = view_scene(app, ZONE_EDITOR_SIZE, draw_zone_editor_view)
+    let work = "editor/body/main/workspace"
+    scene.input_with(mut app, .Activate { id: view_id("$work/bar/body/edit/split_h/action") }, draw_zone_editor_view, on_editor)
+    assert bloodtoys.zones.zone_count(app.draft) == 4u64 && app.edited
+    scene.input_with(mut app, .Activate { id: view_id("$work/bar/body/settings/spacing/inc/action") }, draw_zone_editor_view, on_editor)
+    assert grid_spacing(app.draft) == .Some((20, true))
+    scene.input_with(mut app, .Activate { id: view_id("$work/bar/body/settings/show/action") }, draw_zone_editor_view, on_editor)
+    assert grid_spacing(app.draft) == .Some((20, false))
+    scene.input_with(mut app, .Activate { id: view_id("$work/bar/body/settings/reach/dec/action") }, draw_zone_editor_view, on_editor)
+    assert app.draft.sensitivity_radius == 15
+
+    // A press on the artwork over a zone reaches the zone.
+    let .Some(r) = scene.rect_of(view_id("$work/stage/monitor/#0/zone")) else { assert false; return }
+    scene.input_with(mut app, .Down { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw_zone_editor_view, on_editor)
+    scene.input_with(mut app, .Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw_zone_editor_view, on_editor)
+    assert app.active_zone == 0u64
+
+    // The gallery still holds the original.
+    scene.input_with(mut app, .Activate { id: view_id("editor/body/main/gallery/list/#3/action") }, draw_zone_editor_view, on_editor)
+    assert bloodtoys.zones.zone_count(app.draft) == 3u64 && !app.edited
+}
+
+test "editor messages merge, refuse and recover" {
+    let s = zone_editor_showcase()
+    apply_zone_editor(mut s, .Merge)
+    apply_zone_editor(mut s, .PickZone { ix: 0u64 })
+    assert bloodtoys.zones.zone_count(s.draft) == 2u64 && s.active_zone == 0u64 && !s.merging && s.error == ""
+
+    // Merging a zone with itself is refused and changes nothing.
+    let before = s.draft.clone()
+    apply_zone_editor(mut s, .Merge)
+    apply_zone_editor(mut s, .PickZone { ix: 0u64 })
+    assert s.draft == before && s.error == "Pick a different zone to merge with." && !s.merging
+    apply_zone_editor(mut s, .DismissError)
+    assert s.error == ""
+
+    // Canvas layouts have no spacing to change.
+    apply_zone_editor(mut s, .PickLayout { ix: 0u64 })
+    apply_zone_editor(mut s, .SetSpacing { px: 8 })
+    assert s.error == "This layout has fixed gaps. Pick a grid layout to change them." && !s.edited
+
+    // Out of range picks are ignored, and host messages change nothing.
+    let same = s.clone()
+    apply_zone_editor(mut s, .PickLayout { ix: 99u64 })
+    apply_zone_editor(mut s, .Import)
+    apply_zone_editor(mut s, .Apply)
+    apply_zone_editor(mut s, .Close)
+    assert s == same
+}
+
+// ---------------------------------------------------------------------------
+// Always on Top frame
+// ---------------------------------------------------------------------------
+
+test "a live frame is only a 15 pixel stroke around an empty middle" {
+    let size = ui.Size { w: 1000.0, h: 700.0 }
+    for round_corners in [true, false] {
+        let s = AotFrameState { round_corners, window_title: "snap.blood" }
+        let scene = view_scene(s, size, draw_aot_frame)
+        assert view_lint(scene, false) == ""
+        let .Some(frame) = scene.rect_of(view_id("root/frame")) else { assert false; return }
+        let .Some(hole) = scene.rect_of(view_id("root/frame/window")) else { assert false; return }
+        assert near(frame.w, 1000.0) && near(frame.h, 700.0)
+        assert near((hole.x - frame.x) * 1.25, 15.0) && near((frame.bottom() - hole.bottom()) * 1.25, 15.0)
+        assert scene.rect_of(view_id("root/backdrop")) is .None
+        assert scene.rect_of(view_id("root/frame/window/app")) is .None
+        // An ornament: a screen reader goes straight to the window it frames.
+        assert scene.a11y.speak(view_id("root/frame")) == ""
+
+        // Exactly one visible quad, and it has no fill.
+        let fb = ui.engine.FrameBuffers.empty()
+        fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+        ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+        assert fb.runs.len() == 0u64 && fb.icons.len() == 0u64
+        for q in fb.quads { assert std.simd.f16x4.to_array(q.fill)[3u64].to_f32() == 0.0 }
+    }
+}
+
+test "the frame thickness is always a whole number of pixels" {
+    let th = bloodtoys.ui_kit.Theme.dark(1250u64)
+    assert near(aot_stroke(th, 12.0) * 1.25, 15.0)
+    assert aot_stroke(th, 0.0) == th.hair
+    assert aot_stroke(th, -4.0) == th.hair
+    assert aot_stroke(th, 0.0 / 0.0) == th.hair
+    assert near(aot_stroke(th, 500.0), AOT_MAX_THICKNESS)
+    for pt in [1.0f32, 3.0, 7.0, 11.0] { assert on_pixel(aot_stroke(th, pt)) }
+}
+
+test "the frame showcase pins a window and says so" {
+    let s = aot_frame_showcase()
+    let scene = view_scene(s, AOT_SHOWCASE_SIZE, draw_aot_frame)
+    assert view_lint(scene, true) == ""
+    let diff = view_speech(scene, [
+        ("root/corner/badge/label", "Pinned • Always on Top, text"),
+        ("root/desk/frame/window/app/bar/title", "snap.blood, text"),
+    ])
+    assert diff == ""
+    let .Some(frame) = scene.rect_of(view_id("root/desk/frame")) else { assert false; return }
+    let .Some(app) = scene.rect_of(view_id("root/desk/frame/window/app")) else { assert false; return }
+    assert near((app.x - frame.x) * 1.25, 15.0) && near((frame.right() - app.right()) * 1.25, 15.0) && near((frame.bottom() - app.bottom()) * 1.25, 15.0)
+    assert scene.rect_of(view_id("root/corner/badge")) is .Some(badge) && badge.bottom() < frame.y && near(badge.right(), frame.right())
+}
+
+// ---------------------------------------------------------------------------
+// Color loupe
+// ---------------------------------------------------------------------------
+
+test "the loupe names the color and where it is" {
+    let scene = view_scene(color_loupe_showcase(), COLOR_LOUPE_SIZE, draw_color_loupe)
+    assert view_lint(scene, true) == ""
+    let diff = view_speech(scene, [
+        ("loupe/lens", "Magnified pixels, centre #4CC9F0, image"),
+        ("loupe/readout/color/action", "#4CC9F0, button"),
+        ("loupe/readout/at", "(1842, 614), text"),
+    ])
+    assert diff == ""
+    assert scene.rect_of(view_id("loupe/lens")) is .Some(lens) && near(lens.w, 204.0) && near(lens.h, 204.0)
+    assert scene.rect_of(view_id("loupe/readout")) is .Some(card) && card.bottom() <= 280.0
+}
+
+test "the lens draws a full grid with the picked pixel in the middle" {
+    let cells = sample_lens_cells()
+    assert cells.len() == LENS_CELLS * LENS_CELLS
+    assert cells[LENS_CELLS * LENS_CELLS / 2u64] == PRECISION_ICE
+    let th = bloodtoys.ui_kit.Theme.dark(1250u64)
+    // 17 physical pixels per cell at 125%, with the last line on the lens edge.
+    for i in 0u64..LENS_CELLS { assert near((lens_line(th, i + 1u64) - lens_line(th, i)) * 1.25, 17.0) }
+    assert near(lens_line(th, LENS_CELLS), 204.0)
+    assert loupe_cell_px(1250u32) == 17u32
+    assert loupe_cell_px(1000u32) == 14u32
+    assert loupe_cell_px(0u32) == 1u32
+}
+
+test "a live texture replaces the drawn cells" {
+    let s = color_loupe_showcase()
+    s.external_slot = ui.ExternalSlot.new(1u32)
+    assert s.external_slot is .Some(_)
+    let scene = view_scene(s, COLOR_LOUPE_SIZE, draw_color_loupe)
+    assert view_lint(scene, false) == ""
+    assert scene.rect_of(view_id("loupe/lens/live")) is .Some(r) && near(r.w, 204.0)
+    assert scene.rect_of(view_id("loupe/lens/cells")) is .None
+    // The grid and the target stay on top of the texture.
+    assert scene.rect_of(view_id("loupe/lens/reticle/ring/mark")) is .Some(_)
+}
+
+test "the loupe copes with missing pixels and far-off monitors" {
+    let s = ColorLoupeState { color: bloodtoys.color_peek.PURE_WHITE, x: -3840, y: -1614, cells: [bloodtoys.color_peek.PURE_WHITE] }
+    let scene = view_scene(s, COLOR_LOUPE_SIZE, draw_color_loupe)
+    assert view_lint(scene, false) == ""
+    assert scene.a11y.speak(view_id("loupe/readout/at")) == "(-3840,-1614), text"
+}
+
+// ---------------------------------------------------------------------------
+// Color inspector
+// ---------------------------------------------------------------------------
+
+priv fn on_inspector(mut s: ColorInspectorState, move msg: ColorInspectorMsg, move cmds: ui.Cmds<ColorInspectorMsg>) -> ui.Cmds<ColorInspectorMsg> {
+    apply_color_inspector(mut s, msg)
+    cmds
+}
+
+test "the inspector shows all seven notations and both contrast results" {
+    let scene = view_scene(color_inspector_showcase(), COLOR_INSPECTOR_SIZE, draw_color_inspector_view)
+    assert view_lint(scene, true) == ""
+    let body = "inspector/body/body"
+    let diff = view_speech(scene, [
+        ("inspector/body/header/title", "Color Picker, heading"),
+        ("inspector/body/header/note/toast/txt", "Copied HEX, text"),
+        ("inspector/body/header/again/action", "Pick again, button"),
+        ("inspector/body/header/close/action", "Close inspector, button"),
+        ("inspector/body/top/hero/hex", "#4CC9F0, heading"),
+        ("$body/shades/strip/#2/action", "Shade #4CC9F0, button, selected"),
+        ("$body/history/#0/#0/chip/action", "4CC9F0, button, selected"),
+        ("$body/history/#0/#1/chip/action", "D42638, button"),
+        ("$body/values/body/#0/row/value", "#4CC9F0, text"),
+        ("$body/values/body/#1/row/value", "rgb(76, 201, 240), text"),
+        ("$body/values/body/#0/row/copy/action", "Copy HEX, button"),
+        ("$body/values/body/#1/row/copy/action", "Copy RGB, button"),
+        ("$body/values/body/#2/row/copy/action", "Copy HSL, button"),
+        ("$body/values/body/#3/row/copy/action", "Copy OKLCH, button"),
+        ("$body/values/body/#4/row/copy/action", "Copy Linear sRGB, button"),
+        ("$body/values/body/#5/row/copy/action", "Copy Display P3, button"),
+        ("$body/values/body/#6/row/copy/action", "Copy ACEScg, button"),
+        ("$body/contrast/body/pair/dark/copy/result/ratio", "10.29:1, text"),
+        ("$body/contrast/body/pair/dark/copy/result/level/txt", "AAA, text"),
+        ("$body/contrast/body/pair/white/copy/result/ratio", "1.92:1, text"),
+        ("$body/contrast/body/pair/white/copy/result/level/txt", "Fail, text"),
+    ])
+    assert diff == ""
+    // Everything fits without scrolling.
+    assert scene.rect_of(view_id("$body/contrast")) is .Some(last) && last.bottom() <= 700.0
+}
+
+test "the inspector stays readable on any color" {
+    let picks: [bloodtoys.color_peek.Rgb8; 6] = [
+        bloodtoys.color_peek.PURE_WHITE, bloodtoys.color_peek.OLED_DARK, bloodtoys.color_peek.Rgb8.new(117u8, 117u8, 117u8),
+        bloodtoys.color_peek.Rgb8.new(255u8, 0u8, 0u8), bloodtoys.color_peek.Rgb8.new(255u8, 255u8, 0u8), bloodtoys.color_peek.Rgb8.new(148u8, 148u8, 148u8),
+    ]
+    for c in picks {
+        assert bloodtoys.ui_kit.contrast_ratio(ink_on(c), paint_of(c)) >= 4.5
+        let s = new_color_inspector(c, bloodtoys.color_peek.ColorHistory.default(), 1250u32)
+        let scene = view_scene(s, COLOR_INSPECTOR_SIZE, draw_color_inspector_view)
+        assert view_lint(scene, true) == ""
+        assert scene.rect_of(view_id("inspector/body/body/history")) is .None
+        assert scene.rect_of(view_id("inspector/body/header/note/toast")) is .None
+    }
+}
+
+test "the contrast shown agrees with the color engine" {
+    let r = color_inspector_showcase().readout
+    let shown = bloodtoys.ui_kit.contrast_ratio(paint_of(r.rgb), paint_of(bloodtoys.color_peek.OLED_DARK))
+    assert (shown - r.wcag_on_oled_dark.ratio).abs() < 0.005
+    let on_white = bloodtoys.ui_kit.contrast_ratio(paint_of(r.rgb), paint_of(bloodtoys.color_peek.PURE_WHITE))
+    assert (on_white - r.wcag_on_white.ratio).abs() < 0.005
+}
+
+test "clicks in the inspector copy a value, follow a shade and open the history" {
+    let app = color_inspector_showcase()
+    for i in 0u8..7u8 { app.history.push(bloodtoys.color_peek.Rgb8.new(i * 30u8, 90u8, 160u8)) }
+    let scene = view_scene(app, COLOR_INSPECTOR_SIZE, draw_color_inspector_view)
+    let body = "inspector/body/body"
+    assert view_lint(scene, true) == ""
+    assert scene.a11y.speak(view_id("$body/history/head/more/action")) == "Show all 12, button"
+    scene.input_with(mut app, .Activate { id: view_id("$body/values/body/#3/row/copy/action") }, draw_color_inspector_view, on_inspector)
+    assert app.copied_label == "OKLCH"
+
+    let lighter = app.shades[3u64]
+    scene.input_with(mut app, .Activate { id: view_id("$body/shades/strip/#3/action") }, draw_color_inspector_view, on_inspector)
+    assert app.readout.rgb == lighter && app.shades[2u64] == lighter && app.copied_label == ""
+
+    scene.input_with(mut app, .Activate { id: view_id("$body/history/head/more/action") }, draw_color_inspector_view, on_inspector)
+    assert app.history_open
+    let open = view_scene(app, COLOR_INSPECTOR_SIZE, draw_color_inspector_view)
+    assert view_lint(open, true) == ""
+    assert open.a11y.speak(view_id("$body/history/head/more/action")) == "Show less, button"
+    assert open.rect_of(view_id("$body/history/#2")) is .Some(_)
+}
+
+test "each notation copies the text it shows" {
+    let r = bloodtoys.color_peek.analyze_color(PRECISION_ICE)
+    assert color_field_value(.Hex, r) == "#4CC9F0"
+    assert color_field_value(.Hsl, r) == r.hsl_css
+    assert color_field_value(.Oklch, r) == r.oklch_css
+    assert color_field_value(.LinearSrgb, r) == r.linear_srgb_css
+    assert color_field_value(.DisplayP3, r) == r.display_p3_css
+    assert color_field_value(.AcesCg, r) == r.acescg_css
+    assert hex_digits(bloodtoys.color_peek.Rgb8.new(0u8, 10u8, 255u8)) == "000AFF"
+}

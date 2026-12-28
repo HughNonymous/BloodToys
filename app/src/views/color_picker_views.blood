@@ -1,0 +1,516 @@
+/// Color Picker: the loupe that follows the pointer and the inspector for a picked color.
+namespace bloodtoys.app
+
+/// Size of the loupe window.
+pub const COLOR_LOUPE_SIZE: ui.Size = ui.Size { w: 236.0, h: 280.0 }
+
+/// Size of the inspector panel.
+pub const COLOR_INSPECTOR_SIZE: ui.Size = ui.Size { w: 500.0, h: 700.0 }
+
+/// Side of the magnified square.
+const LENS_SIDE: f32 = 204.0
+/// Pixels across the lens. Odd, so one cell is the exact centre.
+const LENS_CELLS: u64 = 15u64
+/// Chips on one line of the history.
+const HISTORY_PER_ROW: u64 = 5u64
+
+priv const PRECISION_ICE: bloodtoys.color_peek.Rgb8 = bloodtoys.color_peek.Rgb8 { r: 76u8, g: 201u8, b: 240u8 }
+
+// ---------------------------------------------------------------------------
+// Color helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn paint_of(c: bloodtoys.color_peek.Rgb8) -> ui.Color {
+    bloodtoys.ui_kit.rgb(c.r, c.g, c.b)
+}
+
+/// `4CC9F0`, without the `#`.
+priv fn hex_digits(c: bloodtoys.color_peek.Rgb8) -> str {
+    std.text.fmt_hex_u64_upper((c.r.to_u64() << 16u64) | (c.g.to_u64() << 8u64) | c.b.to_u64(), 6u64)
+}
+
+/// Black or white, whichever reads better on `c`. The better of the two is always at least 4.5:1.
+@budget(max_heap_allocs: 0)
+priv fn ink_on(c: bloodtoys.color_peek.Rgb8) -> ui.Color {
+    let ground = paint_of(c)
+    let white = bloodtoys.ui_kit.rgb(255u8, 255u8, 255u8)
+    let black = bloodtoys.ui_kit.rgb(0u8, 0u8, 0u8)
+    if bloodtoys.ui_kit.contrast_ratio(white, ground) >= bloodtoys.ui_kit.contrast_ratio(black, ground) { white } else { black }
+}
+
+// ---------------------------------------------------------------------------
+// Loupe
+// ---------------------------------------------------------------------------
+
+/// Sent by `draw_color_loupe`.
+@derive(Copy, Eq, Show)
+pub enum ColorLoupeMsg {
+    /// Take the color in the middle of the lens.
+    Pick
+    Cancel
+}
+
+/// The pixels around the pointer, magnified.
+pub struct ColorLoupeState {
+    /// Color of the pixel under the pointer.
+    pub color: bloodtoys.color_peek.Rgb8
+    /// Pointer position on the desktop, in physical pixels.
+    pub x: i32
+    pub y: i32
+    /// Texture slot already filled from `LoupeGrid.rgba`. Build the grid with `loupe_cell_px`.
+    pub external_slot: Option<ui.ExternalSlot> = Option.None
+    /// 15 × 15 pixels in rows, drawn while there is no texture. Missing cells stay dark.
+    pub cells: Vec<bloodtoys.color_peek.Rgb8> = []
+    pub scale_milli: u32 = 1250u32
+}
+
+/// The edge of an Ice ring on a dark window with a Crimson corner, centred on `#4CC9F0`.
+priv fn color_loupe_showcase() -> ColorLoupeState {
+    ColorLoupeState { color: PRECISION_ICE, x: 1842, y: 614, cells: sample_lens_cells() }
+}
+
+/// `scale` for `build_loupe_grid` that gives each source pixel the size of one lens cell, so the
+/// texture needs no resampling: 17 at 125%.
+@budget(max_heap_allocs: 0)
+priv fn loupe_cell_px(scale_milli: u32) -> u32 {
+    let cell = LENS_SIDE / LENS_CELLS.to_f32() * scale_milli.to_f32() / 1000.0
+    std.num.clamp<u32>(std.f32.round(cell).to_u32(), 1u32, 32u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mix_channel(a: u8, b: u8, t: f32) -> u8 {
+    std.f32.round(a.to_f32() + (b.to_f32() - a.to_f32()) * t).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mix_rgb8(a: bloodtoys.color_peek.Rgb8, b: bloodtoys.color_peek.Rgb8, t: f32) -> bloodtoys.color_peek.Rgb8 {
+    let k = ui.clamp01(t)
+    bloodtoys.color_peek.Rgb8.new(mix_channel(a.r, b.r, k), mix_channel(a.g, b.g, k), mix_channel(a.b, b.b, k))
+}
+
+/// An antialiased picture at pixel scale, the way a real capture looks.
+priv fn sample_lens_cells() -> Vec<bloodtoys.color_peek.Rgb8> {
+    let night = bloodtoys.color_peek.Rgb8.new(18u8, 22u8, 31u8)
+    let deep = bloodtoys.color_peek.Rgb8.new(14u8, 40u8, 54u8)
+    let forge = bloodtoys.color_peek.Rgb8.new(212u8, 38u8, 56u8)
+    let out: Vec<bloodtoys.color_peek.Rgb8> = Vec.with_capacity(LENS_CELLS * LENS_CELLS)
+    for y in 0u64..LENS_CELLS {
+        for x in 0u64..LENS_CELLS {
+            let (fx, fy) = (x.to_f32(), y.to_f32())
+            // A ring around the lower left corner whose middle runs through the centre cell.
+            let from_ring = std.f32.sqrt((fx - 1.0) * (fx - 1.0) + (fy - 13.0) * (fy - 13.0)) - 8.485
+            let ground = mix_rgb8(night, deep, 0.5 - from_ring)
+            let corner = mix_rgb8(ground, forge, fx - fy - 8.5)
+            out.push(mix_rgb8(corner, PRECISION_ICE, 2.6 - from_ring.abs()))
+        }
+    }
+    out
+}
+
+/// Pointer coordinates. Far-off monitors drop the space so the text still fits.
+priv fn coordinate_label(x: i32, y: i32) -> str {
+    let roomy = "($x, $y)"
+    if roomy.len() <= 13u64 { roomy } else { "($x,$y)" }
+}
+
+/// Draws the lens and the readout under it. The window around them stays clear.
+priv fn draw_color_loupe(s: ColorLoupeState, mut v: ui.View<ColorLoupeMsg>) {
+    let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
+    let p = th.pal
+    let root_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, bloodtoys.ui_kit.SP_12) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.bg_glass)
+        border_w: th.hair
+        border: .Some(p.border_default)
+        radius: bloodtoys.ui_kit.RADIUS_LG
+        pad: ui.Insets { left: 6.0, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 }
+        shadow_blur: 16.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.40
+    })
+    let where_st = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        font: ui.Font.aligned(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_TABULAR_MONO, .Right)
+        text_trim: .Cap
+    })
+    v.col("loupe", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_8, style: root_st }) { mut v =>
+        draw_lens(s, th, mut v)
+        v.row("readout", ui.Box { w: .Fixed { pt: LENS_SIDE }, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_4, align: .Center, style: card_st }) { mut v =>
+            bloodtoys.ui_kit.swatch_chip(mut v, th, "color", paint_of(s.color), "#${hex_digits(s.color)}", false, .Pick)
+            v.text_box("at", coordinate_label(s.x, s.y), .Fill, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, where_st)
+        }
+    }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Pick)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
+}
+
+/// Lens position of grid line `i`, on a whole physical pixel.
+@budget(max_heap_allocs: 0)
+priv fn lens_line(th: bloodtoys.ui_kit.Theme, i: u64) -> f32 {
+    th.snap(i.to_f32() * LENS_SIDE / LENS_CELLS.to_f32())
+}
+
+priv fn draw_lens(s: ColorLoupeState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorLoupeMsg>) {
+    let p = th.pal
+    let bed_st = v.style(ui.Style {
+        bg: .Some(p.bg_void)
+        radius: bloodtoys.ui_kit.RADIUS_LG
+        clip_children: true
+        shadow_blur: 16.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.45
+    })
+    // Mid grey shows on dark and light pixels alike.
+    let line_st = v.style(ui.Style { bg: .Some(bloodtoys.ui_kit.rgba(128u8, 128u8, 128u8, 0.18)), corners: .Sharp })
+    let rim_st = v.style(ui.Style {
+        border_w: th.hair
+        border: .Some(bloodtoys.ui_kit.rgba(255u8, 255u8, 255u8, 0.30))
+        radius: bloodtoys.ui_kit.RADIUS_LG
+    })
+    v.stack("lens", ui.Box { w: .Fixed { pt: LENS_SIDE }, h: .Fixed { pt: LENS_SIDE }, style: bed_st }) { mut v =>
+        v.describe_image("Magnified pixels, centre #${hex_digits(s.color)}")
+        if s.external_slot is .Some(slot) {
+            v.image("live", ui.Size { w: LENS_SIDE, h: LENS_SIDE }, ui.ImageId.external(slot))
+            v.decorative()
+        } else {
+            draw_lens_cells(s.cells, th, mut v)
+        }
+        v.stack("grid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.decorative()
+            for i in 1u64..LENS_CELLS {
+                let at = lens_line(th, i)
+                let (down, across) = (layer_at(mut v, ui.Rect.new(at, 0.0, 0.0, 0.0)), layer_at(mut v, ui.Rect.new(0.0, at, 0.0, 0.0)))
+                v.col_at("x", i, ui.Box { w: .Fill, h: .Fill, style: down }) { mut v =>
+                    v.rect("line", ui.Box { w: .Fixed { pt: th.hair }, h: .Fill, style: line_st })
+                }
+                v.col_at("y", i, ui.Box { w: .Fill, h: .Fill, style: across }) { mut v =>
+                    v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: line_st })
+                }
+            }
+        }
+        draw_reticle(th, mut v)
+        v.rect("rim", ui.Box { w: .Fill, h: .Fill, style: rim_st })
+        v.decorative()
+    }
+}
+
+/// Paints `cells` as squares, joining equal neighbours in a row into one rectangle.
+priv fn draw_lens_cells(cells: [bloodtoys.color_peek.Rgb8], th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorLoupeMsg>) {
+    v.stack("cells", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        for y in 0u64..LENS_CELLS {
+            let (top, bottom) = (lens_line(th, y), lens_line(th, y + 1u64))
+            let x: u64 = 0u64
+            while x < LENS_CELLS {
+                let at = y * LENS_CELLS + x
+                if at >= cells.len() { break }
+                let c = cells[at]
+                let end = x + 1u64
+                while end < LENS_CELLS && y * LENS_CELLS + end < cells.len() && cells[y * LENS_CELLS + end] == c { end += 1u64 }
+                let (left, right) = (lens_line(th, x), lens_line(th, end))
+                let layer = layer_at(mut v, ui.Rect.new(left, top, 0.0, 0.0))
+                let fill = v.style(ui.Style { bg: .Some(paint_of(c)), corners: .Sharp })
+                v.col_ix(at, ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+                    v.rect("px", ui.Box { w: .Fixed { pt: right - left }, h: .Fixed { pt: bottom - top }, style: fill })
+                }
+                x = end
+            }
+        }
+    }
+}
+
+/// White ring between two black ones around the centre cell, so it shows on any color. The cell
+/// itself stays uncovered.
+priv fn draw_reticle(th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorLoupeMsg>) {
+    let mid = LENS_CELLS / 2u64
+    let (near, far) = (lens_line(th, mid), lens_line(th, mid + 1u64))
+    let cell = ui.Rect.new(near, near, far - near, far - near)
+    let lens = ui.Rect.new(0.0, 0.0, LENS_SIDE, LENS_SIDE)
+    let white_w = th.snap(2.0)
+    let radius: f32 = 2.0
+    let shade = bloodtoys.ui_kit.rgba(0u8, 0u8, 0u8, 0.85)
+    let outer = v.style(ui.Style { border_w: white_w + th.hair * 2.0, border: .Some(shade), radius: radius + white_w + th.hair * 2.0 })
+    let ring = v.style(ui.Style { border_w: white_w, border: .Some(bloodtoys.ui_kit.rgb(255u8, 255u8, 255u8)), radius: radius + white_w + th.hair })
+    v.stack("reticle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        rect_at(mut v, "outer", grow_within(cell, white_w + th.hair * 2.0, lens), outer)
+        rect_at(mut v, "ring", grow_within(cell, white_w + th.hair, lens), ring)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inspector
+// ---------------------------------------------------------------------------
+
+/// One notation in the inspector.
+@derive(Copy, Eq, Show)
+pub enum ColorField {
+    Hex
+    Rgb
+    Hsl
+    Oklch
+    LinearSrgb
+    DisplayP3
+    AcesCg
+}
+
+const COLOR_FIELDS: [ColorField; 7] = [.Hex, .Rgb, .Hsl, .Oklch, .LinearSrgb, .DisplayP3, .AcesCg]
+
+/// Name shown beside the value.
+@budget(max_heap_allocs: 0)
+priv fn color_field_label(field: ColorField) -> str {
+    match field {
+        ColorField.Hex => "HEX"
+        ColorField.Rgb => "RGB"
+        ColorField.Hsl => "HSL"
+        ColorField.Oklch => "OKLCH"
+        ColorField.LinearSrgb => "Linear sRGB"
+        ColorField.DisplayP3 => "Display P3"
+        ColorField.AcesCg => "ACEScg"
+    }
+}
+
+/// Text to show and to put on the clipboard.
+@budget(max_heap_allocs: 0)
+priv fn color_field_value(field: ColorField, readout: bloodtoys.color_peek.ColorReadout) -> view str from { readout } {
+    match field {
+        ColorField.Hex => readout.hex_upper
+        ColorField.Rgb => readout.rgb_css
+        ColorField.Hsl => readout.hsl_css
+        ColorField.Oklch => readout.oklch_css
+        ColorField.LinearSrgb => readout.linear_srgb_css
+        ColorField.DisplayP3 => readout.display_p3_css
+        ColorField.AcesCg => readout.acescg_css
+    }
+}
+
+/// Sent by `draw_color_inspector_view`. `ColorInspectorState.apply` handles what the panel shows;
+/// the host also writes `Copy` to the clipboard and acts on `PickAgain` and `Close`.
+@derive(Copy, Eq, Show)
+pub enum ColorInspectorMsg {
+    PickAgain
+    /// Inspect a shade or a color from the history.
+    Select { color: bloodtoys.color_peek.Rgb8 }
+    Copy { field: ColorField }
+    ToggleHistory
+    Close
+}
+
+/// The picked color and everything derived from it, worked out once per color.
+@derive(Eq)
+pub struct ColorInspectorState {
+    pub readout: bloodtoys.color_peek.ColorReadout
+    /// `shade_strip` of the color: two darker, itself, two lighter.
+    pub shades: Vec<bloodtoys.color_peek.Rgb8>
+    pub history: bloodtoys.color_peek.ColorHistory
+    /// Show the whole history instead of its newest line.
+    pub history_open: bool = false
+    /// What was just copied, such as `HEX`. The host clears it when the confirmation has been seen.
+    pub copied_label: str = ""
+    pub scale_milli: u32 = 1250u32
+}
+
+/// Inspector showing `c`.
+priv fn new_color_inspector(c: bloodtoys.color_peek.Rgb8, history: bloodtoys.color_peek.ColorHistory, scale_milli: u32) -> ColorInspectorState {
+    ColorInspectorState {
+        readout: bloodtoys.color_peek.analyze_color(c)
+        shades: bloodtoys.color_peek.shade_strip(c)
+        history: history.clone()
+        scale_milli
+    }
+}
+
+/// `#4CC9F0` with five colors in the history, just after its HEX was copied.
+priv fn color_inspector_showcase() -> ColorInspectorState {
+    let history = bloodtoys.color_peek.ColorHistory.default()
+    history.push(bloodtoys.color_peek.Rgb8.new(241u8, 244u8, 249u8))
+    history.push(bloodtoys.color_peek.Rgb8.new(52u8, 211u8, 153u8))
+    history.push(bloodtoys.color_peek.Rgb8.new(245u8, 158u8, 11u8))
+    history.push(bloodtoys.color_peek.Rgb8.new(212u8, 38u8, 56u8))
+    history.push(PRECISION_ICE)
+    let s = new_color_inspector(PRECISION_ICE, history, 1250u32)
+    s.copied_label = "HEX"
+    s
+}
+
+/// Switches the panel to `c`. The history keeps its order.
+priv fn inspect_color(mut s: ColorInspectorState, c: bloodtoys.color_peek.Rgb8) {
+    s.readout = bloodtoys.color_peek.analyze_color(c)
+    s.shades = bloodtoys.color_peek.shade_strip(c)
+    s.copied_label = ""
+}
+
+/// Applies one message to the panel. `PickAgain` and `Close` leave it unchanged.
+priv fn apply_color_inspector(mut s: ColorInspectorState, msg: ColorInspectorMsg) {
+    match msg {
+        ColorInspectorMsg.Select { color } => inspect_color(mut s, color)
+        ColorInspectorMsg.Copy { field } => { s.copied_label = color_field_label(field) }
+        ColorInspectorMsg.ToggleHistory => { s.history_open = !s.history_open }
+        ColorInspectorMsg.PickAgain | ColorInspectorMsg.Close => {}
+    }
+}
+
+/// Draws the inspector over its whole window.
+priv fn draw_color_inspector_view(s: ColorInspectorState, mut v: ui.View<ColorInspectorMsg>) {
+    let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
+    let side = bloodtoys.ui_kit.SP_16
+    let hero_st = v.style(ui.Style { pad: ui.Insets { left: side, top: bloodtoys.ui_kit.SP_12, right: side, bottom: 0.0 } })
+    bloodtoys.ui_kit.overlay_panel(mut v, th, "inspector", bloodtoys.ui_kit.OverlayPanel { h: .Fill, pad: 0.0, gap: 0.0 }) { mut v =>
+        draw_inspector_header(s, th, mut v)
+        bloodtoys.ui_kit.divider_h(mut v, th, "rule")
+        v.col("top", ui.Box { w: .Fill, h: .Hug, style: hero_st }) { mut v =>
+            draw_hero_swatch(s, th, mut v)
+        }
+        let pad = ui.Insets { left: side, top: bloodtoys.ui_kit.SP_12, right: side, bottom: side }
+        bloodtoys.ui_kit.scroll_view(mut v, "body", pad, bloodtoys.ui_kit.SP_12) { mut v =>
+            draw_shades(s, th, mut v)
+            if !s.history.is_empty() { draw_history(s, th, mut v) }
+            draw_readouts(s, th, mut v)
+            draw_contrast(s, th, mut v)
+        }
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
+}
+
+/// Title and actions. The copy confirmation floats in the free space between them, so it never
+/// covers a value or moves a button.
+priv fn draw_inspector_header(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
+    let p = th.pal
+    let st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_16, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 } })
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: bloodtoys.ui_kit.SP_8, align: .Center, style: st }) { mut v =>
+        bloodtoys.ui_kit.text_hug(mut v, "title", "Color Picker", bloodtoys.ui_kit.font_subtitle(), bloodtoys.ui_kit.LINE_SUBTITLE, p.text_primary)
+        v.describe_heading()
+        v.row("note", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if s.copied_label.len() > 0u64 {
+                bloodtoys.ui_kit.toast_pill(mut v, th, "toast", "Copied ${s.copied_label}", .Emerald)
+            }
+        }
+        // The kit has no eyedropper glyph; the palette is its Color Picker icon everywhere else.
+        bloodtoys.ui_kit.action_button(mut v, th, "again", bloodtoys.ui_kit.Button { label: "Pick again", icon: .Some(bloodtoys.ui_kit.UiIcon.Color) }, .PickAgain)
+        bloodtoys.ui_kit.icon_button(mut v, th, "close", bloodtoys.ui_kit.IconButton { name: "Close inspector", icon: .Close }, .Close)
+    }
+}
+
+priv fn draw_hero_swatch(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
+    let c = s.readout.rgb
+    let (ground, ink) = (paint_of(c), ink_on(c))
+    let st = v.style(ui.Style {
+        bg: .Some(ground)
+        border_w: th.hair
+        border: .Some(bloodtoys.ui_kit.over_surface(ground, bloodtoys.ui_kit.rgb(255u8, 255u8, 255u8), 0.22))
+        radius: bloodtoys.ui_kit.RADIUS_MD
+        pad: ui.Insets.xy(bloodtoys.ui_kit.SP_20, 0.0)
+    })
+    v.col("hero", ui.Box { w: .Fill, h: .Fixed { pt: 92.0 }, justify: .Center, style: st }) { mut v =>
+        bloodtoys.ui_kit.text_line(mut v, "hex", s.readout.hex_upper, bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_DISPLAY), bloodtoys.ui_kit.LINE_DISPLAY, ink)
+        v.describe_heading()
+        bloodtoys.ui_kit.text_line(mut v, "oklch", s.readout.oklch_css, bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_BODY), bloodtoys.ui_kit.LINE_BODY, ink)
+    }
+}
+
+/// Small heading above a group in the scrolling part.
+priv fn group_title(mut v: ui.View<ColorInspectorMsg>, th: bloodtoys.ui_kit.Theme, title: str) {
+    bloodtoys.ui_kit.text_line(mut v, "title", title, bloodtoys.ui_kit.font_caption_strong(), bloodtoys.ui_kit.LINE_CAPTION, th.pal.text_secondary)
+    v.describe_heading()
+}
+
+/// Darker to lighter; the ringed one is the picked color.
+priv fn draw_shades(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
+    let p = th.pal
+    let middle = s.shades.len() / 2u64
+    v.col("shades", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
+        group_title(mut v, th, "Shades")
+        v.row("strip", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
+            for i in 0u64..s.shades.len() {
+                let c = s.shades[i]
+                let fill = paint_of(c)
+                let current = i == middle
+                let edge = bloodtoys.ui_kit.over_surface(fill, p.text_on_accent, 0.22)
+                // The ring stands off the color, so it shows even on a white or Ice swatch.
+                let paint = if current {
+                    TilePaint { bg: p.bg_void, hover_bg: p.bg_void, pressed_bg: p.bg_void, border: p.text_primary, hover_border: p.text_primary, border_w: th.snap(2.0), radius: bloodtoys.ui_kit.RADIUS_MD }
+                } else {
+                    TilePaint { bg: fill, hover_bg: fill, pressed_bg: fill, border: edge, hover_border: p.text_primary, border_w: th.hair, radius: bloodtoys.ui_kit.RADIUS_MD }
+                }
+                v.stack_ix(i, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    press_tile(mut v, paint, TileName { name: "Shade #${hex_digits(c)}", selected: current }, .Select { color: c })
+                    if current {
+                        let inset = v.style(ui.Style { pad: ui.Insets.all(th.snap(4.0)) })
+                        let core = v.style(ui.Style { bg: .Some(fill), border_w: th.hair, border: .Some(edge), radius: bloodtoys.ui_kit.RADIUS_XS })
+                        v.col("core", ui.Box { w: .Fill, h: .Fill, style: inset }) { mut v =>
+                            v.decorative()
+                            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: core })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Newest colors first. One line until the user asks for the rest.
+priv fn draw_history(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
+    let total = s.history.len()
+    let shown = if s.history_open { total } else { std.num.min<u64>(total, HISTORY_PER_ROW) }
+    v.col("history", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_24 }, align: .Center }) { mut v =>
+            group_title(mut v, th, "Recent")
+            if total > HISTORY_PER_ROW {
+                bloodtoys.ui_kit.action_button(mut v, th, "more", bloodtoys.ui_kit.Button {
+                    label: if s.history_open { "Show less" } else { "Show all $total" }, variant: .Ghost, height: bloodtoys.ui_kit.CONTROL_24
+                }, .ToggleHistory)
+            }
+        }
+        for line in 0u64..((shown + HISTORY_PER_ROW - 1u64) / HISTORY_PER_ROW) {
+            v.row_ix(line, ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
+                let first = line * HISTORY_PER_ROW
+                for i in first..std.num.min<u64>(shown, first + HISTORY_PER_ROW) {
+                    let c = s.history.items[i]
+                    v.col_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                        bloodtoys.ui_kit.swatch_chip(mut v, th, "chip", paint_of(c), hex_digits(c), c == s.readout.rgb, .Select { color: c })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_readouts(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
+    let row_st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_8, top: 0.0, right: 0.0, bottom: 0.0 } })
+    bloodtoys.ui_kit.card(mut v, th, "values", bloodtoys.ui_kit.CardSpec { pad: bloodtoys.ui_kit.SP_4, gap: 0.0 }) { mut v =>
+        for i in 0u64..COLOR_FIELDS.len() {
+            let field = COLOR_FIELDS[i]
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, style: row_st }) { mut v =>
+                bloodtoys.ui_kit.readout_copy_row(mut v, th, "row", color_field_label(field), color_field_value(field, s.readout), .Copy { field })
+            }
+        }
+    }
+}
+
+/// The color as text on the two grounds that matter: an OLED window and a white page.
+priv fn draw_contrast(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
+    bloodtoys.ui_kit.card(mut v, th, "contrast", bloodtoys.ui_kit.CardSpec { pad: bloodtoys.ui_kit.SP_12, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
+        group_title(mut v, th, "WCAG 2.1 contrast")
+        v.row("pair", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
+            draw_contrast_half("dark", "On OLED dark", s.readout.rgb, bloodtoys.color_peek.OLED_DARK, th, mut v)
+            draw_contrast_half("white", "On pure white", s.readout.rgb, bloodtoys.color_peek.PURE_WHITE, th, mut v)
+        }
+    }
+}
+
+priv fn draw_contrast_half(key: str, label: str, c: bloodtoys.color_peek.Rgb8, ground: bloodtoys.color_peek.Rgb8, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
+    let p = th.pal
+    let tile_st = v.style(ui.Style { bg: .Some(paint_of(ground)), border_w: th.hair, border: .Some(p.border_strong), radius: bloodtoys.ui_kit.RADIUS_SM })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
+        v.row("sample", ui.Box { w: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, align: .Center, justify: .Center, style: tile_st }) { mut v =>
+            v.decorative()
+            bloodtoys.ui_kit.text_hug(mut v, "aa", "Aa", bloodtoys.ui_kit.font_body_strong(), bloodtoys.ui_kit.LINE_BODY, paint_of(c))
+        }
+        v.col("copy", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            bloodtoys.ui_kit.text_line(mut v, "ground", label, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
+            bloodtoys.ui_kit.contrast_badge(mut v, th, "result", paint_of(c), paint_of(ground))
+        }
+    }
+}
