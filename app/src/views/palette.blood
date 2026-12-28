@@ -1,0 +1,479 @@
+/// Command palette: one search field over apps, windows, Steam games, files and commands.
+///
+/// Typing focus stays in the field while the arrow keys move the selection. `pkg/ui` has no message
+/// that scrolls a list, so long result lists are paged and the selected row is always on screen.
+namespace bloodtoys.app
+
+/// Results on one page while there is no calculator answer above them.
+pub const PALETTE_PAGE_ROWS: u64 = 7u64
+
+/// Most results `from_catalog` keeps.
+pub const PALETTE_MAX_HITS: u64 = 56u64
+
+priv const RESULT_ROW_H: f32 = 44.0
+priv const CALC_CARD_H: f32 = 88.0
+
+// ---------------------------------------------------------------------------
+// Messages and state
+// ---------------------------------------------------------------------------
+
+/// Everything the palette can ask its host to do.
+@derive(Eq, Show)
+pub enum PaletteMsg {
+    QueryChanged(str)
+    ClearQuery
+    /// Select a result without running it.
+    SelectIndex(u64)
+    MoveUp
+    MoveDown
+    ExecuteSelected
+    ExecuteIndex(u64)
+    /// Replace the query's prefix and keep its term. Empty searches everything.
+    SetPrefix(str)
+    Close
+}
+
+/// Everything the palette draws.
+@derive(Eq)
+pub struct PaletteViewState {
+    pub query: str
+    pub hits: Vec<bloodtoys.launcher.SearchHit>
+    /// Index into `hits`.
+    pub selected: u64
+    /// Answer card above the results. It stands in for the calculator hit in `hits`.
+    pub calc_preview: Option<bloodtoys.launcher.CalcResult>
+    /// All, Calc, Windows, Steam, Files or Commands.
+    pub scope_label: str
+    pub total_indexed: u64
+    /// Monitor scale in thousandths: `1250` is 125%.
+    pub scale_milli: u32
+    /// Set to `false` when Windows transparency effects are off, so the panel fills itself in.
+    pub acrylic: bool = true
+}
+
+/// Name of the scope a query's prefix picks.
+@budget(max_heap_allocs: 0)
+priv fn palette_scope_label(scope: bloodtoys.launcher.QueryScope) -> str {
+    match scope {
+        .All => "All"
+        .CalculatorOnly => "Calc"
+        .WindowsOnly => "Windows"
+        .SteamGamesOnly => "Steam"
+        .FilesOnly => "Files"
+        .ActionsOnly => "Commands"
+    }
+}
+
+/// Runs `query` against `catalog` with the best result selected.
+pub fn PaletteViewState.from_catalog(catalog: bloodtoys.launcher.LauncherCatalog, query: str, now_ms: u64) -> PaletteViewState {
+    let parsed = bloodtoys.launcher.parse_query(query)
+    let calc_preview: Option<bloodtoys.launcher.CalcResult> = match parsed.scope {
+        .All => bloodtoys.launcher.try_auto_calc(parsed.term)
+        .CalculatorOnly => bloodtoys.launcher.eval_calc(parsed.term)
+        .ActionsOnly | .WindowsOnly | .SteamGamesOnly | .FilesOnly => .None
+    }
+    PaletteViewState {
+        query: query.clone()
+        hits: bloodtoys.launcher.search(catalog, query, now_ms, PALETTE_MAX_HITS)
+        selected: 0u64
+        calc_preview
+        scope_label: palette_scope_label(parsed.scope)
+        total_indexed: catalog.len()
+        scale_milli: 1250u32
+    }
+}
+
+/// A search across apps, windows, games and commands, for previews and tests.
+pub fn PaletteViewState.sample_showcase() -> PaletteViewState {
+    let s = PaletteViewState.from_catalog(sample_catalog(), "co", SAMPLE_NOW_MS)
+    s.total_indexed = 1284u64
+    s
+}
+
+/// Where typing goes. Focus it as the palette opens.
+pub fn palette_input_id() -> ui.Id {
+    ui.Id.root().child("palette").child("body").child("search").child("field").child("line").child("input")
+}
+
+// ---------------------------------------------------------------------------
+// Sample catalog
+// ---------------------------------------------------------------------------
+
+/// Clock for `sample_catalog`, so its recent launches stay recent.
+const SAMPLE_NOW_MS: u64 = 1_800_000_000_000u64
+
+priv fn sample_entry(id: str, title: str, subtitle: str, kind: bloodtoys.launcher.EntryKind, move target: bloodtoys.launcher.LaunchTarget, use_count: u32) -> bloodtoys.launcher.LauncherEntry {
+    bloodtoys.launcher.LauncherEntry {
+        id: id.clone()
+        title: title.clone()
+        subtitle: subtitle.clone()
+        keywords: ""
+        kind
+        target: move target
+        use_count
+        last_used_ms: if use_count > 0u32 { SAMPLE_NOW_MS - 1_200_000u64 } else { 0u64 }
+    }
+}
+
+/// Built-in commands plus a plausible handful of everything else.
+fn sample_catalog() -> bloodtoys.launcher.LauncherCatalog {
+    let cat = bloodtoys.launcher.LauncherCatalog.with_defaults()
+    cat.upsert(sample_entry("app:code", "Visual Studio Code", "Code editor", .App, .ExecPath { path: "C:\\Program Files\\Microsoft VS Code\\Code.exe", args: "" }, 24u32))
+    cat.upsert(sample_entry("app:console", "Windows Console Host", "System", .App, .ExecPath { path: "C:\\Windows\\System32\\conhost.exe", args: "" }, 0u32))
+    cat.upsert(sample_entry("app:notepad", "Notepad", "Text editor", .App, .ExecPath { path: "C:\\Windows\\System32\\notepad.exe", args: "" }, 3u32))
+    cat.upsert(sample_entry("app:terminal", "Terminal", "Windows Terminal", .App, .ExecPath { path: "wt.exe", args: "" }, 18u32))
+    cat.upsert(sample_entry("window:4211", "zones.blood - Visual Studio Code", "Open window", .Window, .FocusWindow { hwnd: 4211u64 }, 0u32))
+    cat.upsert(sample_entry("window:4310", "Release checklist - Notepad", "Open window", .Window, .FocusWindow { hwnd: 4310u64 }, 0u32))
+    cat.upsert(sample_entry("steam:870780", "Control Ultimate Edition", "Steam Game • 42.3 GiB", .SteamGame, .SteamAppId(870780u64), 2u32))
+    cat.upsert(sample_entry("steam:730", "Counter-Strike 2", "Steam Game • 34.9 GiB", .SteamGame, .SteamAppId(730u64), 6u32))
+    cat.upsert(sample_entry("file:config", "config.toml", "%LOCALAPPDATA%\\BloodToys", .FileFolder, .OpenPath("%LOCALAPPDATA%\\BloodToys\\config.toml"), 1u32))
+    cat.upsert(sample_entry("web:docs", "Windows keyboard shortcuts", "support.microsoft.com", .WebUrl, .OpenPath("https://support.microsoft.com/windows"), 0u32))
+    cat
+}
+
+// ---------------------------------------------------------------------------
+// Paging and highlights
+// ---------------------------------------------------------------------------
+
+/// The results on screen: `rows[first..end]`, each an index into `hits`.
+@derive(Eq, Show)
+struct PalettePage {
+    rows: Vec<u64>
+    first: u64
+    end: u64
+    size: u64
+}
+
+/// Index of the calculator hit the answer card stands in for.
+fn calc_hit_index(s: PaletteViewState) -> Option<u64> {
+    if s.calc_preview is .None { return .None }
+    for i in 0u64..s.hits.len() {
+        if s.hits[i].kind is .Calculator { return .Some(i) }
+    }
+    .None
+}
+
+/// Page holding the selection. The answer card takes the room of one row.
+fn PalettePage.of(s: PaletteViewState) -> PalettePage {
+    let card = calc_hit_index(s)
+    let rows: Vec<u64> = Vec.with_capacity(s.hits.len())
+    let at: u64 = 0u64
+    for i in 0u64..s.hits.len() {
+        if card == .Some(i) { continue }
+        if i == s.selected { at = rows.len() }
+        rows.push(i)
+    }
+    let size = if s.calc_preview is .Some(_) { PALETTE_PAGE_ROWS - 1u64 } else { PALETTE_PAGE_ROWS }
+    let first = at / size * size
+    let end = std.num.min<u64>(first + size, rows.len())
+    PalettePage { rows, first, end, size }
+}
+
+/// Merges matched character offsets into byte ranges, so `Con` highlights as one run.
+fn match_spans(title: str, positions: [u64]) -> Vec<bloodtoys.ui_kit.MatchSpan> {
+    let out: Vec<bloodtoys.ui_kit.MatchSpan> = []
+    let n = title.len()
+    for start in positions {
+        if start >= n || !title.is_char_boundary(start) { continue }
+        let end = start + std.text.decode_char(title, start).len
+        let last = out.len()
+        if last > 0u64 && out[last - 1u64].end == start {
+            out[last - 1u64].end = end
+        } else if last == 0u64 || out[last - 1u64].end < start {
+            out.push(bloodtoys.ui_kit.MatchSpan { start, end })
+        }
+    }
+    out
+}
+
+/// Bytes of `text` that fit in `max_w` with an ellipsis after them, or all of it when it fits.
+priv fn fitted_len(mut v: ui.View<PaletteMsg>, text: str, font: ui.Font, max_w: f32) -> u64 {
+    let n = text.len()
+    if v.measure_text(text, font) <= max_w { return n }
+    let room = max_w - v.measure_text("…", font)
+    let starts: Vec<u64> = []
+    let at: u64 = 0u64
+    while at < n {
+        starts.push(at)
+        at += std.text.decode_char(text, at).len
+    }
+    let lo: u64 = 0u64
+    let hi = starts.len()
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if v.measure_text(text[0u64..starts[mid]], font) <= room { lo = mid } else { hi = mid }
+    }
+    starts[lo]
+}
+
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn kind_icon(kind: bloodtoys.launcher.EntryKind) -> bloodtoys.ui_kit.UiIcon {
+    match kind {
+        .App => .OpenExternal
+        .Window => .Window
+        .SteamGame => .Play
+        .FileFolder => .Folder
+        .Action => .Command
+        .Calculator => .Plus
+        .WebUrl => .Link
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_tag(kind: bloodtoys.launcher.EntryKind) -> str {
+    match kind {
+        .App => "App"
+        .Window => "Window"
+        .SteamGame => "Steam"
+        .FileFolder => "File"
+        .Action => "Command"
+        .Calculator => "Calc"
+        .WebUrl => "Web"
+    }
+}
+
+priv fn title_part(mut v: ui.View<PaletteMsg>, ix: u64, part: str, st: ui.StyleId) {
+    v.row_ix(ix, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+        v.text_box("t", part, .Hug, .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, st)
+    }
+}
+
+/// Title with its matched letters in Ice. One that is too long ends in an ellipsis.
+priv fn result_title(mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, title: str, positions: [u64], max_w: f32) {
+    let strong = bloodtoys.ui_kit.font_body_strong()
+    let base_st = v.style(ui.Style { color: .Some(th.pal.text_primary), font: bloodtoys.ui_kit.font_body(), text_trim: .Cap })
+    let hit_st = v.style(ui.Style { color: .Some(th.pal.accent_ice), font: strong, text_trim: .Cap })
+    let keep = fitted_len(mut v, title, strong, max_w)
+    let spans = match_spans(title, positions)
+    v.row("title", ui.Box { w: .Hug, h: .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, align: .Center }) { mut v =>
+        let at: u64 = 0u64
+        let part: u64 = 0u64
+        for m in spans {
+            let end = std.num.min<u64>(m.end, keep)
+            if m.start >= end { break }
+            if m.start > at {
+                title_part(mut v, part, title[at..m.start], base_st)
+                part += 1u64
+            }
+            title_part(mut v, part, title[m.start..end], hit_st)
+            part += 1u64
+            at = end
+        }
+        if at < keep {
+            title_part(mut v, part, title[at..keep], base_st)
+            part += 1u64
+        }
+        if keep < title.len() { title_part(mut v, part, "…", base_st) }
+    }
+}
+
+/// One result, shaped like the kit's `list_row` with room for an icon tile and the `Enter` key.
+/// `Enter` on a focused row runs that row, not the selected one. The control is `<key>/action`.
+priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, hit: bloodtoys.launcher.SearchHit, ix: u64, selected: bool, title_w: f32) {
+    let p = th.pal
+    let action_id = v.scope_id().child(key).child("action")
+    let tag = kind_tag(hit.kind)
+    let face_st = v.style(ui.Style {
+        bg: .Some(if selected { p.bg_elevated } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { p.bg_elevated } else { p.bg_surface })
+        pressed_bg: .Some(p.bg_hover)
+        radius: bloodtoys.ui_kit.RADIUS_MD
+        inherit_hover: true
+        focus_for: action_id
+    })
+    let rail_st = v.style(ui.Style { bg: .Some(if selected { p.accent_ice } else { ui.Color.clear() }), corners: .Capsule })
+    let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 } })
+    let spoken = spoken_style(mut v)
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: RESULT_ROW_H } }) { mut v =>
+        v.rect("face", ui.Box { w: .Fill, h: .Fill, style: face_st })
+        v.decorative()
+        v.button_box("action", hit.title, .Fill, .Fill, spoken, .ExecuteIndex(ix))
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "$tag, ${hit.subtitle}")
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ExecuteIndex(ix))
+        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_12, align: .Center, style: line_st }) { mut v =>
+            v.decorative()
+            v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 20.0 }, style: rail_st })
+            bloodtoys.ui_kit.icon_tile(mut v, "tile", kind_icon(hit.kind), bloodtoys.ui_kit.CONTROL_28,
+                if selected { p.bg_active } else { p.bg_elevated }, if selected { p.text_primary } else { p.text_secondary })
+            result_title(mut v, th, hit.title, hit.match_positions, title_w)
+            bloodtoys.ui_kit.text_line(mut v, "detail", hit.subtitle, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
+            if selected { bloodtoys.ui_kit.keycap(mut v, th, "enter", "Enter") }
+            bloodtoys.ui_kit.text_hug(mut v, "kind", tag, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
+        }
+    }
+}
+
+/// The answer in large tabular figures. The control is `<key>/action`.
+priv fn calc_card(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, calc: bloodtoys.launcher.CalcResult, ix: u64, selected: bool) {
+    let p = th.pal
+    let action_id = v.scope_id().child(key).child("action")
+    let line_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) })
+    let spoken = spoken_style(mut v)
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: CALC_CARD_H } }) { mut v =>
+        pick_face(mut v, th, selected, bloodtoys.ui_kit.RADIUS_LG, action_id)
+        v.button_box("action", calc.formatted, .Fill, .Fill, spoken, .ExecuteIndex(ix))
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Copy, ${calc.subtitle}")
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ExecuteIndex(ix))
+        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_16, align: .Center, style: line_st }) { mut v =>
+            v.decorative()
+            v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
+                bloodtoys.ui_kit.text_line(mut v, "formula", calc.subtitle, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
+                bloodtoys.ui_kit.text_line(mut v, "answer", calc.formatted, bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_DISPLAY), bloodtoys.ui_kit.LINE_DISPLAY, p.text_primary)
+            }
+            if selected {
+                bloodtoys.ui_kit.status_pill(mut v, th, "hint", "Enter to copy", .Emerald)
+            } else {
+                bloodtoys.ui_kit.status_pill(mut v, th, "hint", "Click to copy", .Neutral)
+            }
+        }
+    }
+}
+
+/// What to say when nothing matched, for the scope and whether anything was typed after its prefix.
+priv fn nothing_found(query: str) -> bloodtoys.ui_kit.EmptyState {
+    let parsed = bloodtoys.launcher.parse_query(query)
+    let blank = parsed.term.is_empty()
+    let quoted = "“${elide(parsed.term, 18u64)}”"
+    match parsed.scope {
+        .All => if blank {
+            bloodtoys.ui_kit.EmptyState { icon: .Search, title: "Nothing indexed yet", body: "Apps and games appear here once the first scan finishes." }
+        } else {
+            bloodtoys.ui_kit.EmptyState { icon: .Search, title: "No results for $quoted", body: "Check the spelling or try fewer letters." }
+        }
+        .CalculatorOnly => if blank {
+            bloodtoys.ui_kit.EmptyState { icon: .Plus, title: "Type a calculation", body: "Such as 128*0.75, 0xFF or 72 F to C." }
+        } else {
+            bloodtoys.ui_kit.EmptyState { icon: .Plus, title: "No answer for $quoted", body: "Check the brackets and units, such as 12 pt to px." }
+        }
+        .WindowsOnly => if blank {
+            bloodtoys.ui_kit.EmptyState { icon: .Window, title: "No open windows" }
+        } else {
+            bloodtoys.ui_kit.EmptyState { icon: .Window, title: "No window matches $quoted", body: "Only windows that are open now are listed." }
+        }
+        .SteamGamesOnly => if blank {
+            bloodtoys.ui_kit.EmptyState { icon: .Play, title: "No Steam games found", body: "Installed games are listed here." }
+        } else {
+            bloodtoys.ui_kit.EmptyState { icon: .Play, title: "No game matches $quoted", body: "Only installed games are listed." }
+        }
+        .FilesOnly => if blank {
+            bloodtoys.ui_kit.EmptyState { icon: .Folder, title: "No files indexed" }
+        } else {
+            bloodtoys.ui_kit.EmptyState { icon: .Folder, title: "No file matches $quoted", body: "Check the spelling or try fewer letters." }
+        }
+        .ActionsOnly => bloodtoys.ui_kit.EmptyState { icon: .Command, title: "No command matches $quoted", body: "Delete the text after > to see every command." }
+    }
+}
+
+priv fn draw_results(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, page: PalettePage) {
+    if page.rows.len() == 0u64 {
+        v.col("none", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            if s.calc_preview is .None {
+                bloodtoys.ui_kit.empty_state(mut v, th, "empty", nothing_found(s.query)) { mut v =>
+                    if s.query.len() > 0u64 {
+                        bloodtoys.ui_kit.action_button(mut v, th, "clear", bloodtoys.ui_kit.Button { label: "Clear search" }, .ClearQuery)
+                    }
+                }
+            }
+        }
+        return
+    }
+    // Fixed parts of a row take about 210 pt with `Enter` showing; the title may use most of the rest.
+    let title_w = std.num.max<f32>(120.0, (v.vp().w - 210.0) * 0.72)
+    bloodtoys.ui_kit.scroll_view(mut v, "results", ui.Insets.all(0.0), 2.0) { mut v =>
+        for row in page.first..page.end {
+            let ix = page.rows[row]
+            v.col_ix(ix, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                result_row(mut v, "row", th, s.hits[ix], ix, ix == s.selected, title_w)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Footer
+// ---------------------------------------------------------------------------
+
+/// Quick prefix. Pressing the active one searches everything again. The control is `<key>`.
+priv fn prefix_chip(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, label: str, prefix: str, active: bool) {
+    let p = th.pal
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.bg_active } else { ui.Color.clear() })
+        hover_bg: .Some(p.bg_hover)
+        pressed_bg: .Some(p.bg_active)
+        color: .Some(if active { p.text_primary } else { p.text_secondary })
+        hover_color: .Some(p.text_primary)
+        font: ui.Font.aligned(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+        pad: ui.Insets.xy(bloodtoys.ui_kit.SP_8, 0.0)
+        radius: bloodtoys.ui_kit.RADIUS_SM
+    })
+    let next = if active { "" } else { prefix.clone() }
+    v.button_box(key, label, .Hug, .Fixed { pt: bloodtoys.ui_kit.CONTROL_28 }, st, .SetPrefix(next.clone()))
+    v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SetPrefix(next))
+}
+
+/// Which results are showing, with a way to the others. Drawn only when they need more than a page.
+priv fn draw_pager(mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, page: PalettePage) {
+    let total = page.rows.len()
+    let back = page.first >= page.size
+    let on = page.end < total
+    v.row("pager", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_4, align: .Center }) { mut v =>
+        bloodtoys.ui_kit.icon_button(mut v, th, "back", bloodtoys.ui_kit.IconButton {
+            name: "Previous results", icon: .ChevronLeft, size: bloodtoys.ui_kit.CONTROL_28, glyph: bloodtoys.ui_kit.ICON_12, disabled: !back
+        }, .SelectIndex(page.rows[if back { page.first - page.size } else { page.first }]))
+        bloodtoys.ui_kit.text_hug(mut v, "range", "${page.first + 1u64}–${page.end} of $total", bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), bloodtoys.ui_kit.LINE_CAPTION, th.pal.text_secondary)
+        bloodtoys.ui_kit.icon_button(mut v, th, "next", bloodtoys.ui_kit.IconButton {
+            name: "Next results", icon: .ChevronRight, size: bloodtoys.ui_kit.CONTROL_28, glyph: bloodtoys.ui_kit.ICON_12, disabled: !on
+        }, .SelectIndex(page.rows[if on { page.end } else { page.first }]))
+    }
+}
+
+priv fn draw_palette_footer(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, page: PalettePage) {
+    let scope = bloodtoys.launcher.parse_query(s.query).scope
+    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_8, bottom: 0.0 } })
+    v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_28 }, gap: bloodtoys.ui_kit.SP_4, align: .Center, style: st }) { mut v =>
+        prefix_chip(mut v, "calc", th, "= Calc", "= ", scope is .CalculatorOnly)
+        prefix_chip(mut v, "windows", th, "w: Windows", "w: ", scope is .WindowsOnly)
+        prefix_chip(mut v, "steam", th, "g: Steam", "g: ", scope is .SteamGamesOnly)
+        prefix_chip(mut v, "files", th, "f: Files", "f: ", scope is .FilesOnly)
+        prefix_chip(mut v, "commands", th, "> Commands", "> ", scope is .ActionsOnly)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if page.rows.len() > page.size { draw_pager(mut v, th, page) }
+        v.spacer("space", .Fixed { pt: bloodtoys.ui_kit.SP_8 }, .Fixed { pt: 1.0 })
+        bloodtoys.ui_kit.text_hug(mut v, "indexed", "${group_digits(s.total_indexed)} indexed", bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), bloodtoys.ui_kit.LINE_CAPTION, th.pal.text_muted)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame
+// ---------------------------------------------------------------------------
+
+/// Draws the palette into the whole window, designed for 720 × 480. Up, Down and the page keys move
+/// the selection, `Enter` runs it and `Escape` closes.
+pub fn draw_palette_view(s: PaletteViewState, mut v: ui.View<PaletteMsg>) {
+    let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
+    let page = PalettePage.of(s)
+    let card = calc_hit_index(s)
+    bloodtoys.ui_kit.overlay_panel(mut v, th, "palette", bloodtoys.ui_kit.OverlayPanel { h: .Fill, gap: bloodtoys.ui_kit.SP_8, acrylic: s.acrylic }) { mut v =>
+        v.row("search", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
+            bloodtoys.ui_kit.search_field(mut v, th, "field", "Search apps, windows, games and files", s.query, .ClearQuery, { move text => PaletteMsg.QueryChanged(move text) })
+            bloodtoys.ui_kit.status_pill(mut v, th, "scope", s.scope_label, if s.scope_label == "All" { .Neutral } else { .Ice })
+        }
+        if s.calc_preview is .Some(calc) {
+            calc_card(mut v, "answer", th, calc, card ?? 0u64, s.hits.is_empty() || card == .Some(s.selected))
+        }
+        draw_results(s, mut v, th, page)
+        draw_palette_footer(s, mut v, th, page)
+    }
+    v.key(ui.KeyIn.Up, ui.Mods {}, .MoveUp)
+    v.key(ui.KeyIn.Down, ui.Mods {}, .MoveDown)
+    if page.first >= page.size { v.key(ui.KeyIn.PageUp, ui.Mods {}, .SelectIndex(page.rows[page.first - page.size])) }
+    if page.end < page.rows.len() { v.key(ui.KeyIn.PageDown, ui.Mods {}, .SelectIndex(page.rows[page.end])) }
+    if !s.hits.is_empty() || s.calc_preview is .Some(_) { v.key(ui.KeyIn.Enter, ui.Mods {}, .ExecuteSelected) }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
+}

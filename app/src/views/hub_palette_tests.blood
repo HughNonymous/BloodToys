@@ -1,0 +1,666 @@
+/// Layout, contrast, speech and input tests for the hub and the command palette.
+///
+/// Every scene is laid out without a window or a GPU, so the suite is safe on a desktop in use.
+namespace bloodtoys.app
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+/// A hub and the last message it sent.
+priv struct HubProbe {
+    view: HubViewState
+    sent: Option<HubMsg> = .None
+}
+
+/// A palette and the last message it sent.
+priv struct PaletteProbe {
+    view: PaletteViewState
+    sent: Option<PaletteMsg> = .None
+}
+
+priv fn draw_hub_probe(p: HubProbe, mut v: ui.View<HubMsg>) { draw_hub_view(p.view, mut v) }
+
+priv fn on_hub_probe(mut p: HubProbe, move msg: HubMsg, move cmds: ui.Cmds<HubMsg>) -> ui.Cmds<HubMsg> {
+    p.sent = .Some(msg)
+    cmds
+}
+
+priv fn draw_palette_probe(p: PaletteProbe, mut v: ui.View<PaletteMsg>) { draw_palette_view(p.view, mut v) }
+
+priv fn on_palette_probe(mut p: PaletteProbe, move msg: PaletteMsg, move cmds: ui.Cmds<PaletteMsg>) -> ui.Cmds<PaletteMsg> {
+    p.sent = .Some(move msg)
+    cmds
+}
+
+/// Lays out one frame without a GPU.
+priv fn open_view<S, Msg: std.Storable>(s: S, w: f32, h: f32, draw: |S, mut ui.View<Msg>| -> ()) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(2048u64, w, h)
+    let sh = ui.FakeShell {}
+    let kind = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    scene
+}
+
+priv fn open_hub(s: HubViewState, w: f32, h: f32) -> ui.Scene<HubMsg> { open_view(s, w, h, draw_hub_view) }
+
+priv fn open_palette(s: PaletteViewState) -> ui.Scene<PaletteMsg> { open_view(s, 720.0, 480.0, draw_palette_view) }
+
+/// Every strict layout and contrast finding, one per line, with a 24 pt minimum hit target.
+priv fn view_findings<Msg>(scene: ui.Scene<Msg>, what: str) -> str {
+    let found = ui.lint_layout(scene, ui.LayoutLintConfig { min_hit_pt: 24.0, ..ui.LayoutLintConfig.strict() })
+    ui.lint_contrast(scene, ui.ContrastConfig { theme: .Dark, min_text: 4.5, min_ui: 3.0 }, mut found)
+    let report = ""
+    for f in found {
+        report.push("\n$what: ${f.detail}, ${f.measured} against ${f.limit} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}")
+    }
+    report
+}
+
+/// Resolves `grid/#12/action`, where `#12` is the thirteenth indexed child.
+priv fn view_id(path: str) -> ui.Id {
+    let id = ui.Id.root()
+    let start: u64 = 0u64
+    let n = path.len()
+    for i in 0u64..(n + 1u64) {
+        if i < n && path.byte(i) != '/' { continue }
+        let part: view str = path[start..i]
+        if part.byte(0u64) == '#' {
+            let ix: u64 = 0u64
+            for d in 1u64..part.len() { ix = ix * 10u64 + (part.byte(d) - '0').to_u64() }
+            id = id.index(ix)
+        } else {
+            id = id.child(part)
+        }
+        start = i + 1u64
+    }
+    id
+}
+
+/// Every control that does not say what `want` says, as `path: what it says`.
+priv fn spoken_diff<Msg>(scene: ui.Scene<Msg>, want: [(str, str)]) -> str {
+    let out = ""
+    for (path, text) in want {
+        let said = scene.a11y.speak(view_id(path))
+        if said != text { out.push("\n$path: $said") }
+    }
+    out
+}
+
+/// Strict findings alone, for the pages and states the views promise are clean.
+priv fn strict_findings<Msg>(scene: ui.Scene<Msg>) -> u64 { ui.lint_layout(scene, ui.LayoutLintConfig.strict()).len() }
+
+priv const HUB_SECTIONS: [HubSection; 11] = [
+    HubSection.Overview, HubSection.Taskbar, HubSection.Zones, HubSection.Launcher,
+    HubSection.AlwaysOnTop, HubSection.ColorPicker, HubSection.Peek, HubSection.Awake,
+    HubSection.PowerRename, HubSection.ImageResizer, HubSection.Settings,
+]
+
+/// Minimum, medium, default and very wide windows.
+priv const HUB_SIZES: [(f32, f32); 4] = [(720.0, 520.0), (960.0, 620.0), (1180.0, 760.0), (2200.0, 1200.0)]
+
+priv fn hub_on(section: HubSection) -> HubViewState {
+    let s = HubViewState.sample_showcase()
+    s.active_section = section
+    s
+}
+
+/// Path of the page inside its scroll region.
+priv fn page_path(section: HubSection) -> str { "hub/body/main/sheet/${section.key()}/center/page" }
+
+// ---------------------------------------------------------------------------
+// Hub layout
+// ---------------------------------------------------------------------------
+
+test "every hub page passes strict layout, contrast and hit target lint at every size" {
+    let report = ""
+    for section in HUB_SECTIONS {
+        for (w, h) in HUB_SIZES {
+            report.push(view_findings(open_hub(hub_on(section), w, h), "${section.title()} ${w}x$h"))
+        }
+    }
+    assert report == ""
+}
+
+test "hub pages stay clean in their other states" {
+    let report = ""
+    for section in HUB_SECTIONS {
+        let s = hub_on(section)
+        s.taskbar_live_mode = true
+        s.taskbar_style_idx = 4u64
+        s.taskbar_modified_count = 2u64
+        s.active_layout_idx = 2u64
+        s.hotkey_conflict_count = 3u32
+        s.live_ram_mb = 1024u32
+        s.refresh_hz = 0u32
+        s.pinned_count = 12u32
+        s.awake_mode_idx = 2u64
+        s.indexed_item_count = 148_203u32
+        s.status_banner = .Some("The configuration file has a mistake on line 14, so the last good settings are still in use.")
+        s.config.aot.use_accent_color = false
+        s.config.aot.round_corners = false
+        s.config.aot.frame_thickness_px = AOT_MAX_THICKNESS
+        s.config.zones.spacing = 0
+        for (w, h) in HUB_SIZES {
+            report.push(view_findings(open_hub(s, w, h), "${section.title()} ${w}x$h"))
+        }
+    }
+    assert report == ""
+}
+
+test "strict lint has nothing to say about the three main pages" {
+    for section in [HubSection.Overview, HubSection.Taskbar, HubSection.Zones] {
+        for i in 0u64..3u64 {
+            let (w, h) = HUB_SIZES[i]
+            let scene = open_hub(hub_on(section), w, h)
+            assert strict_findings(scene) == 0u64
+        }
+    }
+}
+
+test "a hub without layouts still draws" {
+    for section in [HubSection.Overview, HubSection.Zones] {
+        let s = hub_on(section)
+        s.zone_presets = []
+        assert view_findings(open_hub(s, 960.0, 620.0), section.title()) == ""
+    }
+}
+
+test "the hub frame keeps its geometry and never clips the rail" {
+    for (w, h) in HUB_SIZES {
+        let scene = open_hub(hub_on(.Overview), w, h)
+        let compact = w < bloodtoys.ui_kit.NAV_COMPACT_BELOW
+        let .Some(bar) = scene.rect_of(view_id("hub/top/titlebar")) else { assert false; return }
+        let .Some(nav) = scene.rect_of(view_id("hub/body/nav")) else { assert false; return }
+        let .Some(foot) = scene.rect_of(view_id("hub/footer")) else { assert false; return }
+        let .Some(first) = scene.rect_of(view_id("hub/body/nav/overview")) else { assert false; return }
+        let .Some(last) = scene.rect_of(view_id("hub/body/nav/image_resizer")) else { assert false; return }
+        let .Some(settings) = scene.rect_of(view_id("hub/body/nav/settings")) else { assert false; return }
+        assert bar.w == w && bar.h == 36.0
+        assert nav.w == (if compact { 56.0 } else { 220.0 })
+        assert nav.y == 36.0 && nav.y + nav.h == foot.y && foot.y + foot.h == h
+        assert first.h == last.h && last.h == settings.h
+        assert last.y + last.h < settings.y && settings.y + settings.h <= foot.y
+    }
+}
+
+test "the titlebar says whether the taskbar is live" {
+    for (w, h) in HUB_SIZES {
+        let safe = open_hub(hub_on(.Overview), w, h)
+        let s = hub_on(.Overview)
+        s.taskbar_live_mode = true
+        let live = open_hub(s, w, h)
+        let .Some(amber) = safe.rect_of(view_id("hub/top/titlebar/mode")) else { assert false; return }
+        let .Some(green) = live.rect_of(view_id("hub/top/mode/live")) else { assert false; return }
+        let .Some(search) = live.rect_of(view_id("hub/top/titlebar/search")) else { assert false; return }
+        assert safe.rect_of(view_id("hub/top/mode/live")) is .None && live.rect_of(view_id("hub/top/titlebar/mode")) is .None
+        assert green.x - amber.x < 1.0 && amber.x - green.x < 1.0 && green.y == amber.y
+        assert green.x + green.w < search.x
+    }
+}
+
+test "a page fills its sheet and centres on a very wide window" {
+    let path = view_id(page_path(.Overview))
+    let .Some(snug) = open_hub(hub_on(.Overview), 960.0, 620.0).rect_of(path) else { assert false; return }
+    let .Some(wide) = open_hub(hub_on(.Overview), 2200.0, 1200.0).rect_of(path) else { assert false; return }
+    assert snug.x >= 244.0 && snug.x < 246.0
+    assert snug.x + snug.w <= 936.0 && snug.w > 688.0
+    assert wide.w == HUB_PAGE_MAX_W
+    let left = wide.x - 220.0
+    let right = 2200.0 - wide.x - wide.w
+    assert left - right < 2.0 && right - left < 2.0
+}
+
+test "module cards in a row share one height and stay inside the page" {
+    for (w, h) in HUB_SIZES {
+        let scene = open_hub(hub_on(.Overview), w, h)
+        let page = page_path(.Overview)
+        let columns = HubFit.for_width(w).columns
+        let .Some(area) = scene.rect_of(view_id(page)) else { assert false; return }
+        for row in 0u64..(9u64 / columns) {
+            let .Some(first) = scene.rect_of(view_id("$page/modules/grid/#${row * columns}/card")) else { assert false; return }
+            for i in 1u64..columns {
+                let .Some(card) = scene.rect_of(view_id("$page/modules/grid/#${row * columns + i}/card")) else { assert false; return }
+                assert card.y == first.y && card.h == first.h && card.x > first.x
+                assert card.x + card.w <= area.x + area.w + 0.5
+            }
+        }
+    }
+}
+
+test "a card keeps its chord clear of its Configure button" {
+    for (w, h) in HUB_SIZES {
+        let scene = open_hub(hub_on(.Overview), w, h)
+        for i in 1u64..5u64 {
+            let foot = "${page_path(.Overview)}/modules/grid/#$i/card/body/foot"
+            let .Some(keys) = scene.rect_of(view_id("$foot/keys")) else { assert false; return }
+            let .Some(open) = scene.rect_of(view_id("$foot/open")) else { assert false; return }
+            assert keys.x + keys.w <= open.x
+        }
+    }
+}
+
+test "the page column count follows the window" {
+    assert HubFit.for_width(720.0).compact && HubFit.for_width(720.0).columns == 2u64
+    assert !HubFit.for_width(960.0).compact && HubFit.for_width(960.0).columns == 2u64
+    assert HubFit.for_width(1180.0).columns == 3u64
+    assert HubFit.for_width(0.0).columns == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// Hub content
+// ---------------------------------------------------------------------------
+
+test "the sample hub is honest about what is running" {
+    let s = HubViewState.sample_showcase()
+    assert !s.taskbar_live_mode && s.taskbar_modified_count == 0u64
+    assert active_layout_name(s) == "1 Big + 2 Small"
+    assert s.monitor_summary == "3840 × 2160 125%"
+    assert s.config.modules.awake == false && s.config.modules.image_resizer == false
+    assert modules_on_sentence(s.config.modules) == "Seven of nine modules are on."
+}
+
+test "module counts read as a sentence" {
+    let all = bloodtoys.utilities.ModulesConfig {}
+    let none = bloodtoys.utilities.ModulesConfig {
+        taskbar: false, zones: false, launcher: false, always_on_top: false, color_picker: false
+        peek: false, awake: false, power_rename: false, image_resizer: false
+    }
+    let one = none
+    one.peek = true
+    assert modules_on_sentence(all) == "All nine modules are on."
+    assert modules_on_sentence(none) == "None of nine modules are on."
+    assert modules_on_sentence(one) == "One of nine modules is on."
+}
+
+test "numbers and long names are formatted for reading" {
+    assert group_digits(0u64) == "0"
+    assert group_digits(999u64) == "999"
+    assert group_digits(1284u64) == "1,284"
+    assert group_digits(1_000_000u64) == "1,000,000"
+    assert count_of(1u64, "zone") == "1 zone"
+    assert count_of(3u64, "zone") == "3 zones"
+    assert elide("Focus", 5u64) == "Focus"
+    assert elide("Fokus läuft", 8u64) == "Fokus l…"
+    assert elide("ääää", 3u64) == "ää…"
+    assert elide("", 4u64) == ""
+}
+
+test "the quick switcher always offers the active layout and never repeats a label" {
+    let s = HubViewState.sample_showcase()
+    for max in [3u64, 4u64] {
+        for ix in 0u64..s.zone_presets.len() {
+            s.active_layout_idx = ix
+            let quick = quick_layouts(s, max)
+            assert quick.len() <= max && quick.len() >= 2u64
+            let active: u64 = 0u64
+            for i in 0u64..quick.len() {
+                if quick[i].ix == ix { active += 1u64 }
+                for j in 0u64..i { assert quick[i].label != quick[j].label && quick[i].ix != quick[j].ix }
+            }
+            assert active == 1u64
+        }
+    }
+    s.active_layout_idx = 99u64
+    assert quick_layouts(s, 3u64).len() == 3u64
+}
+
+test "layout previews cover the monitor without leaving it" {
+    for layout in bloodtoys.zones.builtin_presets() {
+        let rects = preview_rects(layout)
+        assert rects.len() == bloodtoys.zones.zone_count(layout)
+        for r in rects {
+            assert r.x >= 0.0 && r.y >= 0.0 && r.w > 0.0 && r.h > 0.0
+            assert r.x + r.w <= 1.001 && r.y + r.h <= 1.001
+        }
+    }
+}
+
+test "taskbar states come from the engine's own rules" {
+    let rules = bloodtoys.taskbar.preset_by_name("clear") ?? bloodtoys.taskbar.TaskbarRules.default()
+    assert appearance_label(rules.desktop).starts_with("Clear")
+    for name in TASKBAR_STYLES {
+        assert bloodtoys.taskbar.preset_by_name(name) is .Some(_)
+    }
+    let off = rules.desktop
+    off.color_rgba = 0x00000080u32
+    off.style = .Acrylic
+    assert appearance_label(off) == "Acrylic, 50% tint"
+    assert rule_label(bloodtoys.taskbar.StateRule.disabled_with(off)) == "Not set"
+}
+
+// ---------------------------------------------------------------------------
+// Hub accessibility and input
+// ---------------------------------------------------------------------------
+
+test "every overview control says its name, role and state" {
+    let scene = open_hub(hub_on(.Overview), 1180.0, 760.0)
+    let page = page_path(.Overview)
+    let diff = spoken_diff(scene, [
+        ("hub/top/titlebar/search/action", "Search, button"),
+        ("hub/body/nav/overview/action", "Overview, button, selected"),
+        ("hub/body/nav/taskbar/action", "Taskbar, button, On"),
+        ("hub/body/nav/awake/action", "Awake, button, Off"),
+        ("hub/body/nav/settings/action", "Settings, button"),
+        ("$page/header/title", "Overview, heading"),
+        ("$page/zones/body/feature/copy/head/title", "Window Zones, heading"),
+        ("$page/zones/body/feature/copy/layouts/items/1 Big + 2 Small", "1 Big + 2 Small, button, selected"),
+        ("$page/zones/body/feature/copy/layouts/items/4 Grid", "4 Grid, button"),
+        ("$page/zones/body/feature/copy/actions/edit/action", "Edit layout, button"),
+        ("$page/zones/body/feature/copy/actions/import/action", "Import PowerToys layouts, button"),
+        ("$page/modules/grid/#0/card/body/head/toggle/action", "Taskbar, switch, checked"),
+        ("$page/modules/grid/#6/card/body/head/toggle/action", "Awake, switch"),
+        ("$page/modules/grid/#2/card/body/foot/open/action", "Configure Command Palette, button"),
+    ])
+    assert diff == ""
+}
+
+test "a compact hub rail still names every page" {
+    let scene = open_hub(hub_on(.Peek), 720.0, 520.0)
+    let diff = spoken_diff(scene, [
+        ("hub/body/nav/overview/action", "Overview, button"),
+        ("hub/body/nav/peek/action", "Peek, button, On, selected"),
+        ("hub/body/nav/image_resizer/action", "Image Resizer, button, Off"),
+    ])
+    assert diff == ""
+}
+
+test "module pages say their name, role and state" {
+    let taskbar = open_hub(hub_on(.Taskbar), 1180.0, 760.0)
+    let page = page_path(.Taskbar)
+    let diff = spoken_diff(taskbar, [
+        ("$page/header/title", "Taskbar, heading"),
+        ("$page/module/body/enable/control/toggle/action", "Enable Taskbar, switch, checked"),
+        ("$page/look/card/body/style/choice/items/Clear", "Clear, button, selected"),
+        ("$page/look/card/body/style/choice/items/Acrylic", "Acrylic, button"),
+        ("$page/look/card/body/live/control/toggle/action", "Live taskbar, switch"),
+        ("$page/tools/card/body/import/control/button/action", "Import TranslucentTB, button"),
+        ("$page/tools/card/body/restore/control/button/action", "Restore taskbar now, button"),
+    ])
+    let zones = open_hub(hub_on(.Zones), 1180.0, 760.0)
+    page = page_path(.Zones)
+    diff.push(spoken_diff(zones, [
+        ("$page/active/body/feature/copy/head/name", "1 Big + 2 Small, heading"),
+        ("$page/layouts/grid/#0/tile/action", "1 Big + 2 Small, button, 3 zones, selected"),
+        ("$page/layouts/grid/#2/tile/action", "4 Grid, button, 4 zones"),
+        ("$page/snapping/card/body/shift/control/toggle/action", "Shift + Drag, switch, checked"),
+        ("$page/snapping/card/body/sensitivity/control/step/dec/action", "Decrease sensitivity, button"),
+        ("$page/snapping/card/body/spacing/control/step/inc/action", "Increase spacing, button"),
+    ]))
+    assert diff == ""
+}
+
+/// Presses `path` on `section` and returns what the hub sent. The window is tall enough to show the
+/// whole page, because a control scrolled out of sight cannot be pressed.
+priv fn pressed(section: HubSection, path: str) -> Option<HubMsg> {
+    let app = HubProbe { view: hub_on(section) }
+    let scene = open_view(app, 1180.0, 2400.0, draw_hub_probe)
+    let full = if path.starts_with("hub/") { path.clone() } else { "${page_path(section)}/$path" }
+    scene.input_with(mut app, .Activate { id: view_id(full) }, draw_hub_probe, on_hub_probe)
+    app.sent
+}
+
+test "every hub control sends its own message" {
+    let sends: [(HubSection, str, HubMsg); 41] = [
+        (HubSection.Overview, "hub/top/titlebar/search/action", HubMsg.OpenPalette),
+        (HubSection.Overview, "hub/body/nav/zones/action", HubMsg.SelectSection(HubSection.Zones)),
+        (HubSection.Overview, "hub/body/nav/settings/action", HubMsg.SelectSection(HubSection.Settings)),
+        (HubSection.Overview, "zones/body/feature/copy/layouts/items/4 Grid", HubMsg.ZonesSelectLayout(2u64)),
+        (HubSection.Overview, "zones/body/feature/copy/actions/edit/action", HubMsg.ZonesOpenEditor),
+        (HubSection.Overview, "zones/body/feature/copy/actions/import/action", HubMsg.ZonesImportPowerToys),
+        (HubSection.Overview, "modules/grid/#5/card/body/head/toggle/action", HubMsg.ToggleModule(HubSection.Peek)),
+        (HubSection.Overview, "modules/grid/#5/card/body/foot/open/action", HubMsg.SelectSection(HubSection.Peek)),
+        (HubSection.Taskbar, "module/body/enable/control/toggle/action", HubMsg.ToggleModule(HubSection.Taskbar)),
+        (HubSection.Taskbar, "look/card/body/style/choice/items/Blur", HubMsg.TaskbarSelectStyle(3u64)),
+        (HubSection.Taskbar, "look/card/body/live/control/toggle/action", HubMsg.TaskbarToggleLive),
+        (HubSection.Taskbar, "tools/card/body/import/control/button/action", HubMsg.TaskbarImportTtb),
+        (HubSection.Taskbar, "tools/card/body/restore/control/button/action", HubMsg.TaskbarRestoreNow),
+        (HubSection.Zones, "active/body/feature/copy/actions/edit/action", HubMsg.ZonesOpenEditor),
+        (HubSection.Zones, "active/body/feature/copy/actions/import/action", HubMsg.ZonesImportPowerToys),
+        (HubSection.Zones, "layouts/grid/#4/tile/action", HubMsg.ZonesSelectLayout(4u64)),
+        (HubSection.Zones, "snapping/card/body/shift/control/toggle/action", HubMsg.ZonesToggleShiftDrag),
+        (HubSection.Zones, "snapping/card/body/gaps/control/toggle/action", HubMsg.ZonesToggleShowSpacing),
+        (HubSection.Zones, "snapping/card/body/spacing/control/step/dec/action", HubMsg.ZonesStepSpacing(-4)),
+        (HubSection.Zones, "snapping/card/body/spacing/control/step/inc/action", HubMsg.ZonesStepSpacing(4)),
+        (HubSection.Zones, "snapping/card/body/sensitivity/control/step/dec/action", HubMsg.ZonesStepSensitivity(-5)),
+        (HubSection.Zones, "snapping/card/body/sensitivity/control/step/inc/action", HubMsg.ZonesStepSensitivity(5)),
+        (HubSection.Launcher, "launch/body/line/open/action", HubMsg.OpenPalette),
+        (HubSection.AlwaysOnTop, "frame/card/body/thickness/control/step/dec/action", HubMsg.AotStepThickness(-1)),
+        (HubSection.AlwaysOnTop, "frame/card/body/thickness/control/step/inc/action", HubMsg.AotStepThickness(1)),
+        (HubSection.AlwaysOnTop, "frame/card/body/corners/control/toggle/action", HubMsg.AotToggleRoundCorners),
+        (HubSection.AlwaysOnTop, "frame/card/body/accent/control/toggle/action", HubMsg.AotToggleAccentColor),
+        (HubSection.AlwaysOnTop, "frame/card/body/games/control/toggle/action", HubMsg.AotToggleGameMode),
+        (HubSection.ColorPicker, "launch/body/line/open/action", HubMsg.ColorPickerLaunch),
+        (HubSection.Peek, "launch/body/line/open/action", HubMsg.PeekOpenSample),
+        (HubSection.Awake, "module/body/enable/control/toggle/action", HubMsg.ToggleModule(HubSection.Awake)),
+        (HubSection.Awake, "mode/card/body/pick/choice/items/Indefinite", HubMsg.AwakeSelectMode(1u64)),
+        (HubSection.Awake, "mode/card/body/pick/choice/items/Timed", HubMsg.AwakeSelectMode(2u64)),
+        (HubSection.Awake, "mode/card/body/screen/control/toggle/action", HubMsg.AwakeToggleKeepScreen),
+        (HubSection.PowerRename, "launch/body/line/open/action", HubMsg.PowerRenameOpen),
+        (HubSection.PowerRename, "module/body/enable/control/toggle/action", HubMsg.ToggleModule(HubSection.PowerRename)),
+        (HubSection.ImageResizer, "launch/body/line/open/action", HubMsg.ImageResizerOpen),
+        (HubSection.Settings, "config/card/body/file/control/buttons/reload/action", HubMsg.ConfigReloadToml),
+        (HubSection.Settings, "config/card/body/file/control/buttons/save/action", HubMsg.ConfigSaveToml),
+        (HubSection.Settings, "safety/card/body/restore/control/button/action", HubMsg.EmergencyRestoreAll),
+        (HubSection.Settings, "hub/body/nav/overview/action", HubMsg.SelectSection(HubSection.Overview)),
+    ]
+    let wrong = ""
+    for (section, path, want) in sends {
+        let got = pressed(section, path)
+        if got != .Some(want) { wrong.push("\n${section.title()} $path") }
+    }
+    assert wrong == ""
+}
+
+test "a status banner can be dismissed and Escape closes the hub" {
+    let app = HubProbe { view: hub_on(.Overview) }
+    app.view.status_banner = .Some("Settings saved.")
+    let scene = open_view(app, 1180.0, 760.0, draw_hub_probe)
+    scene.input_with(mut app, .Activate { id: view_id("${page_path(.Overview)}/status/actions/dismiss/action") }, draw_hub_probe, on_hub_probe)
+    assert app.sent == .Some(HubMsg.DismissBanner)
+    scene.input_with(mut app, .Key { key: ui.KeyIn.Escape }, draw_hub_probe, on_hub_probe)
+    assert app.sent == .Some(HubMsg.Close)
+}
+
+test "steppers stop at the ends of their range" {
+    let app = HubProbe { view: hub_on(.Zones) }
+    app.view.config.zones.spacing = 0
+    app.view.config.zones.sensitivity_radius = bloodtoys.zones.MAX_SENSITIVITY_RADIUS
+    let scene = open_view(app, 1180.0, 760.0, draw_hub_probe)
+    let rows = "${page_path(.Zones)}/snapping/card/body"
+    for path in ["$rows/spacing/control/step/dec/action", "$rows/sensitivity/control/step/inc/action"] {
+        scene.input_with(mut app, .Activate { id: view_id(path) }, draw_hub_probe, on_hub_probe)
+        assert app.sent is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Palette layout
+// ---------------------------------------------------------------------------
+
+priv fn palette_for(query: str) -> PaletteViewState { PaletteViewState.from_catalog(sample_catalog(), query, SAMPLE_NOW_MS) }
+
+test "the palette passes strict layout, contrast and hit target lint in every state" {
+    let queries: [str; 18] = [
+        "", "co", "w:", "w: rel", "g:", "f:", ">", "> ta", "=", "= 2 +", "= pi",
+        "3840 / 1.25", "1 GB to MiB", "0xFF", "zzqqx", "g: zzqqx", "w: a window title long enough to need cutting short", "> zzqqx",
+    ]
+    let report = ""
+    for q in queries {
+        report.push(view_findings(open_palette(palette_for(q)), "\"$q\""))
+        let solid = palette_for(q)
+        solid.acrylic = false
+        solid.selected = 3u64
+        report.push(view_findings(open_palette(solid), "\"$q\" solid"))
+    }
+    report.push(view_findings(open_palette(PaletteViewState.sample_showcase()), "sample"))
+    assert report == ""
+}
+
+test "strict lint has nothing to say about the four palette states" {
+    for q in ["", "co", "3840 / 1.25", "zzqqx"] {
+        assert strict_findings(open_palette(palette_for(q))) == 0u64
+    }
+}
+
+test "a long title gives way before the kind and the Enter key" {
+    let s = palette_for("window")
+    let hit = s.hits[0u64].clone()
+    hit.title = "Quarterly planning notes and a window title that runs far past anything the palette has room for – Notepad"
+    hit.match_positions = [0u64, 1u64, 60u64, 100u64]
+    s.hits = [hit.clone(), hit]
+    let scene = open_palette(s)
+    assert view_findings(scene, "long title") == ""
+    let line = "palette/body/results/#0/row/line"
+    let .Some(row) = scene.rect_of(view_id(line)) else { assert false; return }
+    let .Some(title) = scene.rect_of(view_id("$line/title")) else { assert false; return }
+    let .Some(enter) = scene.rect_of(view_id("$line/enter")) else { assert false; return }
+    let .Some(kind) = scene.rect_of(view_id("$line/kind")) else { assert false; return }
+    assert title.w > 200.0 && title.x + title.w <= enter.x
+    assert enter.x + enter.w <= kind.x && kind.x + kind.w <= row.x + row.w
+}
+
+test "a full page of results fits without scrolling" {
+    for q in ["", ">"] {
+        let scene = open_palette(palette_for(q))
+        let .Some(list) = scene.rect_of(view_id("palette/body/results")) else { assert false; return }
+        let page = PalettePage.of(palette_for(q))
+        assert page.end - page.first == PALETTE_PAGE_ROWS
+        let last = page.rows[page.end - 1u64]
+        assert scene.rect_of(view_id("palette/body/results/#$last/row")) is .Some(r) && r.y + r.h <= list.y + list.h
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Palette content
+// ---------------------------------------------------------------------------
+
+test "from_catalog routes prefixes and answers sums" {
+    let scopes: [(str, str); 7] = [
+        ("co", "All"), ("= 1 + 1", "Calc"), ("w: rel", "Windows"), ("g: con", "Steam"),
+        ("f: conf", "Files"), ("> reload", "Commands"), ("", "All"),
+    ]
+    for (q, label) in scopes { assert palette_for(q).scope_label == label }
+    assert palette_for("co").calc_preview is .None
+    assert palette_for("= pi").calc_preview is .Some(_)
+    let sum = palette_for("3840 / 1.25")
+    assert sum.calc_preview is .Some(c) && c.formatted == "3072"
+    assert calc_hit_index(sum) == .Some(0u64)
+    assert palette_for("zzqqx").hits.is_empty()
+    assert palette_for("co").total_indexed == sample_catalog().len()
+}
+
+test "the sample palette mixes apps, windows, games and commands" {
+    let s = PaletteViewState.sample_showcase()
+    let kinds: [bloodtoys.launcher.EntryKind; 4] = [.App, .Window, .SteamGame, .Action]
+    let page = PalettePage.of(s)
+    for kind in kinds {
+        let seen = false
+        for i in page.first..page.end { if s.hits[page.rows[i]].kind == kind { seen = true } }
+        assert seen
+    }
+    assert s.hits[0u64].match_positions.len() > 0u64
+}
+
+test "match positions merge into whole-character runs" {
+    let spans = match_spans("Visual Studio Code", [14u64, 15u64])
+    assert spans.len() == 1u64 && spans[0u64].start == 14u64 && spans[0u64].end == 16u64
+    let split = match_spans("Color Picker", [0u64, 6u64])
+    assert split.len() == 2u64 && split[1u64].start == 6u64 && split[1u64].end == 7u64
+    let wide = match_spans("Über", [0u64, 2u64])
+    assert wide.len() == 1u64 && wide[0u64].end == 3u64
+    assert match_spans("abc", [1u64, 1u64, 0u64, 9u64]).len() == 1u64
+    assert match_spans("Über", [1u64]).len() == 0u64
+}
+
+test "pages keep the selected result on screen" {
+    let s = palette_for(">")
+    let total = s.hits.len()
+    assert total > PALETTE_PAGE_ROWS
+    for i in 0u64..total {
+        s.selected = i
+        let page = PalettePage.of(s)
+        assert page.first <= i && i < page.end && page.end - page.first <= PALETTE_PAGE_ROWS
+    }
+    s.selected = 9_999u64
+    assert PalettePage.of(s).first == 0u64
+    let sum = palette_for("3840 / 1.25")
+    assert PalettePage.of(sum).rows.len() == sum.hits.len() - 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Palette accessibility and input
+// ---------------------------------------------------------------------------
+
+test "palette controls say their name, role and state" {
+    let s = palette_for("> reload")
+    let hit = s.hits[0u64].clone()
+    let diff = spoken_diff(open_palette(s), [
+        ("palette/body/search/field/line/input", "Search apps, windows, games and files, text field, > reload"),
+        ("palette/body/search/field/line/clear/action", "Clear search, button"),
+        ("palette/body/results/#0/row/action", "${hit.title}, button, Command, ${hit.subtitle}, selected"),
+        ("palette/body/footer/calc", "= Calc, button"),
+        ("palette/body/footer/commands", "> Commands, button, selected"),
+    ])
+    diff.push(spoken_diff(open_palette(palette_for("3840 / 1.25")), [
+        ("palette/body/answer/action", "3072, button, Copy, 3840 / 1.25 = 3072, selected"),
+    ]))
+    diff.push(spoken_diff(open_palette(palette_for("zzqqx")), [
+        ("palette/body/none/empty/actions/clear/action", "Clear search, button"),
+    ]))
+    assert diff == ""
+    // `speak` prints non-ASCII bytes as `?`, so the quotes around the query are left out here.
+    let nothing = open_palette(palette_for("zzqqx")).a11y.speak(view_id("palette/body/none/empty/copy/title"))
+    assert nothing.contains("zzqqx") && nothing.ends_with(", heading")
+}
+
+/// Sends one input to a palette showing `s` with `focus` focused, and returns what it sent.
+priv fn palette_sends(s: PaletteViewState, focus: ui.Id, input: ui.Input) -> Option<PaletteMsg> {
+    let app = PaletteProbe { view: s.clone() }
+    let scene = open_view(app, 720.0, 480.0, draw_palette_probe)
+    scene.input_with(mut app, .Focus { id: focus }, draw_palette_probe, on_palette_probe)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw_palette_probe)
+    app.sent = .None
+    scene.input_with(mut app, input, draw_palette_probe, on_palette_probe)
+    app.sent.clone()
+}
+
+test "arrows, Enter and Escape work while the field has focus" {
+    let s = palette_for("co")
+    let field = palette_input_id()
+    assert palette_sends(s, field, .Key { key: ui.KeyIn.Up }) == .Some(PaletteMsg.MoveUp)
+    assert palette_sends(s, field, .Key { key: ui.KeyIn.Down }) == .Some(PaletteMsg.MoveDown)
+    assert palette_sends(s, field, .Key { key: ui.KeyIn.Enter }) == .Some(PaletteMsg.ExecuteSelected)
+    assert palette_sends(s, field, .Key { key: ui.KeyIn.Escape }) == .Some(PaletteMsg.Close)
+    assert palette_sends(s, field, .Commit { text: "n" }) is .Some(PaletteMsg.QueryChanged(text)) && text.len() == 3u64
+}
+
+test "Enter runs what has focus and nothing when there is nothing to run" {
+    let s = palette_for("co")
+    assert palette_sends(s, view_id("palette/body/results/#2/row/action"), .Key { key: ui.KeyIn.Enter }) == .Some(PaletteMsg.ExecuteIndex(2u64))
+    assert palette_sends(s, view_id("palette/body/footer/steam"), .Key { key: ui.KeyIn.Enter }) == .Some(PaletteMsg.SetPrefix("g: "))
+    assert palette_sends(palette_for("zzqqx"), palette_input_id(), .Key { key: ui.KeyIn.Enter }) is .None
+}
+
+test "page keys and the pager reach every result" {
+    let s = palette_for(">")
+    let field = palette_input_id()
+    assert palette_sends(s, field, .Key { key: ui.KeyIn.PageDown }) == .Some(PaletteMsg.SelectIndex(7u64))
+    assert palette_sends(s, field, .Key { key: ui.KeyIn.PageUp }) is .None
+    s.selected = 8u64
+    assert palette_sends(s, field, .Key { key: ui.KeyIn.PageUp }) == .Some(PaletteMsg.SelectIndex(0u64))
+    let back = view_id("palette/body/footer/pager/back/action")
+    assert palette_sends(s, field, .Activate { id: back }) == .Some(PaletteMsg.SelectIndex(0u64))
+}
+
+test "palette buttons send their message" {
+    let field = palette_input_id()
+    let co = palette_for("co")
+    assert palette_sends(co, field, .Activate { id: view_id("palette/body/results/#1/row/action") }) == .Some(PaletteMsg.ExecuteIndex(1u64))
+    assert palette_sends(co, field, .Activate { id: view_id("palette/body/search/field/line/clear/action") }) == .Some(PaletteMsg.ClearQuery)
+    assert palette_sends(co, field, .Activate { id: view_id("palette/body/footer/windows") }) == .Some(PaletteMsg.SetPrefix("w: "))
+    assert palette_sends(palette_for("w:"), field, .Activate { id: view_id("palette/body/footer/windows") }) == .Some(PaletteMsg.SetPrefix(""))
+    assert palette_sends(palette_for("zzqqx"), field, .Activate { id: view_id("palette/body/none/empty/actions/clear/action") }) == .Some(PaletteMsg.ClearQuery)
+    assert palette_sends(palette_for("3840 / 1.25"), field, .Activate { id: view_id("palette/body/answer/action") }) == .Some(PaletteMsg.ExecuteIndex(0u64))
+}
