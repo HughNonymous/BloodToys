@@ -1,0 +1,144 @@
+/// Unit tests and `pkg/verify` property proofs for Awake state machine (`awake.blood`).
+namespace bloodtoys.utilities
+
+test "awake mode transitions, display flag, and timer expiry release mask" {
+    let st = AwakeState.new(true)
+    assert !st.is_active()
+    assert st.current_flags() == ExecutionFlags {
+        continuous: true,
+        system_required: false,
+        display_required: false,
+        raw_win32_mask: 0x8000_0000u32,
+    }
+
+    // Setting Indefinite emits ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED.
+    let f1 = st.set_mode(AwakeMode.Indefinite, true)
+    assert f1 == .Some(ExecutionFlags {
+        continuous: true,
+        system_required: true,
+        display_required: true,
+        raw_win32_mask: 0x8000_0003u32,
+    })
+    // Redundant call produces no redundant OS call.
+    assert st.set_mode(AwakeMode.Indefinite, true) is .None
+
+    // Turning keep_screen_on off clears ES_DISPLAY_REQUIRED.
+    let f2 = st.set_mode(AwakeMode.Indefinite, false)
+    assert f2 == .Some(ExecutionFlags {
+        continuous: true,
+        system_required: true,
+        display_required: false,
+        raw_win32_mask: 0x8000_0001u32,
+    })
+
+    // Timed mode counts down and releases cleanly on expiry.
+    assert st.set_mode(AwakeMode.Timed { remaining_ms: 5_000u64 }, true) == .Some(ExecutionFlags.for_awake(true))
+    assert st.tick(2_000u64, 10_000u64) is .None
+    assert st.remaining_ms(10_000u64) == .Some(3_000u64)
+    let expired = st.tick(3_000u64, 13_000u64)
+    assert expired == .Some(ExecutionFlags.release())
+    assert st.mode == AwakeMode.Off
+    assert st.tick(1_000u64, 14_000u64) is .None
+
+    // ExpireAt transitions to Off when wall-clock passes deadline.
+    assert st.set_mode_at(AwakeMode.ExpireAt { deadline_epoch_ms: 20_000u64 }, false, 15_000u64)
+        == .Some(ExecutionFlags.for_awake(false))
+    assert st.tick(1_000u64, 19_999u64) is .None
+    assert st.tick(1u64, 20_000u64) == .Some(ExecutionFlags.release())
+    assert st.mode == AwakeMode.Off
+
+    // Shutdown unconditionally yields clean ES_CONTINUOUS-only release mask.
+    let _ = st.set_mode(AwakeMode.Indefinite, true)
+    let rel = st.shutdown()
+    assert rel == ExecutionFlags.release()
+    assert !rel.system_required && !rel.display_required
+    assert rel.raw_win32_mask == 0x8000_0000u32
+    assert st.mode == AwakeMode.Off
+}
+
+test "verify property: awake Off and expired states always release sleep locks" {
+    verify.property(verify.TrialOptions { seed: 4404u64, trials: 250u64, name: "awake_release_safety" }) { mut t =>
+        let st = AwakeState.new(t.bool())
+        let now: u64 = 1_000_000u64
+        let steps = t.uint_span(1u64, 30u64)
+
+        for _ in 0u64..steps {
+            let op = t.pick(6u64)
+            let screen = t.bool()
+            match op {
+                0u64 => {
+                    let _ = st.set_mode(AwakeMode.Off, screen)
+                    let f = st.current_flags()
+                    if f.system_required || f.display_required || f.raw_win32_mask != 0x8000_0000u32 {
+                        return false
+                    }
+                },
+                1u64 => {
+                    let _ = st.set_mode(AwakeMode.Indefinite, screen)
+                },
+                2u64 => {
+                    let dur = t.uint_span(0u64, 10_000u64)
+                    let _ = st.set_mode(AwakeMode.Timed { remaining_ms: dur }, screen)
+                    if dur == 0u64 {
+                        let f = st.current_flags()
+                        if st.mode != AwakeMode.Off || f.system_required || f.display_required || f.raw_win32_mask != 0x8000_0000u32 {
+                            return false
+                        }
+                    }
+                },
+                3u64 => {
+                    let delta = t.int_span(-500i64, 10_000i64)
+                    let deadline = if delta < 0i64 { now - (-delta).to_u64() } else { now + delta.to_u64() }
+                    let _ = st.set_mode_at(AwakeMode.ExpireAt { deadline_epoch_ms: deadline }, screen, now)
+                    if now >= deadline {
+                        let f = st.current_flags()
+                        if st.mode != AwakeMode.Off || f.system_required || f.display_required || f.raw_win32_mask != 0x8000_0000u32 {
+                            return false
+                        }
+                    }
+                },
+                4u64 => {
+                    let dt = t.uint_span(0u64, 15_000u64)
+                    now = now + dt
+                    let was_expiring = match st.mode {
+                        AwakeMode.Timed { remaining_ms } => dt >= remaining_ms,
+                        AwakeMode.ExpireAt { deadline_epoch_ms } => now >= deadline_epoch_ms,
+                        _ => false,
+                    }
+                    let emitted = st.tick(dt, now)
+                    if was_expiring {
+                        if st.mode != AwakeMode.Off {
+                            return false
+                        }
+                        if emitted is .Some(ef) {
+                            if ef.system_required || ef.display_required || ef.raw_win32_mask != 0x8000_0000u32 {
+                                return false
+                            }
+                        }
+                        let cf = st.current_flags()
+                        if cf.system_required || cf.display_required || cf.raw_win32_mask != 0x8000_0000u32 {
+                            return false
+                        }
+                    }
+                },
+                _ => {
+                    let rel = st.shutdown()
+                    if st.mode != AwakeMode.Off || rel.system_required || rel.display_required || rel.raw_win32_mask != 0x8000_0000u32 {
+                        return false
+                    }
+                },
+            }
+
+            // Global state invariant at every step.
+            if st.mode == AwakeMode.Off {
+                let f = st.current_flags()
+                if f.system_required || f.display_required || f.raw_win32_mask != 0x8000_0000u32 {
+                    return false
+                }
+            }
+        }
+
+        let final_rel = st.shutdown()
+        !final_rel.system_required && !final_rel.display_required && final_rel.raw_win32_mask == 0x8000_0000u32
+    }
+}

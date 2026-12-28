@@ -1,0 +1,195 @@
+/// Pure Awake keep-alive state machine producing Win32 `SetThreadExecutionState` flag masks.
+namespace bloodtoys.utilities
+
+/// Win32 `ES_CONTINUOUS` flag (`0x80000000`): persists until the next call clearing flags.
+pub const ES_CONTINUOUS: u32 = 0x8000_0000u32
+
+/// Win32 `ES_SYSTEM_REQUIRED` flag (`0x00000001`): prevents automatic system sleep.
+pub const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001u32
+
+/// Win32 `ES_DISPLAY_REQUIRED` flag (`0x00000002`): prevents automatic display sleep.
+pub const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002u32
+
+/// Awake operating mode.
+@derive(Copy, Eq, Show)
+pub enum AwakeMode {
+    Off,
+    Indefinite,
+    Timed { remaining_ms: u64 },
+    ExpireAt { deadline_epoch_ms: u64 },
+}
+
+/// Decoded and raw Win32 `SetThreadExecutionState` flags.
+@derive(Copy, Eq, Show)
+pub struct ExecutionFlags {
+    pub continuous: bool,
+    pub system_required: bool,
+    pub display_required: bool,
+    pub raw_win32_mask: u32,
+}
+
+/// Returns the clean release flags (`ES_CONTINUOUS` only, `0x80000000`) allowing normal sleep.
+pub fn ExecutionFlags.release() -> ExecutionFlags {
+    ExecutionFlags {
+        continuous: true,
+        system_required: false,
+        display_required: false,
+        raw_win32_mask: ES_CONTINUOUS,
+    }
+}
+
+/// Returns active keep-alive flags for the given `keep_screen_on` setting.
+pub fn ExecutionFlags.for_awake(keep_screen_on: bool) -> ExecutionFlags {
+    let mask = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | (if keep_screen_on { ES_DISPLAY_REQUIRED } else { 0u32 })
+    ExecutionFlags {
+        continuous: true,
+        system_required: true,
+        display_required: keep_screen_on,
+        raw_win32_mask: mask,
+    }
+}
+
+/// Pure Awake state machine tracking active mode, display preference, and last emitted Win32 mask.
+@derive(Copy, Eq, Show)
+pub struct AwakeState {
+    pub mode: AwakeMode,
+    pub keep_screen_on: bool,
+    pub last_applied: ExecutionFlags,
+}
+
+/// Creates a new `AwakeState` initialized to `AwakeMode.Off` with clean release flags.
+pub fn AwakeState.new(keep_screen_on: bool) -> AwakeState {
+    AwakeState {
+        mode: AwakeMode.Off,
+        keep_screen_on,
+        last_applied: ExecutionFlags.release(),
+    }
+}
+
+/// Returns `true` when Awake is currently keeping the system awake.
+pub fn AwakeState.is_active(s: AwakeState) -> bool {
+    !(s.mode is AwakeMode.Off)
+}
+
+/// Returns the Win32 `ExecutionFlags` corresponding to the current state.
+///
+/// Safety invariant: `Off` and zero-remaining `Timed` states ALWAYS produce `ExecutionFlags.release()`
+/// (`system_required == false && display_required == false && raw_win32_mask == 0x80000000`).
+pub fn AwakeState.current_flags(s: AwakeState) -> ExecutionFlags {
+    match s.mode {
+        AwakeMode.Off => ExecutionFlags.release(),
+        AwakeMode.Indefinite => ExecutionFlags.for_awake(s.keep_screen_on),
+        AwakeMode.Timed { remaining_ms } => {
+            if remaining_ms == 0u64 {
+                ExecutionFlags.release()
+            } else {
+                ExecutionFlags.for_awake(s.keep_screen_on)
+            }
+        },
+        AwakeMode.ExpireAt { .. } => ExecutionFlags.for_awake(s.keep_screen_on),
+    }
+}
+
+/// Returns remaining milliseconds for timed/deadline modes, or `.None` for `Off`/`Indefinite`.
+pub fn AwakeState.remaining_ms(s: AwakeState, now_epoch_ms: u64) -> Option<u64> {
+    match s.mode {
+        AwakeMode.Off => .None,
+        AwakeMode.Indefinite => .None,
+        AwakeMode.Timed { remaining_ms } => .Some(remaining_ms),
+        AwakeMode.ExpireAt { deadline_epoch_ms } => {
+            if now_epoch_ms >= deadline_epoch_ms {
+                .Some(0u64)
+            } else {
+                .Some(deadline_epoch_ms - now_epoch_ms)
+            }
+        },
+    }
+}
+
+/// Switches mode and display preference, returning `.Some(flags)` only when the effective Win32
+/// execution-state mask changes.
+pub fn AwakeState.set_mode(
+    mut s: AwakeState,
+    mode: AwakeMode,
+    keep_screen_on: bool,
+) -> Option<ExecutionFlags> {
+    let normalized = match mode {
+        AwakeMode.Timed { remaining_ms } => {
+            if remaining_ms == 0u64 { AwakeMode.Off } else { AwakeMode.Timed { remaining_ms } }
+        },
+        other => other,
+    }
+    s.mode = normalized
+    s.keep_screen_on = keep_screen_on
+    let next = s.current_flags()
+    if next != s.last_applied {
+        s.last_applied = next
+        .Some(next)
+    } else {
+        .None
+    }
+}
+
+/// Switches mode with an explicit current wall-clock timestamp so already-elapsed `ExpireAt`
+/// deadlines normalize immediately to `AwakeMode.Off`.
+pub fn AwakeState.set_mode_at(
+    mut s: AwakeState,
+    mode: AwakeMode,
+    keep_screen_on: bool,
+    now_epoch_ms: u64,
+) -> Option<ExecutionFlags> {
+    let normalized = match mode {
+        AwakeMode.ExpireAt { deadline_epoch_ms } => {
+            if now_epoch_ms >= deadline_epoch_ms {
+                AwakeMode.Off
+            } else {
+                AwakeMode.ExpireAt { deadline_epoch_ms }
+            }
+        },
+        other => other,
+    }
+    s.set_mode(normalized, keep_screen_on)
+}
+
+/// Advances timers by `elapsed_ms` at timestamp `now_epoch_ms`.
+///
+/// Automatically transitions expired `Timed` and `ExpireAt` states to `AwakeMode.Off` and returns
+/// `.Some(ExecutionFlags.release())` on the exact transition; returns `.None` when flags are unchanged.
+pub fn AwakeState.tick(
+    mut s: AwakeState,
+    elapsed_ms: u64,
+    now_epoch_ms: u64,
+) -> Option<ExecutionFlags> {
+    match s.mode {
+        AwakeMode.Off => (),
+        AwakeMode.Indefinite => (),
+        AwakeMode.Timed { remaining_ms } => {
+            if elapsed_ms >= remaining_ms {
+                s.mode = AwakeMode.Off
+            } else {
+                s.mode = AwakeMode.Timed { remaining_ms: remaining_ms - elapsed_ms }
+            }
+        },
+        AwakeMode.ExpireAt { deadline_epoch_ms } => {
+            if now_epoch_ms >= deadline_epoch_ms {
+                s.mode = AwakeMode.Off
+            }
+        },
+    }
+    let next = s.current_flags()
+    if next != s.last_applied {
+        s.last_applied = next
+        .Some(next)
+    } else {
+        .None
+    }
+}
+
+/// Forces `AwakeMode.Off` for teardown/shutdown and unconditionally returns the clean
+/// `ES_CONTINUOUS`-only release mask so thread-affine Win32 cleanup always releases sleep locks.
+pub fn AwakeState.shutdown(mut s: AwakeState) -> ExecutionFlags {
+    s.mode = AwakeMode.Off
+    let rel = ExecutionFlags.release()
+    s.last_applied = rel
+    rel
+}

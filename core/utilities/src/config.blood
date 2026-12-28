@@ -1,0 +1,634 @@
+/// Unified BloodToys TOML configuration, hotkey presets (`Standard` and zero-collision
+/// `SafeTest`), parser/serializer (via `pkg/toml`), and per-subsystem live-reload diffing.
+namespace bloodtoys.utilities
+
+/// Win32 `RegisterHotKey` modifier bits.
+pub const MOD_ALT: u32 = 0x0001u32
+pub const MOD_CONTROL: u32 = 0x0002u32
+pub const MOD_SHIFT: u32 = 0x0004u32
+pub const MOD_WIN: u32 = 0x0008u32
+pub const MOD_NOREPEAT: u32 = 0x4000u32
+
+/// Zero-collision `--safe-test` modifier mask (`Ctrl+Alt+Shift+NoRepeat = 0x4007`).
+pub const MOD_SAFE_TEST: u32 = 0x4007u32
+
+/// Win32 virtual-key constants used by default hotkey presets.
+pub const VK_BACKSPACE: u32 = 0x08u32
+pub const VK_SPACE: u32 = 0x20u32
+pub const VK_PRIOR: u32 = 0x21u32
+pub const VK_NEXT: u32 = 0x22u32
+pub const VK_LEFT: u32 = 0x25u32
+pub const VK_RIGHT: u32 = 0x27u32
+pub const VK_A: u32 = 0x41u32
+pub const VK_B: u32 = 0x42u32
+pub const VK_C: u32 = 0x43u32
+pub const VK_T: u32 = 0x54u32
+pub const VK_OEM_3: u32 = 0xC0u32
+
+/// Built-in hotkey presets.
+@derive(Copy, Eq, Show)
+pub enum HotkeyPreset {
+    Standard,
+    SafeTest,
+}
+
+/// One registered global hotkey binding.
+@derive(Eq, Show)
+pub struct HotkeyBinding {
+    pub modifiers: u32,
+    pub vk: u32,
+    pub label: str,
+}
+
+/// Complete global hotkey map for BloodToys.
+@derive(Eq, Show)
+pub struct HotkeyConfig {
+    pub preset: HotkeyPreset,
+    pub launcher: HotkeyBinding,
+    pub color_picker: HotkeyBinding,
+    pub always_on_top: HotkeyBinding,
+    pub zone_editor: HotkeyBinding,
+    pub snap_left: HotkeyBinding,
+    pub snap_right: HotkeyBinding,
+    pub snap_next: HotkeyBinding,
+    pub snap_prev: HotkeyBinding,
+    pub awake_toggle: HotkeyBinding,
+    pub hub: HotkeyBinding,
+    pub emergency_exit: HotkeyBinding,
+}
+
+/// Constructs a complete `HotkeyConfig` for the requested built-in preset.
+pub fn HotkeyConfig.for_preset(preset: HotkeyPreset) -> HotkeyConfig {
+    match preset {
+        HotkeyPreset.SafeTest => HotkeyConfig {
+            preset: HotkeyPreset.SafeTest,
+            launcher: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_SPACE, label: "Ctrl+Alt+Shift+Space" },
+            color_picker: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_C, label: "Ctrl+Alt+Shift+C" },
+            always_on_top: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_T, label: "Ctrl+Alt+Shift+T" },
+            zone_editor: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_OEM_3, label: "Ctrl+Alt+Shift+Oem3" },
+            snap_left: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_LEFT, label: "Ctrl+Alt+Shift+Left" },
+            snap_right: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_RIGHT, label: "Ctrl+Alt+Shift+Right" },
+            snap_next: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_NEXT, label: "Ctrl+Alt+Shift+PgDn" },
+            snap_prev: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_PRIOR, label: "Ctrl+Alt+Shift+PgUp" },
+            awake_toggle: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_A, label: "Ctrl+Alt+Shift+A" },
+            hub: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_B, label: "Ctrl+Alt+Shift+B" },
+            emergency_exit: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_BACKSPACE, label: "Ctrl+Alt+Shift+Backspace" },
+        },
+        HotkeyPreset.Standard => {
+            let mod_alt_nr = MOD_ALT | MOD_NOREPEAT
+            let mod_win_nr = MOD_WIN | MOD_NOREPEAT
+            let mod_win_ctrl_nr = MOD_WIN | MOD_CONTROL | MOD_NOREPEAT
+            let mod_win_shift_nr = MOD_WIN | MOD_SHIFT | MOD_NOREPEAT
+            HotkeyConfig {
+                preset: HotkeyPreset.Standard,
+                launcher: HotkeyBinding { modifiers: mod_alt_nr, vk: VK_SPACE, label: "Alt+Space" },
+                color_picker: HotkeyBinding { modifiers: mod_win_shift_nr, vk: VK_C, label: "Win+Shift+C" },
+                always_on_top: HotkeyBinding { modifiers: mod_win_ctrl_nr, vk: VK_T, label: "Win+Ctrl+T" },
+                zone_editor: HotkeyBinding { modifiers: mod_win_shift_nr, vk: VK_OEM_3, label: "Win+Shift+Oem3" },
+                snap_left: HotkeyBinding { modifiers: mod_win_nr, vk: VK_LEFT, label: "Win+Left" },
+                snap_right: HotkeyBinding { modifiers: mod_win_nr, vk: VK_RIGHT, label: "Win+Right" },
+                snap_next: HotkeyBinding { modifiers: mod_win_nr, vk: VK_NEXT, label: "Win+PgDn" },
+                snap_prev: HotkeyBinding { modifiers: mod_win_nr, vk: VK_PRIOR, label: "Win+PgUp" },
+                awake_toggle: HotkeyBinding { modifiers: mod_win_ctrl_nr, vk: VK_A, label: "Win+Ctrl+A" },
+                hub: HotkeyBinding { modifiers: mod_win_ctrl_nr, vk: VK_B, label: "Win+Ctrl+B" },
+                emergency_exit: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_BACKSPACE, label: "Ctrl+Alt+Shift+Backspace" },
+            }
+        },
+    }
+}
+
+/// General application and visual theme settings.
+@derive(Eq, Show)
+pub struct GeneralConfig {
+    pub safe_test_default: bool = true,
+    pub theme_oled_black: bool = true,
+    pub accent_hex: str = "#E11D48",
+    pub start_hidden: bool = false,
+}
+
+/// Enable/disable toggles for each BloodToys subsystem.
+@derive(Copy, Eq, Show)
+pub struct ModulesConfig {
+    pub taskbar: bool = true,
+    pub zones: bool = true,
+    pub launcher: bool = true,
+    pub always_on_top: bool = true,
+    pub color_picker: bool = true,
+    pub peek: bool = true,
+    pub awake: bool = true,
+    pub power_rename: bool = true,
+    pub image_resizer: bool = true,
+}
+
+/// Taskbar appearance and safety settings.
+@derive(Eq, Show)
+pub struct TaskbarConfig {
+    pub live_apply_in_safe_test: bool = false,
+    pub default_style: str = "clear",
+    pub tint_rgba: u32 = 0u32,
+    pub dynamic_maximized: bool = true,
+}
+
+/// Window zones layout and drag behavior settings.
+@derive(Eq, Show)
+pub struct ZonesConfig {
+    pub active_layout_name: str = "1 Big + 2 Small",
+    pub spacing: i32 = 16,
+    pub sensitivity_radius: i32 = 20,
+    pub shift_drag: bool = true,
+}
+
+/// Awake keep-alive defaults.
+@derive(Eq, Show)
+pub struct AwakeConfig {
+    pub default_mode: str = "off",
+    pub default_duration_minutes: u32 = 30u32,
+    pub keep_screen_on: bool = true,
+}
+
+/// Color Picker defaults.
+@derive(Eq, Show)
+pub struct ColorPickerConfig {
+    pub default_format: str = "hex",
+    pub copy_on_pick: bool = true,
+    pub show_loupe: bool = true,
+    pub history_limit: u32 = 20u32,
+}
+
+/// Root configuration document for BloodToys.
+@derive(Eq, Show)
+pub struct BloodToysConfig {
+    pub general: GeneralConfig,
+    pub modules: ModulesConfig,
+    pub taskbar: TaskbarConfig,
+    pub zones: ZonesConfig,
+    pub aot: AotConfig,
+    pub awake: AwakeConfig,
+    pub color_picker: ColorPickerConfig,
+    pub hotkeys: HotkeyConfig,
+}
+
+/// Returns the default safe-by-default BloodToys configuration.
+pub fn BloodToysConfig.default() -> BloodToysConfig {
+    BloodToysConfig {
+        general: GeneralConfig {},
+        modules: ModulesConfig {},
+        taskbar: TaskbarConfig {},
+        zones: ZonesConfig {},
+        aot: AotConfig.default(),
+        awake: AwakeConfig {},
+        color_picker: ColorPickerConfig {},
+        hotkeys: HotkeyConfig.for_preset(HotkeyPreset.SafeTest),
+    }
+}
+
+/// Configuration parse or validation error.
+@derive(Eq, Show)
+pub enum ConfigError {
+    TomlParse { line: u64, col: u64, msg: str },
+    InvalidValue { key: str, detail: str },
+}
+
+/// Per-subsystem dirty flags produced by `diff_configs` for live configuration reload.
+@derive(Copy, Eq, Show)
+pub struct ConfigDiff {
+    pub general_changed: bool,
+    pub modules_changed: bool,
+    pub taskbar_changed: bool,
+    pub zones_changed: bool,
+    pub aot_changed: bool,
+    pub awake_changed: bool,
+    pub color_picker_changed: bool,
+    pub hotkeys_changed: bool,
+}
+
+/// Returns `true` if any subsystem changed between two configurations.
+pub fn ConfigDiff.any_changed(d: ConfigDiff) -> bool {
+    d.general_changed
+        || d.modules_changed
+        || d.taskbar_changed
+        || d.zones_changed
+        || d.aot_changed
+        || d.awake_changed
+        || d.color_picker_changed
+        || d.hotkeys_changed
+}
+
+/// Computes per-subsystem dirty flags between `old` and `new`.
+pub fn diff_configs(old: BloodToysConfig, new: BloodToysConfig) -> ConfigDiff {
+    ConfigDiff {
+        general_changed: old.general != new.general,
+        modules_changed: old.modules != new.modules,
+        taskbar_changed: old.taskbar != new.taskbar,
+        zones_changed: old.zones != new.zones,
+        aot_changed: old.aot != new.aot,
+        awake_changed: old.awake != new.awake,
+        color_picker_changed: old.color_picker != new.color_picker,
+        hotkeys_changed: old.hotkeys != new.hotkeys,
+    }
+}
+
+/// Parses an integer within `[lo, hi]` from a TOML table if the key exists.
+priv fn read_opt_i32(tbl: toml.Value, key: str, full_key: str, lo: i64, hi: i64) -> Option<i32> fails { ConfigError } {
+    let .Some(raw) = tbl.get(key) else { return .None }
+    let toml.Value.Int { v } = raw else {
+        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected integer" }
+    }
+    if v < lo || v > hi {
+        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "value out of range" }
+    }
+    .Some(v.to_i32())
+}
+
+/// Parses an unsigned 32-bit integer within `[lo, hi]` from a TOML table if the key exists.
+priv fn read_opt_u32(tbl: toml.Value, key: str, full_key: str, lo: i64, hi: i64) -> Option<u32> fails { ConfigError } {
+    let .Some(raw) = tbl.get(key) else { return .None }
+    let toml.Value.Int { v } = raw else {
+        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected non-negative integer" }
+    }
+    if v < lo || v > hi {
+        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "value out of range" }
+    }
+    .Some(v.to_u32())
+}
+
+/// Parses an optional boolean key from a TOML table, rejecting wrong types cleanly.
+priv fn read_opt_bool(tbl: toml.Value, key: str, full_key: str) -> Option<bool> fails { ConfigError } {
+    let .Some(raw) = tbl.get(key) else { return .None }
+    let toml.Value.Bool { v } = raw else {
+        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected boolean" }
+    }
+    .Some(v)
+}
+
+/// Parses an optional string key from a TOML table, rejecting wrong types cleanly.
+priv fn read_opt_str(tbl: toml.Value, key: str, full_key: str) -> Option<str> fails { ConfigError } {
+    let .Some(raw) = tbl.get(key) else { return .None }
+    let toml.Value.Str { v } = raw else {
+        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected string" }
+    }
+    .Some(v)
+}
+
+/// Parses an optional string array from a TOML table, rejecting non-string items cleanly.
+priv fn read_opt_str_list(tbl: toml.Value, key: str, full_key: str) -> Option<Vec<str>> fails { ConfigError } {
+    let .Some(raw) = tbl.get(key) else { return .None }
+    let toml.Value.Array { items } = raw else {
+        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected array of strings" }
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for elem in items {
+        let toml.Value.Str { v } = elem else {
+            fail ConfigError.InvalidValue { key: full_key.clone(), detail: "array elements must be strings" }
+        }
+        out.push(v.clone())
+    }
+    .Some(move out)
+}
+
+/// Parses a `HotkeyBinding` override table on top of a default binding.
+priv fn parse_hotkey_binding(
+    hk_tbl: toml.Value,
+    name: str,
+    base: HotkeyBinding,
+) -> HotkeyBinding fails { ConfigError } {
+    let .Some(sub) = hk_tbl.get_table(name) else { return base.clone() }
+    let out = base.clone()
+    if read_opt_u32(sub, "modifiers", "hotkeys.${name}.modifiers", 0i64, 0xFFFFi64)? is .Some(m) {
+        out.modifiers = m
+    }
+    if read_opt_u32(sub, "vk", "hotkeys.${name}.vk", 1i64, 0xFFi64)? is .Some(vk) {
+        out.vk = vk
+    }
+    if read_opt_str(sub, "label", "hotkeys.${name}.label")? is .Some(lbl) {
+        out.label = move lbl
+    }
+    out
+}
+
+/// Parses a TOML configuration document into `BloodToysConfig`.
+///
+/// Unspecified sections and keys retain safe defaults from `BloodToysConfig.default()`.
+pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
+    let doc = try {
+        toml.parse(src)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail ConfigError.TomlParse { line, col, msg },
+    }
+
+    let cfg = BloodToysConfig.default()
+
+    if doc.get_table("general") is .Some(t) {
+        if read_opt_bool(t, "safe_test_default", "general.safe_test_default")? is .Some(v) {
+            cfg.general.safe_test_default = v
+        }
+        if read_opt_bool(t, "theme_oled_black", "general.theme_oled_black")? is .Some(v) {
+            cfg.general.theme_oled_black = v
+        }
+        if read_opt_str(t, "accent_hex", "general.accent_hex")? is .Some(v) {
+            if parse_hex_rgba(v, 255u8) is .None {
+                fail ConfigError.InvalidValue {
+                    key: "general.accent_hex",
+                    detail: "expected #RRGGBB or #RRGGBBAA hex color",
+                }
+            }
+            cfg.general.accent_hex = move v
+        }
+        if read_opt_bool(t, "start_hidden", "general.start_hidden")? is .Some(v) {
+            cfg.general.start_hidden = v
+        }
+    }
+
+    if doc.get_table("modules") is .Some(t) {
+        if read_opt_bool(t, "taskbar", "modules.taskbar")? is .Some(v) { cfg.modules.taskbar = v }
+        if read_opt_bool(t, "zones", "modules.zones")? is .Some(v) { cfg.modules.zones = v }
+        if read_opt_bool(t, "launcher", "modules.launcher")? is .Some(v) { cfg.modules.launcher = v }
+        if read_opt_bool(t, "always_on_top", "modules.always_on_top")? is .Some(v) { cfg.modules.always_on_top = v }
+        if read_opt_bool(t, "color_picker", "modules.color_picker")? is .Some(v) { cfg.modules.color_picker = v }
+        if read_opt_bool(t, "peek", "modules.peek")? is .Some(v) { cfg.modules.peek = v }
+        if read_opt_bool(t, "awake", "modules.awake")? is .Some(v) { cfg.modules.awake = v }
+        if read_opt_bool(t, "power_rename", "modules.power_rename")? is .Some(v) { cfg.modules.power_rename = v }
+        if read_opt_bool(t, "image_resizer", "modules.image_resizer")? is .Some(v) { cfg.modules.image_resizer = v }
+    }
+
+    if doc.get_table("taskbar") is .Some(t) {
+        if read_opt_bool(t, "live_apply_in_safe_test", "taskbar.live_apply_in_safe_test")? is .Some(v) {
+            cfg.taskbar.live_apply_in_safe_test = v
+        }
+        if read_opt_str(t, "default_style", "taskbar.default_style")? is .Some(v) {
+            let low = ascii_lower_str(v)
+            if low != "normal" && low != "clear" && low != "blur" && low != "acrylic" {
+                fail ConfigError.InvalidValue {
+                    key: "taskbar.default_style",
+                    detail: "expected normal, clear, blur, or acrylic",
+                }
+            }
+            cfg.taskbar.default_style = move low
+        }
+        if read_opt_str(t, "tint_hex", "taskbar.tint_hex")? is .Some(v) {
+            let .Some(rgba) = parse_hex_rgba(v, 255u8) else {
+                fail ConfigError.InvalidValue {
+                    key: "taskbar.tint_hex",
+                    detail: "expected #RRGGBB or #RRGGBBAA hex color",
+                }
+            }
+            cfg.taskbar.tint_rgba = rgba
+        } else if read_opt_u32(t, "tint_rgba", "taskbar.tint_rgba", 0i64, 0xFFFF_FFFFi64)? is .Some(v) {
+            cfg.taskbar.tint_rgba = v
+        }
+        if read_opt_bool(t, "dynamic_maximized", "taskbar.dynamic_maximized")? is .Some(v) {
+            cfg.taskbar.dynamic_maximized = v
+        }
+    }
+
+    if doc.get_table("zones") is .Some(t) {
+        if read_opt_str(t, "active_layout_name", "zones.active_layout_name")? is .Some(v) {
+            cfg.zones.active_layout_name = move v
+        }
+        if read_opt_i32(t, "spacing", "zones.spacing", 0i64, 256i64)? is .Some(v) {
+            cfg.zones.spacing = v
+        }
+        if read_opt_i32(t, "sensitivity_radius", "zones.sensitivity_radius", 0i64, 512i64)? is .Some(v) {
+            cfg.zones.sensitivity_radius = v
+        }
+        if read_opt_bool(t, "shift_drag", "zones.shift_drag")? is .Some(v) {
+            cfg.zones.shift_drag = v
+        }
+    }
+
+    if doc.get_table("aot") is .Some(t) {
+        if read_opt_bool(t, "frame_enabled", "aot.frame_enabled")? is .Some(v) {
+            cfg.aot.frame_enabled = v
+        }
+        if read_opt_i32(t, "frame_thickness_px", "aot.frame_thickness_px", 0i64, 200i64)? is .Some(v) {
+            cfg.aot.frame_thickness_px = v
+        }
+        if read_opt_bool(t, "round_corners", "aot.round_corners")? is .Some(v) {
+            cfg.aot.round_corners = v
+        }
+        if read_opt_bool(t, "use_accent_color", "aot.use_accent_color")? is .Some(v) {
+            cfg.aot.use_accent_color = v
+        }
+        if read_opt_str(t, "custom_color_hex", "aot.custom_color_hex")? is .Some(v) {
+            let .Some(rgba) = parse_hex_rgba(v, 255u8) else {
+                fail ConfigError.InvalidValue {
+                    key: "aot.custom_color_hex",
+                    detail: "expected #RRGGBB or #RRGGBBAA hex color",
+                }
+            }
+            cfg.aot.custom_color_rgba = rgba
+        } else if read_opt_u32(t, "custom_color_rgba", "aot.custom_color_rgba", 0i64, 0xFFFF_FFFFi64)? is .Some(v) {
+            cfg.aot.custom_color_rgba = v
+        }
+        if read_opt_bool(t, "sound_enabled", "aot.sound_enabled")? is .Some(v) {
+            cfg.aot.sound_enabled = v
+        }
+        if read_opt_bool(t, "suppress_in_game_mode", "aot.suppress_in_game_mode")? is .Some(v) {
+            cfg.aot.suppress_in_game_mode = v
+        }
+        if read_opt_str_list(t, "excluded_processes", "aot.excluded_processes")? is .Some(v) {
+            cfg.aot.excluded_processes = move v
+        }
+    }
+
+    if doc.get_table("awake") is .Some(t) {
+        if read_opt_str(t, "default_mode", "awake.default_mode")? is .Some(v) {
+            let low = ascii_lower_str(v)
+            if low != "off" && low != "indefinite" && low != "timed" {
+                fail ConfigError.InvalidValue {
+                    key: "awake.default_mode",
+                    detail: "expected off, indefinite, or timed",
+                }
+            }
+            cfg.awake.default_mode = move low
+        }
+        if read_opt_u32(t, "default_duration_minutes", "awake.default_duration_minutes", 1i64, 10_080i64)? is .Some(v) {
+            cfg.awake.default_duration_minutes = v
+        }
+        if read_opt_bool(t, "keep_screen_on", "awake.keep_screen_on")? is .Some(v) {
+            cfg.awake.keep_screen_on = v
+        }
+    }
+
+    if doc.get_table("color_picker") is .Some(t) {
+        if read_opt_str(t, "default_format", "color_picker.default_format")? is .Some(v) {
+            let low = ascii_lower_str(v)
+            if low != "hex" && low != "rgb" && low != "hsl" && low != "oklch" {
+                fail ConfigError.InvalidValue {
+                    key: "color_picker.default_format",
+                    detail: "expected hex, rgb, hsl, or oklch",
+                }
+            }
+            cfg.color_picker.default_format = move low
+        }
+        if read_opt_bool(t, "copy_on_pick", "color_picker.copy_on_pick")? is .Some(v) {
+            cfg.color_picker.copy_on_pick = v
+        }
+        if read_opt_bool(t, "show_loupe", "color_picker.show_loupe")? is .Some(v) {
+            cfg.color_picker.show_loupe = v
+        }
+        if read_opt_u32(t, "history_limit", "color_picker.history_limit", 1i64, 256i64)? is .Some(v) {
+            cfg.color_picker.history_limit = v
+        }
+    }
+
+    if doc.get_table("hotkeys") is .Some(t) {
+        let base_preset = if cfg.general.safe_test_default {
+            HotkeyPreset.SafeTest
+        } else {
+            HotkeyPreset.Standard
+        }
+        if read_opt_str(t, "preset", "hotkeys.preset")? is .Some(p_str) {
+            let low = ascii_lower_str(p_str)
+            if low == "safe_test" || low == "safetest" {
+                base_preset = HotkeyPreset.SafeTest
+            } else if low == "standard" {
+                base_preset = HotkeyPreset.Standard
+            } else {
+                fail ConfigError.InvalidValue {
+                    key: "hotkeys.preset",
+                    detail: "expected safe_test or standard",
+                }
+            }
+        }
+        let hk = HotkeyConfig.for_preset(base_preset)
+        hk.launcher = parse_hotkey_binding(t, "launcher", hk.launcher)?
+        hk.color_picker = parse_hotkey_binding(t, "color_picker", hk.color_picker)?
+        hk.always_on_top = parse_hotkey_binding(t, "always_on_top", hk.always_on_top)?
+        hk.zone_editor = parse_hotkey_binding(t, "zone_editor", hk.zone_editor)?
+        hk.snap_left = parse_hotkey_binding(t, "snap_left", hk.snap_left)?
+        hk.snap_right = parse_hotkey_binding(t, "snap_right", hk.snap_right)?
+        hk.snap_next = parse_hotkey_binding(t, "snap_next", hk.snap_next)?
+        hk.snap_prev = parse_hotkey_binding(t, "snap_prev", hk.snap_prev)?
+        hk.awake_toggle = parse_hotkey_binding(t, "awake_toggle", hk.awake_toggle)?
+        hk.hub = parse_hotkey_binding(t, "hub", hk.hub)?
+        hk.emergency_exit = parse_hotkey_binding(t, "emergency_exit", hk.emergency_exit)?
+        cfg.hotkeys = move hk
+    } else if !cfg.general.safe_test_default {
+        cfg.hotkeys = HotkeyConfig.for_preset(HotkeyPreset.Standard)
+    }
+
+    cfg
+}
+
+/// Appends one `key = "escaped"` TOML line into `out`.
+priv fn push_toml_str_kv(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_str(key)
+    out.push_str(" = ")
+    toml.write_toml_basic_str(mut out, val)
+    out.push_byte(10u8)
+}
+
+/// Appends one `key = true|false` TOML line into `out`.
+priv fn push_toml_bool_kv(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_str(key)
+    out.push_str(if val { " = true\n" } else { " = false\n" })
+}
+
+/// Appends one `key = 123` signed integer TOML line into `out`.
+priv fn push_toml_i64_kv(mut out: std.bytes.Bytes, key: str, val: i64) {
+    out.push_str(key)
+    out.push_str(" = ")
+    out.push_i64(val)
+    out.push_byte(10u8)
+}
+
+/// Appends one `key = 123` unsigned integer TOML line into `out`.
+priv fn push_toml_u64_kv(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_str(key)
+    out.push_str(" = ")
+    out.push_u64(val)
+    out.push_byte(10u8)
+}
+
+/// Appends a `[hotkeys.<name>]` table block into `out`.
+priv fn push_hotkey_table(mut out: std.bytes.Bytes, name: str, b: HotkeyBinding) {
+    out.push_str("\n[hotkeys.")
+    out.push_str(name)
+    out.push_str("]\n")
+    push_toml_u64_kv(mut out, "modifiers", b.modifiers.to_u64())
+    push_toml_u64_kv(mut out, "vk", b.vk.to_u64())
+    push_toml_str_kv(mut out, "label", b.label)
+}
+
+/// Serializes `BloodToysConfig` into canonical TOML using `pkg/toml` string escaping.
+pub fn serialize_config_toml(cfg: BloodToysConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+
+    out.push_str("[general]\n")
+    push_toml_bool_kv(mut out, "safe_test_default", cfg.general.safe_test_default)
+    push_toml_bool_kv(mut out, "theme_oled_black", cfg.general.theme_oled_black)
+    push_toml_str_kv(mut out, "accent_hex", cfg.general.accent_hex)
+    push_toml_bool_kv(mut out, "start_hidden", cfg.general.start_hidden)
+
+    out.push_str("\n[modules]\n")
+    push_toml_bool_kv(mut out, "taskbar", cfg.modules.taskbar)
+    push_toml_bool_kv(mut out, "zones", cfg.modules.zones)
+    push_toml_bool_kv(mut out, "launcher", cfg.modules.launcher)
+    push_toml_bool_kv(mut out, "always_on_top", cfg.modules.always_on_top)
+    push_toml_bool_kv(mut out, "color_picker", cfg.modules.color_picker)
+    push_toml_bool_kv(mut out, "peek", cfg.modules.peek)
+    push_toml_bool_kv(mut out, "awake", cfg.modules.awake)
+    push_toml_bool_kv(mut out, "power_rename", cfg.modules.power_rename)
+    push_toml_bool_kv(mut out, "image_resizer", cfg.modules.image_resizer)
+
+    out.push_str("\n[taskbar]\n")
+    push_toml_bool_kv(mut out, "live_apply_in_safe_test", cfg.taskbar.live_apply_in_safe_test)
+    push_toml_str_kv(mut out, "default_style", cfg.taskbar.default_style)
+    push_toml_str_kv(mut out, "tint_hex", format_hex_rgba(cfg.taskbar.tint_rgba))
+    push_toml_bool_kv(mut out, "dynamic_maximized", cfg.taskbar.dynamic_maximized)
+
+    out.push_str("\n[zones]\n")
+    push_toml_str_kv(mut out, "active_layout_name", cfg.zones.active_layout_name)
+    push_toml_i64_kv(mut out, "spacing", cfg.zones.spacing.to_i64())
+    push_toml_i64_kv(mut out, "sensitivity_radius", cfg.zones.sensitivity_radius.to_i64())
+    push_toml_bool_kv(mut out, "shift_drag", cfg.zones.shift_drag)
+
+    out.push_str("\n[aot]\n")
+    push_toml_bool_kv(mut out, "frame_enabled", cfg.aot.frame_enabled)
+    push_toml_i64_kv(mut out, "frame_thickness_px", cfg.aot.frame_thickness_px.to_i64())
+    push_toml_bool_kv(mut out, "round_corners", cfg.aot.round_corners)
+    push_toml_bool_kv(mut out, "use_accent_color", cfg.aot.use_accent_color)
+    push_toml_str_kv(mut out, "custom_color_hex", format_hex_rgba(cfg.aot.custom_color_rgba))
+    push_toml_bool_kv(mut out, "sound_enabled", cfg.aot.sound_enabled)
+    push_toml_bool_kv(mut out, "suppress_in_game_mode", cfg.aot.suppress_in_game_mode)
+    out.push_str("excluded_processes = [")
+    for i in 0u64..cfg.aot.excluded_processes.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        toml.write_toml_basic_str(mut out, cfg.aot.excluded_processes[i])
+    }
+    out.push_str("]\n")
+
+    out.push_str("\n[awake]\n")
+    push_toml_str_kv(mut out, "default_mode", cfg.awake.default_mode)
+    push_toml_u64_kv(mut out, "default_duration_minutes", cfg.awake.default_duration_minutes.to_u64())
+    push_toml_bool_kv(mut out, "keep_screen_on", cfg.awake.keep_screen_on)
+
+    out.push_str("\n[color_picker]\n")
+    push_toml_str_kv(mut out, "default_format", cfg.color_picker.default_format)
+    push_toml_bool_kv(mut out, "copy_on_pick", cfg.color_picker.copy_on_pick)
+    push_toml_bool_kv(mut out, "show_loupe", cfg.color_picker.show_loupe)
+    push_toml_u64_kv(mut out, "history_limit", cfg.color_picker.history_limit.to_u64())
+
+    out.push_str("\n[hotkeys]\n")
+    let preset_name = match cfg.hotkeys.preset {
+        HotkeyPreset.SafeTest => "safe_test",
+        HotkeyPreset.Standard => "standard",
+    }
+    push_toml_str_kv(mut out, "preset", preset_name)
+    push_hotkey_table(mut out, "launcher", cfg.hotkeys.launcher)
+    push_hotkey_table(mut out, "color_picker", cfg.hotkeys.color_picker)
+    push_hotkey_table(mut out, "always_on_top", cfg.hotkeys.always_on_top)
+    push_hotkey_table(mut out, "zone_editor", cfg.hotkeys.zone_editor)
+    push_hotkey_table(mut out, "snap_left", cfg.hotkeys.snap_left)
+    push_hotkey_table(mut out, "snap_right", cfg.hotkeys.snap_right)
+    push_hotkey_table(mut out, "snap_next", cfg.hotkeys.snap_next)
+    push_hotkey_table(mut out, "snap_prev", cfg.hotkeys.snap_prev)
+    push_hotkey_table(mut out, "awake_toggle", cfg.hotkeys.awake_toggle)
+    push_hotkey_table(mut out, "hub", cfg.hotkeys.hub)
+    push_hotkey_table(mut out, "emergency_exit", cfg.hotkeys.emergency_exit)
+
+    out.into_str_lossy()
+}

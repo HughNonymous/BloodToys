@@ -1,0 +1,314 @@
+/// Pure Image Resizer engine built on `pkg/image` (Lanczos3 resampling + PNG/JPEG/WebP).
+namespace bloodtoys.utilities
+
+/// How an image is fitted into a target bounding box.
+@derive(Copy, Eq, Show)
+pub enum ResizeMode {
+    /// Preserve aspect ratio so the output fits completely inside the target box.
+    Fit,
+    /// Preserve aspect ratio to cover the target box, then center-crop to exact target dimensions.
+    Fill,
+    /// Stretch independently to exact target width and height.
+    Stretch,
+}
+
+/// Output image encoding format.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Png,
+    Jpeg { quality: u8 },
+    Webp,
+}
+
+/// Standard and custom target size presets.
+@derive(Copy, Eq, Show)
+pub enum ResizePreset {
+    Small,
+    Medium,
+    Large,
+    Uhd4k,
+    Custom { w: u32, h: u32 },
+}
+
+/// Returns `(width, height)` for a preset.
+pub fn ResizePreset.dimensions(p: ResizePreset) -> (u32, u32) {
+    match p {
+        ResizePreset.Small => (854u32, 480u32),
+        ResizePreset.Medium => (1366u32, 768u32),
+        ResizePreset.Large => (1920u32, 1080u32),
+        ResizePreset.Uhd4k => (3840u32, 2160u32),
+        ResizePreset.Custom { w, h } => (w, h),
+    }
+}
+
+/// Returns the human-readable preset label used in output filenames.
+pub fn ResizePreset.name(p: ResizePreset) -> str {
+    match p {
+        ResizePreset.Small => "Small",
+        ResizePreset.Medium => "Medium",
+        ResizePreset.Large => "Large",
+        ResizePreset.Uhd4k => "Uhd4k",
+        ResizePreset.Custom { .. } => "Custom",
+    }
+}
+
+/// Options controlling one image resize job.
+@derive(Copy, Eq, Show)
+pub struct ResizeJobOptions {
+    pub preset: ResizePreset = ResizePreset.Large,
+    pub mode: ResizeMode = ResizeMode.Fit,
+    pub format: OutputFormat = OutputFormat.Png,
+    pub ignore_orientation: bool = false,
+    pub shrink_only: bool = true,
+    pub max_pixels: u64 = 67_108_864u64,
+}
+
+/// Errors produced by `resize_encoded_bytes`.
+@derive(Eq, Show)
+pub enum ResizeError {
+    InvalidDimensions { w: u32, h: u32 },
+    DecodeFailed(str),
+    ResizeFailed(str),
+    EncodeFailed(str),
+    PixelLimit { w: u32, h: u32 },
+}
+
+/// Exact integer-rounded division `round(num / den)` with floor at `1`.
+priv fn rounded_div_min1(num: u64, den: u64) -> u32 {
+    if den == 0u64 {
+        return 1u32
+    }
+    let q = (num + den / 2u64) / den
+    if q == 0u64 {
+        1u32
+    } else if q > 4_294_967_295u64 {
+        4_294_967_295u32
+    } else {
+        q.to_u32()
+    }
+}
+
+/// Orientation and upscaling policy for `compute_target_dims`.
+@derive(Copy, Eq, Show)
+pub struct ResizePolicy {
+    pub ignore_orientation: bool = false,
+    pub shrink_only: bool = true,
+}
+
+/// Computes target `(out_w, out_h)` dimensions for an image resize operation.
+///
+/// Guarantees `out_w >= 1 && out_h >= 1` for all inputs. When `policy.shrink_only` is `true`,
+/// guarantees `out_w <= max(src_w, 1) && out_h <= max(src_h, 1)`.
+pub fn compute_target_dims(
+    src_w: u32,
+    src_h: u32,
+    preset_w: u32,
+    preset_h: u32,
+    mode: ResizeMode,
+    policy: ResizePolicy,
+) -> (u32, u32) {
+    let sw = if src_w == 0u32 { 1u32 } else { src_w }
+    let sh = if src_h == 0u32 { 1u32 } else { src_h }
+    let pw = if preset_w == 0u32 { 1u32 } else { preset_w }
+    let ph = if preset_h == 0u32 { 1u32 } else { preset_h }
+
+    if policy.ignore_orientation && ((sw > sh && pw < ph) || (sw < sh && pw > ph)) {
+        let tmp = pw
+        pw = ph
+        ph = tmp
+    }
+
+    match mode {
+        ResizeMode.Stretch => {
+            if policy.shrink_only {
+                (std.num.min(sw, pw), std.num.min(sh, ph))
+            } else {
+                (pw, ph)
+            }
+        },
+        ResizeMode.Fill => {
+            if policy.shrink_only {
+                (std.num.min(sw, pw), std.num.min(sh, ph))
+            } else {
+                (pw, ph)
+            }
+        },
+        ResizeMode.Fit => {
+            if policy.shrink_only && sw <= pw && sh <= ph {
+                return (sw, sh)
+            }
+            let sw64 = sw.to_u64()
+            let sh64 = sh.to_u64()
+            let pw64 = pw.to_u64()
+            let ph64 = ph.to_u64()
+            let out_w: u32 = pw
+            let out_h: u32 = ph
+            if sw64 * ph64 >= pw64 * sh64 {
+                out_w = pw
+                out_h = std.num.min(rounded_div_min1(sh64 * pw64, sw64), ph)
+            } else {
+                out_h = ph
+                out_w = std.num.min(rounded_div_min1(sw64 * ph64, sh64), pw)
+            }
+            if policy.shrink_only {
+                out_w = std.num.min(out_w, sw)
+                out_h = std.num.min(out_h, sh)
+            }
+            (std.num.max(out_w, 1u32), std.num.max(out_h, 1u32))
+        },
+    }
+}
+
+/// Computes the intermediate cover dimensions `(cover_w, cover_h)` preserving `(sw, sh)` aspect
+/// ratio so `cover_w >= out_w && cover_h >= out_h` before center-cropping in `Fill` mode.
+priv fn compute_cover_dims(sw: u32, sh: u32, out_w: u32, out_h: u32) -> (u32, u32) {
+    let sw64 = sw.to_u64()
+    let sh64 = sh.to_u64()
+    let ow64 = out_w.to_u64()
+    let oh64 = out_h.to_u64()
+    if sw64 * oh64 <= ow64 * sh64 {
+        let ch = std.num.max(rounded_div_min1(sh64 * ow64, sw64), out_h)
+        (out_w, ch)
+    } else {
+        let cw = std.num.max(rounded_div_min1(sw64 * oh64, sh64), out_w)
+        (cw, out_h)
+    }
+}
+
+/// Center-crops an RGBA8 `image.Image` to `(out_w, out_h)`.
+priv fn center_crop_rgba(move src: image.Image, out_w: u32, out_h: u32) -> image.Image {
+    if src.w == out_w && src.h == out_h {
+        return src
+    }
+    let crop_w = std.num.min(src.w, out_w)
+    let crop_h = std.num.min(src.h, out_h)
+    let off_x = ((src.w - crop_w) / 2u32).to_u64()
+    let off_y = ((src.h - crop_h) / 2u32).to_u64()
+    let src_stride = src.w.to_u64() * 4u64
+    let dst_stride = crop_w.to_u64() * 4u64
+    let out_pixels: Vec<u8> = Vec.with_capacity(dst_stride * crop_h.to_u64())
+    let src_view = src.pixels.view_of()
+
+    for row in 0u64..crop_h.to_u64() {
+        let row_start = (off_y + row) * src_stride + off_x * 4u64
+        for col_byte in 0u64..dst_stride {
+            out_pixels.push(src_view[row_start + col_byte])
+        }
+    }
+    image.Image { w: crop_w, h: crop_h, pixels: move out_pixels }
+}
+
+/// Formats the deterministic resized output filename `<stem>_<preset>_<w>x<h>.<ext>`.
+pub fn format_output_filename(
+    stem: str,
+    preset_name: str,
+    out_w: u32,
+    out_h: u32,
+    fmt: OutputFormat,
+) -> str {
+    let ext = match fmt {
+        OutputFormat.Png => "png",
+        OutputFormat.Jpeg { .. } => "jpg",
+        OutputFormat.Webp => "webp",
+    }
+    let clean_stem = if stem.trim().is_empty() { "image" } else { stem.trim() }
+    let clean_preset = preset_name.trim()
+    if clean_preset.is_empty() {
+        "${clean_stem}_${out_w}x${out_h}.${ext}"
+    } else {
+        "${clean_stem}_${clean_preset}_${out_w}x${out_h}.${ext}"
+    }
+}
+
+/// Decodes encoded image bytes via `pkg/image`, resizes with Lanczos3 (and center-crops for
+/// `ResizeMode.Fill`), and encodes to PNG, JPEG, or WebP.
+pub fn resize_encoded_bytes(src_bytes: [u8], opts: ResizeJobOptions) -> Vec<u8> fails { ResizeError } {
+    let (pw, ph) = opts.preset.dimensions()
+    if pw == 0u32 || ph == 0u32 {
+        fail ResizeError.InvalidDimensions { w: pw, h: ph }
+    }
+
+    let caps = image.Caps { max_pixels: opts.max_pixels }
+    let decoded = try {
+        image.decode(src_bytes, caps)?
+    } catch {
+        image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
+        image.Error.Malformed => fail ResizeError.DecodeFailed("malformed input image"),
+        image.Error.Unsupported => fail ResizeError.DecodeFailed("unsupported input image format"),
+    }
+
+    let (out_w, out_h) = compute_target_dims(
+        decoded.w,
+        decoded.h,
+        pw,
+        ph,
+        opts.mode,
+        ResizePolicy {
+            ignore_orientation: opts.ignore_orientation,
+            shrink_only: opts.shrink_only,
+        },
+    )
+
+    let final_img = match opts.mode {
+        ResizeMode.Fill => {
+            let (cover_w, cover_h) = compute_cover_dims(decoded.w, decoded.h, out_w, out_h)
+            let scaled = try {
+                image.resize_with_cap(decoded, cover_w, cover_h, opts.max_pixels)?
+            } catch {
+                image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
+                image.Error.Malformed => fail ResizeError.ResizeFailed("malformed raster buffer"),
+                image.Error.Unsupported => fail ResizeError.ResizeFailed("unsupported resize dimensions"),
+            }
+            center_crop_rgba(move scaled, out_w, out_h)
+        },
+        ResizeMode.Fit => {
+            try {
+                image.resize_with_cap(decoded, out_w, out_h, opts.max_pixels)?
+            } catch {
+                image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
+                image.Error.Malformed => fail ResizeError.ResizeFailed("malformed raster buffer"),
+                image.Error.Unsupported => fail ResizeError.ResizeFailed("unsupported resize dimensions"),
+            }
+        },
+        ResizeMode.Stretch => {
+            try {
+                image.resize_with_cap(decoded, out_w, out_h, opts.max_pixels)?
+            } catch {
+                image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
+                image.Error.Malformed => fail ResizeError.ResizeFailed("malformed raster buffer"),
+                image.Error.Unsupported => fail ResizeError.ResizeFailed("unsupported resize dimensions"),
+            }
+        },
+    }
+
+    match opts.format {
+        OutputFormat.Png => {
+            try {
+                image.png.encode(final_img)?
+            } catch {
+                image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
+                image.Error.Malformed => fail ResizeError.EncodeFailed("malformed output raster"),
+                image.Error.Unsupported => fail ResizeError.EncodeFailed("unsupported output encoding"),
+            }
+        },
+        OutputFormat.Jpeg { quality } => {
+            let q = std.num.clamp(quality.to_u32(), 1u32, 100u32)
+            try {
+                image.jpeg.encode(final_img, q)?
+            } catch {
+                image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
+                image.Error.Malformed => fail ResizeError.EncodeFailed("malformed output raster"),
+                image.Error.Unsupported => fail ResizeError.EncodeFailed("unsupported output encoding"),
+            }
+        },
+        OutputFormat.Webp => {
+            try {
+                image.webp_encode(final_img)?
+            } catch {
+                image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
+                image.Error.Malformed => fail ResizeError.EncodeFailed("malformed output raster"),
+                image.Error.Unsupported => fail ResizeError.EncodeFailed("unsupported output encoding"),
+            }
+        },
+    }
+}

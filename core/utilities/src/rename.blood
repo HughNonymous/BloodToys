@@ -1,0 +1,828 @@
+/// Safe batch filename planner for PowerRename (using `pkg/regex`), with strict Windows
+/// filename validation, case-insensitive directory collision detection, cycle/chain-safe
+/// step ordering via temporary staging names, and exact undo generation.
+namespace bloodtoys.utilities
+
+/// Part of the filename affected by search/replace and case transformation.
+@derive(Copy, Eq, Show)
+pub enum RenameScope {
+    NameAndExt,
+    NameOnly,
+    ExtOnly,
+}
+
+/// Optional case conversion applied to the selected filename scope.
+@derive(Copy, Eq, Show)
+pub enum CaseMode {
+    None,
+    Lower,
+    Upper,
+    Title,
+    CapitalizeWords,
+}
+
+/// Options driving a PowerRename batch operation.
+@derive(Eq, Show)
+pub struct RenameOptions {
+    pub search: str = "",
+    pub replace: str = "",
+    pub use_regex: bool = false,
+    pub case_sensitive: bool = false,
+    pub match_all: bool = true,
+    pub scope: RenameScope = RenameScope.NameAndExt,
+    pub case_mode: CaseMode = CaseMode.None,
+    pub enumerate_items: bool = false,
+}
+
+/// One candidate file entering `plan_batch`.
+@derive(Eq, Show)
+pub struct RenameItemInput {
+    pub dir: str,
+    pub original_name: str,
+}
+
+/// Per-item validation and collision status.
+@derive(Eq, Show)
+pub enum RenameStatus {
+    Unchanged,
+    Ready,
+    InvalidName(str),
+    Collision(str),
+    RegexError(str),
+}
+
+/// Preview entry produced for each input item in index order.
+@derive(Eq, Show)
+pub struct RenameItemPreview {
+    pub index: u64,
+    pub dir: str,
+    pub original_name: str,
+    pub proposed_name: str,
+    pub changed: bool,
+    pub status: RenameStatus,
+}
+
+/// One atomic filesystem rename step within `dir`.
+@derive(Eq, Show)
+pub struct RenameStep {
+    pub dir: str,
+    pub from_name: str,
+    pub to_name: str,
+    pub is_staging: bool,
+}
+
+/// Complete dry-run preview, safe forward execution order, and exact reverse undo plan.
+@derive(Eq, Show)
+pub struct RenamePlan {
+    pub previews: Vec<RenameItemPreview>,
+    pub ordered_steps: Vec<RenameStep>,
+    pub undo_steps: Vec<RenameStep>,
+    pub ready_count: u64,
+    pub error_count: u64,
+}
+
+/// Returns `true` when at least one item in the plan failed validation, regex, or collision checks.
+pub fn RenamePlan.has_errors(plan: RenamePlan) -> bool {
+    plan.error_count > 0u64
+}
+
+/// Checks whether a dot-trimmed uppercase base stem is a Windows reserved DOS device name.
+priv fn is_windows_reserved_device_name(stem_raw: str) -> bool {
+    // Windows strips trailing spaces before the first dot when matching DOS device names.
+    let bytes: [u8] = stem_raw
+    let end = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == 32u8 {
+        end = end - 1u64
+    }
+    if end != 3u64 && end != 4u64 {
+        return false
+    }
+    let trimmed: view str = stem_raw[0u64..end]
+    let up = ascii_upper_str(trimmed.to_owned())
+    if end == 3u64 {
+        return up == "CON" || up == "PRN" || up == "AUX" || up == "NUL"
+    }
+    let ub: [u8] = up
+    let d = ub[3u64]
+    if d < 49u8 || d > 57u8 {
+        return false
+    }
+    let prefix: view str = up[0u64..3u64]
+    prefix == "COM" || prefix == "LPT"
+}
+
+/// Validates a single Windows filename (not a path).
+///
+/// Returns `.None` when valid, or `.Some(reason)` when invalid under Windows/NTFS rules.
+pub fn validate_windows_filename(name: str) -> Option<str> {
+    let bytes: [u8] = name
+    if bytes.len() == 0u64 {
+        return .Some("filename cannot be empty")
+    }
+    if name == "." || name == ".." {
+        return .Some("relative directory names are forbidden")
+    }
+    let last = bytes[bytes.len() - 1u64]
+    if last == 32u8 || last == 46u8 {
+        return .Some("filename cannot end with a space or dot")
+    }
+
+    let utf16_units: u64 = 0u64
+    for cp in name.chars() {
+        utf16_units = utf16_units + (if cp > 0xFFFFu32 { 2u64 } else { 1u64 })
+    }
+    if utf16_units > 255u64 {
+        return .Some("filename exceeds 255 UTF-16 code units")
+    }
+
+    let first_dot: u64 = bytes.len()
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 {
+            return .Some("filename contains a control character")
+        }
+        if b == 60u8 || b == 62u8 || b == 58u8 || b == 34u8 || b == 47u8 || b == 92u8 || b == 124u8 || b == 63u8 || b == 42u8 {
+            return .Some("filename contains a forbidden Windows character")
+        }
+        if b == 46u8 && first_dot == bytes.len() {
+            first_dot = i
+        }
+    }
+
+    let base_view: view str = name[0u64..first_dot]
+    if is_windows_reserved_device_name(base_view.to_owned()) {
+        return .Some("filename uses a reserved Windows device name")
+    }
+
+    .None
+}
+
+/// Normalizes a directory path for NTFS case-insensitive grouping.
+priv fn normalize_dir_key(dir: str) -> str {
+    let bytes: [u8] = dir.trim()
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let norm = if b == 47u8 { 92u8 } else if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        out.push_byte(norm)
+    }
+    let s = out.into_str_lossy()
+    let sb: [u8] = s
+    let end = sb.len()
+    while end > 1u64 && sb[end - 1u64] == 92u8 {
+        if end == 3u64 && sb[1u64] == 58u8 {
+            break
+        }
+        end = end - 1u64
+    }
+    let view_s: view str = s[0u64..end]
+    view_s.to_owned()
+}
+
+/// Splits a filename into `(stem, ext, has_dot)` treating leading-only dotfiles as extensionless.
+priv fn split_name_ext(name: str) -> (str, str, bool) {
+    let bytes: [u8] = name
+    let dot_idx: Option<u64> = .None
+    let i = bytes.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if bytes[i] == 46u8 {
+            dot_idx = .Some(i)
+            break
+        }
+    }
+    match dot_idx {
+        .Some(pos) if pos > 0u64 => {
+            let stem_v: view str = name[0u64..pos]
+            let ext_v: view str = name[pos + 1u64..bytes.len()]
+            (stem_v.to_owned(), ext_v.to_owned(), true)
+        },
+        _ => (name.clone(), "", false),
+    }
+}
+
+/// Returns `true` for ASCII alphanumeric bytes.
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Applies `CaseMode` to ASCII letters while preserving all non-ASCII UTF-8 bytes intact.
+priv fn apply_case_mode(text: str, mode: CaseMode) -> str {
+    match mode {
+        CaseMode.None => text.clone(),
+        CaseMode.Lower => ascii_lower_str(text),
+        CaseMode.Upper => ascii_upper_str(text),
+        CaseMode.Title => {
+            let bytes: [u8] = text
+            let out = std.bytes.Bytes.with_capacity(bytes.len())
+            let saw_letter = false
+            for i in 0u64..bytes.len() {
+                let b = bytes[i]
+                let is_upper = b >= 65u8 && b <= 90u8
+                let is_lower = b >= 97u8 && b <= 122u8
+                if is_upper || is_lower {
+                    if !saw_letter {
+                        saw_letter = true
+                        out.push_byte(if is_lower { b - 32u8 } else { b })
+                    } else {
+                        out.push_byte(if is_upper { b + 32u8 } else { b })
+                    }
+                } else {
+                    out.push_byte(b)
+                }
+            }
+            out.into_str_lossy()
+        },
+        CaseMode.CapitalizeWords => {
+            let bytes: [u8] = text
+            let out = std.bytes.Bytes.with_capacity(bytes.len())
+            let at_word_start = true
+            for i in 0u64..bytes.len() {
+                let b = bytes[i]
+                let is_upper = b >= 65u8 && b <= 90u8
+                let is_lower = b >= 97u8 && b <= 122u8
+                if is_upper || is_lower {
+                    if at_word_start {
+                        out.push_byte(if is_lower { b - 32u8 } else { b })
+                        at_word_start = false
+                    } else {
+                        out.push_byte(if is_upper { b + 32u8 } else { b })
+                    }
+                } else {
+                    out.push_byte(b)
+                    at_word_start = !is_ascii_alnum(b)
+                }
+            }
+            out.into_str_lossy()
+        },
+    }
+}
+
+/// Expands `${}` enumeration tokens in `template` to `counter`, respecting `$$` escapes in regex mode.
+priv fn expand_enumerate_token(template: str, counter: u64, preserve_escaped_dollar: bool) -> str {
+    let bytes: [u8] = template
+    let n = bytes.len()
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < n {
+        if preserve_escaped_dollar && bytes[i] == 36u8 && i + 1u64 < n && bytes[i + 1u64] == 36u8 {
+            out.push_str("$$")
+            i = i + 2u64
+        } else if bytes[i] == 36u8 && i + 2u64 < n && bytes[i + 1u64] == 123u8 && bytes[i + 2u64] == 125u8 {
+            out.push_u64(counter)
+            i = i + 3u64
+        } else {
+            let step = std.text.scalar_len(bytes[i])
+            let end = if i + step <= n { i + step } else { n }
+            let seg: view str = template[i..end]
+            out.push_str(seg)
+            i = end
+        }
+    }
+    out.finish()
+}
+
+/// Checks whether `hay` matches `needle` starting at byte offset `at`, optionally ignoring ASCII case.
+priv fn literal_matches_at(hay: [u8], at: u64, needle: [u8], case_sensitive: bool) -> bool {
+    if at + needle.len() > hay.len() {
+        return false
+    }
+    for j in 0u64..needle.len() {
+        let a = hay[at + j]
+        let b = needle[j]
+        if case_sensitive {
+            if a != b {
+                return false
+            }
+        } else {
+            let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if la != lb {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Performs literal search-and-replace over `segment`, returning `(result, matched)`.
+priv fn replace_literal(
+    segment: str,
+    search: str,
+    replacement: str,
+    case_sensitive: bool,
+    match_all: bool,
+) -> (str, bool) {
+    let sb: [u8] = search
+    if sb.len() == 0u64 {
+        return (segment.clone(), false)
+    }
+    let hb: [u8] = segment
+    let n = hb.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let matched = false
+    while i < n {
+        if (!matched || match_all) && literal_matches_at(hb, i, sb, case_sensitive) {
+            out.push_str(replacement)
+            i = i + sb.len()
+            matched = true
+        } else {
+            let step = std.text.scalar_len(hb[i])
+            let end = if i + step <= n { i + step } else { n }
+            for k in i..end {
+                out.push_byte(hb[k])
+            }
+            i = end
+        }
+    }
+    if !matched {
+        return (segment.clone(), false)
+    }
+    (out.into_str_lossy(), true)
+}
+
+/// Rewrites unescaped `$<digits>` references into `${<digits>}` so PowerRename templates like
+/// `$2_$1` expand group 2 followed by a literal `_` instead of looking up a named group `2_`.
+priv fn brace_numeric_regex_refs(template: str) -> str {
+    let bytes: [u8] = template
+    let n = bytes.len()
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == 36u8 && i + 1u64 < n {
+            let nb = bytes[i + 1u64]
+            if nb == 36u8 {
+                out.push_str("$$")
+                i = i + 2u64
+                continue
+            }
+            if nb >= 48u8 && nb <= 57u8 {
+                let j = i + 1u64
+                while j < n && bytes[j] >= 48u8 && bytes[j] <= 57u8 {
+                    j = j + 1u64
+                }
+                out.push_byte(36u8)
+                out.push_byte(123u8)
+                let digits: view str = template[i + 1u64..j]
+                out.push_str(digits)
+                out.push_byte(125u8)
+                i = j
+                continue
+            }
+        }
+        let step = std.text.scalar_len(bytes[i])
+        let end = if i + step <= n { i + step } else { n }
+        let seg: view str = template[i..end]
+        out.push_str(seg)
+        i = end
+    }
+    out.finish()
+}
+
+/// Performs regex search-and-replace using a compiled `regex.Matcher`, returning `(result, matched)`.
+priv fn replace_regex(
+    segment: str,
+    matcher: regex.Matcher,
+    template: str,
+    match_all: bool,
+) -> (str, bool) {
+    let caps_list: Vec<regex.Captures> = if match_all {
+        matcher.captures_all(segment)
+    } else {
+        match matcher.captures(segment) {
+            .Some(c) => [move c],
+            .None => [],
+        }
+    }
+    if caps_list.is_empty() {
+        return (segment.clone(), false)
+    }
+    let norm_tpl = brace_numeric_regex_refs(template)
+    let hay: [u8] = segment
+    let out = std.bytes.Bytes.with_capacity(hay.len())
+    let cursor: u64 = 0u64
+    for cap in caps_list {
+        let .Some(full) = cap.get(0u64) else { continue }
+        if full.lo > cursor && full.lo <= hay.len() {
+            out.push_bytes(hay[cursor..full.lo])
+        }
+        let expanded = regex.expand_template(norm_tpl, hay, cap)
+        out.push_bytes(expanded.view_of())
+        cursor = full.hi
+    }
+    if cursor < hay.len() {
+        out.push_bytes(hay[cursor..hay.len()])
+    }
+    (out.into_str_lossy(), true)
+}
+
+/// Builds a compact, collision-free, Windows-valid temporary staging name inside a directory.
+priv fn make_staging_name(
+    dir_key: str,
+    item_index: u64,
+    orig_name: str,
+    used_lower: std.Map<str, bool>,
+) -> str {
+    let base = std.text.Builder.new()
+    base.push_str("__bloodtoys_tmp_")
+    base.push_u64(item_index)
+    base.push_str("_")
+    let ob: [u8] = orig_name
+    let kept: u64 = 0u64
+    for i in 0u64..ob.len() {
+        if kept >= 24u64 {
+            break
+        }
+        let b = ob[i]
+        if is_ascii_alnum(b) || b == 95u8 || b == 45u8 {
+            base.push_byte(b)
+            kept = kept + 1u64
+        }
+    }
+    if kept == 0u64 {
+        base.push_str("item")
+    }
+    let stem = base.finish()
+    let candidate = stem.clone()
+    let suffix: u64 = 1u64
+    loop {
+        let key = "$dir_key\n${ascii_lower_str(candidate)}"
+        if !used_lower.contains(key) && validate_windows_filename(candidate) is .None {
+            return candidate
+        }
+        candidate = "${stem}_${suffix}"
+        suffix = suffix + 1u64
+    }
+}
+
+/// Internal per-item rename node used during cycle/chain resolution.
+priv struct ReadyNode {
+    index: u64,
+    dir: str,
+    dir_key: str,
+    src_name: str,
+    dst_name: str,
+    src_key: str,
+    dst_key: str,
+    done: bool,
+}
+
+/// Builds a cycle-free, chain-safe ordered step list and exact undo plan for all `Ready` items.
+priv fn build_safe_steps(
+    previews: [RenameItemPreview],
+    all_used_keys: std.Map<str, bool>,
+) -> (Vec<RenameStep>, Vec<RenameStep>) {
+    let nodes: Vec<ReadyNode> = []
+    let src_to_node: std.Map<str, u64> = std.Map.new()
+    let used = all_used_keys.clone()
+
+    for p in previews {
+        if p.status is RenameStatus.Ready {
+            let dk = normalize_dir_key(p.dir)
+            let sk = "$dk\n${ascii_lower_str(p.original_name)}"
+            let tk = "$dk\n${ascii_lower_str(p.proposed_name)}"
+            let node_idx = nodes.len()
+            nodes.push(ReadyNode {
+                index: p.index,
+                dir: p.dir.clone(),
+                dir_key: move dk,
+                src_name: p.original_name.clone(),
+                dst_name: p.proposed_name.clone(),
+                src_key: sk.clone(),
+                dst_key: tk.clone(),
+                done: false,
+            })
+            src_to_node.insert(move sk, node_idx)
+        }
+    }
+
+    let ordered: Vec<RenameStep> = []
+
+    // 1. Handle case-only renames directly (`src_key == dst_key`, e.g. `foo.txt` -> `Foo.txt`).
+    for i in 0u64..nodes.len() {
+        if nodes[i].src_key == nodes[i].dst_key {
+            ordered.push(RenameStep {
+                dir: nodes[i].dir.clone(),
+                from_name: nodes[i].src_name.clone(),
+                to_name: nodes[i].dst_name.clone(),
+                is_staging: false,
+            })
+            nodes[i].done = true
+        }
+    }
+
+    // 2. Drain acyclic chains repeatedly: any node whose `dst_key` is not currently occupied
+    // by an unfinished node's `src_key` can move directly into place without staging.
+    loop {
+        let progressed = false
+        for i in 0u64..nodes.len() {
+            if nodes[i].done {
+                continue
+            }
+            let blocked = match src_to_node.lookup(nodes[i].dst_key) {
+                .Some(other_idx) => !nodes[other_idx].done,
+                .None => false,
+            }
+            if !blocked {
+                ordered.push(RenameStep {
+                    dir: nodes[i].dir.clone(),
+                    from_name: nodes[i].src_name.clone(),
+                    to_name: nodes[i].dst_name.clone(),
+                    is_staging: false,
+                })
+                nodes[i].done = true
+                progressed = true
+            }
+        }
+        if !progressed {
+            break
+        }
+    }
+
+    // 3. Any remaining unfinished nodes form pure disjoint directed cycles (`a -> b -> ... -> a`).
+    // Break each cycle by staging one node to a fresh temporary filename, shifting the rest of the
+    // cycle into place in reverse order, and moving the staged file into its final target.
+    for start in 0u64..nodes.len() {
+        if nodes[start].done {
+            continue
+        }
+        // Collect cycle order: start -> next -> ... -> back to start.
+        let cycle: Vec<u64> = []
+        let cur = start
+        loop {
+            cycle.push(cur)
+            let .Some(nxt) = src_to_node.lookup(nodes[cur].dst_key) else { break }
+            if nxt == start {
+                break
+            }
+            cur = nxt
+        }
+        let tmp_name = make_staging_name(
+            nodes[start].dir_key,
+            nodes[start].index,
+            nodes[start].src_name,
+            used,
+        )
+        let tmp_key = "${nodes[start].dir_key}\n${ascii_lower_str(tmp_name)}"
+        used.insert(move tmp_key, true)
+
+        // Stage `start` out of the way so `nodes[start].src_name` becomes free.
+        ordered.push(RenameStep {
+            dir: nodes[start].dir.clone(),
+            from_name: nodes[start].src_name.clone(),
+            to_name: tmp_name.clone(),
+            is_staging: true,
+        })
+
+        // Walk backward around the cycle: `cycle[k]` moves into `cycle[k+1]`'s freed source slot.
+        let k = cycle.len()
+        while k > 1u64 {
+            k = k - 1u64
+            let idx = cycle[k]
+            ordered.push(RenameStep {
+                dir: nodes[idx].dir.clone(),
+                from_name: nodes[idx].src_name.clone(),
+                to_name: nodes[idx].dst_name.clone(),
+                is_staging: false,
+            })
+            nodes[idx].done = true
+        }
+
+        // Finally move the staged file into `start`'s target slot.
+        ordered.push(RenameStep {
+            dir: nodes[start].dir.clone(),
+            from_name: move tmp_name,
+            to_name: nodes[start].dst_name.clone(),
+            is_staging: false,
+        })
+        nodes[start].done = true
+    }
+
+    // Build exact reverse undo sequence: every step in `ordered` is clobber-free, so running
+    // the inverse steps in reverse order cleanly restores every file to its original name.
+    let undo: Vec<RenameStep> = Vec.with_capacity(ordered.len())
+    let rev = ordered.len()
+    while rev > 0u64 {
+        rev = rev - 1u64
+        let step = ordered[rev].clone()
+        let undo_staging = step.to_name.starts_with("__bloodtoys_tmp_")
+        undo.push(RenameStep {
+            dir: step.dir,
+            from_name: step.to_name,
+            to_name: step.from_name,
+            is_staging: undo_staging,
+        })
+    }
+
+    (move ordered, move undo)
+}
+
+/// Plans a PowerRename batch with full validation, case-insensitive collision resolution,
+/// cycle-free step ordering, and exact undo steps.
+pub fn plan_batch(items: [RenameItemInput], opts: RenameOptions) -> RenamePlan {
+    // Compile regex upfront when regex mode is enabled with a non-empty pattern.
+    let compiled_matcher: Option<regex.Matcher> = .None
+    if opts.use_regex && !opts.search.is_empty() {
+        let pattern = if opts.case_sensitive {
+            opts.search.clone()
+        } else {
+            "(?i)(?:${opts.search})"
+        }
+        let compile_opts = regex.CompileOptions { budget: regex.BudgetMode.Runtime }
+        let res: Result<regex.Matcher, str> = try {
+            let m = regex.Matcher.compile(pattern, compile_opts)?
+            .Ok(move m)
+        } catch {
+            regex.Refused { why, .. } => .Err(move why),
+        }
+        match move res {
+            .Ok(m) => compiled_matcher = .Some(move m),
+            .Err(err_msg) => {
+                let err_previews: Vec<RenameItemPreview> = Vec.with_capacity(items.len())
+                for idx in 0u64..items.len() {
+                    err_previews.push(RenameItemPreview {
+                        index: idx,
+                        dir: items[idx].dir.clone(),
+                        original_name: items[idx].original_name.clone(),
+                        proposed_name: items[idx].original_name.clone(),
+                        changed: false,
+                        status: RenameStatus.RegexError(err_msg.clone()),
+                    })
+                }
+                return RenamePlan {
+                    previews: move err_previews,
+                    ordered_steps: [],
+                    undo_steps: [],
+                    ready_count: 0u64,
+                    error_count: items.len(),
+                }
+            },
+        }
+    }
+
+    // Pass 1: Compute proposed names and validate Windows filename rules.
+    let previews: Vec<RenameItemPreview> = Vec.with_capacity(items.len())
+    let enum_counter: u64 = 1u64
+    let all_used_keys: std.Map<str, bool> = std.Map.new()
+    let orig_counts: std.Map<str, u64> = std.Map.new()
+
+    for idx in 0u64..items.len() {
+        let dir = items[idx].dir.clone()
+        let orig = items[idx].original_name.clone()
+        let dk = normalize_dir_key(dir)
+        let orig_key = "$dk\n${ascii_lower_str(orig)}"
+        all_used_keys.insert(orig_key.clone(), true)
+        let prev_orig = orig_counts.lookup(orig_key) ?? 0u64
+        orig_counts.insert(move orig_key, prev_orig + 1u64)
+
+        let (stem, ext, has_dot) = split_name_ext(orig)
+        let target_seg = match opts.scope {
+            RenameScope.NameAndExt => orig.clone(),
+            RenameScope.NameOnly => stem.clone(),
+            RenameScope.ExtOnly => ext.clone(),
+        }
+
+        let (after_replace, matched) = if opts.search.is_empty() {
+            (target_seg.clone(), false)
+        } else if opts.enumerate_items {
+            let expanded_rep = expand_enumerate_token(opts.replace, enum_counter, opts.use_regex)
+            if opts.use_regex {
+                match compiled_matcher {
+                    .Some(m) => replace_regex(target_seg, m, expanded_rep, opts.match_all),
+                    .None => (target_seg.clone(), false),
+                }
+            } else {
+                replace_literal(target_seg, opts.search, expanded_rep, opts.case_sensitive, opts.match_all)
+            }
+        } else if opts.use_regex {
+            match compiled_matcher {
+                .Some(m) => replace_regex(target_seg, m, opts.replace, opts.match_all),
+                .None => (target_seg.clone(), false),
+            }
+        } else {
+            replace_literal(target_seg, opts.search, opts.replace, opts.case_sensitive, opts.match_all)
+        }
+
+        if matched && opts.enumerate_items {
+            enum_counter = enum_counter + 1u64
+        }
+
+        let transformed_seg = apply_case_mode(after_replace, opts.case_mode)
+        let proposed = match opts.scope {
+            RenameScope.NameAndExt => transformed_seg,
+            RenameScope.NameOnly => {
+                if has_dot {
+                    "${transformed_seg}.${ext}"
+                } else {
+                    transformed_seg
+                }
+            },
+            RenameScope.ExtOnly => {
+                if transformed_seg.is_empty() {
+                    stem
+                } else {
+                    "${stem}.${transformed_seg}"
+                }
+            },
+        }
+
+        let prop_key = "$dk\n${ascii_lower_str(proposed)}"
+        all_used_keys.insert(move prop_key, true)
+
+        let changed = proposed != orig
+        let status = if !changed {
+            RenameStatus.Unchanged
+        } else {
+            match validate_windows_filename(proposed) {
+                .Some(reason) => RenameStatus.InvalidName(move reason),
+                .None => RenameStatus.Ready,
+            }
+        }
+
+        previews.push(RenameItemPreview {
+            index: idx,
+            dir: move dir,
+            original_name: move orig,
+            proposed_name: move proposed,
+            changed,
+            status: move status,
+        })
+    }
+
+    // Guard against duplicate case-insensitive source entries in the same directory.
+    for i in 0u64..previews.len() {
+        let dk = normalize_dir_key(previews[i].dir)
+        let orig_key = "$dk\n${ascii_lower_str(previews[i].original_name)}"
+        if (orig_counts.lookup(orig_key) ?? 0u64) > 1u64 && previews[i].status is RenameStatus.Ready {
+            previews[i].status = RenameStatus.Collision("duplicate source filename in batch")
+        }
+    }
+
+    // Pass 2: Fixed-point case-insensitive collision detection per directory.
+    // Whenever a Ready item turns into a Collision, its original name remains stationary on disk,
+    // which may in turn block another item that wanted to rename onto that slot.
+    loop {
+        let changed_any = false
+        let target_counts: std.Map<str, u64> = std.Map.new()
+        let stationary_keys: std.Map<str, bool> = std.Map.new()
+
+        for i in 0u64..previews.len() {
+            let dk = normalize_dir_key(previews[i].dir)
+            if previews[i].status is RenameStatus.Ready {
+                let tk = "$dk\n${ascii_lower_str(previews[i].proposed_name)}"
+                let c = target_counts.lookup(tk) ?? 0u64
+                target_counts.insert(move tk, c + 1u64)
+            } else {
+                let sk = "$dk\n${ascii_lower_str(previews[i].original_name)}"
+                stationary_keys.insert(move sk, true)
+            }
+        }
+
+        for i in 0u64..previews.len() {
+            if !(previews[i].status is RenameStatus.Ready) {
+                continue
+            }
+            let dk = normalize_dir_key(previews[i].dir)
+            let tk = "$dk\n${ascii_lower_str(previews[i].proposed_name)}"
+            if (target_counts.lookup(tk) ?? 0u64) > 1u64 {
+                previews[i].status = RenameStatus.Collision(
+                    "duplicate target filename: ${previews[i].proposed_name}",
+                )
+                changed_any = true
+            } else if stationary_keys.contains(tk) {
+                previews[i].status = RenameStatus.Collision(
+                    "collides with existing file: ${previews[i].proposed_name}",
+                )
+                changed_any = true
+            }
+        }
+
+        if !changed_any {
+            break
+        }
+    }
+
+    // Pass 3: Count outcomes and build cycle-free forward & undo steps.
+    let ready_count: u64 = 0u64
+    let error_count: u64 = 0u64
+    for p in previews {
+        match p.status {
+            RenameStatus.Ready => ready_count = ready_count + 1u64,
+            RenameStatus.Unchanged => (),
+            RenameStatus.InvalidName(_) => error_count = error_count + 1u64,
+            RenameStatus.Collision(_) => error_count = error_count + 1u64,
+            RenameStatus.RegexError(_) => error_count = error_count + 1u64,
+        }
+    }
+
+    let (ordered_steps, undo_steps) = build_safe_steps(previews.view_of(), all_used_keys)
+
+    RenamePlan {
+        previews: move previews,
+        ordered_steps: move ordered_steps,
+        undo_steps: move undo_steps,
+        ready_count,
+        error_count,
+    }
+}

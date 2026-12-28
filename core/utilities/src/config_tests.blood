@@ -1,0 +1,140 @@
+/// Unit tests for unified TOML config, hotkey presets, and live-reload diff (`config.blood`).
+namespace bloodtoys.utilities
+
+/// Asserts that all 11 hotkey bindings in `hk` have distinct `(modifiers, vk)` pairs.
+priv fn all_hotkeys_unique(hk: HotkeyConfig) -> bool {
+    let pairs: [(u32, u32); 11] = [
+        (hk.launcher.modifiers, hk.launcher.vk),
+        (hk.color_picker.modifiers, hk.color_picker.vk),
+        (hk.always_on_top.modifiers, hk.always_on_top.vk),
+        (hk.zone_editor.modifiers, hk.zone_editor.vk),
+        (hk.snap_left.modifiers, hk.snap_left.vk),
+        (hk.snap_right.modifiers, hk.snap_right.vk),
+        (hk.snap_next.modifiers, hk.snap_next.vk),
+        (hk.snap_prev.modifiers, hk.snap_prev.vk),
+        (hk.awake_toggle.modifiers, hk.awake_toggle.vk),
+        (hk.hub.modifiers, hk.hub.vk),
+        (hk.emergency_exit.modifiers, hk.emergency_exit.vk),
+    ]
+    for i in 0u64..11u64 {
+        for j in (i + 1u64)..11u64 {
+            if pairs[i] == pairs[j] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "config defaults and SafeTest zero-collision hotkey map" {
+    let cfg = BloodToysConfig.default()
+    assert cfg.general.safe_test_default
+    assert cfg.general.theme_oled_black
+    assert !cfg.taskbar.live_apply_in_safe_test
+    assert cfg.zones.active_layout_name == "1 Big + 2 Small"
+    assert cfg.zones.spacing == 16
+    assert cfg.zones.sensitivity_radius == 20
+    assert cfg.zones.shift_drag
+    assert cfg.aot.frame_thickness_px == 15
+    assert cfg.aot.round_corners
+    assert cfg.aot.suppress_in_game_mode
+
+    let st = HotkeyConfig.for_preset(HotkeyPreset.SafeTest)
+    assert st.launcher == HotkeyBinding { modifiers: 0x4007u32, vk: 0x20u32, label: "Ctrl+Alt+Shift+Space" }
+    assert st.color_picker == HotkeyBinding { modifiers: 0x4007u32, vk: 0x43u32, label: "Ctrl+Alt+Shift+C" }
+    assert st.always_on_top == HotkeyBinding { modifiers: 0x4007u32, vk: 0x54u32, label: "Ctrl+Alt+Shift+T" }
+    assert st.zone_editor == HotkeyBinding { modifiers: 0x4007u32, vk: 0xC0u32, label: "Ctrl+Alt+Shift+Oem3" }
+    assert st.snap_left == HotkeyBinding { modifiers: 0x4007u32, vk: 0x25u32, label: "Ctrl+Alt+Shift+Left" }
+    assert st.snap_right == HotkeyBinding { modifiers: 0x4007u32, vk: 0x27u32, label: "Ctrl+Alt+Shift+Right" }
+    assert st.snap_next == HotkeyBinding { modifiers: 0x4007u32, vk: 0x22u32, label: "Ctrl+Alt+Shift+PgDn" }
+    assert st.snap_prev == HotkeyBinding { modifiers: 0x4007u32, vk: 0x21u32, label: "Ctrl+Alt+Shift+PgUp" }
+    assert st.awake_toggle == HotkeyBinding { modifiers: 0x4007u32, vk: 0x41u32, label: "Ctrl+Alt+Shift+A" }
+    assert st.hub == HotkeyBinding { modifiers: 0x4007u32, vk: 0x42u32, label: "Ctrl+Alt+Shift+B" }
+    assert st.emergency_exit == HotkeyBinding { modifiers: 0x4007u32, vk: 0x08u32, label: "Ctrl+Alt+Shift+Backspace" }
+    assert all_hotkeys_unique(st)
+
+    let std_hk = HotkeyConfig.for_preset(HotkeyPreset.Standard)
+    assert std_hk.launcher.vk == 0x20u32
+    assert all_hotkeys_unique(std_hk)
+}
+
+test "config TOML round-trip and partial override" {
+    let base = BloodToysConfig.default()
+    let encoded_base = serialize_config_toml(base)
+    let decoded_base = parse_config_toml(encoded_base)?
+    assert decoded_base == base
+
+    let custom = BloodToysConfig.default()
+    custom.general.safe_test_default = false
+    custom.general.accent_hex = "#38BDF8"
+    custom.modules.peek = false
+    custom.taskbar.default_style = "acrylic"
+    custom.taskbar.tint_rgba = 0x1012_18CCu32
+    custom.zones.active_layout_name = "Columns \"3-Up\""
+    custom.zones.spacing = 8
+    custom.aot.frame_thickness_px = 10
+    custom.aot.excluded_processes = ["obs64.exe", "game_overlay.exe"]
+    custom.awake.default_mode = "timed"
+    custom.awake.default_duration_minutes = 45u32
+    custom.color_picker.default_format = "oklch"
+    custom.hotkeys = HotkeyConfig.for_preset(HotkeyPreset.Standard)
+    custom.hotkeys.hub = HotkeyBinding { modifiers: 0x4007u32, vk: 0x48u32, label: "Ctrl+Alt+Shift+H" }
+
+    let encoded_custom = serialize_config_toml(custom)
+    let decoded_custom = parse_config_toml(encoded_custom)?
+    assert decoded_custom == custom
+
+    // Partial TOML document preserves defaults for omitted keys.
+    let partial = parse_config_toml("[zones]\nspacing = 24\n")?
+    assert partial.zones.spacing == 24
+    assert partial.zones.active_layout_name == "1 Big + 2 Small"
+    assert !partial.taskbar.live_apply_in_safe_test
+
+    // Invalid TOML syntax fails with TomlParse; invalid enum fails with InvalidValue.
+    let syntax_err = try {
+        let _ = parse_config_toml("[general\n")?
+        false
+    } catch {
+        ConfigError.TomlParse { .. } => true,
+        ConfigError.InvalidValue { .. } => false,
+    }
+    assert syntax_err
+
+    let val_err = try {
+        let _ = parse_config_toml("[taskbar]\ndefault_style = 'rainbow'\n")?
+        false
+    } catch {
+        ConfigError.InvalidValue { .. } => true,
+        ConfigError.TomlParse { .. } => false,
+    }
+    assert val_err
+}
+
+test "config diff_configs flags only modified subsystems" {
+    let old = BloodToysConfig.default()
+    let same_diff = diff_configs(old, old)
+    assert !same_diff.any_changed()
+
+    let mod_zones = old.clone()
+    mod_zones.zones.spacing = 24
+    let d1 = diff_configs(old, mod_zones)
+    assert d1.any_changed()
+    assert d1.zones_changed
+    assert !d1.general_changed
+    assert !d1.modules_changed
+    assert !d1.taskbar_changed
+    assert !d1.aot_changed
+    assert !d1.awake_changed
+    assert !d1.color_picker_changed
+    assert !d1.hotkeys_changed
+
+    let mod_hk_aot = old.clone()
+    mod_hk_aot.aot.frame_thickness_px = 6
+    mod_hk_aot.hotkeys = HotkeyConfig.for_preset(HotkeyPreset.Standard)
+    let d2 = diff_configs(old, mod_hk_aot)
+    assert d2.aot_changed
+    assert d2.hotkeys_changed
+    assert !d2.zones_changed
+    assert !d2.taskbar_changed
+    assert !d2.awake_changed
+}

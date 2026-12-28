@@ -1,0 +1,185 @@
+/// Unit tests and `pkg/verify` property proofs for Image Resizer (`resizer.blood`).
+namespace bloodtoys.utilities
+
+/// Creates a deterministic synthetic RGBA8 test image.
+priv fn make_test_rgba(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            pixels.push(((x * 4u32) & 0xFFu32).to_u8())
+            pixels.push(((y * 8u32) & 0xFFu32).to_u8())
+            pixels.push((((x + y) * 3u32) & 0xFFu32).to_u8())
+            pixels.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+test "resizer preset dimensions and filename formatting" {
+    assert ResizePreset.Small.dimensions() == (854u32, 480u32)
+    assert ResizePreset.Medium.dimensions() == (1366u32, 768u32)
+    assert ResizePreset.Large.dimensions() == (1920u32, 1080u32)
+    assert ResizePreset.Uhd4k.dimensions() == (3840u32, 2160u32)
+    assert ResizePreset.Custom { w: 512u32, h: 256u32 }.dimensions() == (512u32, 256u32)
+
+    assert format_output_filename("sunset", "Large", 1920u32, 1080u32, OutputFormat.Png) == "sunset_Large_1920x1080.png"
+    assert format_output_filename("sunset", "Small", 854u32, 480u32, OutputFormat.Jpeg { quality: 85u8 }) == "sunset_Small_854x480.jpg"
+    assert format_output_filename("sunset", "", 640u32, 360u32, OutputFormat.Webp) == "sunset_640x360.webp"
+}
+
+test "resizer compute_target_dims handles Fit, Fill, Stretch, orientation, and shrink_only" {
+    let shrink_std = ResizePolicy { ignore_orientation: false, shrink_only: true }
+    let grow_std = ResizePolicy { ignore_orientation: false, shrink_only: false }
+    let shrink_ori = ResizePolicy { ignore_orientation: true, shrink_only: true }
+
+    // Standard 16:9 Fit downscale.
+    assert compute_target_dims(3840u32, 2160u32, 1920u32, 1080u32, ResizeMode.Fit, shrink_std) == (1920u32, 1080u32)
+    // Aspect-preserving Fit (4:3 inside 16:9 box).
+    assert compute_target_dims(4000u32, 3000u32, 1920u32, 1080u32, ResizeMode.Fit, shrink_std) == (1440u32, 1080u32)
+    // shrink_only prevents upscaling smaller images.
+    assert compute_target_dims(640u32, 480u32, 1920u32, 1080u32, ResizeMode.Fit, shrink_std) == (640u32, 480u32)
+    assert compute_target_dims(640u32, 480u32, 1920u32, 1080u32, ResizeMode.Fit, grow_std) == (1440u32, 1080u32)
+    // ignore_orientation swaps landscape preset for portrait source.
+    assert compute_target_dims(2160u32, 3840u32, 1920u32, 1080u32, ResizeMode.Fit, shrink_ori) == (1080u32, 1920u32)
+    // Stretch & Fill respect shrink_only.
+    assert compute_target_dims(400u32, 300u32, 800u32, 200u32, ResizeMode.Stretch, shrink_std) == (400u32, 200u32)
+    assert compute_target_dims(400u32, 300u32, 800u32, 200u32, ResizeMode.Fill, grow_std) == (800u32, 200u32)
+    // Extreme aspect ratio never collapses below 1x1.
+    assert compute_target_dims(10000u32, 1u32, 100u32, 100u32, ResizeMode.Fit, shrink_std) == (100u32, 1u32)
+}
+
+test "resizer Lanczos3 round-trip PNG, JPEG, and WebP encode-resize-decode" {
+    let src_img = make_test_rgba(64u32, 32u32)
+    let src_png = image.png.encode(src_img)?
+
+    // 1. Fit -> PNG (64x32 into 32x32 box => 32x16).
+    let png_out = resize_encoded_bytes(
+        src_png.view_of(),
+        ResizeJobOptions {
+            preset: ResizePreset.Custom { w: 32u32, h: 32u32 },
+            mode: ResizeMode.Fit,
+            format: OutputFormat.Png,
+            shrink_only: true,
+        },
+    )?
+    let dec_png = image.decode(png_out.view_of(), image.Caps {})?
+    assert dec_png.w == 32u32
+    assert dec_png.h == 16u32
+
+    // 2. Fill (cover + center crop) -> PNG (64x32 into 20x20 => 20x20).
+    let fill_out = resize_encoded_bytes(
+        src_png.view_of(),
+        ResizeJobOptions {
+            preset: ResizePreset.Custom { w: 20u32, h: 20u32 },
+            mode: ResizeMode.Fill,
+            format: OutputFormat.Png,
+            shrink_only: true,
+        },
+    )?
+    let dec_fill = image.decode(fill_out.view_of(), image.Caps {})?
+    assert dec_fill.w == 20u32
+    assert dec_fill.h == 20u32
+
+    // 3. Stretch -> JPEG (64x32 into 24x24 => 24x24).
+    let jpg_out = resize_encoded_bytes(
+        src_png.view_of(),
+        ResizeJobOptions {
+            preset: ResizePreset.Custom { w: 24u32, h: 24u32 },
+            mode: ResizeMode.Stretch,
+            format: OutputFormat.Jpeg { quality: 85u8 },
+            shrink_only: false,
+        },
+    )?
+    let dec_jpg = image.decode(jpg_out.view_of(), image.Caps {})?
+    assert dec_jpg.w == 24u32
+    assert dec_jpg.h == 24u32
+
+    // 4. Fit -> WebP (64x32 into 40x20 => 40x20).
+    let webp_out = resize_encoded_bytes(
+        src_png.view_of(),
+        ResizeJobOptions {
+            preset: ResizePreset.Custom { w: 40u32, h: 20u32 },
+            mode: ResizeMode.Fit,
+            format: OutputFormat.Webp,
+            shrink_only: true,
+        },
+    )?
+    let dec_webp = image.decode(webp_out.view_of(), image.Caps {})?
+    assert dec_webp.w == 40u32
+    assert dec_webp.h == 20u32
+
+    // 5. Invalid custom dimensions fail with InvalidDimensions.
+    let bad_dims = try {
+        let _ = resize_encoded_bytes(
+            src_png.view_of(),
+            ResizeJobOptions { preset: ResizePreset.Custom { w: 0u32, h: 100u32 } },
+        )?
+        false
+    } catch {
+        ResizeError.InvalidDimensions { .. } => true,
+        ResizeError.DecodeFailed(_) => false,
+        ResizeError.ResizeFailed(_) => false,
+        ResizeError.EncodeFailed(_) => false,
+        ResizeError.PixelLimit { .. } => false,
+    }
+    assert bad_dims
+
+    // 6. Malformed image bytes fail with DecodeFailed.
+    let bad_img = try {
+        let _ = resize_encoded_bytes(
+            [1u8, 2u8, 3u8, 4u8],
+            ResizeJobOptions { preset: ResizePreset.Small },
+        )?
+        false
+    } catch {
+        ResizeError.DecodeFailed(_) => true,
+        ResizeError.InvalidDimensions { .. } => false,
+        ResizeError.ResizeFailed(_) => false,
+        ResizeError.EncodeFailed(_) => false,
+        ResizeError.PixelLimit { .. } => false,
+    }
+    assert bad_img
+}
+
+test "verify property: compute_target_dims always >= 1x1 and respects shrink_only" {
+    verify.property(verify.TrialOptions { seed: 4303u64, trials: 300u64, name: "resizer_dims_bounds" }) { mut t =>
+        let src_w = t.uint_span(0u64, 8000u64).to_u32()
+        let src_h = t.uint_span(0u64, 8000u64).to_u32()
+        let pre_w = t.uint_span(0u64, 8000u64).to_u32()
+        let pre_h = t.uint_span(0u64, 8000u64).to_u32()
+        let mode = match t.pick(3u64) {
+            0u64 => ResizeMode.Fit,
+            1u64 => ResizeMode.Fill,
+            _ => ResizeMode.Stretch,
+        }
+        let ignore_ori = t.bool()
+        let shrink_only = t.bool()
+
+        let policy = ResizePolicy { ignore_orientation: ignore_ori, shrink_only }
+        let (w, h) = compute_target_dims(src_w, src_h, pre_w, pre_h, mode, policy)
+        if w < 1u32 || h < 1u32 {
+            return false
+        }
+        let eff_sw = if src_w == 0u32 { 1u32 } else { src_w }
+        let eff_sh = if src_h == 0u32 { 1u32 } else { src_h }
+        if shrink_only && (w > eff_sw || h > eff_sh) {
+            return false
+        }
+        let eff_pw = if pre_w == 0u32 { 1u32 } else { pre_w }
+        let eff_ph = if pre_h == 0u32 { 1u32 } else { pre_h }
+        let box_w = if ignore_ori && ((eff_sw > eff_sh && eff_pw < eff_ph) || (eff_sw < eff_sh && eff_pw > eff_ph)) {
+            eff_ph
+        } else {
+            eff_pw
+        }
+        let box_h = if ignore_ori && ((eff_sw > eff_sh && eff_pw < eff_ph) || (eff_sw < eff_sh && eff_pw > eff_ph)) {
+            eff_pw
+        } else {
+            eff_ph
+        }
+        if w > box_w || h > box_h {
+            return false
+        }
+        true
+    }
+}

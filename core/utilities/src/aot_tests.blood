@@ -1,0 +1,209 @@
+/// Unit tests and `pkg/verify` property proofs for AlwaysOnTop policy (`aot.blood`).
+namespace bloodtoys.utilities
+
+test "aot pin and unpin normal window restores notopmost" {
+    let reg = AotRegistry.new()
+    let cfg = AotConfig.default()
+
+    let a1 = toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x1001u64, was_already_topmost: false, process_name: "Code.exe" },
+        cfg,
+    )
+    assert a1 == AotAction.Pin { hwnd: 0x1001u64 }
+    assert reg.is_pinned(0x1001u64)
+    assert reg.len() == 1u64
+
+    let a2 = toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x1001u64, was_already_topmost: true, process_name: "Code.exe" },
+        cfg,
+    )
+    assert a2 == AotAction.Unpin { hwnd: 0x1001u64, restore_notopmost: true }
+    assert !reg.is_pinned(0x1001u64)
+    assert reg.is_empty()
+}
+
+test "aot never strips topmost from already-topmost window on unpin or shutdown" {
+    let reg = AotRegistry.new()
+    let cfg = AotConfig.default()
+
+    // Window 1 was already topmost (e.g. taskbar / overlay), Window 2 was normal.
+    assert toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x2001u64, was_already_topmost: true, process_name: "explorer.exe" },
+        cfg,
+    ) == AotAction.Pin { hwnd: 0x2001u64 }
+    assert toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x2002u64, was_already_topmost: false, process_name: "notepad.exe" },
+        cfg,
+    ) == AotAction.Pin { hwnd: 0x2002u64 }
+
+    // Manual unpin of already-topmost window MUST set restore_notopmost: false.
+    let unpin_sys = toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x2001u64, was_already_topmost: true, process_name: "explorer.exe" },
+        cfg,
+    )
+    assert unpin_sys == AotAction.Unpin { hwnd: 0x2001u64, restore_notopmost: false }
+
+    // Re-pin an already-topmost window alongside a normal window and run shutdown plan.
+    assert toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x2003u64, was_already_topmost: true, process_name: "Taskmgr.exe" },
+        cfg,
+    ) == AotAction.Pin { hwnd: 0x2003u64 }
+    let to_unpin = plan_shutdown_unpin(mut reg)
+    assert to_unpin == [0x2002u64]
+    assert reg.is_empty()
+
+    // Shutdown planning is idempotent.
+    let second = plan_shutdown_unpin(mut reg)
+    assert second.is_empty()
+}
+
+test "aot game mode suppression and excluded process matching" {
+    let reg = AotRegistry.new()
+    let cfg = AotConfig {
+        suppress_in_game_mode: true,
+        excluded_processes: ["Notepad.exe", "obs64"],
+        ..AotConfig.default()
+    }
+
+    assert toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x3001u64, process_name: "game.exe", in_fullscreen_game: true },
+        cfg,
+    ) == AotAction.SuppressedGameMode
+    assert toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x3002u64, process_name: "NOTEPAD.EXE" },
+        cfg,
+    ) == AotAction.ExcludedApp
+    assert toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x3003u64, process_name: "obs64.exe" },
+        cfg,
+    ) == AotAction.ExcludedApp
+    // Must not falsely exclude prefix-similar processes.
+    assert toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x3004u64, process_name: "notepad++.exe" },
+        cfg,
+    ) == AotAction.Pin { hwnd: 0x3004u64 }
+
+    // Unpinning an already-pinned window succeeds even if game mode becomes active later.
+    assert toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x3004u64, process_name: "notepad++.exe", in_fullscreen_game: true },
+        cfg,
+    ) == AotAction.Unpin {
+        hwnd: 0x3004u64,
+        restore_notopmost: true,
+    }
+}
+
+test "aot border rect expands around target window safely" {
+    assert compute_border_rect(100, 200, 800, 600, 15) == (85, 185, 830, 630)
+    assert compute_border_rect(0, 0, 1920, 1080, 0) == (0, 0, 1920, 1080)
+    assert compute_border_rect(10, 20, 100, 50, -5) == (10, 20, 100, 50)
+}
+
+test "aot imports PowerToys settings json read-only" {
+    let sample = r##"{
+        "name": "AlwaysOnTop",
+        "version": "0.0.1",
+        "properties": {
+            "frame-enabled": { "value": true },
+            "frame-thickness": { "value": 12 },
+            "frame-color": { "value": "#0099cc" },
+            "frame-opacity": { "value": 100 },
+            "frame-accent-color": { "value": false },
+            "round-corners-enabled": { "value": false },
+            "sound-enabled": { "value": true },
+            "do-not-activate-on-game-mode": { "value": false },
+            "excluded-apps": { "value": "notepad.exe\r\nobs64.exe\r\n" }
+        }
+    }"##
+    let cfg = import_powertoys_aot_json(sample)
+    assert cfg.frame_enabled
+    assert cfg.frame_thickness_px == 12
+    assert cfg.custom_color_rgba == 0x0099_CCFFu32
+    assert !cfg.use_accent_color
+    assert !cfg.round_corners
+    assert cfg.sound_enabled
+    assert !cfg.suppress_in_game_mode
+    assert cfg.excluded_processes == ["notepad.exe", "obs64.exe"]
+
+    // Malformed JSON falls back cleanly to defaults.
+    let fallback = import_powertoys_aot_json("{not valid json")
+    assert fallback == AotConfig.default()
+}
+
+test "verify property: aot shutdown never unpins already-topmost windows" {
+    verify.property(verify.TrialOptions { seed: 4101u64, trials: 200u64, name: "aot_topmost_safety" }) { mut t =>
+        let reg = AotRegistry.new()
+        let cfg = AotConfig { suppress_in_game_mode: false, ..AotConfig.default() }
+        let already_topmost_set: std.Map<u64, bool> = std.Map.new()
+        let promoted_pinned: std.Map<u64, bool> = std.Map.new()
+
+        let ops = t.uint_span(1u64, 24u64)
+        for _ in 0u64..ops {
+            let hwnd = t.uint_span(1u64, 10u64)
+            let was_topmost = t.bool()
+            let was_tracked = reg.is_pinned(hwnd)
+            let tracked_already_top = match reg.get_cloned(hwnd) {
+                .Some(e) => e.was_already_topmost,
+                .None => false,
+            }
+            let action = toggle_pin(
+                mut reg,
+                AotTargetWindow { hwnd, was_already_topmost: was_topmost, process_name: "app.exe" },
+                cfg,
+            )
+            match action {
+                AotAction.Pin { hwnd: h } => {
+                    if was_topmost {
+                        already_topmost_set.insert(h, true)
+                    } else {
+                        promoted_pinned.insert(h, true)
+                    }
+                },
+                AotAction.Unpin { hwnd: h, restore_notopmost } => {
+                    if !was_tracked {
+                        return false
+                    }
+                    // Safety invariant: already-topmost windows MUST NOT clear WS_EX_TOPMOST.
+                    if tracked_already_top && restore_notopmost {
+                        return false
+                    }
+                    if !tracked_already_top && !restore_notopmost {
+                        return false
+                    }
+                    let _ = promoted_pinned.remove(h)
+                    let _ = already_topmost_set.remove(h)
+                },
+                _ => return false,
+            }
+        }
+
+        let shutdown_list = plan_shutdown_unpin(mut reg)
+        for h in shutdown_list {
+            if already_topmost_set.contains(h) {
+                return false
+            }
+            if !promoted_pinned.contains(h) {
+                return false
+            }
+        }
+        if shutdown_list.len() != promoted_pinned.len() {
+            return false
+        }
+        if !reg.is_empty() {
+            return false
+        }
+        // Idempotent second call.
+        plan_shutdown_unpin(mut reg).is_empty()
+    }
+}
