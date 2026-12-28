@@ -5,6 +5,7 @@ Package {
     src: "src"
     entry: "bloodtoys.app.main"
     windows: Windows {
+        icon: "assets/bloodtoys.ico"
         product: "BloodToys"
         description: "Native Windows 11 desktop utility suite in Blood"
         company: "BloodToys"

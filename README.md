@@ -13,7 +13,7 @@ PowerToys usually runs around a dozen background processes and half a gigabyte o
 The UI draws directly on Direct3D 12 and DirectWrite through Blood's `pkg/ui`. Floating panels fall back to opaque OLED dark fills on Windows while `pkg/ui` does not yet expose native Acrylic backdrops on Win32. System integration calls Windows DLLs straight from `.blood` with no WebView2, Electron, .NET runtime, or custom C glue in this repo.
 
 > [!NOTE]
-> BloodToys targets Windows 11 x86-64 on pre-alpha Blood `0.0.25`. Layouts, CLI flags, and config keys may still change before a tagged release.
+> BloodToys `v0.1.0` targets Windows 11 x86-64 on pre-alpha Blood `0.0.25`. Prebuilt binaries are published on [GitHub Releases](https://github.com/HughNonymous/BloodToys/releases). Layouts, CLI flags, and config keys may still change between `0.x` releases.
 
 ## Screenshots
 
@@ -40,7 +40,17 @@ Rendered on Windows 11 with Direct3D 12 and DirectWrite.
 | Command palette | PowerToys Run & Command Palette | Global-hotkey launcher with Smith-Waterman fuzzy search across Start Menu apps, open windows, Steam games, files, commands, and an exact calculator |
 | Always on Top | AlwaysOnTop | Global hotkey pin toggle with a rounded accent border that steps aside for fullscreen windows |
 | Color Picker | ColorPicker | Per-monitor click-capturing pixel loupe with HEX, RGB, HSL, OKLCH, linear sRGB, Display P3, ACEScg, shade strip, and WCAG 2.1 contrast |
-| Utilities | Peek, Awake, PowerRename, Image Resizer | Quick preview for images, SVG, Markdown, syntax-highlighted code, and streaming FLAC audio; keep-awake timer; regex bulk rename with handle-verified NTFS moves and rollback; Lanczos3 image resizing |
+| Utilities | Peek, Awake, PowerRename, Image Resizer | Quick preview for images, SVG, Markdown, syntax-highlighted code, and streaming FLAC audio; keep-awake timer; regex bulk rename with handle-verified NTFS moves and rollback; parallel Lanczos3 image resizing |
+
+## Performance
+
+Measured on an optimized `--release --opt=3 --lto=thin` Windows 11 x86-64 binary (`bloodtoys.exe --bench` and `--smoke`, 9 MB single file):
+
+- **Memory and idle load:** ~11 MB working set in smoke runs, 0 redraws per second while idle, and 0 taskbar probes per second in safe-test mode.
+- **Cold UI startup:** ~2.0 ms to first interactive frame (`init_live`), with launcher catalog indexing running asynchronously off the UI thread and folder watching attached after the first frame.
+- **Live desktop polling:** ~80 ns empty WinEvent queue poll (zero syscalls, zero allocations) and ~99 µs lightweight foreground/tray heartbeat probe.
+- **Command Palette search:** ~13 µs per fuzzy query across a live 666-entry desktop catalog, and 144 µs across 10,000 entries using parallel SoA arrays, ASCII bitmasks, SSE2 subsequence filtering, and branch-and-bound Smith-Waterman pruning.
+- **Bulk tools and media:** 0.15 µs header-only image dimension probes when queueing files in Image Resizer (over 8,000x faster than decoding full pixels), 615 µs for a 1,000-file PowerRename dependency chain, 248 µs for large Markdown previews, and persistent `CreateDIBSection` capture with pixel-diff skipping in Color Picker.
 
 ## Architecture
 
@@ -58,8 +68,8 @@ Tools that touch the taskbar, window positions, and filenames should never leave
 - Default launch runs in safe-test mode: taskbar changes stay dry-run until you enable Live mode, and shortcuts bind to `Ctrl+Alt+Shift+*` so they do not collide with PowerToys.
 - Nothing touches `HKLM` or registers a Windows startup entry unless you opt in.
 - Input never passes through blocking low-level keyboard hooks (`WH_KEYBOARD_LL`). Shortcuts use `RegisterHotKey` bound to the app window, and window tracking uses non-blocking `SetWinEventHook`.
-- PowerRename checks NTFS file identities on open handles before renaming with non-replacing `FileRenameInfo`, and reverses completed moves if a step fails. Image Resizer writes with `CREATE_NEW` and marks failed outputs with `FileDispositionInfo` before closing the handle.
-- Exiting the app or pressing the emergency exit shortcut restores modified taskbars, unpins windows pinned by BloodToys, releases keep-awake state, and unregisters hotkeys and hooks.
+- PowerRename checks NTFS file identities on open handles before renaming with non-replacing `FileRenameInfo`, and reverses completed moves if a step fails. Image Resizer writes to an exclusively created sibling temp file (`CREATE_NEW`), flushes with `FlushFileBuffers`, publishes with non-replacing `FileRenameInfo`, and marks failed or cancelled temp files with `FileDispositionInfo` before closing the handle.
+- Exiting the app or pressing the emergency exit shortcut signals background workers to stop, physically hides any Color Picker shields, restores modified taskbars, unpins windows pinned by BloodToys, releases keep-awake state, unregisters hotkeys and hooks, closes folder watchers, and drains workers cleanly.
 
 ## Building and running
 
@@ -69,13 +79,13 @@ BloodToys targets Windows 11 x86-64 (`x86_64-pc-windows-msvc`) and requires:
 - LLVM (`clang.exe` and `lld-link.exe`)
 - Visual Studio C++ Build Tools with the Windows 11 SDK
 
-Fetch dependencies, type-check, lint, and build:
+Fetch dependencies, type-check, lint, and build an optimized release executable:
 
 ```powershell
 blood pkg fetch
 blood check --all-errors
 blood lint
-blood build bloodtoys.app.main -o bloodtoys.exe
+blood build bloodtoys.app.main --release --opt=3 --lto=thin -o bloodtoys.exe
 ```
 
 Run tests for pure packages:
@@ -95,6 +105,7 @@ Run the app or headless verification commands:
 
 .\bloodtoys.exe --smoke              # Headless runtime, hotkey, hook, and teardown smoke check
 .\bloodtoys.exe --self-test          # Direct3D 12 UI kit and Win32 handle/NTFS self-tests
+.\bloodtoys.exe --bench              # Headless Windows startup, polling, probe, and search timings
 .\bloodtoys.exe --dump-shots .\shots # Render all 15 UI views to PNG
 ```
 
