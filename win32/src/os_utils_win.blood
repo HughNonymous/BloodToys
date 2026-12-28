@@ -199,6 +199,41 @@ pub fn release_awake_flags() -> bool needs { Win32Sys } {
     apply_awake_flags(bloodtoys.utilities.ExecutionFlags.release())
 }
 
+/// Advances `st` by `elapsed_ms` at `now_ms`, applying any pending `SetThreadExecutionState`
+/// flags on the calling thread and calling `st.ack_applied` / `st.ack_failed` so failures retry.
+/// Returns `true` when the OS state is converged (no change needed or apply succeeded).
+pub fn step_awake(
+    mut st: bloodtoys.utilities.AwakeState,
+    elapsed_ms: u64,
+    now_ms: u64,
+) -> bool needs { Win32Sys } {
+    match st.tick(elapsed_ms, now_ms) {
+        .None => true
+        .Some(flags) => {
+            if apply_awake_flags(flags) {
+                st.ack_applied(flags)
+                true
+            } else {
+                st.ack_failed()
+                false
+            }
+        }
+    }
+}
+
+/// Forces `st` to `AwakeMode.Off`, releases thread-affine Awake sleep locks (`ES_CONTINUOUS` only),
+/// and acknowledges the OS result via `st.ack_applied` / `st.ack_failed`.
+pub fn shutdown_awake(mut st: bloodtoys.utilities.AwakeState) -> bool needs { Win32Sys } {
+    let rel = st.shutdown()
+    if apply_awake_flags(rel) {
+        st.ack_applied(rel)
+        true
+    } else {
+        st.ack_failed()
+        false
+    }
+}
+
 /// Launches `path` with optional `args` via `ShellExecuteW("open", ...)`.
 pub fn launch_path(path: str, args: str) -> bool needs { Win32Sys } {
     let trimmed = path.trim()
@@ -657,6 +692,29 @@ pub fn list_dir_rename_inputs(
     out
 }
 
+/// Plans a PowerRename batch for `selected_names` inside `dir` using the full live directory
+/// inventory (`list_dir_rename_inputs(dir)`) so targets and staging names never collide with
+/// unselected sibling files.
+pub fn plan_dir_rename(
+    dir: str,
+    selected_names: [str],
+    opts: bloodtoys.utilities.RenameOptions,
+) -> bloodtoys.utilities.RenamePlan needs { std.sys.Fs } {
+    let selected: Vec<bloodtoys.utilities.RenameItemInput> = Vec.with_capacity(selected_names.len())
+    for name in selected_names {
+        selected.push(bloodtoys.utilities.RenameItemInput {
+            dir: dir.clone()
+            original_name: name.clone()
+        })
+    }
+    let existing = list_dir_rename_inputs(dir)
+    bloodtoys.utilities.plan_batch_with_existing(
+        selected.view_of(),
+        existing.view_of(),
+        opts,
+    )
+}
+
 /// Performs one atomic non-replacing rename (`MoveFileExW(..., dwFlags = 0)` on Windows — NEVER
 /// passes `MOVEFILE_REPLACE_EXISTING` so unselected files on disk can never be silently overwritten).
 priv fn move_no_replace(from_path: str, to_path: str) -> Option<str> needs { Win32Sys } {
@@ -740,7 +798,8 @@ pub fn execute_rename_steps(
 }
 
 /// Executes a validated `bloodtoys.utilities.RenamePlan`, refusing plans with validation/collision
-/// errors and automatically rolling back completed steps if any OS rename fails mid-batch.
+/// errors and rolling back ONLY the completed prefix via `rollback_steps_for_completed` if any OS
+/// rename fails mid-batch.
 pub fn execute_rename_plan(
     plan: bloodtoys.utilities.RenamePlan,
 ) -> RenameExecReport needs { Win32Sys } {
@@ -752,5 +811,47 @@ pub fn execute_rename_plan(
             error_message: .Some("rename plan contains ${plan.error_count} error(s)")
         }
     }
-    execute_rename_steps(plan.ordered_steps.view_of())
+    for step in plan.ordered_steps {
+        if !is_safe_leaf_name(step.from_name) || !is_safe_leaf_name(step.to_name) {
+            return RenameExecReport {
+                completed_steps: 0u64
+                rolled_back_steps: 0u64
+                succeeded: false
+                error_message: .Some("rename step contains unsafe filename or path separator")
+            }
+        }
+    }
+    let completed: u64 = 0u64
+    for step in plan.ordered_steps {
+        let from_path = join_win_path(step.dir, step.from_name)
+        let to_path = join_win_path(step.dir, step.to_name)
+        if move_no_replace(from_path, to_path) is .Some(reason) {
+            let rollback = bloodtoys.utilities.rollback_steps_for_completed(plan, completed)
+            let rolled: u64 = 0u64
+            for rb in rollback {
+                if is_safe_leaf_name(rb.from_name) && is_safe_leaf_name(rb.to_name) {
+                    let rb_from = join_win_path(rb.dir, rb.from_name)
+                    let rb_to = join_win_path(rb.dir, rb.to_name)
+                    if move_no_replace(rb_from, rb_to).is_none() {
+                        rolled += 1u64
+                    }
+                }
+            }
+            return RenameExecReport {
+                completed_steps: completed
+                rolled_back_steps: rolled
+                succeeded: false
+                error_message: .Some(
+                    "rename failed (${step.from_name} -> ${step.to_name}): ${reason}",
+                )
+            }
+        }
+        completed += 1u64
+    }
+    RenameExecReport {
+        completed_steps: completed
+        rolled_back_steps: 0u64
+        succeeded: true
+        error_message: .None
+    }
 }

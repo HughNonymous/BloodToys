@@ -325,26 +325,31 @@ pub fn get_window_pid(hwnd: u64) -> u32 needs { Win32Sys } {
     }
 }
 
-/// Revalidates that `hwnd` is still a live window and, when `expected_pid != 0`, still belongs to
-/// `expected_pid` (protecting against Windows HWND reuse/recycling before mutating OS state).
-pub fn is_same_window_identity(hwnd: u64, expected_pid: u32) -> bool needs { Win32Sys } {
+/// Returns `true` when `hwnd` is non-zero and Windows reports `IsWindow(hwnd) != 0`.
+pub fn is_window_valid(hwnd: u64) -> bool needs { Win32Sys } {
     if hwnd == 0u64 {
         return false
     }
     if std.os.target() is .Windows {
-        if Win32Sys.is_window(hwnd) == 0 {
-            return false
-        }
-        if expected_pid != 0u32 {
-            let live_pid = get_window_pid(hwnd)
-            if live_pid == 0u32 || live_pid != expected_pid {
-                return false
-            }
-        }
-        true
+        Win32Sys.is_window(hwnd) != 0
     } else {
         false
     }
+}
+
+/// Revalidates that `hwnd` is still a live window and, when `expected_pid != 0`, still belongs to
+/// `expected_pid` (protecting against Windows HWND reuse/recycling before mutating OS state).
+pub fn is_same_window_identity(hwnd: u64, expected_pid: u32) -> bool needs { Win32Sys } {
+    if !is_window_valid(hwnd) {
+        return false
+    }
+    if expected_pid != 0u32 {
+        let live_pid = get_window_pid(hwnd)
+        if live_pid == 0u32 || live_pid != expected_pid {
+            return false
+        }
+    }
+    true
 }
 
 /// Reads the executable basename (e.g. `notepad.exe`) owning `hwnd`, or `""` if inaccessible.
@@ -606,11 +611,18 @@ pub fn is_fullscreen_game_active() -> bool needs { Win32Sys } {
     }
 }
 
-/// Applies an `AotAction` (`Pin` / `Unpin`) after verifying `(hwnd, expected_pid)` to prevent
-/// mutating a recycled HWND belonging to a different process.
-pub fn apply_aot_action_checked(
+/// Result of one guarded AlwaysOnTop toggle combining the planned action and OS ack status.
+@derive(Copy, Eq, Show)
+pub struct AotToggleOutcome {
+    pub action: bloodtoys.utilities.AotAction
+    pub applied: bool
+}
+
+/// Internal identity-verified AlwaysOnTop executor supporting optional border frame painting.
+priv fn apply_aot_action_inner(
     action: bloodtoys.utilities.AotAction,
     expected_pid: u32,
+    frame_enabled: bool,
     accent_rgba: u32,
 ) -> bool needs { Win32Sys } {
     if std.os.target() is .Windows {
@@ -629,8 +641,10 @@ pub fn apply_aot_action_checked(
                     0i32,
                     swp_flags,
                 ) != 0
-                let color_attr = WinU32Attr { value: rgba_to_colorref(accent_rgba) }
-                let _ = Win32Sys.dwm_set_window_u32(hwnd, DWMWA_BORDER_COLOR, color_attr, 4u32)
+                if ok && frame_enabled {
+                    let color_attr = WinU32Attr { value: rgba_to_colorref(accent_rgba) }
+                    let _ = Win32Sys.dwm_set_window_u32(hwnd, DWMWA_BORDER_COLOR, color_attr, 4u32)
+                }
                 ok
             }
             .Unpin { hwnd, restore_notopmost } => {
@@ -653,11 +667,21 @@ pub fn apply_aot_action_checked(
                     true
                 }
             }
-            .SuppressedGameMode | .ExcludedApp => false
+            .SuppressedGameMode | .ExcludedApp | .InvalidWindow => false
         }
     } else {
         false
     }
+}
+
+/// Applies an `AotAction` (`Pin` / `Unpin`) after verifying `(hwnd, expected_pid)` to prevent
+/// mutating a recycled HWND belonging to a different process.
+pub fn apply_aot_action_checked(
+    action: bloodtoys.utilities.AotAction,
+    expected_pid: u32,
+    accent_rgba: u32,
+) -> bool needs { Win32Sys } {
+    apply_aot_action_inner(action, expected_pid, true, accent_rgba)
 }
 
 /// Applies an `AotAction` (`Pin` / `Unpin`) using non-blocking `SetWindowPos` and `DWMWA_BORDER_COLOR`.
@@ -666,6 +690,125 @@ pub fn apply_aot_action(
     accent_rgba: u32,
 ) -> bool needs { Win32Sys } {
     apply_aot_action_checked(action, 0u32, accent_rgba)
+}
+
+/// Probes live window identity and state for `hwnd`, plans an AlwaysOnTop toggle via `plan_toggle`,
+/// executes the identity-checked Win32 call, and commits `ack_applied` only upon OS confirmation
+/// (evicting destroyed or PID-recycled entries via `remove_closed`).
+pub fn step_aot_toggle(
+    mut reg: bloodtoys.utilities.AotRegistry,
+    hwnd: u64,
+    cfg: bloodtoys.utilities.AotConfig,
+    accent_rgba: u32,
+) -> AotToggleOutcome needs { Win32Sys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return AotToggleOutcome { action: .InvalidWindow, applied: false }
+    }
+    if !is_window_valid(hwnd) {
+        let _ = reg.remove_closed(hwnd)
+        return AotToggleOutcome { action: .InvalidWindow, applied: false }
+    }
+    let pid = get_window_pid(hwnd)
+    if pid == 0u32 {
+        if !is_window_valid(hwnd) {
+            let _ = reg.remove_closed(hwnd)
+        }
+        return AotToggleOutcome { action: .InvalidWindow, applied: false }
+    }
+
+    let target = bloodtoys.utilities.AotTargetWindow {
+        hwnd
+        was_already_topmost: is_window_topmost(hwnd)
+        process_name: get_window_process_name(hwnd)
+        in_fullscreen_game: is_fullscreen_game_active()
+        pid
+        generation: 0u64
+    }
+    let action = bloodtoys.utilities.plan_toggle(mut reg, target, cfg)
+    match action {
+        .Pin { .. } => {
+            let border_rgba = if cfg.use_accent_color {
+                accent_rgba
+            } else {
+                cfg.custom_color_rgba
+            }
+            let applied = apply_aot_action_inner(action, pid, cfg.frame_enabled, border_rgba)
+            if applied {
+                let _ = reg.ack_applied(target, action)
+            }
+            AotToggleOutcome { action, applied }
+        }
+        .Unpin { .. } => {
+            let applied = apply_aot_action_inner(action, pid, cfg.frame_enabled, accent_rgba)
+            if applied {
+                let _ = reg.ack_applied(target, action)
+            } else if !is_same_window_identity(hwnd, pid) {
+                let _ = reg.remove_closed(hwnd)
+            }
+            AotToggleOutcome { action, applied }
+        }
+        .SuppressedGameMode | .ExcludedApp | .InvalidWindow => {
+            AotToggleOutcome { action, applied: false }
+        }
+    }
+}
+
+/// Unpins every identity-verified window tracked in `reg` on shutdown using
+/// `pending_shutdown_unpin_identities`, calling `ack_unpinned` after OS confirmation or
+/// `remove_closed` for destroyed / PID-recycled windows. Live windows whose OS unpin fails
+/// stay tracked in `reg` so shutdown retries remain safe.
+pub fn shutdown_unpin_registry(
+    mut reg: bloodtoys.utilities.AotRegistry,
+) -> u64 needs { Win32Sys } {
+    let restored: u64 = 0u64
+    if !(std.os.target() is .Windows) {
+        return 0u64
+    }
+    let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+    let default_attr = WinU32Attr { value: DWMWA_COLOR_DEFAULT }
+
+    let pending = bloodtoys.utilities.pending_shutdown_unpin_identities(reg)
+    for entry in pending {
+        if !is_window_valid(entry.hwnd) || !is_same_window_identity(entry.hwnd, entry.pid) {
+            let _ = reg.remove_closed(entry.hwnd)
+            continue
+        }
+        let _ = Win32Sys.dwm_set_window_u32(entry.hwnd, DWMWA_BORDER_COLOR, default_attr, 4u32)
+        if Win32Sys.set_window_pos(
+            entry.hwnd,
+            HWND_NOTOPMOST,
+            0i32,
+            0i32,
+            0i32,
+            0i32,
+            swp_flags,
+        ) != 0 {
+            let _ = reg.ack_unpinned(entry.hwnd)
+            restored += 1u64
+        } else if !is_same_window_identity(entry.hwnd, entry.pid) {
+            let _ = reg.remove_closed(entry.hwnd)
+        }
+    }
+
+    // Clear DWM border color for windows that were already topmost before BloodToys pinned them,
+    // without ever stripping their native `WS_EX_TOPMOST` style.
+    let already_topmost: Vec<(u64, u32)> = []
+    for entry in reg.entries_view() {
+        if entry.was_already_topmost {
+            already_topmost.push((entry.hwnd, entry.pid))
+        }
+    }
+    for pair in already_topmost {
+        let (hwnd, pid) = pair
+        if !is_window_valid(hwnd) || !is_same_window_identity(hwnd, pid) {
+            let _ = reg.remove_closed(hwnd)
+        } else {
+            let _ = Win32Sys.dwm_set_window_u32(hwnd, DWMWA_BORDER_COLOR, default_attr, 4u32)
+            let _ = reg.ack_unpinned(hwnd)
+        }
+    }
+
+    restored
 }
 
 /// Unpins every identity-verified live window in `targets`, clearing `HWND_NOTOPMOST` and

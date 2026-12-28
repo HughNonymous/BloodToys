@@ -129,11 +129,13 @@ priv fn is_task_view_foreground(class_name: str, title: str) -> bool {
     false
 }
 
-/// Per-monitor window occupancy counters computed during `probe_desktop_snapshots`.
-@derive(Copy)
+/// Per-monitor window occupancy and topmost maximized window identity computed during probing.
+@derive(Eq)
 priv struct MonitorOccupancy {
     has_visible: bool = false
     has_maximized: bool = false
+    maximized_process: str = ""
+    maximized_class: str = ""
 }
 
 /// Probes live Windows 11 desktop state across all taskbar trays into pure `DesktopSnapshot` records.
@@ -200,11 +202,23 @@ pub fn probe_desktop_snapshots(
             }
             let cur = occ_by_mon.get_cloned(mon) ?? MonitorOccupancy {}
             let zoomed = Win32Sys.is_zoomed(hwnd) != 0
+            let next_max_proc = if zoomed && !cur.has_maximized {
+                proc_name.clone()
+            } else {
+                cur.maximized_process
+            }
+            let next_max_class = if zoomed && !cur.has_maximized {
+                class_name.clone()
+            } else {
+                cur.maximized_class
+            }
             occ_by_mon.insert(
                 mon,
                 MonitorOccupancy {
                     has_visible: true
                     has_maximized: cur.has_maximized || zoomed
+                    maximized_process: move next_max_proc
+                    maximized_class: move next_max_class
                 },
             )
         }
@@ -218,6 +232,7 @@ pub fn probe_desktop_snapshots(
             snapshots.push(bloodtoys.taskbar.DesktopSnapshot {
                 monitor_id: tray.monitor_id
                 tray_hwnd: tray.tray_hwnd
+                tray_pid: tray.tray_pid
                 has_visible_window: occ.has_visible
                 has_maximized_window: occ.has_maximized
                 start_open: fg_is_start && (on_fg_mon || tray.is_primary)
@@ -227,6 +242,8 @@ pub fn probe_desktop_snapshots(
                 battery_saver
                 foreground_process: if on_fg_mon && fg_is_app_win { fg_process.clone() } else { "" }
                 foreground_class: if on_fg_mon && fg_is_app_win { fg_class.clone() } else { "" }
+                maximized_process: move occ.maximized_process
+                maximized_class: move occ.maximized_class
                 system_accent_rgba
             })
         }
@@ -408,7 +425,152 @@ pub fn execute_taskbar_commands(
     report
 }
 
-/// Runs one live probe + pure `TaskbarController` evaluation + guarded Win32 command execution cycle.
+/// Returns `true` on Windows when `hwnd` is no longer valid or its owning PID no longer matches
+/// `expected_pid` (when non-zero). Always `false` on non-Windows targets.
+priv fn is_tray_destroyed_or_recycled(hwnd: u64, expected_pid: u32) -> bool needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    if !is_window_valid(hwnd) {
+        return true
+    }
+    expected_pid != 0u32 && !is_same_window_identity(hwnd, expected_pid)
+}
+
+/// Extracts the target tray HWND carried by a `TaskbarCommand`.
+priv fn taskbar_command_hwnd(cmd: bloodtoys.taskbar.TaskbarCommand) -> u64 {
+    match cmd {
+        .ApplyPolicy { hwnd, .. } => hwnd
+        .RestoreTray { hwnd } => hwnd
+        .NotifyThemeChanged { hwnd } => hwnd
+        .LogDryRun { hwnd, .. } => hwnd
+    }
+}
+
+/// Executes `cmds` against Win32 with identity verification and feeds exact OS results back into
+/// `ctrl` (`ack_apply_ok`, `ack_apply_failed`, `ack_restore_ok`, `ack_tray_destroyed`).
+///
+/// Failed live applies stay pending for retry on the next tick, and shutdown restores retain
+/// ownership until `ack_restore_ok` or `ack_tray_destroyed` confirms completion.
+pub fn execute_taskbar_commands_acked(
+    mut ctrl: bloodtoys.taskbar.TaskbarController,
+    cmds: [bloodtoys.taskbar.TaskbarCommand],
+    mode: SafetyMode,
+) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys, std.Unsafe } {
+    let report = TaskbarExecReport {}
+    let expected_pids: Map<u64, u32> = Map.new()
+    for cmd in cmds {
+        let h = taskbar_command_hwnd(cmd)
+        if h != 0u64 && !expected_pids.contains(h) {
+            if ctrl.tray_pid(h) is .Some(pid) {
+                expected_pids.insert(h, pid)
+            }
+        }
+    }
+    let destroyed_hwnds: Set<u64> = Set.new()
+
+    for cmd in cmds {
+        match cmd {
+            .ApplyPolicy { hwnd, policy } => {
+                if !allows_live_taskbar(mode) {
+                    report.dry_run_logged += 1u64
+                    let dry_cmd = bloodtoys.taskbar.TaskbarCommand.LogDryRun { hwnd, policy }
+                    report.dry_run_entries.push(dry_cmd)
+                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
+                } else {
+                    let expected_pid = expected_pids.get_cloned(hwnd) ?? 0u32
+                    if destroyed_hwnds.contains(hwnd)
+                        || is_tray_destroyed_or_recycled(hwnd, expected_pid)
+                    {
+                        destroyed_hwnds.insert(hwnd)
+                        ctrl.ack_tray_destroyed(hwnd)
+                        report.failed += 1u64
+                        report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
+                    } else {
+                        let live_pid = if expected_pid != 0u32 {
+                            expected_pid
+                        } else if std.os.target() is .Windows {
+                            get_window_pid(hwnd)
+                        } else {
+                            0u32
+                        }
+                        let ok = execute_one_taskbar_command(cmd, live_pid, mode)
+                        if ok {
+                            ctrl.ack_apply_ok(hwnd, live_pid, policy)
+                            report.applied += 1u64
+                        } else {
+                            if is_tray_destroyed_or_recycled(hwnd, live_pid) {
+                                destroyed_hwnds.insert(hwnd)
+                                ctrl.ack_tray_destroyed(hwnd)
+                            } else {
+                                ctrl.ack_apply_failed(hwnd)
+                            }
+                            report.failed += 1u64
+                        }
+                        report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
+                    }
+                }
+            }
+            .RestoreTray { hwnd } => {
+                let expected_pid = expected_pids.get_cloned(hwnd) ?? 0u32
+                if destroyed_hwnds.contains(hwnd)
+                    || is_tray_destroyed_or_recycled(hwnd, expected_pid)
+                {
+                    destroyed_hwnds.insert(hwnd)
+                    ctrl.ack_tray_destroyed(hwnd)
+                    report.failed += 1u64
+                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
+                } else {
+                    let ok = execute_one_taskbar_command(cmd, expected_pid, mode)
+                    if ok {
+                        ctrl.ack_restore_ok(hwnd)
+                        report.restored += 1u64
+                    } else {
+                        if is_tray_destroyed_or_recycled(hwnd, expected_pid) {
+                            destroyed_hwnds.insert(hwnd)
+                            ctrl.ack_tray_destroyed(hwnd)
+                        } else {
+                            ctrl.ack_apply_failed(hwnd)
+                        }
+                        report.failed += 1u64
+                    }
+                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
+                }
+            }
+            .NotifyThemeChanged { hwnd } => {
+                let expected_pid = expected_pids.get_cloned(hwnd) ?? 0u32
+                if destroyed_hwnds.contains(hwnd)
+                    || is_tray_destroyed_or_recycled(hwnd, expected_pid)
+                {
+                    destroyed_hwnds.insert(hwnd)
+                    ctrl.ack_tray_destroyed(hwnd)
+                    report.failed += 1u64
+                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
+                } else {
+                    let ok = execute_one_taskbar_command(cmd, expected_pid, mode)
+                    if ok {
+                        report.notified += 1u64
+                    } else {
+                        report.failed += 1u64
+                    }
+                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
+                }
+            }
+            .LogDryRun { hwnd, policy } => {
+                report.dry_run_logged += 1u64
+                report.dry_run_entries.push(bloodtoys.taskbar.TaskbarCommand.LogDryRun {
+                    hwnd
+                    policy
+                })
+                report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: true })
+            }
+        }
+    }
+    report
+}
+
+/// Runs one live probe + pure `TaskbarController` evaluation + guarded Win32 command execution
+/// cycle with explicit controller acknowledgments.
 pub fn step_taskbar(
     mut ctrl: bloodtoys.taskbar.TaskbarController,
     mode: SafetyMode,
@@ -417,15 +579,27 @@ pub fn step_taskbar(
         ctrl.set_mode(.ObserveOnly)
     }
     let snapshots = probe_desktop_snapshots(ctrl.rules)
+    if std.os.target() is .Windows {
+        let stale: Vec<u64> = []
+        for h in ctrl.modified_hwnds_view() {
+            let expected_pid = ctrl.tray_pid(h) ?? 0u32
+            if is_tray_destroyed_or_recycled(h, expected_pid) {
+                stale.push(h)
+            }
+        }
+        for h in stale {
+            ctrl.ack_tray_destroyed(h)
+        }
+    }
     let cmds = ctrl.evaluate_batch(snapshots.view_of())
-    execute_taskbar_commands(cmds.view_of(), mode)
+    execute_taskbar_commands_acked(mut ctrl, cmds.view_of(), mode)
 }
 
-/// Idempotently restores every tray HWND modified by `ctrl` back to native Windows 11 styling
-/// and sends non-blocking theme-change notifications.
+/// Restores every tray HWND modified by `ctrl` back to native Windows 11 styling, confirming each
+/// tray via `ack_restore_ok` / `ack_tray_destroyed` so failed restores stay tracked for retry.
 pub fn shutdown_restore_taskbar(
     mut ctrl: bloodtoys.taskbar.TaskbarController,
 ) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys, std.Unsafe } {
     let cmds = ctrl.plan_shutdown_restore()
-    execute_taskbar_commands(cmds.view_of(), .Live)
+    execute_taskbar_commands_acked(mut ctrl, cmds.view_of(), .Live)
 }

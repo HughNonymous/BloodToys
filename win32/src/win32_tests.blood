@@ -439,3 +439,209 @@ test "FolderWatch opens, polls non-blockingly, and closes cleanly on TempDir" {
         }
     }
 }
+
+test "AlwaysOnTop identity checks, InvalidWindow, step_aot_toggle, and shutdown_unpin_registry" {
+    provide { Win32Sys } {
+        assert !apply_aot_action(.InvalidWindow, 0xD426_38FFu32)
+        assert !apply_aot_action_checked(.InvalidWindow, 1234u32, 0xD426_38FFu32)
+
+        let reg = bloodtoys.utilities.AotRegistry.new()
+        let cfg = bloodtoys.utilities.AotConfig.default()
+
+        // Null HWND returns InvalidWindow and never pollutes registry.
+        let null_out = step_aot_toggle(mut reg, 0u64, cfg, 0xD426_38FFu32)
+        assert null_out.action == .InvalidWindow
+        assert !null_out.applied
+        assert reg.is_empty()
+
+        if std.os.target() is .Windows {
+            // Non-existent HWND tracked in registry is evicted by step_aot_toggle and shutdown_unpin_registry.
+            let dead_hwnd: u64 = 0x0000_0000_0001_FFFDu64
+            if !is_window_valid(dead_hwnd) {
+                let _ = reg.ack_pinned(bloodtoys.utilities.AotTargetWindow {
+                    hwnd: dead_hwnd
+                    pid: 424242u32
+                })
+                assert reg.is_pinned(dead_hwnd)
+                let dead_out = step_aot_toggle(mut reg, dead_hwnd, cfg, 0xD426_38FFu32)
+                assert dead_out.action == .InvalidWindow
+                assert !dead_out.applied
+                assert !reg.is_pinned(dead_hwnd)
+
+                // Re-insert dead HWND plus a real tray HWND with a MISMATCHED PID (simulating recycle):
+                // shutdown_unpin_registry MUST drop both via remove_closed with ZERO OS mutations.
+                let _ = reg.ack_pinned(bloodtoys.utilities.AotTargetWindow {
+                    hwnd: dead_hwnd
+                    pid: 424242u32
+                })
+                let trays = enumerate_taskbar_trays()
+                if !trays.is_empty() {
+                    let tray = trays[0u64]
+                    let _ = reg.ack_pinned(bloodtoys.utilities.AotTargetWindow {
+                        hwnd: tray.tray_hwnd
+                        pid: tray.tray_pid + 1u32
+                    })
+                }
+                let restored = shutdown_unpin_registry(mut reg)
+                assert restored == 0u64
+                assert reg.is_empty()
+                assert shutdown_unpin_registry(mut reg) == 0u64
+            }
+        }
+    }
+}
+
+test "taskbar snapshot PID/maximized fields and ack-gated shutdown restore safety" {
+    provide { std.Unsafe } {
+        provide { Win32Sys, WinUserDynSys } {
+            if std.os.target() is .Windows {
+                let rules = bloodtoys.taskbar.TaskbarRules.default()
+                let snaps = probe_desktop_snapshots(rules)
+                assert !snaps.is_empty()
+                for snap in snaps {
+                    assert snap.tray_hwnd != 0u64
+                    assert snap.tray_pid != 0u32
+                    if snap.has_maximized_window {
+                        assert !snap.maximized_class.is_empty()
+                    }
+                }
+
+                // 1. Dead/recycled HWNDs tracked as modified are safely cleared via ack_tray_destroyed
+                //    with zero OS mutation to real Shell_TrayWnd.
+                let ctrl = bloodtoys.taskbar.TaskbarController.new_live(rules)
+                let pol = bloodtoys.taskbar.TaskbarAppearance.clear().to_policy_spec(0x0078_D4FFu32)
+                let dead_hwnd: u64 = 0x0000_0000_0001_FFFDu64
+                let expected_destroyed = 0u64
+                if !is_window_valid(dead_hwnd) {
+                    ctrl.ack_apply_ok(dead_hwnd, 99999u32, pol)
+                    expected_destroyed += 1u64
+                }
+                let tray = snaps[0u64]
+                // Mismatched PID simulates Explorer restarting and recycling the tray HWND.
+                ctrl.ack_apply_ok(tray.tray_hwnd, tray.tray_pid + 1u32, pol)
+                expected_destroyed += 1u64
+                assert ctrl.modified_count() == expected_destroyed
+
+                let shut_rep = shutdown_restore_taskbar(mut ctrl)
+                assert shut_rep.restored == 0u64
+                assert shut_rep.notified == 0u64
+                assert shut_rep.failed == expected_destroyed * 2u64
+                assert ctrl.modified_count() == 0u64
+
+                // Second shutdown is idempotent with zero commands emitted.
+                let shut_rep2 = shutdown_restore_taskbar(mut ctrl)
+                assert shut_rep2.outcomes.is_empty()
+
+                // 2. SafeTest mode blocks ApplyPolicy in execute_taskbar_commands_acked and never
+                //    commits modified ownership.
+                let safe_ctrl = bloodtoys.taskbar.TaskbarController.new_live(
+                    bloodtoys.taskbar.TaskbarRules.default(),
+                )
+                let blocked_cmd = bloodtoys.taskbar.TaskbarCommand.ApplyPolicy {
+                    hwnd: tray.tray_hwnd
+                    policy: pol
+                }
+                let safe_rep = execute_taskbar_commands_acked(
+                    mut safe_ctrl,
+                    [blocked_cmd],
+                    .SafeTest,
+                )
+                assert safe_rep.applied == 0u64
+                assert safe_rep.dry_run_logged == 1u64
+                assert safe_ctrl.modified_count() == 0u64
+            } else {
+                let rules = bloodtoys.taskbar.TaskbarRules.default()
+                assert probe_desktop_snapshots(rules).is_empty()
+                let ctrl = bloodtoys.taskbar.TaskbarController.new_live(
+                    bloodtoys.taskbar.TaskbarRules.default(),
+                )
+                let rep = shutdown_restore_taskbar(mut ctrl)
+                assert rep.outcomes.is_empty()
+            }
+        }
+    }
+}
+
+test "plan_dir_rename collision guard, execute_rename_plan rollback prefix, and Awake step/shutdown" {
+    provide { std.sys.Host, Win32Sys } {
+        if std.os.target() is .Windows {
+            // 1. Directory-aware rename planning & mid-batch partial rollback via rollback_steps_for_completed.
+            let tmp = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+
+            let a_path = "${dir}\\a.txt"
+            let b_path = "${dir}\\b.txt"
+            let keep_path = "${dir}\\keep.txt"
+            std.sys.Fs.write(a_path, [65u8])?
+            std.sys.Fs.write(b_path, [66u8])?
+            std.sys.Fs.write(keep_path, [75u8])?
+
+            // Selected "a.txt" -> "keep.txt" MUST be flagged as collision with unselected sibling.
+            let bad_opts = bloodtoys.utilities.RenameOptions {
+                search: "a"
+                replace: "keep"
+                scope: .NameOnly
+            }
+            let collide_plan = plan_dir_rename(dir, ["a.txt"], bad_opts)
+            assert collide_plan.has_errors()
+            let refused = execute_rename_plan(collide_plan)
+            assert !refused.succeeded
+            assert refused.completed_steps == 0u64
+
+            // Plan valid two-file rename ("a.txt" -> "a_new.txt", "b.txt" -> "b_new.txt"), then
+            // simulate a concurrent file appearing at "b_new.txt" before execution so step 0
+            // succeeds and step 1 fails, triggering rollback_steps_for_completed(plan, 1).
+            let ok_opts = bloodtoys.utilities.RenameOptions {
+                search: ".txt"
+                replace: "_new.txt"
+                scope: .NameAndExt
+            }
+            let valid_plan = plan_dir_rename(dir, ["a.txt", "b.txt"], ok_opts)
+            assert !valid_plan.has_errors()
+            assert valid_plan.ordered_steps.len() == 2u64
+
+            let race_path = "${dir}\\b_new.txt"
+            std.sys.Fs.write(race_path, [82u8])?
+            let partial_rep = execute_rename_plan(valid_plan)
+            assert !partial_rep.succeeded
+            assert partial_rep.completed_steps == 1u64
+            assert partial_rep.rolled_back_steps == 1u64
+            assert std.sys.Fs.read(a_path)? == [65u8]
+            assert std.sys.Fs.read(b_path)? == [66u8]
+            assert std.sys.Fs.read(race_path)? == [82u8]
+            assert !std.sys.Fs.exists("${dir}\\a_new.txt")?
+
+            // 2. Thread-affine Awake step + expiry + shutdown release with ack tracking.
+            defer { let _ = release_awake_flags() }
+            let st = bloodtoys.utilities.AwakeState.new(false)
+            let _ = st.set_mode(.Timed { remaining_ms: 500u64 }, false)
+            assert step_awake(mut st, 100u64, 1000u64)
+            assert st.applied_flags == bloodtoys.utilities.ExecutionFlags.for_awake(false)
+            assert st.pending_flags().is_none()
+
+            // No-op tick when unchanged remains converged.
+            assert step_awake(mut st, 100u64, 1100u64)
+            assert st.is_active()
+
+            // Expiry transitions to Off and applies release flags.
+            assert step_awake(mut st, 400u64, 1500u64)
+            assert !st.is_active()
+            assert st.applied_flags == bloodtoys.utilities.ExecutionFlags.release()
+            assert st.pending_flags().is_none()
+
+            // Indefinite mode + explicit shutdown_awake releases cleanly.
+            let _ = st.set_mode(.Indefinite, true)
+            assert step_awake(mut st, 0u64, 1600u64)
+            assert st.applied_flags == bloodtoys.utilities.ExecutionFlags.for_awake(true)
+            assert shutdown_awake(mut st)
+            assert !st.is_active()
+            assert st.applied_flags == bloodtoys.utilities.ExecutionFlags.release()
+            assert st.pending_flags().is_none()
+        } else {
+            let st = bloodtoys.utilities.AwakeState.new(false)
+            assert !shutdown_awake(mut st)
+            assert st.pending_flags().is_some()
+        }
+    }
+}
