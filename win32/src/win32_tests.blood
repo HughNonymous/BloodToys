@@ -4127,7 +4127,8 @@ test "WinEvent contention separates non-destroy loss from destroy epoch and neve
     let st = Win32SharedRuntimeState {}
     let h_pinned: u64 = 0xAA01u64
     let h_unpinned: u64 = 0xAA02u64
-    st.pinned_hwnds.insert(h_pinned)
+    let h_late_pin: u64 = 0xAA03u64
+    assert mark_hwnd_pinned_in_state(mut st, h_pinned)
 
     // 1. Non-destroy contention loss (e.g. foreground event) sets overflow and clears probe cache,
     //    but NEVER advances `destroy_epoch_floor` or shifts pinned/unpinned generations!
@@ -4140,16 +4141,35 @@ test "WinEvent contention separates non-destroy loss from destroy epoch and neve
     assert probe_meta_cache_lookup_in_state(st, h_unpinned, 500u32, true) == (.None, .None)
 
     // 2. Actual lost `EVENT_OBJECT_DESTROY` advances `destroy_epoch_floor` for unpinned HWNDs,
-    //    while preserving the live pinned window's per-HWND epoch so shutdown still unpins it!
+    //    while preserving the already-pinned window's pin-time epoch so shutdown still unpins it!
     assert apply_contention_loss_in_state(mut st, 1u64, 1u64)
-    assert st.destroy_epoch_floor > 0u64
-    assert read_destroy_epoch_in_state(st, h_unpinned) == st.destroy_epoch_floor
+    let floor1 = st.destroy_epoch_floor
+    assert floor1 > 0u64
+    assert read_destroy_epoch_in_state(st, h_unpinned) == floor1
     assert read_destroy_epoch_in_state(st, h_pinned) == 0u64
 
-    // 3. Explicit destruction of the pinned HWND itself still advances its own per-HWND epoch.
+    // 3. Loss -> Pin -> Later Loss -> Toggle/Shutdown sequence:
+    //    A window pinned AFTER `destroy_epoch_floor > 0` records `floor1` at pin time, keeps
+    //    `floor1` immediately after marking (and on re-mark), and keeps `floor1` even if a
+    //    subsequent lost destroy raises `destroy_epoch_floor` further!
+    let pre_pin_ep = read_destroy_epoch_in_state(st, h_late_pin)
+    assert pre_pin_ep == floor1
+    assert mark_hwnd_pinned_in_state(mut st, h_late_pin)
+    assert read_destroy_epoch_in_state(st, h_late_pin) == pre_pin_ep
+    assert apply_contention_loss_in_state(mut st, 1u64, 1u64)
+    assert st.destroy_epoch_floor > floor1
+    // Re-marking preserves original pin-time floor, never shifting generation.
+    assert mark_hwnd_pinned_in_state(mut st, h_late_pin)
+    assert read_destroy_epoch_in_state(st, h_late_pin) == pre_pin_ep
+    assert read_destroy_epoch_in_state(st, h_pinned) == 0u64
+
+    // 4. Explicit destruction of a pinned HWND itself still advances its own per-HWND epoch.
     let ep_destroyed = record_destroy_epoch_in_state(mut st, h_pinned, 64u64)
     assert ep_destroyed > 0u64
     assert read_destroy_epoch_in_state(st, h_pinned) == ep_destroyed
+    let ep_late_destroyed = record_destroy_epoch_in_state(mut st, h_late_pin, 64u64)
+    assert ep_late_destroyed > pre_pin_ep
+    assert read_destroy_epoch_in_state(st, h_late_pin) == ep_late_destroyed
 }
 
 test "WinEvent native subscription and allowlist include MINIMIZESTART (0x0016) and MINIMIZEEND (0x0017)" {

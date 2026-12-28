@@ -3701,12 +3701,27 @@ priv fn scan_md_tail(tail: [u8], initial_fence: MdFenceState, mut st: MdPreviewS
             }
 
             // Fast single-pass path for flush-left list items (`- `, `* `, `+ `) + GFM task checkbox.
+            // Never bypass fence/container parsing when the item body begins with a fence, heading,
+            // blockquote, or nested list marker (`- ~~~`, `- ``` `, `- # `, `- > `, `- - `, `- 1.`).
             if (first_b == '-' || first_b == '*' || first_b == '+')
                 && pos + 2u64 < n
                 && (tail[pos + 1u64] == ' ' || tail[pos + 1u64] == '\t')
             {
                 let b2 = tail[pos + 2u64]
-                if b2 != first_b && b2 != ' ' && b2 != '\t' && b2 != '\r' && b2 != '\n' {
+                if b2 != first_b
+                    && b2 != ' '
+                    && b2 != '\t'
+                    && b2 != '\r'
+                    && b2 != '\n'
+                    && b2 != '`'
+                    && b2 != '~'
+                    && b2 != '#'
+                    && b2 != '>'
+                    && b2 != '-'
+                    && b2 != '*'
+                    && b2 != '+'
+                    && !(b2 >= '0' && b2 <= '9')
+                {
                     let cur = pos + 2u64
                     if cur + 3u64 <= n
                         && b2 == '['

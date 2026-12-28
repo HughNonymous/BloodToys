@@ -367,16 +367,16 @@ test "Markdown past-400-line scanner preserves fence across cut, 4-space code, a
         _ => assert false,
     }
 
-    // (d) List-contained fences (`- ~~~`, `1. ``` `, `> - ~~~`) spanning the 400-line cut AND
-    //     in the tail, including list-item termination closing the fence without a closing delim.
+    // (d) List-contained fences (`- ~~~`, `1. ``` `, `> - ~~~`) strictly past the 16 KiB preview
+    //     chunk boundary so `scan_md_tail` ACTUALLY executes on every list-contained fence case!
     let doc_d = std.text.Builder.new()
     doc_d.push_str("# List Fence Doc\n\n")
-    for i in 0u64..398u64 {
-        doc_d.push_str("Paragraph line ${i} before list fence.\n\n")
+    for i in 0u64..520u64 {
+        doc_d.push_str("Paragraph line ${i} filler content before list fence tail section.\n\n")
     }
-    // Line 400 opens a list-contained fence whose closing `  ~~~` is past line 400!
+    // Well past both the 400-line preview cap AND the 16 KiB streaming cut: exercises `scan_md_tail`!
     doc_d.push_str("- ~~~\n")
-    doc_d.push_str("  # fake heading inside bullet fence across cut\n\n")
+    doc_d.push_str("  # fake heading inside bullet fence in tail\n\n")
     doc_d.push_str("  ~~~\n\n")
     doc_d.push_str("## Real Heading After Bullet Fence\n\n")
     doc_d.push_str("1. ```\n")
@@ -391,6 +391,7 @@ test "Markdown past-400-line scanner preserves fence across cut, 4-space code, a
     doc_d.push_str("  # fake heading inside unclosed bullet fence\n")
     doc_d.push_str("##### Real Heading Ending Unclosed List Item\n")
     let bytes_d = std.bytes.of_str(doc_d.finish())
+    assert bytes_d.len() > 24_000u64
     let (ref_h_d, ref_w_d) = md_reference_counts_exact(bytes_d.view_of())
     match build_preview("list_fence_tail.md", bytes_d.view_of(), 1280u32) {
         .MarkdownPreview { title, plain_lines, heading_count, word_count } => {

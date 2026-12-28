@@ -9844,6 +9844,7 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
     let r = ui.app.Runner.open<WinId, AppMsg>()
     defer r.close()
     defer {
+        hide_runner_color_backdrop_hwnds_live(r)
         let _ = shutdown_runtime_with_watch(mut state, mut folder_watch)
         match move folder_watch {
             .Some(fw) => { let _ = fw.close_checked() }
@@ -9860,6 +9861,7 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
     while r.next(mut state, shell_app, draw_app_window, update_app) {
         if r.has_open_error(.Hub) {
             write_stderr_line("error: failed to create BloodToys Hub window; shutting down cleanly")
+            hide_runner_color_backdrop_hwnds_live(r)
             let _ = shutdown_runtime_with_watch(mut state, mut folder_watch)
             state.quit_requested = true
             exit_code = 6u8
@@ -9891,6 +9893,7 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
                 }
             }
             if got_sig {
+                hide_runner_color_backdrop_hwnds_live(r)
                 let _ = shutdown_runtime_with_watch(mut state, mut folder_watch)
                 state.quit_requested = true
                 r.request_quit()

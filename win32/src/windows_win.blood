@@ -131,7 +131,7 @@ priv struct Win32SharedRuntimeState {
     global_destroy_seq: u64 = 1u64
     destroy_epoch_floor: u64 = 0u64
     destroy_epochs: Map<u64, u64> = Map.new()
-    pinned_hwnds: Set<u64> = Set.new()
+    pinned_hwnds: Map<u64, u64> = Map.new()
     protected_drag_hwnd: u64 = 0u64
     probe_meta_cache: Map<u64, ProbeMetaEntry> = Map.new()
     ring_buf: Vec<WinEventRecord> = []
@@ -182,13 +182,16 @@ priv fn try_atomic_saturating_sub(a: std.sync.Atomic<u64>, delta: u64) -> Option
     .None
 }
 
-/// Marks `hwnd` as pinned in `st` so compaction never evicts its destruction-epoch entry while
-/// AlwaysOnTop tracks it.
+/// Marks `hwnd` as pinned in `st`, snapshotting the current `destroy_epoch_floor` at pin time
+/// (keeping the original floor on re-mark) so neither compaction nor later unrelated contention
+/// losses alter its observed generation while AlwaysOnTop tracks it.
 priv fn mark_hwnd_pinned_in_state(mut st: Win32SharedRuntimeState, hwnd: u64) -> bool {
     if hwnd == 0u64 {
         return false
     }
-    let _ = st.pinned_hwnds.insert(hwnd)
+    if !st.pinned_hwnds.contains(hwnd) {
+        st.pinned_hwnds.insert(hwnd, st.destroy_epoch_floor)
+    }
     true
 }
 
@@ -326,19 +329,21 @@ priv fn record_destroy_epoch_in_state(
     next
 }
 
-/// Pure lookup returning the stamped destruction epoch for `hwnd`.
-/// Pinned windows read strictly their per-HWND stamped epoch so an unrelated contention-loss
-/// floor bump never classifies an unchanged live pinned window as recycled and orphans its
-/// `WS_EX_TOPMOST` state; unpinned windows return `max(stamped, destroy_epoch_floor)`.
+/// Pure lookup returning the effective destruction epoch for `hwnd`.
+/// Pinned windows use `max(stamped, floor_at_pin_time)` so a window pinned either before OR after
+/// a lost destroy event retains its exact pin-time generation across later unrelated contention
+/// losses, while an explicit destroy of `hwnd` itself still advances `stamped` and invalidates it.
+/// Unpinned windows return `max(stamped, destroy_epoch_floor)`.
 priv fn read_destroy_epoch_in_state(st: Win32SharedRuntimeState, hwnd: u64) -> u64 {
     if hwnd == 0u64 {
         return 0u64
     }
     let stamped = st.destroy_epochs.lookup(hwnd) ?? 0u64
-    if st.pinned_hwnds.contains(hwnd) {
-        return stamped
+    let floor = match st.pinned_hwnds.lookup(hwnd) {
+        .Some(pinned_floor) => pinned_floor
+        .None => st.destroy_epoch_floor
     }
-    std.num.max<u64>(stamped, st.destroy_epoch_floor)
+    std.num.max<u64>(stamped, floor)
 }
 
 /// Records out-of-band contention losses into `st`: increments `ring_overflow_count`, sets
