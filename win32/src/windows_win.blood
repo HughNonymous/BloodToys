@@ -1,0 +1,767 @@
+/// Monitor enumeration, window inspection, FancyZones snapping, AlwaysOnTop, and WinEvent listener.
+namespace bloodtoys.win32
+
+/// Physical-pixel geometry and primary flag for one Windows display monitor.
+@derive(Copy, Eq, Show)
+pub struct MonitorWorkArea {
+    pub monitor_id: u64
+    pub full_bounds: bloodtoys.zones.Rect
+    pub work_area: bloodtoys.zones.Rect
+    pub is_primary: bool
+}
+
+/// HWND paired with its owning Win32 process ID to guard against HWND reuse/recycling.
+@derive(Copy, Eq, Show)
+pub struct WindowIdentity {
+    pub hwnd: u64
+    pub pid: u32 = 0u32
+}
+
+/// Snapshot of a visible top-level desktop window.
+@derive(Eq, Show)
+pub struct WindowSummary {
+    pub hwnd: u64
+    pub pid: u32
+    pub title: str
+    pub process_name: str
+    pub class_name: str
+    pub rect: bloodtoys.zones.Rect
+    pub extended_bounds: bloodtoys.zones.Rect
+    pub is_maximized: bool
+    pub is_topmost: bool
+    pub monitor_id: u64
+}
+
+/// Decoded non-blocking WinEvent notification kind.
+@derive(Copy, Eq, Show)
+pub enum DesktopEventKind {
+    ForegroundChanged
+    MoveSizeStart
+    MoveSizeEnd
+    WindowDestroyed
+    WindowShown
+    WindowHidden
+    WindowLocationChanged
+    WindowCloaked
+    WindowUncloaked
+    Other(u32)
+}
+
+/// Event drained from the Win32 thread message queue (WinEvent hook or registered global hotkey).
+@derive(Copy, Eq, Show)
+pub enum DesktopEvent {
+    WinEvent { kind: DesktopEventKind, hwnd: u64 }
+    Hotkey { id: i32, modifiers: u32, vk: u32 }
+}
+
+/// Non-blocking out-of-context `SetWinEventHook` listener owning hook handles for deterministic teardown.
+pub struct WinEventListener {
+    priv hooks: Vec<u64> = []
+}
+
+/// Decodes a raw Win32 `EVENT_*` identifier into `DesktopEventKind`.
+pub fn decode_win_event_kind(raw_event: u32) -> DesktopEventKind {
+    match raw_event {
+        EVENT_SYSTEM_FOREGROUND => .ForegroundChanged
+        EVENT_SYSTEM_MOVESIZESTART => .MoveSizeStart
+        EVENT_SYSTEM_MOVESIZEEND => .MoveSizeEnd
+        EVENT_OBJECT_DESTROY => .WindowDestroyed
+        EVENT_OBJECT_SHOW => .WindowShown
+        EVENT_OBJECT_HIDE => .WindowHidden
+        EVENT_OBJECT_LOCATIONCHANGE => .WindowLocationChanged
+        EVENT_OBJECT_CLOAKED => .WindowCloaked
+        EVENT_OBJECT_UNCLOAKED => .WindowUncloaked
+        other => .Other(other)
+    }
+}
+
+/// Plain Blood dispatch body shared by `@c_fn("bt_win_event_proc")` and unit tests.
+pub fn dispatch_win_event(event: u32, hwnd: u64, id_object: i32, id_child: i32) needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        if id_object == OBJID_WINDOW && id_child == CHILDID_SELF && hwnd != 0u64 {
+            let tid = Win32Sys.get_current_thread_id()
+            if tid != 0u32 {
+                let _ = Win32Sys.post_thread_message_w(
+                    tid,
+                    WM_APP_WINEVENT,
+                    event.to_u64(),
+                    hwnd.to_i64(),
+                )
+            }
+        }
+    }
+}
+
+/// Out-of-context WinEvent callback forwarding window-level events onto the hook thread's message queue.
+@target(os: "windows")
+@c_fn("bt_win_event_proc")
+pub fn bt_win_event_proc(
+    _hook: u64,
+    event: u32,
+    hwnd: u64,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) needs { Win32Sys } {
+    dispatch_win_event(event, hwnd, id_object, id_child)
+}
+
+/// Installs non-blocking `WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS` listeners on the current thread.
+/// Never installs `WH_KEYBOARD_LL` or `WH_MOUSE_LL`.
+pub fn WinEventListener.install() -> WinEventListener needs { Win32Sys } {
+    let hooks: Vec<u64> = []
+    if std.os.target() is .Windows {
+        let cb = Win32Sys.win_event_proc_sym()
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        let h_sys = Win32Sys.set_win_event_hook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MOVESIZEEND,
+            0u64,
+            cb,
+            0u32,
+            0u32,
+            flags,
+        )
+        if h_sys != 0u64 {
+            hooks.push(h_sys)
+        }
+        let h_obj = Win32Sys.set_win_event_hook(
+            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_UNCLOAKED,
+            0u64,
+            cb,
+            0u32,
+            0u32,
+            flags,
+        )
+        if h_obj != 0u64 {
+            hooks.push(h_obj)
+        }
+    }
+    WinEventListener { hooks: move hooks }
+}
+
+/// Returns `true` if at least one WinEvent hook handle is currently installed.
+pub fn WinEventListener.is_active(listener: WinEventListener) -> bool {
+    !listener.hooks.is_empty()
+}
+
+/// Returns the number of active WinEvent hook handles held by `listener`.
+pub fn WinEventListener.hook_count(listener: WinEventListener) -> u64 {
+    listener.hooks.len()
+}
+
+/// Non-blockingly pumps up to `max_events` queued WinEvent / Hotkey messages from the current thread.
+pub fn WinEventListener.poll_events(
+    _listener: WinEventListener,
+    max_events: u64,
+) -> Vec<DesktopEvent> needs { Win32Sys } {
+    let out: Vec<DesktopEvent> = []
+    if max_events == 0u64 {
+        return out
+    }
+    if std.os.target() is .Windows {
+        let pumped: u64 = 0u64
+        let msg = WinMsg {}
+        while pumped < max_events && Win32Sys.peek_message_w(mut msg, 0u64, 0u32, 0u32, PM_REMOVE) != 0 {
+            pumped += 1u64
+            if msg.message == WM_APP_WINEVENT {
+                let ev_code = (msg.w_param & 0xFFFF_FFFFu64).to_u32()
+                let hwnd = msg.l_param.to_u64()
+                out.push(DesktopEvent.WinEvent {
+                    kind: decode_win_event_kind(ev_code)
+                    hwnd
+                })
+            } else if msg.message == WM_HOTKEY {
+                let raw_lp = msg.l_param.to_u64()
+                let mods = (raw_lp & 0xFFFFu64).to_u32()
+                let vk = ((raw_lp >> 16u64) & 0xFFFFu64).to_u32()
+                let id = (msg.w_param & 0xFFFF_FFFFu64).to_i32()
+                out.push(DesktopEvent.Hotkey { id, modifiers: mods, vk })
+            } else {
+                let _ = Win32Sys.translate_message(msg)
+                let _ = Win32Sys.dispatch_message_w(msg)
+            }
+        }
+    }
+    out
+}
+
+/// Unhooks every active WinEvent hook held by `listener` (idempotent). Returns hooks unhooked.
+pub fn WinEventListener.uninstall(mut listener: WinEventListener) -> u64 needs { Win32Sys } {
+    let removed: u64 = 0u64
+    if std.os.target() is .Windows {
+        for hook in listener.hooks {
+            if hook != 0u64 && Win32Sys.unhook_win_event(hook) != 0 {
+                removed += 1u64
+            }
+        }
+    }
+    listener.hooks.clear()
+    removed
+}
+
+/// Enumerates all attached display monitors in physical pixels (primary monitor ordered first).
+pub fn list_monitors() -> Vec<MonitorWorkArea> needs { Win32Sys } {
+    let monitors: Vec<MonitorWorkArea> = []
+    if std.os.target() is .Windows {
+        let handles: Vec<u64> = []
+        let _ = Win32Sys.enum_display_monitors(
+            0u64,
+            .None,
+            |hmon, _hdc, _rect, _ctx| {
+                if hmon != 0u64 {
+                    handles.push(hmon)
+                }
+                1i32
+            },
+            std.ffi.Ctx.null(),
+        )
+        let primary: Vec<MonitorWorkArea> = []
+        let secondary: Vec<MonitorWorkArea> = []
+        for hmon in handles {
+            let info = WinMonitorInfo { cb_size: 40u32 }
+            if Win32Sys.get_monitor_info_w(hmon, mut info) != 0 {
+                let is_primary = (info.dw_flags & MONITORINFOF_PRIMARY) != 0u32
+                let area = MonitorWorkArea {
+                    monitor_id: hmon
+                    full_bounds: win_rect_to_zone_rect(info.rc_monitor)
+                    work_area: win_rect_to_zone_rect(info.rc_work)
+                    is_primary
+                }
+                if is_primary {
+                    primary.push(area)
+                } else {
+                    secondary.push(area)
+                }
+            }
+        }
+        monitors.append_copy(primary)
+        monitors.append_copy(secondary)
+    }
+    monitors
+}
+
+/// Reads the UTF-8 title of `hwnd`, returning `""` if empty or inaccessible.
+pub fn get_window_title(hwnd: u64) -> str needs { Win32Sys } {
+    if hwnd == 0u64 {
+        return ""
+    }
+    if std.os.target() is .Windows {
+        let len_i32 = Win32Sys.get_window_text_length_w(hwnd)
+        if len_i32 <= 0 {
+            return ""
+        }
+        let cap = std.num.min(len_i32.to_u64() + 1u64, 4096u64)
+        let buf: Vec<u16> = Vec.with_capacity(cap)
+        for _ in 0u64..cap {
+            buf.push(0u16)
+        }
+        defer keep_buf(buf)
+        let copied = Win32Sys.get_window_text_w(hwnd, mut buf, cap.to_i32())
+        if copied <= 0 {
+            return ""
+        }
+        from_wide_len(buf.view_of(), copied.to_u64())
+    } else {
+        ""
+    }
+}
+
+/// Reads the Win32 window class name of `hwnd`, returning `""` on failure.
+pub fn get_window_class(hwnd: u64) -> str needs { Win32Sys } {
+    if hwnd == 0u64 {
+        return ""
+    }
+    if std.os.target() is .Windows {
+        let cap: u64 = 256u64
+        let buf: Vec<u16> = Vec.with_capacity(cap)
+        for _ in 0u64..cap {
+            buf.push(0u16)
+        }
+        defer keep_buf(buf)
+        let copied = Win32Sys.get_class_name_w(hwnd, mut buf, cap.to_i32())
+        if copied <= 0 {
+            return ""
+        }
+        from_wide_len(buf.view_of(), copied.to_u64())
+    } else {
+        ""
+    }
+}
+
+/// Extracts the filename component from a Windows or POSIX path.
+priv fn path_basename_win(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == '\\' || b == '/' {
+            start = i + 1u64
+        }
+    }
+    if start == 0u64 {
+        path.clone()
+    } else if start >= n {
+        ""
+    } else {
+        let tail: view str = path[start..]
+        tail.to_owned()
+    }
+}
+
+/// Reads the owning Win32 process ID of `hwnd`, or `0` if invalid/unavailable.
+pub fn get_window_pid(hwnd: u64) -> u32 needs { Win32Sys } {
+    if hwnd == 0u64 {
+        return 0u32
+    }
+    if std.os.target() is .Windows {
+        let pid: u32 = 0u32
+        let _ = Win32Sys.get_window_thread_process_id(hwnd, mut pid)
+        pid
+    } else {
+        0u32
+    }
+}
+
+/// Revalidates that `hwnd` is still a live window and, when `expected_pid != 0`, still belongs to
+/// `expected_pid` (protecting against Windows HWND reuse/recycling before mutating OS state).
+pub fn is_same_window_identity(hwnd: u64, expected_pid: u32) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 {
+        return false
+    }
+    if std.os.target() is .Windows {
+        if Win32Sys.is_window(hwnd) == 0 {
+            return false
+        }
+        if expected_pid != 0u32 {
+            let live_pid = get_window_pid(hwnd)
+            if live_pid == 0u32 || live_pid != expected_pid {
+                return false
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Reads the executable basename (e.g. `notepad.exe`) owning `hwnd`, or `""` if inaccessible.
+pub fn get_window_process_name(hwnd: u64) -> str needs { Win32Sys } {
+    if hwnd == 0u64 {
+        return ""
+    }
+    if std.os.target() is .Windows {
+        let pid = get_window_pid(hwnd)
+        if pid == 0u32 {
+            return ""
+        }
+        let hproc = Win32Sys.open_process(PROCESS_QUERY_LIMITED_INFORMATION, 0i32, pid)
+        if hproc == 0u64 {
+            return ""
+        }
+        defer { let _ = Win32Sys.close_handle(hproc) }
+
+        let cap: u64 = 1024u64
+        let buf: Vec<u16> = Vec.with_capacity(cap)
+        for _ in 0u64..cap {
+            buf.push(0u16)
+        }
+        defer keep_buf(buf)
+        let size: u32 = cap.to_u32()
+        if Win32Sys.query_full_process_image_name_w(hproc, 0u32, mut buf, mut size) == 0 {
+            return ""
+        }
+        let full = from_wide_len(buf.view_of(), size.to_u64())
+        path_basename_win(full)
+    } else {
+        ""
+    }
+}
+
+/// Returns `true` if `hwnd` is DWM-cloaked (e.g., suspended UWP window or another virtual desktop).
+pub fn is_window_cloaked(hwnd: u64) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 {
+        return false
+    }
+    if std.os.target() is .Windows {
+        let cloaked: u32 = 0u32
+        let hr = Win32Sys.dwm_get_window_u32(hwnd, DWMWA_CLOAKED, mut cloaked, 4u32)
+        hr == 0 && cloaked != 0u32
+    } else {
+        false
+    }
+}
+
+/// Returns `true` if `hwnd` currently carries the `WS_EX_TOPMOST` extended style bit.
+pub fn is_window_topmost(hwnd: u64) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 {
+        return false
+    }
+    if std.os.target() is .Windows {
+        let ex_style = Win32Sys.get_window_long_w(hwnd, GWL_EXSTYLE).to_u32()
+        (ex_style & WS_EX_TOPMOST) != 0u32
+    } else {
+        false
+    }
+}
+
+/// Reads the outer `GetWindowRect` bounds of `hwnd` in physical pixels.
+pub fn get_window_rect(hwnd: u64) -> Option<bloodtoys.zones.Rect> needs { Win32Sys } {
+    if hwnd == 0u64 {
+        return .None
+    }
+    if std.os.target() is .Windows {
+        let wr = WinRect {}
+        if Win32Sys.get_window_rect(hwnd, mut wr) == 0 {
+            return .None
+        }
+        .Some(win_rect_to_zone_rect(wr))
+    } else {
+        .None
+    }
+}
+
+/// Reads the visible `DWMWA_EXTENDED_FRAME_BOUNDS` of `hwnd`, falling back to `GetWindowRect`.
+pub fn get_window_extended_bounds(hwnd: u64) -> Option<bloodtoys.zones.Rect> needs { Win32Sys } {
+    if hwnd == 0u64 {
+        return .None
+    }
+    if std.os.target() is .Windows {
+        let ext = WinRect {}
+        if Win32Sys.dwm_get_window_rect(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, mut ext, 16u32) == 0 {
+            return .Some(win_rect_to_zone_rect(ext))
+        }
+        get_window_rect(hwnd)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` if `class_name` identifies Windows shell chrome excluded from normal window lists.
+priv fn is_shell_chrome_class(class_name: str) -> bool {
+    std.text.eq_ignore_ascii_case(class_name, "Shell_TrayWnd")
+        || std.text.eq_ignore_ascii_case(class_name, "Shell_SecondaryTrayWnd")
+        || std.text.eq_ignore_ascii_case(class_name, "Progman")
+        || std.text.eq_ignore_ascii_case(class_name, "WorkerW")
+        || std.text.eq_ignore_ascii_case(class_name, "Windows.UI.Core.CoreWindow")
+}
+
+/// Collects all top-level HWNDs via `EnumWindows` without making re-entrant Win32 calls in the callback.
+priv fn collect_top_level_hwnds() -> Vec<u64> needs { Win32Sys } {
+    let hwnds: Vec<u64> = []
+    if std.os.target() is .Windows {
+        let _ = Win32Sys.enum_windows(
+            |hwnd, _ctx| {
+                if hwnd != 0u64 {
+                    hwnds.push(hwnd)
+                }
+                1i32
+            },
+            std.ffi.Ctx.null(),
+        )
+    }
+    hwnds
+}
+
+/// Enumerates visible, non-cloaked top-level user windows across all monitors.
+pub fn list_visible_windows() -> Vec<WindowSummary> needs { Win32Sys } {
+    let windows: Vec<WindowSummary> = []
+    if std.os.target() is .Windows {
+        let shell_hwnd = Win32Sys.get_shell_window()
+        let hwnds = collect_top_level_hwnds()
+        for hwnd in hwnds {
+            if hwnd == shell_hwnd {
+                continue
+            }
+            if Win32Sys.is_window_visible(hwnd) == 0 {
+                continue
+            }
+            if is_window_cloaked(hwnd) {
+                continue
+            }
+            let ex_style = Win32Sys.get_window_long_w(hwnd, GWL_EXSTYLE).to_u32()
+            if (ex_style & WS_EX_TOOLWINDOW) != 0u32 && (ex_style & WS_EX_APPWINDOW) == 0u32 {
+                continue
+            }
+            let title = get_window_title(hwnd)
+            if title.is_empty() {
+                continue
+            }
+            let class_name = get_window_class(hwnd)
+            if is_shell_chrome_class(class_name) {
+                continue
+            }
+            let .Some(rect) = get_window_rect(hwnd) else { continue }
+            if rect.is_empty() && Win32Sys.is_iconic(hwnd) == 0 {
+                continue
+            }
+            let extended_bounds = get_window_extended_bounds(hwnd) ?? rect
+            let pid = get_window_pid(hwnd)
+            let process_name = get_window_process_name(hwnd)
+            let is_maximized = Win32Sys.is_zoomed(hwnd) != 0
+            let is_topmost = (ex_style & WS_EX_TOPMOST) != 0u32
+            let monitor_id = Win32Sys.monitor_from_window(hwnd, MONITOR_DEFAULTTONEAREST)
+            windows.push(WindowSummary {
+                hwnd
+                pid
+                title: move title
+                process_name: move process_name
+                class_name: move class_name
+                rect
+                extended_bounds
+                is_maximized
+                is_topmost
+                monitor_id
+            })
+        }
+    }
+    windows
+}
+
+/// Converts a slice of `WindowSummary` snapshots into `bloodtoys.launcher.LauncherEntry` window items.
+pub fn window_summaries_to_launcher_entries(
+    windows: [WindowSummary],
+) -> Vec<bloodtoys.launcher.LauncherEntry> {
+    let out: Vec<bloodtoys.launcher.LauncherEntry> = Vec.with_capacity(windows.len())
+    for win in windows {
+        let subtitle = if win.process_name.is_empty() {
+            "Window"
+        } else {
+            "Window • ${win.process_name}"
+        }
+        out.push(bloodtoys.launcher.LauncherEntry {
+            id: "win:${win.hwnd}"
+            title: win.title.clone()
+            subtitle: move subtitle
+            keywords: "${win.process_name} ${win.class_name}"
+            kind: .Window
+            target: .FocusWindow { hwnd: win.hwnd }
+        })
+    }
+    out
+}
+
+/// Snaps `hwnd` into `target_zone` with DWM invisible drop-shadow compensation.
+/// Restores maximized or minimized windows first so `SetWindowPos` applies exact bounds.
+pub fn snap_window_to_zone(hwnd: u64, target_zone: bloodtoys.zones.Rect) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 || target_zone.is_empty() {
+        return false
+    }
+    if std.os.target() is .Windows {
+        if Win32Sys.is_window(hwnd) == 0 {
+            return false
+        }
+        if Win32Sys.is_zoomed(hwnd) != 0 || Win32Sys.is_iconic(hwnd) != 0 {
+            let _ = Win32Sys.show_window(hwnd, SW_RESTORE)
+        }
+        let insets = match (get_window_rect(hwnd), get_window_extended_bounds(hwnd)) {
+            (.Some(wr), .Some(ext)) => bloodtoys.zones.dwm_shadow_insets(wr, ext)
+            _ => bloodtoys.zones.Insets.zero()
+        }
+        let placement = bloodtoys.zones.compensate_dwm_frame(target_zone, insets)
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        Win32Sys.set_window_pos(
+            hwnd,
+            0u64,
+            placement.x,
+            placement.y,
+            placement.w,
+            placement.h,
+            flags,
+        ) != 0
+    } else {
+        false
+    }
+}
+
+/// Restores `hwnd` if minimized and brings it to the foreground.
+pub fn focus_window(hwnd: u64) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 {
+        return false
+    }
+    if std.os.target() is .Windows {
+        if Win32Sys.is_window(hwnd) == 0 {
+            return false
+        }
+        if Win32Sys.is_iconic(hwnd) != 0 {
+            let _ = Win32Sys.show_window(hwnd, SW_RESTORE)
+        }
+        let _ = Win32Sys.bring_window_to_top(hwnd)
+        Win32Sys.set_foreground_window(hwnd) != 0
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when Windows reports an exclusive fullscreen D3D app or busy fullscreen session.
+pub fn is_fullscreen_game_active() -> bool needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        let state: u32 = 0u32
+        let hr = Win32Sys.sh_query_user_notification_state(mut state)
+        hr == 0 && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY)
+    } else {
+        false
+    }
+}
+
+/// Applies an `AotAction` (`Pin` / `Unpin`) after verifying `(hwnd, expected_pid)` to prevent
+/// mutating a recycled HWND belonging to a different process.
+pub fn apply_aot_action_checked(
+    action: bloodtoys.utilities.AotAction,
+    expected_pid: u32,
+    accent_rgba: u32,
+) -> bool needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        match action {
+            .Pin { hwnd } => {
+                if !is_same_window_identity(hwnd, expected_pid) {
+                    return false
+                }
+                let ok = Win32Sys.set_window_pos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0i32,
+                    0i32,
+                    0i32,
+                    0i32,
+                    swp_flags,
+                ) != 0
+                let color_attr = WinU32Attr { value: rgba_to_colorref(accent_rgba) }
+                let _ = Win32Sys.dwm_set_window_u32(hwnd, DWMWA_BORDER_COLOR, color_attr, 4u32)
+                ok
+            }
+            .Unpin { hwnd, restore_notopmost } => {
+                if !is_same_window_identity(hwnd, expected_pid) {
+                    return false
+                }
+                let default_attr = WinU32Attr { value: DWMWA_COLOR_DEFAULT }
+                let _ = Win32Sys.dwm_set_window_u32(hwnd, DWMWA_BORDER_COLOR, default_attr, 4u32)
+                if restore_notopmost {
+                    Win32Sys.set_window_pos(
+                        hwnd,
+                        HWND_NOTOPMOST,
+                        0i32,
+                        0i32,
+                        0i32,
+                        0i32,
+                        swp_flags,
+                    ) != 0
+                } else {
+                    true
+                }
+            }
+            .SuppressedGameMode | .ExcludedApp => false
+        }
+    } else {
+        false
+    }
+}
+
+/// Applies an `AotAction` (`Pin` / `Unpin`) using non-blocking `SetWindowPos` and `DWMWA_BORDER_COLOR`.
+pub fn apply_aot_action(
+    action: bloodtoys.utilities.AotAction,
+    accent_rgba: u32,
+) -> bool needs { Win32Sys } {
+    apply_aot_action_checked(action, 0u32, accent_rgba)
+}
+
+/// Unpins every identity-verified live window in `targets`, clearing `HWND_NOTOPMOST` and
+/// `DWMWA_BORDER_COLOR` while skipping closed or PID-recycled handles.
+pub fn shutdown_unpin_identities(targets: [WindowIdentity]) -> u64 needs { Win32Sys } {
+    let restored: u64 = 0u64
+    if std.os.target() is .Windows {
+        let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        let default_attr = WinU32Attr { value: DWMWA_COLOR_DEFAULT }
+        for target in targets {
+            if !is_same_window_identity(target.hwnd, target.pid) {
+                continue
+            }
+            let _ = Win32Sys.dwm_set_window_u32(target.hwnd, DWMWA_BORDER_COLOR, default_attr, 4u32)
+            if Win32Sys.set_window_pos(
+                target.hwnd,
+                HWND_NOTOPMOST,
+                0i32,
+                0i32,
+                0i32,
+                0i32,
+                swp_flags,
+            ) != 0 {
+                restored += 1u64
+            }
+        }
+    }
+    restored
+}
+
+/// Unpins every still-live window in `hwnds`, clearing `HWND_NOTOPMOST` and `DWMWA_BORDER_COLOR`.
+pub fn shutdown_unpin_all(hwnds: [u64]) -> u64 needs { Win32Sys } {
+    let ids: Vec<WindowIdentity> = Vec.with_capacity(hwnds.len())
+    for hwnd in hwnds {
+        ids.push(WindowIdentity { hwnd, pid: 0u32 })
+    }
+    shutdown_unpin_identities(ids.view_of())
+}
+
+/// Queries the current physical screen cursor position, or `.None` on failure.
+pub fn try_get_cursor_pos() -> Option<bloodtoys.zones.Point> needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        let pt = WinPoint {}
+        if Win32Sys.get_cursor_pos(mut pt) == 0 {
+            return .None
+        }
+        .Some(bloodtoys.zones.Point { x: pt.x, y: pt.y })
+    } else {
+        .None
+    }
+}
+
+/// Returns the current physical screen cursor coordinates `(x, y)` (or `(0, 0)` on failure).
+pub fn get_cursor_pos() -> (i32, i32) needs { Win32Sys } {
+    match try_get_cursor_pos() {
+        .Some(pt) => (pt.x, pt.y)
+        .None => (0i32, 0i32)
+    }
+}
+
+/// Returns `true` if either Shift key is currently held down (`GetAsyncKeyState(VK_SHIFT)`).
+pub fn is_shift_down() -> bool needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        Win32Sys.get_async_key_state(VK_SHIFT) < 0i16
+    } else {
+        false
+    }
+}
+
+/// Returns the foreground window HWND and its visible frame bounds (or outer rect fallback).
+pub fn get_foreground_window_rect() -> Option<(u64, bloodtoys.zones.Rect)> needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        let hwnd = Win32Sys.get_foreground_window()
+        if hwnd == 0u64 {
+            return .None
+        }
+        let .Some(rect) = get_window_extended_bounds(hwnd) else { return .None }
+        .Some((hwnd, rect))
+    } else {
+        .None
+    }
+}
+
+/// Returns the current Windows DWM system accent color as packed `0xRRGGBBAA` (default `#0078D4FF`).
+pub fn get_system_accent_rgba() -> u32 needs { Win32Sys } {
+    let fallback: u32 = 0x0078_D4FFu32
+    if std.os.target() is .Windows {
+        let argb: u32 = 0u32
+        let opaque: i32 = 0i32
+        let hr = Win32Sys.dwm_get_colorization_color(mut argb, mut opaque)
+        if hr == 0 {
+            argb_to_rgba(argb)
+        } else {
+            fallback
+        }
+    } else {
+        fallback
+    }
+}

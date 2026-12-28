@@ -1,0 +1,756 @@
+/// Awake, ShellExecuteW launching, Start Menu / Steam / folder indexers, read-only PowerToys discovery,
+/// PowerRename batch executor with rollback, live folder watch wrapper, and global hotkey registry.
+namespace bloodtoys.win32
+
+// --- Stable global hotkey IDs matching `bloodtoys.utilities.HotkeyConfig` ---
+pub const HOTKEY_ID_LAUNCHER: i32 = 1i32
+pub const HOTKEY_ID_COLOR_PICKER: i32 = 2i32
+pub const HOTKEY_ID_ALWAYS_ON_TOP: i32 = 3i32
+pub const HOTKEY_ID_ZONE_EDITOR: i32 = 4i32
+pub const HOTKEY_ID_SNAP_LEFT: i32 = 5i32
+pub const HOTKEY_ID_SNAP_RIGHT: i32 = 6i32
+pub const HOTKEY_ID_SNAP_NEXT: i32 = 7i32
+pub const HOTKEY_ID_SNAP_PREV: i32 = 8i32
+pub const HOTKEY_ID_AWAKE_TOGGLE: i32 = 9i32
+pub const HOTKEY_ID_HUB: i32 = 10i32
+pub const HOTKEY_ID_EMERGENCY_EXIT: i32 = 11i32
+
+/// Read-only snapshot of existing PowerToys / TranslucentTB JSON configs discovered on disk.
+@derive(Eq, Show)
+pub struct PowerToysImportSnapshot {
+    pub fancyzones_custom_layouts_json: Option<str> = .None
+    pub fancyzones_applied_layouts_json: Option<str> = .None
+    pub aot_settings_json: Option<str> = .None
+    pub color_picker_settings_json: Option<str> = .None
+    pub color_picker_history_json: Option<str> = .None
+    pub translucent_tb_settings_json: Option<str> = .None
+}
+
+/// Execution report returned by `execute_rename_plan` and `execute_rename_steps`.
+@derive(Eq, Show)
+pub struct RenameExecReport {
+    pub completed_steps: u64 = 0u64
+    pub rolled_back_steps: u64 = 0u64
+    pub succeeded: bool = true
+    pub error_message: Option<str> = .None
+}
+
+/// Outcome of a single `RegisterHotKey` attempt.
+@derive(Copy, Eq, Show)
+pub enum HotkeyRegOutcome {
+    Registered
+    AlreadyRegistered
+    Failed(u32)
+    UnsupportedPlatform
+}
+
+/// Diagnostic record for one hotkey binding registration attempt.
+@derive(Eq, Show)
+pub struct HotkeyRegistration {
+    pub id: i32
+    pub modifiers: u32
+    pub vk: u32
+    pub label: str
+    pub outcome: HotkeyRegOutcome
+}
+
+/// Safe `RegisterHotKey` / `UnregisterHotKey` registry tracking all active IDs for guaranteed teardown.
+pub struct GlobalHotkeyRegistry {
+    priv owner_hwnd: u64 = 0u64
+    priv active_ids: Vec<i32> = []
+}
+
+/// Creates a hotkey registry targeting `owner_hwnd` (`0` binds to the current thread's message queue).
+pub fn GlobalHotkeyRegistry.new(owner_hwnd: u64) -> GlobalHotkeyRegistry {
+    GlobalHotkeyRegistry { owner_hwnd, active_ids: [] }
+}
+
+/// Returns the number of currently registered hotkeys tracked by `reg`.
+pub fn GlobalHotkeyRegistry.active_count(reg: GlobalHotkeyRegistry) -> u64 {
+    reg.active_ids.len()
+}
+
+/// Returns `true` if hotkey `id` is currently tracked as registered in `reg`.
+pub fn GlobalHotkeyRegistry.is_registered(reg: GlobalHotkeyRegistry, id: i32) -> bool {
+    for active in reg.active_ids {
+        if active == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Registers a single global hotkey binding, degrading gracefully on `ERROR_HOTKEY_ALREADY_REGISTERED`.
+pub fn GlobalHotkeyRegistry.register(
+    mut reg: GlobalHotkeyRegistry,
+    id: i32,
+    binding: bloodtoys.utilities.HotkeyBinding,
+) -> HotkeyRegOutcome needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        if reg.is_registered(id) {
+            let _ = reg.unregister(id)
+        }
+        if Win32Sys.register_hot_key(reg.owner_hwnd, id, binding.modifiers, binding.vk) != 0 {
+            reg.active_ids.push(id)
+            .Registered
+        } else {
+            let err = Win32Sys.get_last_error()
+            if err == ERROR_HOTKEY_ALREADY_REGISTERED {
+                .AlreadyRegistered
+            } else {
+                .Failed(err)
+            }
+        }
+    } else {
+        .UnsupportedPlatform
+    }
+}
+
+/// Helper registering one named binding and appending a `HotkeyRegistration` record.
+priv fn register_one_binding(
+    mut reg: GlobalHotkeyRegistry,
+    mut out: Vec<HotkeyRegistration>,
+    id: i32,
+    binding: bloodtoys.utilities.HotkeyBinding,
+) needs { Win32Sys } {
+    let outcome = reg.register(id, binding)
+    out.push(HotkeyRegistration {
+        id
+        modifiers: binding.modifiers
+        vk: binding.vk
+        label: binding.label.clone()
+        outcome
+    })
+}
+
+/// Registers every hotkey in `cfg`, recording per-binding outcomes without trapping on collisions.
+pub fn GlobalHotkeyRegistry.register_config(
+    mut reg: GlobalHotkeyRegistry,
+    cfg: bloodtoys.utilities.HotkeyConfig,
+) -> Vec<HotkeyRegistration> needs { Win32Sys } {
+    let results: Vec<HotkeyRegistration> = Vec.with_capacity(11u64)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_LAUNCHER, cfg.launcher)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_COLOR_PICKER, cfg.color_picker)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_ALWAYS_ON_TOP, cfg.always_on_top)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_ZONE_EDITOR, cfg.zone_editor)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_SNAP_LEFT, cfg.snap_left)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_SNAP_RIGHT, cfg.snap_right)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_SNAP_NEXT, cfg.snap_next)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_SNAP_PREV, cfg.snap_prev)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_AWAKE_TOGGLE, cfg.awake_toggle)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_HUB, cfg.hub)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_EMERGENCY_EXIT, cfg.emergency_exit)
+    results
+}
+
+/// Unregisters a single tracked hotkey `id`, returning `true` if Windows accepted the call.
+pub fn GlobalHotkeyRegistry.unregister(
+    mut reg: GlobalHotkeyRegistry,
+    id: i32,
+) -> bool needs { Win32Sys } {
+    let kept: Vec<i32> = Vec.with_capacity(reg.active_ids.len())
+    let found = false
+    for active in reg.active_ids {
+        if active == id {
+            found = true
+        } else {
+            kept.push(active)
+        }
+    }
+    reg.active_ids = move kept
+    if !found {
+        return false
+    }
+    if std.os.target() is .Windows {
+        Win32Sys.unregister_hot_key(reg.owner_hwnd, id) != 0
+    } else {
+        false
+    }
+}
+
+/// Idempotently unregisters every active hotkey tracked by `reg`. Returns count unregistered.
+pub fn GlobalHotkeyRegistry.unregister_all(
+    mut reg: GlobalHotkeyRegistry,
+) -> u64 needs { Win32Sys } {
+    let removed: u64 = 0u64
+    if std.os.target() is .Windows {
+        for id in reg.active_ids {
+            if Win32Sys.unregister_hot_key(reg.owner_hwnd, id) != 0 {
+                removed += 1u64
+            }
+        }
+    }
+    reg.active_ids.clear()
+    removed
+}
+
+/// Applies thread-affine `SetThreadExecutionState` flags from `bloodtoys.utilities.ExecutionFlags`.
+/// Must be called on the same thread that will later call `release_awake_flags()`.
+pub fn apply_awake_flags(flags: bloodtoys.utilities.ExecutionFlags) -> bool needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        Win32Sys.set_thread_execution_state(flags.raw_win32_mask) != 0u32
+    } else {
+        false
+    }
+}
+
+/// Releases Awake sleep locks on the calling thread (`ES_CONTINUOUS` only).
+pub fn release_awake_flags() -> bool needs { Win32Sys } {
+    apply_awake_flags(bloodtoys.utilities.ExecutionFlags.release())
+}
+
+/// Launches `path` with optional `args` via `ShellExecuteW("open", ...)`.
+pub fn launch_path(path: str, args: str) -> bool needs { Win32Sys } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if std.os.target() is .Windows {
+        let op_wide = to_wide_nul("open")
+        defer keep_buf(op_wide)
+        let file_wide = to_wide_nul(trimmed)
+        defer keep_buf(file_wide)
+        if args.trim().is_empty() {
+            let res = Win32Sys.shell_execute_w(
+                0u64,
+                .Some(op_wide.view_of()),
+                file_wide.view_of(),
+                .None,
+                .None,
+                SW_SHOWNORMAL,
+            )
+            res > 32u64
+        } else {
+            let params_wide = to_wide_nul(args)
+            defer keep_buf(params_wide)
+            let res = Win32Sys.shell_execute_w(
+                0u64,
+                .Some(op_wide.view_of()),
+                file_wide.view_of(),
+                .Some(params_wide.view_of()),
+                .None,
+                SW_SHOWNORMAL,
+            )
+            res > 32u64
+        }
+    } else {
+        false
+    }
+}
+
+/// Launches a Steam game via `steam://rungameid/<appid>`.
+pub fn launch_steam_app(appid: u64) -> bool needs { Win32Sys } {
+    if appid == 0u64 {
+        return false
+    }
+    launch_path("steam://rungameid/${appid}", "")
+}
+
+/// Reveals and selects `path` in Windows File Explorer (`explorer.exe /select,"<path>"`).
+pub fn reveal_in_explorer(path: str) -> bool needs { Win32Sys } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let clean = trimmed.replace("\"", "")
+    launch_path("explorer.exe", "/select,\"${clean}\"")
+}
+
+/// Reads a string value from `HKCU\<subkey>\<value_name>` strictly read-only via `RegGetValueW`.
+pub fn read_hkcu_string(subkey: str, value_name: str) -> Option<str> needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        let key_w = to_wide_nul(subkey)
+        defer keep_buf(key_w)
+        let val_w = to_wide_nul(value_name)
+        defer keep_buf(val_w)
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ
+
+        let cap: u64 = 512u64
+        let buf: Vec<u16> = Vec.with_capacity(cap)
+        for _ in 0u64..cap {
+            buf.push(0u16)
+        }
+        defer keep_buf(buf)
+        let reg_type: u32 = 0u32
+        let cb_data: u32 = (cap * 2u64).to_u32()
+        let status = Win32Sys.reg_get_value_w(
+            HKEY_CURRENT_USER,
+            key_w.view_of(),
+            val_w.view_of(),
+            flags,
+            mut reg_type,
+            mut buf,
+            mut cb_data,
+        )
+        if status == 0 {
+            let units = (cb_data / 2u32).to_u64()
+            return .Some(from_wide_len(buf.view_of(), units))
+        }
+        if status == ERROR_MORE_DATA && cb_data > 0u32 && cb_data <= 65536u32 {
+            let needed = (cb_data.to_u64() + 1u64) / 2u64 + 1u64
+            let big: Vec<u16> = Vec.with_capacity(needed)
+            for _ in 0u64..needed {
+                big.push(0u16)
+            }
+            defer keep_buf(big)
+            let big_cb: u32 = (needed * 2u64).to_u32()
+            let retry_type: u32 = 0u32
+            let retry = Win32Sys.reg_get_value_w(
+                HKEY_CURRENT_USER,
+                key_w.view_of(),
+                val_w.view_of(),
+                flags,
+                mut retry_type,
+                mut big,
+                mut big_cb,
+            )
+            if retry == 0 {
+                let units = (big_cb / 2u32).to_u64()
+                return .Some(from_wide_len(big.view_of(), units))
+            }
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+/// Joins a Windows base path and child segment without duplicating separators.
+priv fn join_win_path(base: str, child: str) -> str {
+    if base.is_empty() {
+        return child.clone()
+    }
+    if child.is_empty() {
+        return base.clone()
+    }
+    let last = base.byte(base.len() - 1u64)
+    if last == '\\' || last == '/' {
+        "${base}${child}"
+    } else {
+        "${base}\\${child}"
+    }
+}
+
+/// Returns `true` if `path` currently exists on disk (false on missing or error).
+priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Reads a UTF-8 file up to `max_bytes`, returning `.None` if absent or unreadable.
+priv fn read_text_file_bounded_opt(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            return .None
+        }
+        let bytes = std.sys.Fs.read_regular_bounded(path, max_bytes)?
+        .Some(std.text.from_utf8_lossy(bytes.view_of()))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Strips a trailing `.lnk` or `.exe` extension (case-insensitive) for display titles.
+priv fn strip_app_extension(name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".lnk") && name.len() > 4u64 {
+        let stem: view str = name[0u64..name.len() - 4u64]
+        return .Some(stem.to_owned())
+    }
+    if lower.ends_with(".exe") && name.len() > 4u64 {
+        let stem: view str = name[0u64..name.len() - 4u64]
+        return .Some(stem.to_owned())
+    }
+    .None
+}
+
+/// Indexes Start Menu `.lnk` and `.exe` entries from `%APPDATA%` and `%ProgramData%` via `pkg/walk`.
+pub fn index_start_menu_apps() -> Vec<bloodtoys.launcher.LauncherEntry> needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<str> = []
+    if std.sys.Env.var("APPDATA") is .Some(appdata) && !appdata.is_empty() {
+        let user_menu = join_win_path(appdata, "Microsoft\\Windows\\Start Menu\\Programs")
+        if path_exists_quiet(user_menu) {
+            roots.push(move user_menu)
+        }
+    }
+    if std.sys.Env.var("ProgramData") is .Some(progdata) && !progdata.is_empty() {
+        let common_menu = join_win_path(progdata, "Microsoft\\Windows\\Start Menu\\Programs")
+        if path_exists_quiet(common_menu) {
+            roots.push(move common_menu)
+        }
+    }
+    if roots.is_empty() {
+        return []
+    }
+
+    let opts = walk.Options.new(roots)
+    opts.max_depth = 8u64
+    opts.no_ignore = true
+    opts.hidden = false
+
+    let walker = walk.Walk.new(opts)
+    let entries: Vec<bloodtoys.launcher.LauncherEntry> = []
+    let seen_titles: Set<str> = Set.new()
+
+    while walker.next() is .Some(entry) {
+        if !(entry.kind is std.sys.FileKind.File) {
+            continue
+        }
+        let .Some(title) = strip_app_extension(entry.name) else { continue }
+        let clean_title = title.trim()
+        if clean_title.is_empty() {
+            continue
+        }
+        let dedup_key = std.text.ascii_lower_str(clean_title)
+        if !seen_titles.insert(move dedup_key) {
+            continue
+        }
+        entries.push(bloodtoys.launcher.LauncherEntry {
+            id: "app:${std.text.ascii_lower_str(entry.path)}"
+            title: move clean_title
+            subtitle: "Start Menu App"
+            keywords: entry.rel.clone()
+            kind: .App
+            target: .ExecPath { path: entry.path.clone(), args: "" }
+        })
+    }
+    entries
+}
+
+/// Appends `path` to `libs` if non-empty and not already present (ASCII case-insensitive).
+priv fn push_unique_ci(mut libs: Vec<str>, path: str) {
+    let norm = bloodtoys.launcher.normalize_steam_path(path)
+    if norm.is_empty() {
+        return
+    }
+    for existing in libs {
+        if std.text.eq_ignore_ascii_case(existing, norm) {
+            return
+        }
+    }
+    libs.push(move norm)
+}
+
+/// Indexes installed Steam games by reading `HKCU\Software\Valve\Steam\SteamPath` (read-only),
+/// parsing `libraryfolders.vdf`, and scanning `appmanifest_*.acf` manifests via `bloodtoys.launcher`.
+pub fn index_steam_games() -> Vec<bloodtoys.launcher.LauncherEntry> needs { Win32Sys, std.sys.Fs } {
+    let .Some(raw_steam) = read_hkcu_string("Software\\Valve\\Steam", "SteamPath") else {
+        return []
+    }
+    let steam_root = bloodtoys.launcher.normalize_steam_path(raw_steam)
+    if steam_root.is_empty() {
+        return []
+    }
+
+    let libraries: Vec<str> = []
+    push_unique_ci(mut libraries, steam_root)
+
+    let vdf_path = join_win_path(steam_root, "steamapps\\libraryfolders.vdf")
+    if read_text_file_bounded_opt(vdf_path, 4_194_304u64) is .Some(vdf_text) {
+        let parsed = bloodtoys.launcher.parse_library_folders_vdf(vdf_text)
+        for lib in parsed {
+            push_unique_ci(mut libraries, lib)
+        }
+    }
+
+    let manifests: Vec<str> = []
+    for lib in libraries {
+        let steamapps = join_win_path(lib, "steamapps")
+        let listing: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(steamapps)?
+        } catch {
+            std.sys.IoError { .. } => []
+        }
+        for item in listing {
+            let lower = std.text.ascii_lower_str(item.name)
+            if lower.starts_with("appmanifest_") && lower.ends_with(".acf") {
+                let full_path = join_win_path(steamapps, item.name)
+                if read_text_file_bounded_opt(full_path, 1_048_576u64) is .Some(acf) {
+                    manifests.push(move acf)
+                }
+            }
+        }
+    }
+
+    bloodtoys.launcher.steam_entries_from_manifests(manifests.view_of())
+}
+
+/// Indexes files and folders under `%USERPROFILE%\{Desktop,Documents,Downloads}` via `pkg/walk`,
+/// bounded to at most `limit` entries.
+pub fn index_user_folders(limit: u64) -> Vec<bloodtoys.launcher.LauncherEntry> needs { std.sys.Env, std.sys.Fs } {
+    if limit == 0u64 {
+        return []
+    }
+    let .Some(profile) = std.sys.Env.var("USERPROFILE") else { return [] }
+    if profile.is_empty() {
+        return []
+    }
+
+    let folder_names: Vec<str> = ["Desktop", "Documents", "Downloads"]
+    let roots: Vec<str> = []
+    for name in folder_names {
+        let full = join_win_path(profile, name)
+        if path_exists_quiet(full) {
+            roots.push(move full)
+        }
+    }
+    if roots.is_empty() {
+        return []
+    }
+
+    let opts = walk.Options.new(roots)
+    opts.max_depth = 3u64
+    opts.no_ignore = false
+    opts.hidden = false
+
+    let walker = walk.Walk.new(opts)
+    let entries: Vec<bloodtoys.launcher.LauncherEntry> = []
+    while entries.len() < limit && walker.next() is .Some(entry) {
+        if entry.depth == 0u64 {
+            continue
+        }
+        let subtitle = match entry.kind {
+            std.sys.FileKind.Dir => "Folder"
+            _ => "File"
+        }
+        entries.push(bloodtoys.launcher.LauncherEntry {
+            id: "file:${std.text.ascii_lower_str(entry.path)}"
+            title: entry.name.clone()
+            subtitle
+            keywords: entry.rel.clone()
+            kind: .FileFolder
+            target: .OpenPath(entry.path.clone())
+        })
+    }
+    entries
+}
+
+/// Live directory watcher wrapper built on `pkg/watch` for hot-reloading folders and config files.
+pub linear struct FolderWatch {
+    priv inner: watch.Watch
+    priv watched_roots: u64
+}
+
+/// Opens a live directory watcher attached to every existing path in `roots`.
+pub fn FolderWatch.open(
+    roots: [str],
+    coalesce_ms: u64,
+) -> Option<FolderWatch> needs { std.sys.Fs } {
+    let cfg = watch.Config.new()
+    cfg.coalesce_ms = coalesce_ms
+    cfg.gitignore = false
+    let res: Option<watch.Watch> = try {
+        .Some(watch.Watch.open(move cfg)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(w) = move res else { return .None }
+    let attached: u64 = 0u64
+    for root in roots {
+        if path_exists_quiet(root) {
+            if w.attach(root).is_some() {
+                attached += 1u64
+            }
+        }
+    }
+    .Some(FolderWatch { inner: move w, watched_roots: attached })
+}
+
+/// Returns how many root directories were successfully attached to `fw`.
+pub fn FolderWatch.root_count(fw: FolderWatch) -> u64 {
+    fw.watched_roots
+}
+
+/// Polls up to one coalesced batch of filesystem events, waiting at most `wait_ms` milliseconds.
+pub fn FolderWatch.poll_changes(
+    mut fw: FolderWatch,
+    wait_ms: u64,
+) -> Vec<watch.Event> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<watch.Event> = []
+    let _ok: bool = try {
+        let _ = fw.inner.next_batch(mut out, wait_ms)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    out
+}
+
+/// Closes the underlying `watch.Watch` handle cleanly.
+pub fn FolderWatch.close(move fw: FolderWatch) needs { std.sys.Fs } {
+    let FolderWatch { inner, .. } = move fw
+    inner.close()
+}
+
+/// Strictly read-only discovery of PowerToys and TranslucentTB JSON configs for one-click import.
+/// Never modifies or writes to PowerToys or TranslucentTB directories.
+pub fn discover_powertoys_imports() -> PowerToysImportSnapshot needs { std.sys.Env, std.sys.Fs } {
+    let snap = PowerToysImportSnapshot {}
+    let max_cfg: u64 = 4_194_304u64
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) && !local_app.is_empty() {
+        let pt_root = join_win_path(local_app, "Microsoft\\PowerToys")
+        snap.fancyzones_custom_layouts_json = read_text_file_bounded_opt(
+            join_win_path(pt_root, "FancyZones\\custom-layouts.json"),
+            max_cfg,
+        )
+        snap.fancyzones_applied_layouts_json = read_text_file_bounded_opt(
+            join_win_path(pt_root, "FancyZones\\applied-layouts.json"),
+            max_cfg,
+        )
+        snap.aot_settings_json = read_text_file_bounded_opt(
+            join_win_path(pt_root, "AlwaysOnTop\\settings.json"),
+            max_cfg,
+        )
+        snap.color_picker_settings_json = read_text_file_bounded_opt(
+            join_win_path(pt_root, "ColorPicker\\settings.json"),
+            max_cfg,
+        )
+        snap.color_picker_history_json = read_text_file_bounded_opt(
+            join_win_path(pt_root, "ColorPicker\\colorHistory.json"),
+            max_cfg,
+        )
+        let ttb_msix = join_win_path(
+            local_app,
+            "Packages\\28017CharlesMilette.TranslucentTB_v826wp6bftszj\\RoamingState\\settings.json",
+        )
+        snap.translucent_tb_settings_json = read_text_file_bounded_opt(ttb_msix, max_cfg)
+    }
+    if snap.translucent_tb_settings_json.is_none() {
+        if std.sys.Env.var("APPDATA") is .Some(roaming) && !roaming.is_empty() {
+            let ttb_roaming = join_win_path(roaming, "TranslucentTB\\settings.json")
+            snap.translucent_tb_settings_json = read_text_file_bounded_opt(ttb_roaming, max_cfg)
+        }
+    }
+    snap
+}
+
+/// Lists all immediate entry filenames in `dir` so PowerRename can check unselected collisions.
+pub fn list_dir_filenames(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let listing: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    let out: Vec<str> = Vec.with_capacity(listing.len())
+    for item in listing {
+        out.push(item.name.clone())
+    }
+    out
+}
+
+/// Lists all immediate entries in `dir` as `bloodtoys.utilities.RenameItemInput` records for
+/// collision-aware directory inventory planning.
+pub fn list_dir_rename_inputs(
+    dir: str,
+) -> Vec<bloodtoys.utilities.RenameItemInput> needs { std.sys.Fs } {
+    let names = list_dir_filenames(dir)
+    let out: Vec<bloodtoys.utilities.RenameItemInput> = Vec.with_capacity(names.len())
+    for name in move names {
+        out.push(bloodtoys.utilities.RenameItemInput {
+            dir: dir.clone()
+            original_name: move name
+        })
+    }
+    out
+}
+
+/// Performs one atomic non-replacing rename (`MoveFileExW(..., dwFlags = 0)` on Windows — NEVER
+/// passes `MOVEFILE_REPLACE_EXISTING` so unselected files on disk can never be silently overwritten).
+priv fn move_no_replace(from_path: str, to_path: str) -> Option<str> needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        let from_w = to_wide_nul(from_path)
+        defer keep_buf(from_w)
+        let to_w = to_wide_nul(to_path)
+        defer keep_buf(to_w)
+        // dwFlags = 0: strictly refuses overwriting an existing distinct destination file.
+        if Win32Sys.move_file_ex_w(from_w.view_of(), to_w.view_of(), 0u32) != 0 {
+            .None
+        } else {
+            let err = Win32Sys.get_last_error()
+            .Some("MoveFileExW failed with Win32 error ${err}")
+        }
+    } else {
+        .Some("MoveFileExW is only available on Windows")
+    }
+}
+
+/// Validates that a rename leaf component contains no path separators or traversal markers.
+priv fn is_safe_leaf_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '\\' || b == '/' || b == ':' || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Executes an ordered sequence of `RenameStep`s atomically with `MoveFileExW(..., 0)` (no overwrite),
+/// rolling back ONLY the completed forward prefix in strict reverse order if any step fails mid-batch.
+pub fn execute_rename_steps(
+    steps: [bloodtoys.utilities.RenameStep],
+) -> RenameExecReport needs { Win32Sys } {
+    for step in steps {
+        if !is_safe_leaf_name(step.from_name) || !is_safe_leaf_name(step.to_name) {
+            return RenameExecReport {
+                completed_steps: 0u64
+                rolled_back_steps: 0u64
+                succeeded: false
+                error_message: .Some("rename step contains unsafe filename or path separator")
+            }
+        }
+    }
+    let executed: Vec<(str, str)> = Vec.with_capacity(steps.len())
+    for step in steps {
+        let from_path = join_win_path(step.dir, step.from_name)
+        let to_path = join_win_path(step.dir, step.to_name)
+        if move_no_replace(from_path, to_path) is .Some(reason) {
+            let rolled: u64 = 0u64
+            let rev = executed.len()
+            while rev > 0u64 {
+                rev -= 1u64
+                let (orig_from, orig_to) = executed[rev].clone()
+                if move_no_replace(orig_to, orig_from).is_none() {
+                    rolled += 1u64
+                }
+            }
+            return RenameExecReport {
+                completed_steps: executed.len()
+                rolled_back_steps: rolled
+                succeeded: false
+                error_message: .Some(
+                    "rename failed (${step.from_name} -> ${step.to_name}): ${reason}",
+                )
+            }
+        }
+        executed.push((move from_path, move to_path))
+    }
+    RenameExecReport {
+        completed_steps: executed.len()
+        rolled_back_steps: 0u64
+        succeeded: true
+        error_message: .None
+    }
+}
+
+/// Executes a validated `bloodtoys.utilities.RenamePlan`, refusing plans with validation/collision
+/// errors and automatically rolling back completed steps if any OS rename fails mid-batch.
+pub fn execute_rename_plan(
+    plan: bloodtoys.utilities.RenamePlan,
+) -> RenameExecReport needs { Win32Sys } {
+    if plan.has_errors() {
+        return RenameExecReport {
+            completed_steps: 0u64
+            rolled_back_steps: 0u64
+            succeeded: false
+            error_message: .Some("rename plan contains ${plan.error_count} error(s)")
+        }
+    }
+    execute_rename_steps(plan.ordered_steps.view_of())
+}

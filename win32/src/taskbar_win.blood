@@ -1,0 +1,431 @@
+/// Live Windows 11 taskbar observer, WCA `@indirect` applicator, and safe shutdown restore.
+namespace bloodtoys.win32
+
+/// Discovered Windows taskbar tray window paired with its host monitor handle and owning PID.
+@derive(Copy, Eq, Show)
+pub struct TaskbarTray {
+    pub tray_hwnd: u64
+    pub tray_pid: u32
+    pub monitor_id: u64
+    pub is_primary: bool
+}
+
+/// Per-command execution result enabling explicit controller acknowledgments.
+@derive(Copy, Eq, Show)
+pub struct TaskbarExecOutcome {
+    pub cmd: bloodtoys.taskbar.TaskbarCommand
+    pub succeeded: bool
+}
+
+/// Execution telemetry returned by `execute_taskbar_commands` and `step_taskbar`.
+@derive(Eq, Show)
+pub struct TaskbarExecReport {
+    pub applied: u64 = 0u64
+    pub restored: u64 = 0u64
+    pub notified: u64 = 0u64
+    pub dry_run_logged: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub dry_run_entries: Vec<bloodtoys.taskbar.TaskbarCommand> = []
+    pub outcomes: Vec<TaskbarExecOutcome> = []
+}
+
+/// Converts a pure `bloodtoys.taskbar.AccentPolicySpec` into its Win32 `@repr(C)` `AccentPolicy`.
+pub fn policy_spec_to_win32(spec: bloodtoys.taskbar.AccentPolicySpec) -> AccentPolicy {
+    AccentPolicy {
+        accent_state: spec.accent_state
+        accent_flags: spec.accent_flags
+        gradient_color: spec.abgr_gradient_color
+        animation_id: spec.animation_id
+    }
+}
+
+/// Enumerates the primary `Shell_TrayWnd` and all secondary `Shell_SecondaryTrayWnd` HWNDs.
+pub fn enumerate_taskbar_trays() -> Vec<TaskbarTray> needs { Win32Sys } {
+    let trays: Vec<TaskbarTray> = []
+    if std.os.target() is .Windows {
+        let primary_cls = to_wide_nul("Shell_TrayWnd")
+        defer keep_buf(primary_cls)
+        let primary_hwnd = Win32Sys.find_window_ex_w(0u64, 0u64, .Some(primary_cls.view_of()), .None)
+        if primary_hwnd != 0u64 {
+            let mon = Win32Sys.monitor_from_window(primary_hwnd, MONITOR_DEFAULTTONEAREST)
+            trays.push(TaskbarTray {
+                tray_hwnd: primary_hwnd
+                tray_pid: get_window_pid(primary_hwnd)
+                monitor_id: mon
+                is_primary: true
+            })
+        }
+
+        let sec_cls = to_wide_nul("Shell_SecondaryTrayWnd")
+        defer keep_buf(sec_cls)
+        let cursor: u64 = 0u64
+        let guard: u64 = 0u64
+        while guard < 64u64 {
+            let next_hwnd = Win32Sys.find_window_ex_w(
+                0u64,
+                cursor,
+                .Some(sec_cls.view_of()),
+                .None,
+            )
+            if next_hwnd == 0u64 || next_hwnd == cursor {
+                break
+            }
+            let mon = Win32Sys.monitor_from_window(next_hwnd, MONITOR_DEFAULTTONEAREST)
+            trays.push(TaskbarTray {
+                tray_hwnd: next_hwnd
+                tray_pid: get_window_pid(next_hwnd)
+                monitor_id: mon
+                is_primary: false
+            })
+            cursor = next_hwnd
+            guard += 1u64
+        }
+    }
+    trays
+}
+
+/// Returns `true` when Windows Battery Saver (`SYSTEM_POWER_STATUS.SystemStatusFlag & 1`) is active.
+pub fn is_battery_saver_active() -> bool needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        let status = SystemPowerStatus {}
+        if Win32Sys.get_system_power_status(mut status) == 0 {
+            return false
+        }
+        (status.system_status_flag & SYSTEM_STATUS_FLAG_POWER_SAVER) != 0u8
+    } else {
+        false
+    }
+}
+
+/// Detects whether a foreground shell window represents the Windows 11 Start menu.
+priv fn is_start_menu_foreground(proc_name: str, class_name: str, title: str) -> bool {
+    if std.text.eq_ignore_ascii_case(proc_name, "StartMenuExperienceHost.exe") {
+        return true
+    }
+    std.text.eq_ignore_ascii_case(class_name, "Windows.UI.Core.CoreWindow")
+        && std.text.eq_ignore_ascii_case(title, "Start")
+}
+
+/// Detects whether a foreground shell window represents Windows 11 Search.
+priv fn is_search_foreground(proc_name: str, class_name: str, title: str) -> bool {
+    if std.text.eq_ignore_ascii_case(proc_name, "SearchHost.exe")
+        || std.text.eq_ignore_ascii_case(proc_name, "SearchApp.exe")
+    {
+        return true
+    }
+    std.text.eq_ignore_ascii_case(class_name, "Windows.UI.Core.CoreWindow")
+        && std.text.eq_ignore_ascii_case(title, "Search")
+}
+
+/// Detects whether a foreground shell window represents Windows 11 Task View.
+priv fn is_task_view_foreground(class_name: str, title: str) -> bool {
+    if std.text.eq_ignore_ascii_case(class_name, "MultitaskingViewFrame") {
+        return true
+    }
+    if std.text.eq_ignore_ascii_case(class_name, "XamlExplorerHostIslandWindow") {
+        let lower_title = std.text.ascii_lower_str(title)
+        return lower_title.contains("task view")
+    }
+    false
+}
+
+/// Per-monitor window occupancy counters computed during `probe_desktop_snapshots`.
+@derive(Copy)
+priv struct MonitorOccupancy {
+    has_visible: bool = false
+    has_maximized: bool = false
+}
+
+/// Probes live Windows 11 desktop state across all taskbar trays into pure `DesktopSnapshot` records.
+pub fn probe_desktop_snapshots(
+    rules: bloodtoys.taskbar.TaskbarRules,
+) -> Vec<bloodtoys.taskbar.DesktopSnapshot> needs { Win32Sys } {
+    let snapshots: Vec<bloodtoys.taskbar.DesktopSnapshot> = []
+    if std.os.target() is .Windows {
+        let trays = enumerate_taskbar_trays()
+        if trays.is_empty() {
+            return snapshots
+        }
+
+        let fullscreen_active = is_fullscreen_game_active()
+        let battery_saver = is_battery_saver_active()
+        let system_accent_rgba = get_system_accent_rgba()
+
+        let fg_hwnd = Win32Sys.get_foreground_window()
+        let fg_process = get_window_process_name(fg_hwnd)
+        let fg_class = get_window_class(fg_hwnd)
+        let fg_title = get_window_title(fg_hwnd)
+        let fg_monitor = if fg_hwnd != 0u64 {
+            Win32Sys.monitor_from_window(fg_hwnd, MONITOR_DEFAULTTONULL)
+        } else {
+            0u64
+        }
+
+        let fg_is_start = is_start_menu_foreground(fg_process, fg_class, fg_title)
+        let fg_is_search = is_search_foreground(fg_process, fg_class, fg_title)
+        let fg_is_task_view = is_task_view_foreground(fg_class, fg_title)
+
+        let occ_by_mon: Map<u64, MonitorOccupancy> = Map.new()
+        let shell_hwnd = Win32Sys.get_shell_window()
+        let hwnds = collect_top_level_hwnds()
+        for hwnd in hwnds {
+            if hwnd == shell_hwnd {
+                continue
+            }
+            if Win32Sys.is_window_visible(hwnd) == 0 || Win32Sys.is_iconic(hwnd) != 0 {
+                continue
+            }
+            if is_window_cloaked(hwnd) {
+                continue
+            }
+            let ex_style = Win32Sys.get_window_long_w(hwnd, GWL_EXSTYLE).to_u32()
+            if (ex_style & WS_EX_TOOLWINDOW) != 0u32 && (ex_style & WS_EX_APPWINDOW) == 0u32 {
+                continue
+            }
+            let class_name = get_window_class(hwnd)
+            if is_shell_chrome_class(class_name) {
+                continue
+            }
+            let .Some(rect) = get_window_rect(hwnd) else { continue }
+            if rect.is_empty() {
+                continue
+            }
+            let proc_name = get_window_process_name(hwnd)
+            if bloodtoys.taskbar.is_window_ignored(rules, proc_name, class_name) {
+                continue
+            }
+            let mon = Win32Sys.monitor_from_window(hwnd, MONITOR_DEFAULTTONULL)
+            if mon == 0u64 {
+                continue
+            }
+            let cur = occ_by_mon.get_cloned(mon) ?? MonitorOccupancy {}
+            let zoomed = Win32Sys.is_zoomed(hwnd) != 0
+            occ_by_mon.insert(
+                mon,
+                MonitorOccupancy {
+                    has_visible: true
+                    has_maximized: cur.has_maximized || zoomed
+                },
+            )
+        }
+
+        for tray in trays {
+            let occ = occ_by_mon.get_cloned(tray.monitor_id) ?? MonitorOccupancy {}
+            let on_fg_mon = fg_monitor == 0u64 || fg_monitor == tray.monitor_id
+            let fg_is_app_win = fg_hwnd != 0u64
+                && fg_hwnd != shell_hwnd
+                && !is_shell_chrome_class(fg_class)
+            snapshots.push(bloodtoys.taskbar.DesktopSnapshot {
+                monitor_id: tray.monitor_id
+                tray_hwnd: tray.tray_hwnd
+                has_visible_window: occ.has_visible
+                has_maximized_window: occ.has_maximized
+                start_open: fg_is_start && (on_fg_mon || tray.is_primary)
+                search_open: fg_is_search && (on_fg_mon || tray.is_primary)
+                task_view_open: fg_is_task_view
+                fullscreen_active
+                battery_saver
+                foreground_process: if on_fg_mon && fg_is_app_win { fg_process.clone() } else { "" }
+                foreground_class: if on_fg_mon && fg_is_app_win { fg_class.clone() } else { "" }
+                system_accent_rgba
+            })
+        }
+    }
+    snapshots
+}
+
+/// Invokes `user32.dll!SetWindowCompositionAttribute(hwnd, WCA_ACCENT_POLICY, ...)` via `@indirect`
+/// after verifying `(hwnd, expected_pid)` identity. Frees the 16-byte buffer unconditionally via `defer HeapFree`.
+pub fn apply_wca_accent_policy_checked(
+    hwnd: u64,
+    expected_pid: u32,
+    policy: AccentPolicy,
+) -> bool needs { Win32Sys, WinUserDynSys, std.Unsafe } {
+    if hwnd == 0u64 {
+        return false
+    }
+    if std.os.target() is .Windows {
+        if !is_same_window_identity(hwnd, expected_pid) {
+            return false
+        }
+        let .Some(fp) = resolve_set_wca_proc() else { return false }
+        let heap = Win32Sys.get_process_heap()
+        if heap == 0u64 {
+            return false
+        }
+        let raw = Win32Sys.heap_alloc(heap, HEAP_ZERO_MEMORY, std.ffi.CSize.from_u64(16u64))
+        if raw == 0u64 {
+            return false
+        }
+        defer { let _ = Win32Sys.heap_free(heap, 0u32, raw) }
+
+        let ptr = std.ffi.MutPtr.from_raw<AccentPolicy>(raw)
+        ptr.write(policy)
+
+        let data = WindowCompositionAttribData {
+            attrib: WCA_ACCENT_POLICY
+            pv_data: raw
+            cb_data: 16u64
+        }
+        WinUserDynSys.call_set_wca(fp, hwnd, data) != 0
+    } else {
+        false
+    }
+}
+
+/// Invokes `user32.dll!SetWindowCompositionAttribute(hwnd, WCA_ACCENT_POLICY, ...)` via `@indirect`.
+pub fn apply_wca_accent_policy(
+    hwnd: u64,
+    policy: AccentPolicy,
+) -> bool needs { Win32Sys, WinUserDynSys, std.Unsafe } {
+    apply_wca_accent_policy_checked(hwnd, 0u32, policy)
+}
+
+/// Sends non-blocking `WM_THEMECHANGED` and `WM_DWMCOMPOSITIONCHANGED` (`SMTO_ABORTIFHUNG`, 250ms)
+/// after verifying `(hwnd, expected_pid)` identity.
+pub fn notify_tray_theme_changed_checked(hwnd: u64, expected_pid: u32) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 {
+        return false
+    }
+    if std.os.target() is .Windows {
+        if !is_same_window_identity(hwnd, expected_pid) {
+            return false
+        }
+        let res1: u64 = 0u64
+        let ok1 = Win32Sys.send_message_timeout_w(
+            hwnd,
+            WM_THEMECHANGED,
+            0u64,
+            0i64,
+            SMTO_ABORTIFHUNG,
+            250u32,
+            mut res1,
+        ) != 0i64
+        let res2: u64 = 0u64
+        let ok2 = Win32Sys.send_message_timeout_w(
+            hwnd,
+            WM_DWMCOMPOSITIONCHANGED,
+            0u64,
+            0i64,
+            SMTO_ABORTIFHUNG,
+            250u32,
+            mut res2,
+        ) != 0i64
+        ok1 || ok2
+    } else {
+        false
+    }
+}
+
+/// Sends non-blocking `WM_THEMECHANGED` and `WM_DWMCOMPOSITIONCHANGED` (`SMTO_ABORTIFHUNG`, 250ms)
+/// to notify Explorer and TranslucentTB to repaint native taskbar state.
+pub fn notify_tray_theme_changed(hwnd: u64) -> bool needs { Win32Sys } {
+    notify_tray_theme_changed_checked(hwnd, 0u32)
+}
+
+/// Executes one `TaskbarCommand` with optional PID identity revalidation, returning `true` on success.
+/// `ApplyPolicy` is strictly blocked (returns `false`, zero OS mutation) unless `allows_live_taskbar(mode)`.
+pub fn execute_one_taskbar_command(
+    cmd: bloodtoys.taskbar.TaskbarCommand,
+    expected_pid: u32,
+    mode: SafetyMode,
+) -> bool needs { Win32Sys, WinUserDynSys, std.Unsafe } {
+    match cmd {
+        .ApplyPolicy { hwnd, policy } => {
+            if !allows_live_taskbar(mode) {
+                false
+            } else {
+                apply_wca_accent_policy_checked(hwnd, expected_pid, policy_spec_to_win32(policy))
+            }
+        }
+        .RestoreTray { hwnd } => {
+            let disabled = AccentPolicy {
+                accent_state: bloodtoys.taskbar.ACCENT_DISABLED
+                accent_flags: 0u32
+                gradient_color: 0u32
+                animation_id: 0u32
+            }
+            apply_wca_accent_policy_checked(hwnd, expected_pid, disabled)
+        }
+        .NotifyThemeChanged { hwnd } => notify_tray_theme_changed_checked(hwnd, expected_pid)
+        .LogDryRun { .. } => true
+    }
+}
+
+/// Executes commands emitted by `bloodtoys.taskbar.TaskbarController`, recording per-command outcomes.
+/// `ApplyPolicy` only calls `SetWindowCompositionAttribute` when `allows_live_taskbar(mode)` is `true`.
+pub fn execute_taskbar_commands(
+    cmds: [bloodtoys.taskbar.TaskbarCommand],
+    mode: SafetyMode,
+) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys, std.Unsafe } {
+    let report = TaskbarExecReport {}
+    for cmd in cmds {
+        match cmd {
+            .ApplyPolicy { hwnd, policy } => {
+                if !allows_live_taskbar(mode) {
+                    report.dry_run_logged += 1u64
+                    let dry_cmd = bloodtoys.taskbar.TaskbarCommand.LogDryRun { hwnd, policy }
+                    report.dry_run_entries.push(dry_cmd)
+                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
+                } else {
+                    let ok = execute_one_taskbar_command(cmd, 0u32, mode)
+                    if ok {
+                        report.applied += 1u64
+                    } else {
+                        report.failed += 1u64
+                    }
+                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
+                }
+            }
+            .RestoreTray { .. } => {
+                let ok = execute_one_taskbar_command(cmd, 0u32, mode)
+                if ok {
+                    report.restored += 1u64
+                } else {
+                    report.failed += 1u64
+                }
+                report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
+            }
+            .NotifyThemeChanged { .. } => {
+                let ok = execute_one_taskbar_command(cmd, 0u32, mode)
+                if ok {
+                    report.notified += 1u64
+                } else {
+                    report.failed += 1u64
+                }
+                report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
+            }
+            .LogDryRun { hwnd, policy } => {
+                report.dry_run_logged += 1u64
+                report.dry_run_entries.push(bloodtoys.taskbar.TaskbarCommand.LogDryRun {
+                    hwnd
+                    policy
+                })
+                report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: true })
+            }
+        }
+    }
+    report
+}
+
+/// Runs one live probe + pure `TaskbarController` evaluation + guarded Win32 command execution cycle.
+pub fn step_taskbar(
+    mut ctrl: bloodtoys.taskbar.TaskbarController,
+    mode: SafetyMode,
+) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys, std.Unsafe } {
+    if !allows_live_taskbar(mode) {
+        ctrl.set_mode(.ObserveOnly)
+    }
+    let snapshots = probe_desktop_snapshots(ctrl.rules)
+    let cmds = ctrl.evaluate_batch(snapshots.view_of())
+    execute_taskbar_commands(cmds.view_of(), mode)
+}
+
+/// Idempotently restores every tray HWND modified by `ctrl` back to native Windows 11 styling
+/// and sends non-blocking theme-change notifications.
+pub fn shutdown_restore_taskbar(
+    mut ctrl: bloodtoys.taskbar.TaskbarController,
+) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys, std.Unsafe } {
+    let cmds = ctrl.plan_shutdown_restore()
+    execute_taskbar_commands(cmds.view_of(), .Live)
+}

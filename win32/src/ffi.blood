@@ -1,0 +1,476 @@
+/// Raw Win32 x86_64 FFI declarations, `@repr(C)` ABI structs, constants, and UTF-16 helpers.
+namespace bloodtoys.win32
+
+// --- Win32 HWND sentinels (raw `u64` avoids non-null handle traps) ---
+pub const HWND_TOPMOST: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const HWND_NOTOPMOST: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+pub const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFDu64
+
+// --- SetWindowPos flags ---
+pub const SWP_NOSIZE: u32 = 0x0001u32
+pub const SWP_NOMOVE: u32 = 0x0002u32
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+pub const SWP_FRAMECHANGED: u32 = 0x0020u32
+pub const SWP_SHOWWINDOW: u32 = 0x0040u32
+pub const SWP_ASYNCWINDOWPOS: u32 = 0x4000u32
+
+// --- ShowWindow commands ---
+pub const SW_SHOWNORMAL: i32 = 1i32
+pub const SW_SHOW: i32 = 5i32
+pub const SW_RESTORE: i32 = 9i32
+
+// --- Window styles & ancestor queries ---
+pub const GWL_EXSTYLE: i32 = -20i32
+pub const WS_EX_TOPMOST: u32 = 0x0000_0008u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+pub const WS_EX_APPWINDOW: u32 = 0x0004_0000u32
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000u32
+pub const GA_ROOT: u32 = 2u32
+pub const GA_ROOTOWNER: u32 = 3u32
+
+// --- Monitor flags ---
+pub const MONITORINFOF_PRIMARY: u32 = 1u32
+pub const MONITOR_DEFAULTTONULL: u32 = 0u32
+pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1u32
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2u32
+
+// --- DWM attributes & sentinels ---
+pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9u32
+pub const DWMWA_CLOAKED: u32 = 14u32
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20u32
+pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33u32
+pub const DWMWA_BORDER_COLOR: u32 = 34u32
+pub const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38u32
+pub const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFFu32
+pub const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFEu32
+
+// --- Window Composition Attribute ---
+pub const WCA_ACCENT_POLICY: u32 = 19u32
+
+// --- Messages, timers, hooks & errors ---
+pub const WM_QUIT: u32 = 0x0012u32
+pub const WM_HOTKEY: u32 = 0x0312u32
+pub const WM_THEMECHANGED: u32 = 0x031Au32
+pub const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031Eu32
+pub const WM_APP: u32 = 0x8000u32
+pub const WM_APP_WINEVENT: u32 = 0x8001u32
+pub const PM_REMOVE: u32 = 0x0001u32
+pub const QS_ALLINPUT: u32 = 0x1CFFu32
+pub const SMTO_ABORTIFHUNG: u32 = 0x0002u32
+pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409u32
+pub const ERROR_MORE_DATA: i32 = 234i32
+
+// --- WinEvent hook constants (non-blocking out-of-context only) ---
+pub const WINEVENT_OUTOFCONTEXT: u32 = 0x0000u32
+pub const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002u32
+pub const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003u32
+pub const EVENT_SYSTEM_MOVESIZESTART: u32 = 0x000Au32
+pub const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000Bu32
+pub const EVENT_OBJECT_DESTROY: u32 = 0x8001u32
+pub const EVENT_OBJECT_SHOW: u32 = 0x8002u32
+pub const EVENT_OBJECT_HIDE: u32 = 0x8003u32
+pub const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800Bu32
+pub const EVENT_OBJECT_CLOAKED: u32 = 0x8017u32
+pub const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018u32
+pub const OBJID_WINDOW: i32 = 0i32
+pub const CHILDID_SELF: i32 = 0i32
+
+// --- SHQueryUserNotificationState values (Windows SDK 10.0.26100.0) ---
+pub const QUNS_NOT_PRESENT: u32 = 1u32
+pub const QUNS_BUSY: u32 = 2u32
+pub const QUNS_RUNNING_D3D_FULL_SCREEN: u32 = 3u32
+pub const QUNS_PRESENTATION_MODE: u32 = 4u32
+pub const QUNS_ACCEPTS_NOTIFICATIONS: u32 = 5u32
+pub const QUNS_QUIET_TIME: u32 = 6u32
+pub const QUNS_APP: u32 = 7u32
+
+// --- GDI / DIB capture constants ---
+pub const BI_RGB: u32 = 0u32
+pub const DIB_RGB_COLORS: u32 = 0u32
+pub const SRCCOPY: u32 = 0x00CC_0020u32
+pub const CAPTUREBLT: u32 = 0x4000_0000u32
+
+// --- Input, Clipboard, Memory, Process, Power & Registry constants ---
+pub const VK_SHIFT: i32 = 0x10i32
+pub const CF_UNICODETEXT: u32 = 13u32
+pub const GMEM_MOVEABLE: u32 = 0x0002u32
+pub const HEAP_ZERO_MEMORY: u32 = 0x0000_0008u32
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const RRF_RT_REG_SZ: u32 = 0x0000_0002u32
+pub const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004u32
+pub const SYSTEM_STATUS_FLAG_POWER_SAVER: u8 = 0x01u8
+
+/// Win32 `RECT` (16 bytes, align 4).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WinRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Win32 `POINT` (8 bytes, align 4).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WinPoint {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+/// Win32 `MONITORINFO` (40 bytes, align 4).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WinMonitorInfo {
+    pub cb_size: u32 = 40u32
+    pub rc_monitor: WinRect = WinRect {}
+    pub rc_work: WinRect = WinRect {}
+    pub dw_flags: u32 = 0u32
+}
+
+/// Win32 `ACCENT_POLICY` (16 bytes, align 4).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct AccentPolicy {
+    pub accent_state: u32 = 0u32
+    pub accent_flags: u32 = 0u32
+    pub gradient_color: u32 = 0u32
+    pub animation_id: u32 = 0u32
+}
+
+/// Win32 `WINDOWCOMPOSITIONATTRIBDATA` (24 bytes, align 8 on Win64).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WindowCompositionAttribData {
+    pub attrib: u32 = WCA_ACCENT_POLICY
+    pub pv_data: u64 = 0u64
+    pub cb_data: u64 = 0u64
+}
+
+/// Win32 `BITMAPINFOHEADER` (40 bytes, align 4).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BitmapInfoHeader {
+    pub bi_size: u32 = 40u32
+    pub bi_width: i32 = 0i32
+    pub bi_height: i32 = 0i32
+    pub bi_planes: u16 = 1u16
+    pub bi_bit_count: u16 = 32u16
+    pub bi_compression: u32 = BI_RGB
+    pub bi_size_image: u32 = 0u32
+    pub bi_x_pels_per_meter: i32 = 0i32
+    pub bi_y_pels_per_meter: i32 = 0i32
+    pub bi_clr_used: u32 = 0u32
+    pub bi_clr_important: u32 = 0u32
+}
+
+/// Win32 `BITMAPINFO` (44 bytes, align 4).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BitmapInfo {
+    pub bmi_header: BitmapInfoHeader = BitmapInfoHeader {}
+    pub bmi_color_0: u32 = 0u32
+}
+
+/// Win32 `SYSTEM_POWER_STATUS` (12 bytes, align 4).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct SystemPowerStatus {
+    pub ac_line_status: u8 = 0u8
+    pub battery_flag: u8 = 0u8
+    pub battery_life_percent: u8 = 0u8
+    pub system_status_flag: u8 = 0u8
+    pub battery_life_time: u32 = 0u32
+    pub battery_full_life_time: u32 = 0u32
+}
+
+/// Win32 `MSG` (48 bytes, align 8 on Win64).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WinMsg {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub w_param: u64 = 0u64
+    pub l_param: i64 = 0i64
+    pub time: u32 = 0u32
+    pub pt: WinPoint = WinPoint {}
+}
+
+/// Win32 `WINDOWPLACEMENT` (44 bytes, align 4).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WindowPlacement {
+    pub length: u32 = 44u32
+    pub flags: u32 = 0u32
+    pub show_cmd: u32 = 0u32
+    pub pt_min: WinPoint = WinPoint {}
+    pub pt_max: WinPoint = WinPoint {}
+    pub rc_normal: WinRect = WinRect {}
+}
+
+/// 4-byte `@repr(C)` wrapper so `DwmSetWindowAttribute` receives a valid `const DWORD *` pointer.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WinU32Attr {
+    pub value: u32 = 0u32
+}
+
+/// Dedicated dynamic-dispatch service for undocumented `user32.dll` exports.
+/// Kept separate from `Win32Sys` so `@c_fn` callbacks never depend on an `@indirect` service.
+@target(os: "windows")
+pub shareable extern service WinUserDynSys {
+    fn get_module_handle_a(name: std.ffi.CStr) -> u64 = "GetModuleHandleA"
+    fn get_proc_address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    @indirect fn call_set_wca(fp: u64, hwnd: u64, data: WindowCompositionAttribData) -> i32
+    @indirect fn call_get_wca(fp: u64, hwnd: u64, mut data: WindowCompositionAttribData) -> i32
+}
+
+/// Direct Win32 FFI service covering `user32`, `dwmapi`, `gdi32`, `kernel32`, `shell32`, and `advapi32`.
+@target(os: "windows")
+pub shareable extern service Win32Sys {
+    // --- user32 ---
+    fn find_window_ex_w(
+        parent: u64,
+        after: u64,
+        @ptr class_name: Option<[u16]>,
+        @ptr window_name: Option<[u16]>,
+    ) -> u64 = "FindWindowExW"
+    fn enum_windows(cb: (u64, std.ffi.Ctx) -> i32, ctx: std.ffi.Ctx) -> i32 = "EnumWindows"
+    fn enum_display_monitors(
+        hdc: u64,
+        clip: Option<WinRect>,
+        cb: (u64, u64, Option<WinRect>, std.ffi.Ctx) -> i32,
+        ctx: std.ffi.Ctx,
+    ) -> i32 = "EnumDisplayMonitors"
+    fn get_monitor_info_w(hmon: u64, mut info: WinMonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn monitor_from_point(move pt: WinPoint, flags: u32) -> u64 = "MonitorFromPoint"
+    fn is_window(hwnd: u64) -> i32 = "IsWindow"
+    fn is_window_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn is_zoomed(hwnd: u64) -> i32 = "IsZoomed"
+    fn is_iconic(hwnd: u64) -> i32 = "IsIconic"
+    fn get_foreground_window() -> u64 = "GetForegroundWindow"
+    fn set_foreground_window(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn bring_window_to_top(hwnd: u64) -> i32 = "BringWindowToTop"
+    fn show_window(hwnd: u64, cmd_show: i32) -> i32 = "ShowWindow"
+    fn get_window_rect(hwnd: u64, mut rect: WinRect) -> i32 = "GetWindowRect"
+    fn set_window_pos(
+        hwnd: u64,
+        insert_after: u64,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32 = "SetWindowPos"
+    fn get_window_long_w(hwnd: u64, index: i32) -> i32 = "GetWindowLongW"
+    fn get_window_text_length_w(hwnd: u64) -> i32 = "GetWindowTextLengthW"
+    fn get_window_text_w(hwnd: u64, @ptr mut buf: [u16], max_count: i32) -> i32 = "GetWindowTextW"
+    fn get_class_name_w(hwnd: u64, @ptr mut buf: [u16], max_count: i32) -> i32 = "GetClassNameW"
+    fn get_window_thread_process_id(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn get_ancestor(hwnd: u64, ga_flags: u32) -> u64 = "GetAncestor"
+    fn get_last_active_popup(hwnd: u64) -> u64 = "GetLastActivePopup"
+    fn get_shell_window() -> u64 = "GetShellWindow"
+    fn send_message_timeout_w(
+        hwnd: u64,
+        msg: u32,
+        w_param: u64,
+        l_param: i64,
+        flags: u32,
+        timeout_ms: u32,
+        mut result: u64,
+    ) -> i64 = "SendMessageTimeoutW"
+    fn get_cursor_pos(mut pt: WinPoint) -> i32 = "GetCursorPos"
+    fn get_async_key_state(vkey: i32) -> i16 = "GetAsyncKeyState"
+    fn register_hot_key(hwnd: u64, id: i32, modifiers: u32, vk: u32) -> i32 = "RegisterHotKey"
+    fn unregister_hot_key(hwnd: u64, id: i32) -> i32 = "UnregisterHotKey"
+    fn set_win_event_hook(
+        event_min: u32,
+        event_max: u32,
+        hmod_dll: u64,
+        cb: std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32)>,
+        id_process: u32,
+        id_thread: u32,
+        flags: u32,
+    ) -> u64 = "SetWinEventHook"
+    @c_symbol("bt_win_event_proc")
+    fn win_event_proc_sym() -> std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32)>
+    fn unhook_win_event(hook: u64) -> i32 = "UnhookWinEvent"
+    fn peek_message_w(
+        mut msg: WinMsg,
+        hwnd: u64,
+        filter_min: u32,
+        filter_max: u32,
+        remove_msg: u32,
+    ) -> i32 = "PeekMessageW"
+    fn translate_message(msg: WinMsg) -> i32 = "TranslateMessage"
+    fn dispatch_message_w(msg: WinMsg) -> i64 = "DispatchMessageW"
+    fn post_thread_message_w(thread_id: u32, msg: u32, w_param: u64, l_param: i64) -> i32 = "PostThreadMessageW"
+    fn open_clipboard(hwnd_owner: u64) -> i32 = "OpenClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn set_clipboard_data(format: u32, hmem: u64) -> u64 = "SetClipboardData"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn get_dc(hwnd: u64) -> u64 = "GetDC"
+    fn release_dc(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC"
+
+    // --- dwmapi ---
+    fn dwm_get_window_rect(hwnd: u64, attr: u32, mut out: WinRect, cb: u32) -> i32 = "DwmGetWindowAttribute"
+    fn dwm_get_window_u32(hwnd: u64, attr: u32, mut out: u32, cb: u32) -> i32 = "DwmGetWindowAttribute"
+    fn dwm_set_window_u32(hwnd: u64, attr: u32, val: WinU32Attr, cb: u32) -> i32 = "DwmSetWindowAttribute"
+    fn dwm_get_colorization_color(mut argb: u32, mut opaque_blend: i32) -> i32 = "DwmGetColorizationColor"
+
+    // --- gdi32 ---
+    fn create_compatible_dc(hdc: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(hdc: u64) -> i32 = "DeleteDC"
+    fn create_compatible_bitmap(hdc: u64, cx: i32, cy: i32) -> u64 = "CreateCompatibleBitmap"
+    fn select_object(hdc: u64, hobj: u64) -> u64 = "SelectObject"
+    fn delete_object(hobj: u64) -> i32 = "DeleteObject"
+    fn bit_blt(
+        hdc_dst: u64,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdc_src: u64,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> i32 = "BitBlt"
+    fn get_di_bits(
+        hdc: u64,
+        hbm: u64,
+        start: u32,
+        c_lines: u32,
+        @ptr mut bits: [u8],
+        mut bmi: BitmapInfo,
+        usage: u32,
+    ) -> i32 = "GetDIBits"
+
+    // --- kernel32 & crt ---
+    fn get_last_error() -> u32 = "GetLastError"
+    fn get_current_thread_id() -> u32 = "GetCurrentThreadId"
+    fn get_process_heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(h_heap: u64, flags: u32, bytes: std.ffi.CSize) -> u64 = "HeapAlloc"
+    fn heap_free(h_heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+    fn global_alloc(flags: u32, bytes: std.ffi.CSize) -> u64 = "GlobalAlloc"
+    fn global_lock(hmem: u64) -> u64 = "GlobalLock"
+    fn global_unlock(hmem: u64) -> i32 = "GlobalUnlock"
+    fn global_free(hmem: u64) -> u64 = "GlobalFree"
+    fn open_process(desired_access: u32, inherit_handle: i32, pid: u32) -> u64 = "OpenProcess"
+    fn query_full_process_image_name_w(
+        hproc: u64,
+        flags: u32,
+        @ptr mut buf: [u16],
+        mut size: u32,
+    ) -> i32 = "QueryFullProcessImageNameW"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn get_system_power_status(mut status: SystemPowerStatus) -> i32 = "GetSystemPowerStatus"
+    fn set_thread_execution_state(flags: u32) -> u32 = "SetThreadExecutionState"
+    fn move_file_ex_w(@ptr existing: [u16], @ptr new_name: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn memmove_u16_to_raw(dst: u64, @ptr src: [u16], bytes: std.ffi.CSize) -> u64 = "memmove"
+
+    // --- shell32 ---
+    fn sh_query_user_notification_state(mut state: u32) -> i32 = "SHQueryUserNotificationState"
+    fn shell_execute_w(
+        hwnd: u64,
+        @ptr op: Option<[u16]>,
+        @ptr file: [u16],
+        @ptr params: Option<[u16]>,
+        @ptr dir: Option<[u16]>,
+        show_cmd: i32,
+    ) -> u64 = "ShellExecuteW"
+
+    // --- advapi32 ---
+    fn reg_get_value_w(
+        hkey: u64,
+        @ptr subkey: [u16],
+        @ptr value: [u16],
+        flags: u32,
+        mut reg_type: u32,
+        @ptr mut data: [u16],
+        mut cb_data: u32,
+    ) -> i32 = "RegGetValueW"
+}
+
+/// Pins an owned buffer until scope exit via `defer keep_buf(buf)` whenever C holds its raw pointer.
+priv fn keep_buf<T>(_v: T) {}
+
+/// Encodes `s` as a NUL-terminated UTF-16 buffer suitable for Win32 `*W` APIs.
+pub fn to_wide_nul(s: str) -> Vec<u16> {
+    std.sys.utf8_to_utf16_nul(s)
+}
+
+/// Decodes a NUL-terminated UTF-16 buffer into UTF-8, stopping at the first `0u16`.
+pub fn from_wide_nul(units: [u16]) -> str {
+    let end: u64 = 0u64
+    while end < units.len() && units[end] != 0u16 {
+        end += 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    std.utf16.utf16_to_utf8_lossy(units[0u64..end])
+}
+
+/// Decodes up to `len` UTF-16 code units from `units`, stopping early at any NUL terminator.
+pub fn from_wide_len(units: [u16], len: u64) -> str {
+    let capped = std.num.min(len, units.len())
+    from_wide_nul(units[0u64..capped])
+}
+
+/// Converts a Win32 `RECT` (`left, top, right, bottom`) to `bloodtoys.zones.Rect`.
+pub fn win_rect_to_zone_rect(r: WinRect) -> bloodtoys.zones.Rect {
+    bloodtoys.zones.Rect.from_ltrb(r.left, r.top, r.right, r.bottom)
+}
+
+/// Converts a `bloodtoys.zones.Rect` (`x, y, w, h`) to a Win32 `RECT`.
+pub fn zone_rect_to_win_rect(r: bloodtoys.zones.Rect) -> WinRect {
+    WinRect {
+        left: r.x
+        top: r.y
+        right: r.right()
+        bottom: r.bottom()
+    }
+}
+
+/// Converts packed `0xRRGGBBAA` to a Win32 `COLORREF` (`0x00BBGGRR`, high byte zero).
+pub fn rgba_to_colorref(rgba: u32) -> u32 {
+    let r = (rgba >> 24u32) & 0xFFu32
+    let g = (rgba >> 16u32) & 0xFFu32
+    let b = (rgba >> 8u32) & 0xFFu32
+    (b << 16u32) | (g << 8u32) | r
+}
+
+/// Converts DWM `0xAARRGGBB` colorization value to `0xRRGGBBAA` (defaulting alpha 0 to `0xFF`).
+pub fn argb_to_rgba(argb: u32) -> u32 {
+    let a = (argb >> 24u32) & 0xFFu32
+    let r = (argb >> 16u32) & 0xFFu32
+    let g = (argb >> 8u32) & 0xFFu32
+    let b = argb & 0xFFu32
+    let alpha = if a == 0u32 { 0xFFu32 } else { a }
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | alpha
+}
+
+/// Resolves the runtime address of `user32.dll!SetWindowCompositionAttribute`.
+pub fn resolve_set_wca_proc() -> Option<u64> needs { WinUserDynSys } {
+    if std.os.target() is .Windows {
+        let user32 = WinUserDynSys.get_module_handle_a(c"user32.dll")
+        if user32 == 0u64 {
+            return .None
+        }
+        let fp = WinUserDynSys.get_proc_address(user32, c"SetWindowCompositionAttribute")
+        if fp == 0u64 {
+            return .None
+        }
+        .Some(fp)
+    } else {
+        .None
+    }
+}
+
+/// Safe read-only probe verifying that `SetWindowCompositionAttribute` is exported by `user32.dll`.
+pub fn has_set_window_composition_attribute() -> bool needs { WinUserDynSys } {
+    resolve_set_wca_proc().is_some()
+}
