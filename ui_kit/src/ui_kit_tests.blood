@@ -1,155 +1,331 @@
-/// Verification suite for `bloodtoys.ui_kit`: WCAG contrast ratios, palette parity,
-/// shortcut keycap splitting, 120 Hz spring convergence, zone rect clamping, and
-/// full component composition verified with `ui.FakeShell`, `ui.lint_layout`, and `ui.lint_contrast`.
+/// Tests for `bloodtoys.ui_kit`, with two fixtures that double as reference compositions:
+/// `draw_showcase` (the overview at three window sizes) and `draw_states` (every component state).
 namespace bloodtoys.ui_kit
 
-@derive(Copy, Eq)
+@derive(Eq)
 priv enum TestMsg {
-    Noop
     Search
-    SelectNav { ix: u64 }
+    OpenPage { ix: u64 }
     ToggleModule { ix: u64 }
     OpenModule { ix: u64 }
-    ToggleSetting
-    SelectScope { ix: u64 }
-    Action { ix: u64 }
+    PickLayout { ix: u64 }
+    Press { ix: u64 }
+    Query { text: str }
+    Find { text: str }
 }
 
-@derive(Copy)
-priv struct ShowcaseState {
-    pub active_nav: u64 = 0u64
-    pub fz_enabled: bool = true
-    pub aot_enabled: bool = false
-    pub shift_drag: bool = true
-    pub scope_ix: u64 = 1u64
+/// Overview columns for a window width, picked once per resize by the caller.
+@derive(Copy, Eq)
+priv enum Width { Compact, Regular, Wide }
+
+priv struct Showcase {
+    th: Theme = THEME_DARK
+    width: Width = Width.Wide
+    page: u64 = 0u64
+    modules_on: u64 = 0b101011110u64
+    layout: u64 = 1u64
+    live: bool = false
+    query: str = ""
+    find: str = "IMG_(\\d+)"
+    pressed: Option<u64> = Option.None
 }
 
-priv fn draw_smoke_fixture(_s: ShowcaseState, mut v: ui.View<TestMsg>) {
-    draw_smoke_panel("BloodToys", "OLED native D3D12 smoke frame", "SAFE-TEST", mut v)
+priv fn is_module_on(s: Showcase, ix: u64) -> bool { ((s.modules_on >> ix) & 1u64) == 1u64 }
+
+/// The nine modules in rail order.
+priv fn module_at(s: Showcase, ix: u64) -> ModuleCard {
+    let enabled = is_module_on(s, ix)
+    match ix {
+        0u64 => ModuleCard { enabled, icon: .Taskbar, title: "Taskbar", summary: "Clear on the desktop, acrylic behind maximized windows.", hotkey: "" }
+        1u64 => ModuleCard { enabled, icon: .Zones, title: "Window zones", summary: "Drag with Shift held, or cycle zones from the keyboard.", hotkey: "Win+Shift+Oem3" }
+        2u64 => ModuleCard { enabled, icon: .Command, title: "Command palette", summary: "Find apps, windows and files, or work out a sum.", hotkey: "Alt+Space" }
+        3u64 => ModuleCard { enabled, icon: .Pin, title: "Always on Top", summary: "Pin a window above the rest with an accent frame.", hotkey: "Win+Ctrl+T" }
+        4u64 => ModuleCard { enabled, icon: .Color, title: "Color Picker", summary: "Read any pixel as HEX, RGB, OKLCH or Display P3.", hotkey: "Win+Shift+C" }
+        5u64 => ModuleCard { enabled, icon: .Peek, title: "Peek", summary: "Preview a file from Explorer without opening it.", hotkey: "Ctrl+Space" }
+        6u64 => ModuleCard { enabled, icon: .Awake, title: "Awake", summary: "Hold off sleep while a long job is still running.", hotkey: "" }
+        7u64 => ModuleCard { enabled, icon: .Rename, title: "Rename", summary: "Rename files in bulk and check the result first.", hotkey: "" }
+        _ => ModuleCard { enabled, icon: .Resize, title: "Image Resizer", summary: "Resize a whole batch of photos at the same time.", hotkey: "" }
+    }
 }
 
-priv fn draw_showcase(s: ShowcaseState, mut v: ui.View<TestMsg>) {
-    let p = OLED_DARK
-    let root_st = v.style(ui.Style {
-        bg: .Some(p.bg_base)
-    })
-    let rail_st = v.style(ui.Style {
-        bg: .Some(p.bg_surface)
-        pad: ui.Insets.all(SP_12)
-    })
-    let body_st = v.style(ui.Style {
-        pad: ui.Insets.all(SP_20)
-    })
-    let zones: [NormalizedRect; 3] = [
-        NormalizedRect.new(0.0, 0.0, 0.54, 1.0),
-        NormalizedRect.new(0.55, 0.0, 0.45, 0.49),
-        NormalizedRect.new(0.55, 0.51, 0.45, 0.49),
-    ]
-    let hints: [HotkeyHint; 3] = [
-        HotkeyHint { keys: "Enter", label: "Open" },
-        HotkeyHint { keys: "Tab", label: "Switch" },
-        HotkeyHint { keys: "Esc", label: "Close" },
-    ]
-    let scopes: [str; 3] = ["Name+Ext", "Name", "Ext"]
+priv fn layout_rects(ix: u64) -> Vec<NormalizedRect> {
+    match ix {
+        0u64 => [NormalizedRect.new(0.0, 0.0, 0.25, 1.0), NormalizedRect.new(0.25, 0.0, 0.5, 1.0), NormalizedRect.new(0.75, 0.0, 0.25, 1.0)]
+        1u64 => [NormalizedRect.new(0.0, 0.0, 0.6, 1.0), NormalizedRect.new(0.6, 0.0, 0.4, 0.5), NormalizedRect.new(0.6, 0.5, 0.4, 0.5)]
+        _ => [NormalizedRect.new(0.0, 0.0, 0.5, 0.5), NormalizedRect.new(0.5, 0.0, 0.5, 0.5), NormalizedRect.new(0.0, 0.5, 0.5, 0.5), NormalizedRect.new(0.5, 0.5, 0.5, 0.5)]
+    }
+}
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        titlebar_chrome(mut v, "titlebar", TitlebarChrome {
-            app_title: "BloodToys"
-            version: "v0.1.0"
-            live_mode: false
-            search_shortcut: "Ctrl+Alt+Shift+Space"
-            reserve_win_captions: true
-        }, .Search)
+priv fn draw_nav(s: Showcase, mut v: ui.View<TestMsg>) {
+    let compact = s.width is Width.Compact
+    let th = s.th
+    let st = v.style(ui.Style { pad: ui.Insets { left: SP_8, top: SP_4, right: SP_8, bottom: SP_8 } })
+    let w = if compact { NAV_WIDTH_COMPACT } else { NAV_WIDTH }
+    v.col("nav", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 2.0, style: st }) { mut v =>
+        nav_rail_item(mut v, th, "overview", NavRailItem { label: "Overview", icon: .Home, active: s.page == 0u64, compact }, .OpenPage { ix: 0u64 })
+        for i in 0u64..9u64 {
+            let m = module_at(s, i)
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                nav_rail_item(mut v, th, "item", NavRailItem {
+                    label: m.title, icon: m.icon, active: s.page == i + 1u64, enabled: .Some(m.enabled), compact
+                }, .OpenPage { ix: i + 1u64 })
+            }
+        }
+        v.spacer("push", .Fill, .Fill)
+        nav_rail_item(mut v, th, "settings", NavRailItem { label: "Settings", icon: .Settings, active: s.page == 10u64, compact }, .OpenPage { ix: 10u64 })
+    }
+}
 
-        v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.col("sidebar", ui.Box { w: .Fixed { pt: 236.0 }, h: .Fill, gap: SP_4, style: rail_st }) { mut v =>
-                nav_rail_item(mut v, "nav_overview", NavRailItem { label: "Overview", badge: "9", active: s.active_nav == 0u64, enabled_dot: true }, .SelectNav { ix: 0u64 })
-                nav_rail_item(mut v, "nav_fz", NavRailItem { label: "FancyZones", badge: "3", active: s.active_nav == 1u64, enabled_dot: s.fz_enabled }, .SelectNav { ix: 1u64 })
-                nav_rail_item(mut v, "nav_aot", NavRailItem { label: "AlwaysOnTop", active: s.active_nav == 2u64, enabled_dot: s.aot_enabled }, .SelectNav { ix: 2u64 })
-                divider_h(mut v, "rail_div")
-                v.row("pills", ui.Box { w: .Fill, h: .Hug, gap: SP_6, align: .Center }) { mut v =>
-                    status_pill(mut v, "p_crim", "FORGE", .Crimson)
-                    status_pill(mut v, "p_ice", "ICE", .Ice)
+priv fn draw_zone_feature(s: Showcase, mut v: ui.View<TestMsg>) {
+    let th = s.th
+    let p = th.pal
+    let names: [str; 3] = ["Focus", "Main and stack", "Quarters"]
+    let rects = layout_rects(s.layout)
+    let compact = s.width is Width.Compact
+    let (pw, ph) = if compact { (192.0f32, 108.0f32) } else { (256.0f32, 144.0f32) }
+    card(mut v, th, "zones", CardSpec { pad: SP_16 }) { mut v =>
+        v.row("feature", ui.Box { w: .Fill, h: .Hug, gap: SP_20, align: .Center }) { mut v =>
+            mini_zone_preview(mut v, th, "preview", ZonePreview { w: pw, h: ph, active: .Some(0u64), numbered: true }, rects)
+            v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: SP_16 }) { mut v =>
+                v.col("head", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    text_line(mut v, "title", "Window zones", font_title(), LINE_TITLE, p.text_primary)
+                    v.describe_heading()
+                    v.row("facts", ui.Box { w: .Fill, h: .Fixed { pt: LINE_BODY }, gap: SP_8, align: .Center }) { mut v =>
+                        text_hug(mut v, "screen", "3840 × 2160", font_tabular(TYPE_CAPTION), LINE_CAPTION, p.text_secondary)
+                        text_hug(mut v, "scale", "125%", font_tabular(TYPE_CAPTION), LINE_CAPTION, p.text_muted)
+                    }
                 }
-                v.row("pills2", ui.Box { w: .Fill, h: .Hug, gap: SP_6, align: .Center }) { mut v =>
-                    status_pill(mut v, "p_rose", "WARN", .Rose)
-                    status_pill(mut v, "p_neut", "IDLE", .Neutral)
+                segmented_bar(mut v, th, "layouts", names, s.layout, |ix| TestMsg.PickLayout { ix })
+                v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                    action_button(mut v, th, "edit", Button { label: "Edit layout", icon: .Some(UiIcon.Edit), variant: .Primary }, .Press { ix: 0u64 })
+                    action_button(mut v, th, "import", Button { label: "Import" }, .Press { ix: 1u64 })
                 }
             }
-            divider_v(mut v, "rail_rule")
-            v.col("main", ui.Box { w: .Fill, h: .Fill, gap: SP_16, style: body_st }) { mut v =>
-                section_header(mut v, "hero", SectionHeader {
-                    eyebrow: "BLOODTOYS CONTROL HUB"
-                    title: "Desktop Modules"
-                    subtitle: "Native Direct3D 12 utility suite calibrated for 48-inch 4K 120 Hz OLED."
-                })
+        }
+    }
+}
 
-                v.row("metrics", ui.Box { w: .Fill, h: .Hug, gap: SP_12, align: .Center }) { mut v =>
-                    metric_stat_chip(mut v, "m_ram", "MEMORY", "12 MB", .Emerald)
-                    metric_stat_chip(mut v, "m_hz", "REFRESH", "120 Hz", .Ice)
-                    metric_stat_chip(mut v, "m_mods", "MODULES", "9 Active", .Crimson)
-                    v.spacer("m_sp", .Fill, .Fixed { pt: 1.0 })
-                    mini_zone_preview(mut v, "fz_preview", 144.0, 81.0, zones, .Some(0u64), p.accent_ice)
-                }
-
-                v.row("cards", ui.Box { w: .Fill, h: .Hug, gap: SP_12 }) { mut v =>
-                    module_toggle_card(
-                        mut v,
-                        "card_fz",
-                        ModuleCard {
-                            title: "FancyZones"
-                            subtitle: "Snap windows into custom layouts on drag or chord."
-                            hotkey: "Win+Shift+Oem3"
-                            enabled: s.fz_enabled
-                            status: "3 Layouts"
-                        },
-                        .ToggleModule { ix: 0u64 },
-                        .OpenModule { ix: 0u64 },
-                    )
-                    module_toggle_card(
-                        mut v,
-                        "card_aot",
-                        ModuleCard {
-                            title: "AlwaysOnTop"
-                            subtitle: "Pin active windows with a crisp accent perimeter frame."
-                            hotkey: "Win+Ctrl+T"
-                            enabled: s.aot_enabled
-                            status: "Standby"
-                        },
-                        .ToggleModule { ix: 1u64 },
-                        .OpenModule { ix: 1u64 },
-                    )
-                }
-
-                surface_card(mut v, "settings_card", SP_16, SP_8) { mut v =>
-                    subsection_header(mut v, "sub_h", "Quick Controls", "Zero-latency interaction primitives")
-                    divider_h(mut v, "s_div1")
-                    setting_row(mut v, "row_shift", "Hold Shift to activate zones", "Display overlay while dragging") { mut v =>
-                        toggle_switch_toned(mut v, "sw_shift", s.shift_drag, .Emerald, .ToggleSetting)
-                    }
-                    divider_h(mut v, "s_div2")
-                    setting_row(mut v, "row_scope", "PowerRename match target", "Choose which filename segments are replaced") { mut v =>
-                        v.col("seg_wrap", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug }) { mut v =>
-                            segmented_bar(mut v, "scope_seg", scopes, s.scope_ix, |ix| TestMsg.SelectScope { ix })
-                        }
-                    }
-                    divider_h(mut v, "s_div3")
-                    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
-                        action_button(mut v, "btn_pri", "Apply Live", .Primary, .Action { ix: 0u64 })
-                        action_button(mut v, "btn_sec", "Import Layout", .Secondary, .Action { ix: 1u64 })
-                        action_button(mut v, "btn_ghost", "Reset", .Ghost, .Action { ix: 2u64 })
-                        action_button(mut v, "btn_danger", "Clear Hooks", .Danger, .Action { ix: 3u64 })
-                        action_button_disabled(mut v, "btn_dis", "Locked", .Secondary)
+priv fn draw_overview(s: Showcase, mut v: ui.View<TestMsg>) {
+    let th = s.th
+    let edge = if s.width is Width.Compact { SP_24 } else { SP_32 }
+    scroll_view(mut v, "scroll", ui.Insets { left: edge, top: SP_24, right: edge, bottom: SP_32 }, SP_24) { mut v =>
+        section_header(mut v, th, "header", SectionHeader { title: "Overview", subtitle: "Six of nine modules are on." })
+        draw_zone_feature(s, mut v)
+        v.row("stats", ui.Box { w: .Fill, h: .Hug, gap: SP_12 }) { mut v =>
+            metric_stat_chip(mut v, th, "memory", Stat { label: "Memory", value: "12", unit: "MB" })
+            metric_stat_chip(mut v, th, "refresh", Stat { label: "Refresh rate", value: "120", unit: "Hz" })
+            metric_stat_chip(mut v, th, "hotkeys", Stat { label: "Shortcuts", value: "5", unit: "active" })
+            metric_stat_chip(mut v, th, "conflicts", Stat { label: "Conflicts", value: "1", unit: "to fix", tone: .Amber })
+        }
+        v.col("modules", ui.Box { w: .Fill, h: .Hug, gap: SP_12 }) { mut v =>
+            subsection_header(mut v, th, "title", "Modules", "")
+            let cols: Vec<ui.GridTrack> = if s.width is Width.Wide { [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }] } else { [.Fr { n: 1.0 }, .Fr { n: 1.0 }] }
+            v.grid("grid", ui.Box { w: .Fill, h: .Hug, gap: SP_12 }, cols) { mut v =>
+                for i in 0u64..9u64 {
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        module_toggle_card(mut v, th, "card", module_at(s, i), .ToggleModule { ix: i }, .OpenModule { ix: i })
                     }
                 }
             }
         }
-
-        bottom_hotkey_bar(mut v, "footer", hints, "3072x1728 @ 125%  120 Hz")
     }
 }
 
-test "OLED_DARK const fields match HEX_* sRGB constructors bit-for-bit" {
+priv fn draw_showcase(s: Showcase, mut v: ui.View<TestMsg>) {
+    let th = s.th
+    let root_st = v.style(ui.Style { bg: .Some(th.pal.bg_void) })
+    let hints: [HotkeyHint; 3] = [
+        HotkeyHint { keys: "Tab", label: "Next" },
+        HotkeyHint { keys: "Enter", label: "Open" },
+        HotkeyHint { keys: "Esc", label: "Close" },
+    ]
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        titlebar_chrome(mut v, th, "titlebar", TitlebarChrome {
+            live_mode: s.live
+            search_width: if s.width is Width.Compact { 200.0 } else { 240.0 }
+        }, .Search)
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_nav(s, mut v)
+            content_sheet(mut v, th, "main") { mut v =>
+                draw_overview(s, mut v)
+            }
+        }
+        bottom_hotkey_bar(mut v, th, "footer", hints, "v0.1.0")
+    }
+}
+
+priv fn draw_states(s: Showcase, mut v: ui.View<TestMsg>) {
+    let th = s.th
+    let p = th.pal
+    let root_st = v.style(ui.Style { bg: .Some(p.bg_base), pad: ui.Insets.all(SP_24) })
+    let scopes: [str; 3] = ["Name", "Extension", "Both"]
+    v.row("root", ui.Box { w: .Fill, h: .Fill, gap: SP_24, style: root_st }) { mut v =>
+        v.col("left", ui.Box { w: .Fill, h: .Fill, gap: SP_16 }) { mut v =>
+            card(mut v, th, "buttons", CardSpec {}) { mut v =>
+                subsection_header(mut v, th, "title", "Actions", "")
+                v.row("on", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                    action_button(mut v, th, "primary", Button { label: "Apply", variant: .Primary }, .Press { ix: 0u64 })
+                    action_button(mut v, th, "secondary", Button { label: "Import", icon: .Some(UiIcon.Import) }, .Press { ix: 1u64 })
+                    action_button(mut v, th, "ghost", Button { label: "Reset", variant: .Ghost }, .Press { ix: 2u64 })
+                    action_button(mut v, th, "danger", Button { label: "Delete", icon: .Some(UiIcon.Delete), variant: .Danger }, .Press { ix: 3u64 })
+                    icon_button(mut v, th, "more", IconButton { name: "More actions", icon: .More }, .Press { ix: 4u64 })
+                }
+                v.row("off", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                    action_button(mut v, th, "primary", Button { label: "Apply", variant: .Primary, disabled: true }, .Press { ix: 5u64 })
+                    action_button(mut v, th, "secondary", Button { label: "Import", icon: .Some(UiIcon.Import), disabled: true }, .Press { ix: 6u64 })
+                    action_button(mut v, th, "ghost", Button { label: "Reset", variant: .Ghost, disabled: true }, .Press { ix: 7u64 })
+                    icon_button(mut v, th, "more", IconButton { name: "More actions", icon: .More, disabled: true }, .Press { ix: 8u64 })
+                }
+            }
+            group_card(mut v, th, "settings") { mut v =>
+                setting_row(mut v, th, "shift", "Hold Shift to snap", "Zones appear while you drag") { mut v =>
+                    toggle_switch(mut v, th, "toggle", "Hold Shift to snap", true, .Press { ix: 10u64 })
+                }
+                group_divider(mut v, th, "d1")
+                setting_row(mut v, th, "span", "Span monitors", "") { mut v =>
+                    toggle_switch(mut v, th, "toggle", "Span monitors", false, .Press { ix: 11u64 })
+                }
+                group_divider(mut v, th, "d2")
+                setting_row(mut v, th, "gap", "Gap between zones", "") { mut v =>
+                    number_stepper(mut v, th, "step", NumberStepper { label: "gap between zones", value: "16", unit: "px" }, .Press { ix: 12u64 }, .Press { ix: 13u64 })
+                }
+                group_divider(mut v, th, "d3")
+                setting_row(mut v, th, "scope", "Rename", "") { mut v =>
+                    v.col("seg", ui.Box { w: .Fixed { pt: 272.0 }, h: .Hug }) { mut v =>
+                        segmented_bar(mut v, th, "scope", scopes, s.layout, |ix| TestMsg.PickLayout { ix })
+                    }
+                }
+            }
+            card(mut v, th, "inputs", CardSpec { gap: SP_8 }) { mut v =>
+                search_field(mut v, th, "search", "Search modules", s.query, .Query { text: "" }, |move text| TestMsg.Query { text })
+                v.row("pair", ui.Box { w: .Fill, h: .Hug, gap: SP_12 }) { mut v =>
+                    text_input(mut v, th, "find", TextInput { label: "Find", mono: true, help: "Regular expression" }, s.find, |move text| TestMsg.Find { text })
+                    text_input(mut v, th, "color", TextInput { label: "Color", prefix: "#", mono: true, error: "Use digits and A to F" }, "4CC9G0", |move text| TestMsg.Find { text })
+                }
+                v.row("checks", ui.Box { w: .Fill, h: .Hug, gap: SP_20, align: .Center }) { mut v =>
+                    checkbox_row(mut v, th, "case", "Match case", true, .Press { ix: 14u64 })
+                    checkbox_row(mut v, th, "folders", "Include folders", false, .Press { ix: 15u64 })
+                }
+            }
+            v.row("pills", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                status_pill(mut v, th, "neutral", "Paused", .Neutral)
+                status_pill(mut v, th, "ice", "Snapping", .Ice)
+                status_pill(mut v, th, "emerald", "Saved", .Emerald)
+                status_pill(mut v, th, "amber", "Safe test", .Amber)
+                status_pill(mut v, th, "rose", "Failed", .Rose)
+                keycap_combo(mut v, th, "chord", "Win+Shift+Oem3")
+            }
+            v.row("nav", ui.Box { w: .Fill, h: .Hug, gap: SP_12, align: .Center }) { mut v =>
+                nav_rail_item(mut v, th, "active", NavRailItem { label: "Overview", icon: .Home, active: true }, .OpenPage { ix: 0u64 })
+                nav_rail_item(mut v, th, "on", NavRailItem { label: "Peek", icon: .Peek, enabled: .Some(true) }, .OpenPage { ix: 6u64 })
+                nav_rail_item(mut v, th, "off", NavRailItem { label: "Awake", icon: .Awake, enabled: .Some(false) }, .OpenPage { ix: 7u64 })
+            }
+        }
+        v.col("right", ui.Box { w: .Fill, h: .Fill, gap: SP_16 }) { mut v =>
+            overlay_panel(mut v, th, "palette", OverlayPanel {}) { mut v =>
+                list_row(mut v, th, "r0", "Color Picker", "Pick a color", [MatchSpan { start: 0u64, end: 3u64 }], ListRow { icon: .Some(UiIcon.Color), meta: "Command", selected: true }, .Press { ix: 20u64 })
+                list_row(mut v, th, "r1", "Columns.blood", "src/layout", [MatchSpan { start: 0u64, end: 3u64 }], ListRow { icon: .Some(UiIcon.Code), meta: "File", mono_detail: true }, .Press { ix: 21u64 })
+                list_row(mut v, th, "r2", "Paint", "", [], ListRow { monogram: "P", meta: "App" }, .Press { ix: 22u64 })
+            }
+            banner(mut v, th, "conflict", Banner { title: "Win Shift C is taken", body: "Another app registered it first.", tone: .Amber }) { mut v =>
+                action_button(mut v, th, "fix", Button { label: "Change" }, .Press { ix: 23u64 })
+            }
+            card(mut v, th, "color", CardSpec { gap: SP_4 }) { mut v =>
+                readout_copy_row(mut v, th, "hex", "HEX", "#4CC9F0", .Press { ix: 24u64 })
+                readout_copy_row(mut v, th, "oklch", "OKLCH", "78.4% 0.120 219.6", .Press { ix: 25u64 })
+                v.row("history", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                    swatch_chip(mut v, th, "ice", from_hex(0x4CC9F0u32), "4CC9F0", true, .Press { ix: 26u64 })
+                    swatch_chip(mut v, th, "amber", from_hex(0xF59E0Bu32), "F59E0B", false, .Press { ix: 27u64 })
+                    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                    contrast_badge(mut v, th, "contrast", p.accent_ice, p.bg_base)
+                }
+            }
+            card(mut v, th, "code", CardSpec { gap: 0.0 }) { mut v =>
+                code_line_row(mut v, th, "l1", 41u64, 24.0, 0u64, [CodeSpan { text: "pub fn", ink: .Keyword }, CodeSpan { text: " snap", ink: .Plain }, CodeSpan { text: "(x: f32) {", ink: .Name }])
+                code_line_row(mut v, th, "l2", 42u64, 24.0, 4u64, [CodeSpan { text: "round(x / ", ink: .Plain }, CodeSpan { text: "0.8", ink: .Number }, CodeSpan { text: ")", ink: .Plain }])
+            }
+            progress_bar(mut v, th, "job", Progress { label: "Resizing photos", detail: "18 of 42", fraction: 0.43 })
+            v.row("last", ui.Box { w: .Fill, h: .Hug, gap: SP_16, align: .Center }) { mut v =>
+                v.col("frame_wrap", ui.Box { w: .Fixed { pt: 160.0 }, h: .Hug }) { mut v =>
+                    accent_frame_box(mut v, th, "frame", AccentFrame { color: p.accent_ice }) { mut v =>
+                        let win_st = v.style(ui.Style { bg: .Some(p.bg_elevated), radius: RADIUS_MD })
+                        v.row("win", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: win_st }) { mut v =>
+                            ui_icon(mut v, "pin", .Pinned, ICON_16, p.text_secondary)
+                        }
+                    }
+                }
+                toast_pill(mut v, th, "toast", "Copied 4CC9F0", .Emerald)
+            }
+            empty_state(mut v, th, "empty", EmptyState { icon: .Search, title: "No matches", body: "Try part of the name." }) { mut v =>
+                action_button(mut v, th, "clear", Button { label: "Clear search" }, .Press { ix: 28u64 })
+            }
+        }
+    }
+}
+
+priv fn on_showcase(mut s: Showcase, move msg: TestMsg, move cmds: ui.Cmds<TestMsg>) -> ui.Cmds<TestMsg> {
+    match move msg {
+        TestMsg.Search => { s.pressed = .Some(1000u64) }
+        TestMsg.OpenPage { ix } => { s.page = ix }
+        TestMsg.ToggleModule { ix } => { s.modules_on = s.modules_on ^ (1u64 << ix) }
+        TestMsg.OpenModule { ix } => { s.pressed = .Some(2000u64 + ix) }
+        TestMsg.PickLayout { ix } => { s.layout = ix }
+        TestMsg.Press { ix } => { s.pressed = .Some(ix) }
+        TestMsg.Query { text } => { s.query = move text }
+        TestMsg.Find { text } => { s.find = move text }
+    }
+    cmds
+}
+
+/// Lays out one frame without a GPU.
+priv fn open_scene(s: Showcase, w: f32, h: f32, draw: |Showcase, mut ui.View<TestMsg>| -> ()) -> ui.Scene<TestMsg> {
+    let scene = ui.Scene.open<TestMsg>(1024u64, w, h)
+    let sh = ui.FakeShell {}
+    let kind = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    scene
+}
+
+/// Every strict layout and WCAG contrast finding in `scene`, with a 24 pt minimum hit target.
+priv fn lint_report(scene: ui.Scene<TestMsg>) -> str {
+    let found = ui.lint_layout(scene, ui.LayoutLintConfig { min_hit_pt: 24.0, ..ui.LayoutLintConfig.strict() })
+    ui.lint_contrast(scene, ui.ContrastConfig { theme: .Dark, min_text: 4.5, min_ui: 3.0 }, mut found)
+    let report = ""
+    for f in found {
+        report.push("\n${f.detail}, ${f.measured} against ${f.limit} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}")
+    }
+    report
+}
+
+/// Resolves `root/nav/#2/action`, where `#2` is the third indexed child.
+priv fn id_at(path: str) -> ui.Id {
+    let id = ui.Id.root()
+    let start: u64 = 0u64
+    let n = path.len()
+    for i in 0u64..(n + 1u64) {
+        if i < n && path.byte(i) != '/' { continue }
+        let part: view str = path[start..i]
+        id = if part.byte(0u64) == '#' { id.index((part.byte(1u64) - '0').to_u64()) } else { id.child(part) }
+        start = i + 1u64
+    }
+    id
+}
+
+/// Every control that does not say what `want` says, as `path: what it says`.
+priv fn speech_diff(scene: ui.Scene<TestMsg>, want: [(str, str)]) -> str {
+    let out = ""
+    for (path, text) in want {
+        let said = scene.a11y.speak(id_at(path))
+        if said != text { out.push("\n$path: $said") }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------
+
+test "OLED_DARK holds the exact linear value of every HEX_* constant" {
     let p = OLED_DARK
     assert p.bg_void == from_hex(HEX_BG_VOID)
     assert p.bg_base == from_hex(HEX_BG_BASE)
@@ -157,43 +333,58 @@ test "OLED_DARK const fields match HEX_* sRGB constructors bit-for-bit" {
     assert p.bg_elevated == from_hex(HEX_BG_ELEVATED)
     assert p.bg_hover == from_hex(HEX_BG_HOVER)
     assert p.bg_active == from_hex(HEX_BG_ACTIVE)
-    assert p.bg_glass == from_hex_alpha(HEX_BG_BASE, 0.78)
     assert p.bg_well == from_hex(HEX_BG_WELL)
-
+    assert p.bg_glass == from_hex_alpha(HEX_BG_GLASS, GLASS_FALLBACK_ALPHA)
+    assert p.bg_disabled == from_hex(HEX_BG_DISABLED)
     assert p.border_subtle == from_hex(HEX_BORDER_SUBTLE)
     assert p.border_default == from_hex(HEX_BORDER_DEFAULT)
     assert p.border_strong == from_hex(HEX_BORDER_STRONG)
-    assert p.border_glass_top == rgba(255u8, 255u8, 255u8, 0.055)
-
+    assert p.border_control == from_hex(HEX_BORDER_CONTROL)
+    assert p.border_disabled == from_hex(HEX_BORDER_DISABLED)
+    assert p.sheen_top == from_hex_alpha(HEX_SHEEN_TOP, SHEEN_ALPHA)
     assert p.text_primary == from_hex(HEX_TEXT_PRIMARY)
     assert p.text_secondary == from_hex(HEX_TEXT_SECONDARY)
     assert p.text_muted == from_hex(HEX_TEXT_MUTED)
     assert p.text_disabled == from_hex(HEX_TEXT_DISABLED)
     assert p.text_on_accent == from_hex(HEX_TEXT_ON_ACCENT)
-
     assert p.accent_crimson == from_hex(HEX_ACCENT_CRIMSON)
     assert p.accent_crimson_hover == from_hex(HEX_ACCENT_CRIMSON_HOVER)
     assert p.accent_crimson_pressed == from_hex(HEX_ACCENT_CRIMSON_PRESSED)
     assert p.accent_crimson_ink == from_hex(HEX_ACCENT_CRIMSON_INK)
-    assert p.accent_crimson_tint == from_hex_alpha(HEX_ACCENT_CRIMSON, 0.14)
-    assert p.accent_crimson_border == from_hex_alpha(HEX_ACCENT_CRIMSON, 0.40)
-
     assert p.accent_ice == from_hex(HEX_ACCENT_ICE)
-    assert p.accent_ice_tint == from_hex_alpha(HEX_ACCENT_ICE, 0.15)
-    assert p.accent_ice_border == from_hex_alpha(HEX_ACCENT_ICE, 0.42)
-
+    assert p.signal_on == from_hex(HEX_SIGNAL_ON)
+    assert p.signal_on_hover == from_hex(HEX_SIGNAL_ON_HOVER)
+    assert p.signal_on_pressed == from_hex(HEX_SIGNAL_ON_PRESSED)
     assert p.signal_emerald == from_hex(HEX_SIGNAL_EMERALD)
-    assert p.signal_emerald_tint == from_hex_alpha(HEX_SIGNAL_EMERALD, 0.14)
-    assert p.signal_emerald_border == from_hex_alpha(HEX_SIGNAL_EMERALD, 0.38)
-
     assert p.signal_amber == from_hex(HEX_SIGNAL_AMBER)
-    assert p.signal_amber_tint == from_hex_alpha(HEX_SIGNAL_AMBER, 0.14)
-    assert p.signal_amber_border == from_hex_alpha(HEX_SIGNAL_AMBER, 0.38)
-
+    assert p.signal_amber_ink == from_hex(HEX_SIGNAL_AMBER_INK)
     assert p.signal_rose == from_hex(HEX_SIGNAL_ROSE)
-    assert p.signal_rose_tint == from_hex_alpha(HEX_SIGNAL_ROSE, 0.14)
-    assert p.signal_rose_border == from_hex_alpha(HEX_SIGNAL_ROSE, 0.40)
     assert OledPalette.default() == OLED_DARK
+    assert THEME_DARK == Theme.dark(1250u64)
+}
+
+test "a hairline is one physical pixel and snapped lengths are whole pixels" {
+    assert hairline_pt(1000u64) == 1.0
+    assert hairline_pt(1250u64) == 0.8
+    assert hairline_pt(2000u64) == 0.5
+    assert hairline_pt(0u64) == 1.0
+    for scale in [1000u64, 1250u64, 1500u64, 2000u64] {
+        let th = Theme.dark(scale)
+        let px_per_pt = scale.to_f32() / 1000.0
+        for pt in [3.0f32, 6.0, 18.0, 22.0] {
+            let px = th.snap(pt) * px_per_pt
+            assert (px - std.f32.round(px)).abs() < 0.001
+            assert (th.snap(pt) - pt).abs() <= th.hair
+        }
+    }
+}
+
+test "type and control sizes stay on their scales" {
+    let line_heights: [f32; 5] = [LINE_CAPTION, LINE_BODY, LINE_SUBTITLE, LINE_TITLE, LINE_DISPLAY]
+    let controls: [f32; 6] = [CONTROL_24, CONTROL_28, CONTROL_32, CONTROL_36, CONTROL_40, CONTROL_48]
+    for h in line_heights { assert h % 4.0 == 0.0 }
+    for h in controls { assert h % 4.0 == 0.0 && h >= 24.0 }
+    assert [TYPE_CAPTION, TYPE_BODY, TYPE_SUBTITLE, TYPE_TITLE, TYPE_DISPLAY] == [12.0f32, 14.0, 16.0, 20.0, 28.0]
 }
 
 test "color helpers construct, unpack, and interpolate cleanly" {
@@ -219,49 +410,69 @@ test "color helpers construct, unpack, and interpolate cleanly" {
     assert mid.r > lo.r && mid.r < hi.r
 }
 
-test "palette passes WCAG 2.1 AA+ and AAA contrast ratios across all pairs" {
+test "every ink and fill pair the kit draws meets WCAG 2.1" {
     let p = OLED_DARK
-
-    // Primary text >= 7.0 AAA across the entire obsidian hierarchy
-    assert contrast_ratio(p.text_primary, p.bg_void) >= 7.0
-    assert contrast_ratio(p.text_primary, p.bg_base) >= 7.0
-    assert contrast_ratio(p.text_primary, p.bg_surface) >= 7.0
-    assert contrast_ratio(p.text_primary, p.bg_elevated) >= 7.0
-    assert contrast_ratio(p.text_primary, p.bg_hover) >= 7.0
+    let grounds: [ui.Color; 7] = [p.bg_void, p.bg_base, p.bg_surface, p.bg_elevated, p.bg_hover, p.bg_well, p.bg_glass]
+    for bg in grounds {
+        assert contrast_ratio(p.text_primary, bg) >= 7.0
+        assert contrast_ratio(p.text_secondary, bg) >= 7.0
+        assert contrast_ratio(p.text_muted, bg) >= 4.5
+        for ink in [p.accent_ice, p.accent_crimson_ink, p.signal_emerald, p.signal_amber_ink, p.signal_rose] {
+            assert contrast_ratio(ink, bg) >= 4.5
+        }
+    }
     assert contrast_ratio(p.text_primary, p.bg_active) >= 7.0
-    assert contrast_ratio(p.text_primary, p.bg_well) >= 7.0
-
-    // Secondary text >= 4.5 AA across surfaces
-    assert contrast_ratio(p.text_secondary, p.bg_base) >= 4.5
-    assert contrast_ratio(p.text_secondary, p.bg_surface) >= 4.5
-    assert contrast_ratio(p.text_secondary, p.bg_elevated) >= 4.5
     assert contrast_ratio(p.text_secondary, p.bg_active) >= 4.5
 
-    // Muted text >= 4.5 AA across primary surfaces
-    assert contrast_ratio(p.text_muted, p.bg_base) >= 4.5
-    assert contrast_ratio(p.text_muted, p.bg_surface) >= 4.5
-    assert contrast_ratio(p.text_muted, p.bg_elevated) >= 4.5
+    // White on Crimson and on the On green.
+    for fill in [p.accent_crimson, p.accent_crimson_hover, p.accent_crimson_pressed, p.signal_on, p.signal_on_pressed] {
+        assert contrast_ratio(p.text_on_accent, fill) >= 4.5
+    }
+    // The hovered On track carries a white thumb or tick, not text.
+    assert contrast_ratio(p.text_on_accent, p.signal_on_hover) >= 3.0
 
-    // White and primary text on Forge Crimson button states >= 4.5 AA
-    assert contrast_ratio(p.text_on_accent, p.accent_crimson) >= 4.5
-    assert contrast_ratio(p.text_on_accent, p.accent_crimson_hover) >= 4.5
-    assert contrast_ratio(p.text_on_accent, p.accent_crimson_pressed) >= 4.5
-    assert contrast_ratio(p.text_primary, p.accent_crimson) >= 4.5
+    // Shapes that identify a control.
+    for bg in [p.bg_base, p.bg_surface, p.bg_elevated] {
+        assert contrast_ratio(p.border_control, bg) >= 3.0
+        assert contrast_ratio(p.signal_on, bg) >= 3.0
+        assert contrast_ratio(p.accent_crimson, bg) >= 3.0
+    }
+    assert contrast_ratio(p.border_control, p.bg_surface) >= 3.3
 
-    // Semantic accents on dark OLED surfaces >= 4.5 AA
-    assert contrast_ratio(p.accent_crimson_ink, p.bg_surface) >= 4.5
-    assert contrast_ratio(p.accent_ice, p.bg_surface) >= 4.5
-    assert contrast_ratio(p.signal_emerald, p.bg_surface) >= 4.5
-    assert contrast_ratio(p.signal_amber, p.bg_surface) >= 4.5
-    assert contrast_ratio(p.signal_rose, p.bg_surface) >= 4.5
-
-    // Every status_pill tone pair passes WCAG AA >= 4.5
     let tones: [Tone; 6] = [.Neutral, .Crimson, .Ice, .Emerald, .Amber, .Rose]
     for tone in tones {
         let tc = tone_colors(p, tone)
         assert contrast_ratio(tc.ink, tc.fill) >= 4.5
+        assert contrast_ratio(p.text_primary, tc.fill) >= 7.0
+    }
+    let variants: [ButtonVariant; 4] = [.Primary, .Secondary, .Ghost, .Danger]
+    for variant in variants {
+        let b = button_style(p, variant, false)
+        let ground = if variant is ButtonVariant.Ghost { p.bg_surface } else { b.bg }
+        assert contrast_ratio(b.ink, ground) >= 4.5
+        assert contrast_ratio(b.hover_ink, b.hover_bg) >= 4.5
     }
 }
+
+test "an unavailable button is quieter than any available one" {
+    let p = OLED_DARK
+    let variants: [ButtonVariant; 4] = [.Primary, .Secondary, .Ghost, .Danger]
+    for variant in variants {
+        let off = button_style(p, variant, true)
+        let on = button_style(p, variant, false)
+        assert relative_luminance(off.ink) < relative_luminance(on.ink)
+        assert relative_luminance(off.ink) < relative_luminance(p.text_muted)
+        assert off.bg == off.hover_bg && off.ink == off.hover_ink
+    }
+}
+
+test "glass stays at least 95% opaque without Acrylic" {
+    assert OLED_DARK.bg_glass.a >= 0.95
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
 
 test "split_shortcut_keys splits chords and handles edge cases" {
     let k1 = split_shortcut_keys("Ctrl+Alt+Shift+Space")
@@ -292,6 +503,36 @@ test "split_shortcut_keys splits chords and handles edge cases" {
     assert k6.len() == 2u64
     assert k6[0u64] == "Ctrl"
     assert k6[1u64] == "+"
+}
+
+test "key labels read as printed on the keyboard" {
+    assert format_key_label("Oem3") == "~"
+    assert format_key_label("OemPlus") == "+"
+    assert format_key_label("Escape") == "Esc"
+    assert format_key_label("Shift") == "Shift"
+    assert format_shortcut("Win+Shift+Oem3") == "Win Shift ~"
+    assert format_shortcut("") == ""
+}
+
+test "match spans are clipped to the title and never split a character" {
+    assert clamp_span("zones", MatchSpan { start: 1u64, end: 99u64 }, 0u64) is .Some(s) && s.end == 5u64
+    assert clamp_span("zones", MatchSpan { start: 0u64, end: 3u64 }, 2u64) is .Some(s) && s.start == 2u64
+    assert clamp_span("zones", MatchSpan { start: 4u64, end: 4u64 }, 0u64) is .None
+    assert clamp_span("zones", MatchSpan { start: 7u64, end: 9u64 }, 0u64) is .None
+    assert clamp_span("é1", MatchSpan { start: 1u64, end: 3u64 }, 0u64) is .None
+}
+
+test "contrast levels follow the WCAG thresholds" {
+    assert contrast_level(2.99) == .Fail
+    assert contrast_level(3.0) == .LargeOnly
+    assert contrast_level(4.5) == .Aa
+    assert contrast_level(7.0) == .Aaa
+    assert ContrastLevel.Aaa.label() == "AAA"
+}
+
+test "accent frames stay concentric with the window they surround" {
+    assert concentric_radius(8.0, 4.0) == 12.0
+    assert concentric_radius(-1.0, 4.0) == 4.0
 }
 
 test "SpringTrack clamps dt, stays critically damped, and converges cleanly" {
@@ -369,83 +610,211 @@ test "NormalizedRect clamps out-of-bounds and non-finite coordinates" {
     assert !offscreen.is_visible()
 }
 
-test "ui_kit smoke panel lays out cleanly under FakeShell with zero lint findings" {
-    let state = ShowcaseState {}
-    let scene = ui.Scene.open<TestMsg>(128u64, 640.0, 360.0)
-    let sh = ui.FakeShell {}
-    let kind = scene.step_with(state, mut sh, ui.OutlineText {}, draw_smoke_fixture)
-    assert !(kind is ui.engine.FrameKind.Idle)
-    let card_r = scene.rect_of(ui.key("bt_root").child("bt_card"))
-    assert card_r.is_some()
-    let findings = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
-    assert findings.len() == 0u64
+// ---------------------------------------------------------------------------
+// Layout and contrast
+// ---------------------------------------------------------------------------
+
+test "the overview passes strict layout, contrast and hit target lint at all three sizes" {
+    let wide = open_scene(Showcase {}, 1120.0, 740.0, draw_showcase)
+    assert lint_report(wide) == ""
+    let regular = open_scene(Showcase { width: .Regular }, 960.0, 620.0, draw_showcase)
+    assert lint_report(regular) == ""
+    let compact = open_scene(Showcase { width: .Compact }, 720.0, 520.0, draw_showcase)
+    assert lint_report(compact) == ""
 }
 
-test "all ui_kit components compose cleanly with zero layout or contrast defects" {
-    let state = ShowcaseState {}
-    let scene = ui.Scene.open<TestMsg>(512u64, 1120.0, 740.0)
-    let sh = ui.FakeShell {}
-    let kind = scene.step_with(state, mut sh, ui.OutlineText {}, draw_showcase)
-    assert !(kind is ui.engine.FrameKind.Idle)
-
-    // Verify core structural geometry
-    let tb_r = scene.rect_of(ui.key("root").child("titlebar").child("row"))
-    assert tb_r is .Some(r) && (r.h - TITLEBAR_HEIGHT).abs() < 0.5
-    let search_r = scene.rect_of(ui.key("root").child("titlebar").child("row").child("search_trigger"))
-    assert search_r is .Some(r) && r.w > 80.0 && r.right() <= 1120.0 - WIN_CAPTION_RESERVE_W
-    let preview_r = scene.rect_of(ui.key("root").child("workspace").child("main").child("metrics").child("fz_preview"))
-    assert preview_r is .Some(r) && (r.w - 144.0).abs() < 0.5 && (r.h - 81.0).abs() < 0.5
-    let footer_r = scene.rect_of(ui.key("root").child("footer").child("bar"))
-    assert footer_r is .Some(r) && (r.h - HOTKEY_BAR_HEIGHT).abs() < 0.5
-
-    // Strict layout caliper audit (overlap, overflow, clips, hit targets, pill pad, overdraw)
-    let findings = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
-    assert findings.len() == 0u64
-
-    // WCAG 2.1 contrast audit across every visible text run and button label
-    let contrast_findings: Vec<ui.LayoutFinding> = []
-    ui.lint_contrast(scene, ui.ContrastConfig { theme: .Dark, min_text: 4.5, min_ui: 3.0 }, mut contrast_findings)
-    assert contrast_findings.len() == 0u64
+test "every component state passes strict layout, contrast and hit target lint" {
+    let sheet = open_scene(Showcase { query: "zones" }, 1120.0, 840.0, draw_states)
+    assert lint_report(sheet) == ""
 }
 
-test "headless D3D12 showcase renders cleanly at 125% DPI with zero layout defects" {
-    provide { ui.WindowHost } {
-        let state = ShowcaseState {}
-        assert !render_view_to_png(0.0, 740.0, SCALE_125_PCT, "bad", state, draw_showcase, "ignored.png")
-        assert !render_view_to_png(1120.0, 740.0, SCALE_125_PCT, "bad", state, draw_showcase, "")
+test "the overview keeps its frame geometry" {
+    let scene = open_scene(Showcase { width: .Regular }, 960.0, 620.0, draw_showcase)
+    assert scene.rect_of(id_at("root/titlebar")) is .Some(bar) && bar.h == TITLEBAR_HEIGHT && bar.w == 960.0
+    // The search trigger clears the caption buttons and stays reachable as an HTCLIENT cutout.
+    let search = titlebar_search_id(id_at("root/titlebar"))
+    assert scene.rect_of(search) is .Some(r) && r.right() <= 960.0 - WIN_CAPTION_RESERVE_W && r.h >= 24.0
+    assert scene.rect_of(id_at("root/footer")) is .Some(foot) && foot.h == HOTKEY_BAR_HEIGHT && foot.bottom() == 620.0
+    assert scene.rect_of(id_at("root/body/nav")) is .Some(nav) && nav.w == NAV_WIDTH
 
-        let sh = ui.Window.open(1120.0, 740.0, "BloodToys Showcase", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
-        assert sh.is_open()
-        defer sh.close()
+    let compact = open_scene(Showcase { width: .Compact }, 720.0, 520.0, draw_showcase)
+    assert compact.rect_of(id_at("root/body/nav")) is .Some(nav) && nav.w == NAV_WIDTH_COMPACT
+}
 
-        let scaled = sh.set_ui_scale(SCALE_125_PCT)
-        assert scaled
-
-        let scene = ui.Scene.open<TestMsg>(512u64, 1120.0, 740.0)
-        defer scene.close()
-
-        let kind = scene.step_host_with(state, mut sh, draw_showcase)
-        assert !(kind is ui.engine.FrameKind.Idle)
-        let _ = sh.present_offscreen(mut scene, kind, false)
-
-        let ps = sh.pixel_size()
-        assert ps.w == 1400u32 && ps.h == 925u32
-
-        let findings = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
-        assert findings.len() == 0u64
-
-        // Verify offscreen D3D12 framebuffer contains real rendered pixels (zero disk I/O)
-        let byte_len = ps.w.to_u64() * ps.h.to_u64() * 4u64
-        let pixels: Vec<u8> = Vec.filled(byte_len, 0u8)
-        let read_dims = sh.read_pixels(mut pixels.view_of_mut())
-        assert read_dims > 0u64
-        let non_zero = 0u64
-        let i = 0u64
-        while i < byte_len {
-            if pixels[i] != 0u8 { non_zero = non_zero + 1u64 }
-            i = i + 4096u64
-        }
-        assert non_zero > 0u64
+test "cards in a row share one height" {
+    let scene = open_scene(Showcase {}, 1120.0, 740.0, draw_showcase)
+    let grid = "root/body/main/sheet/scroll/modules/grid"
+    let .Some(first) = scene.rect_of(id_at("$grid/#0/card")) else { assert false; return }
+    for path in ["$grid/#1/card", "$grid/#2/card"] {
+        assert scene.rect_of(id_at(path)) is .Some(r) && r.h == first.h && r.y == first.y
     }
 }
 
+priv fn draw_tight(s: Showcase, mut v: ui.View<TestMsg>) {
+    v.row("root", ui.Box { w: .Fixed { pt: 120.0 }, h: .Hug }) { mut v =>
+        keycap_combo(mut v, s.th, "keys", "Ctrl+Alt+Shift+Oem3")
+        text_line(mut v, "title", "A title that gives way first", font_body(), LINE_BODY, s.th.pal.text_primary)
+    }
+}
+
+test "a narrow row never clips a keycap" {
+    let tight = open_scene(Showcase {}, 400.0, 100.0, draw_tight)
+    let roomy = open_scene(Showcase {}, 1120.0, 740.0, draw_showcase)
+    let shift = roomy.rect_of(id_at("root/body/main/sheet/scroll/modules/grid/#1/card/body/foot/keys/#1/cap"))
+    let squeezed = tight.rect_of(id_at("root/keys/#2/cap"))
+    assert shift is .Some(a) && squeezed is .Some(b) && a.w == b.w && b.w > 20.0
+}
+
+// ---------------------------------------------------------------------------
+// Accessibility
+// ---------------------------------------------------------------------------
+
+test "every overview control says its name, role and state" {
+    let scene = open_scene(Showcase {}, 1120.0, 740.0, draw_showcase)
+    let page = "root/body/main/sheet/scroll"
+    let diff = speech_diff(scene, [
+        ("root/titlebar/search/action", "Search, button"),
+        ("root/body/nav/overview/action", "Overview, button, selected"),
+        ("root/body/nav/#0/item/action", "Taskbar, button, Off"),
+        ("root/body/nav/#1/item/action", "Window zones, button, On"),
+        ("root/body/nav/settings/action", "Settings, button"),
+        ("$page/header/title", "Overview, heading"),
+        ("$page/zones/body/feature/copy/layouts/items/Focus", "Focus, button"),
+        ("$page/zones/body/feature/copy/layouts/items/Main and stack", "Main and stack, button, selected"),
+        ("$page/zones/body/feature/copy/actions/edit/action", "Edit layout, button"),
+        ("$page/modules/title/title", "Modules, heading"),
+        ("$page/modules/grid/#0/card/body/head/toggle/action", "Taskbar, switch"),
+        ("$page/modules/grid/#1/card/body/head/toggle/action", "Window zones, switch, checked"),
+        ("$page/modules/grid/#0/card/body/foot/open/action", "Configure Taskbar, button"),
+        ("$page/modules/grid/#1/card/body/foot/open/action", "Configure Window zones, button"),
+    ])
+    assert diff == ""
+}
+
+test "a compact rail still names every destination" {
+    let scene = open_scene(Showcase { width: .Compact }, 720.0, 520.0, draw_showcase)
+    let diff = speech_diff(scene, [
+        ("root/body/nav/overview/action", "Overview, button, selected"),
+        ("root/body/nav/#4/item/action", "Color Picker, button, On"),
+    ])
+    assert diff == ""
+}
+
+test "every other component says its name, role and state" {
+    let scene = open_scene(Showcase { query: "zones" }, 1120.0, 840.0, draw_states)
+    let diff = speech_diff(scene, [
+        ("root/left/buttons/body/on/primary/action", "Apply, button"),
+        ("root/left/buttons/body/on/more/action", "More actions, button"),
+        ("root/left/buttons/body/off/primary/action", "Apply, button, dimmed"),
+        ("root/left/buttons/body/off/more/action", "More actions, button, dimmed"),
+        ("root/left/settings/body/shift/control/toggle/action", "Hold Shift to snap, switch, checked"),
+        ("root/left/settings/body/span/control/toggle/action", "Span monitors, switch"),
+        ("root/left/settings/body/gap/control/step/dec/action", "Decrease gap between zones, button"),
+        ("root/left/settings/body/gap/control/step/inc/action", "Increase gap between zones, button"),
+        ("root/left/inputs/body/search/line/input", "Search modules, text field, zones"),
+        ("root/left/inputs/body/search/line/clear/action", "Clear search, button"),
+        ("root/left/inputs/body/pair/find/box/input", "Find, text field, IMG_(\\d+)"),
+        ("root/left/inputs/body/checks/case/action", "Match case, switch, checked"),
+        ("root/left/inputs/body/checks/folders/action", "Include folders, switch"),
+        ("root/right/palette/body/r0/action", "Color Picker, button, Pick a color, selected"),
+        ("root/right/palette/body/r2/action", "Paint, button"),
+        ("root/right/conflict/actions/fix/action", "Change, button"),
+        ("root/right/color/body/hex/copy/action", "Copy HEX, button"),
+        ("root/right/color/body/history/ice/action", "4CC9F0, button, selected"),
+        ("root/right/empty/copy/title", "No matches, heading"),
+    ])
+    assert diff == ""
+}
+
+test "controls send their message and unavailable ones send nothing" {
+    let app = Showcase { query: "zones" }
+    let scene = open_scene(app, 1120.0, 840.0, draw_states)
+    let sends: [(str, u64); 5] = [
+        ("root/left/buttons/body/on/primary/action", 0u64),
+        ("root/left/settings/body/shift/control/toggle/action", 10u64),
+        ("root/left/settings/body/gap/control/step/inc/action", 13u64),
+        ("root/left/inputs/body/checks/folders/action", 15u64),
+        ("root/right/palette/body/r1/action", 21u64),
+    ]
+    for (path, want) in sends {
+        app.pressed = .None
+        scene.input_with(mut app, .Activate { id: id_at(path) }, draw_states, on_showcase)
+        assert app.pressed == .Some(want)
+    }
+    for path in ["root/left/buttons/body/off/primary/action", "root/left/buttons/body/off/more/action"] {
+        app.pressed = .None
+        scene.input_with(mut app, .Activate { id: id_at(path) }, draw_states, on_showcase)
+        assert app.pressed is .None
+        let .Some(r) = scene.rect_of(id_at(path)) else { assert false; return }
+        scene.input_with(mut app, .Down { x: r.x + 4.0, y: r.y + 4.0 }, draw_states, on_showcase)
+        scene.input_with(mut app, .Up { x: r.x + 4.0, y: r.y + 4.0 }, draw_states, on_showcase)
+        assert app.pressed is .None
+    }
+}
+
+test "arrow and tab focus reaches a segment and typing edits a field" {
+    let app = Showcase { query: "zone" }
+    let scene = open_scene(app, 1120.0, 840.0, draw_states)
+    let sh = ui.FakeShell {}
+    let segment = id_at("root/left/settings/body/scope/control/seg/scope/items/Both")
+    scene.input_with(mut app, .Focus { id: segment }, draw_states, on_showcase)
+    assert scene.focused() == segment
+    scene.input_with(mut app, .Activate { id: segment }, draw_states, on_showcase)
+    assert app.layout == 2u64
+
+    let field = id_at("root/left/inputs/body/search/line/input")
+    scene.input_with(mut app, .Focus { id: field }, draw_states, on_showcase)
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw_states)
+    scene.input_with(mut app, .Commit { text: "s" }, draw_states, on_showcase)
+    assert app.query.contains("s") && app.query.len() == 5u64
+}
+
+// ---------------------------------------------------------------------------
+// Smoke panel and GPU frame
+// ---------------------------------------------------------------------------
+
+priv fn draw_live_smoke(_s: Showcase, mut v: ui.View<TestMsg>) {
+    draw_smoke_panel("BloodToys", "Window tools and a clear taskbar in one native app.", "LIVE", mut v)
+}
+
+priv fn draw_safe_smoke(_s: Showcase, mut v: ui.View<TestMsg>) {
+    draw_smoke_panel("BloodToys", "Window tools and a clear taskbar in one native app.", "SAFE-BOOT", mut v)
+}
+
+test "the smoke panel is clean in live and safe modes" {
+    let live = open_scene(Showcase {}, 640.0, 360.0, draw_live_smoke)
+    assert lint_report(live) == ""
+    assert live.a11y.speak(id_at("bt_root/bt_card/bt_header/bt_title")) == "BloodToys, heading"
+    let safe = open_scene(Showcase {}, 640.0, 360.0, draw_safe_smoke)
+    assert lint_report(safe) == ""
+}
+
+test "the overview renders on Direct3D 12 at 125% with real text metrics" {
+    provide { ui.WindowHost } {
+        assert !render_view_to_png(0.0, 740.0, SCALE_125_PCT, "bad", Showcase {}, draw_showcase, "ignored.png")
+        assert !render_view_to_png(1120.0, 740.0, SCALE_125_PCT, "bad", Showcase {}, draw_showcase, "")
+
+        let sh = ui.Window.open(1120.0, 740.0, "BloodToys", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sh.set_ui_scale(SCALE_125_PCT)
+
+        let scene = ui.Scene.open<TestMsg>(1024u64, 1120.0, 740.0)
+        defer scene.close()
+        let kind = scene.step_host_with(Showcase {}, mut sh, draw_showcase)
+        assert !(kind is ui.engine.FrameKind.Idle)
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        assert lint_report(scene) == ""
+
+        let ps = sh.pixel_size()
+        assert ps.w == 1400u32 && ps.h == 925u32
+        let byte_len = ps.w.to_u64() * ps.h.to_u64() * 4u64
+        let pixels: Vec<u8> = Vec.filled(byte_len, 0u8)
+        assert sh.read_pixels(mut pixels.view_of_mut()) > 0u64
+        let lit = 0u64
+        for i in 0u64..(byte_len / 4096u64) {
+            if pixels[i * 4096u64] != 0u8 { lit += 1u64 }
+        }
+        assert lit > 0u64
+    }
+}

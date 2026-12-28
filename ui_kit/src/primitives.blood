@@ -1,0 +1,996 @@
+/// Building blocks shared by every BloodToys view: icons, text, surfaces, scrolling, inputs,
+/// rows, feedback and the color-tool readouts. Each one takes the window's `Theme`.
+namespace bloodtoys.ui_kit
+
+// ---------------------------------------------------------------------------
+// Icons (Segoe Fluent Icons through `View.icon`)
+// ---------------------------------------------------------------------------
+
+/// Icons used across BloodToys. `UiIcon.symbol` maps each one to a Segoe Fluent glyph.
+@derive(Copy, Eq, Show)
+pub enum UiIcon {
+    Home
+    Taskbar
+    Zones
+    Command
+    Pin
+    Pinned
+    Color
+    Peek
+    Awake
+    Rename
+    Resize
+    Settings
+    Search
+    ChevronLeft
+    ChevronRight
+    ChevronUp
+    ChevronDown
+    ArrowRight
+    Plus
+    Minus
+    Close
+    Check
+    Copy
+    Edit
+    Delete
+    Undo
+    Refresh
+    OpenExternal
+    Import
+    Export
+    Folder
+    File
+    FileText
+    Image
+    Code
+    Link
+    Window
+    Display
+    Keyboard
+    Memory
+    Clock
+    History
+    Timer
+    Filter
+    Sort
+    More
+    Menu
+    Lock
+    Star
+    Contrast
+    Play
+    Pause
+    Stop
+    Info
+    Warning
+    Error
+}
+
+/// Symbol name understood by `View.icon` on Windows.
+@budget(max_heap_allocs: 0)
+pub fn UiIcon.symbol(icon: UiIcon) -> str {
+    match icon {
+        UiIcon.Home => "house"
+        UiIcon.Taskbar => "rectangle.bottomthird.inset.filled"
+        UiIcon.Zones => "rectangle.split.2x1.fill"
+        UiIcon.Command => "terminal"
+        UiIcon.Pin => "pin"
+        UiIcon.Pinned => "pin.fill"
+        UiIcon.Color => "paintpalette"
+        UiIcon.Peek => "eye"
+        UiIcon.Awake => "sun.max"
+        UiIcon.Rename => "text.cursor"
+        UiIcon.Resize => "photo"
+        UiIcon.Settings => "gearshape"
+        UiIcon.Search => "magnifyingglass"
+        UiIcon.ChevronLeft => "chevron.left"
+        UiIcon.ChevronRight => "chevron.right"
+        UiIcon.ChevronUp => "chevron.up"
+        UiIcon.ChevronDown => "chevron.down"
+        UiIcon.ArrowRight => "arrow.right"
+        UiIcon.Plus => "plus"
+        UiIcon.Minus => "minus"
+        UiIcon.Close => "xmark"
+        UiIcon.Check => "checkmark"
+        UiIcon.Copy => "doc.on.doc"
+        UiIcon.Edit => "pencil"
+        UiIcon.Delete => "trash"
+        UiIcon.Undo => "arrow.uturn.backward"
+        UiIcon.Refresh => "arrow.clockwise"
+        UiIcon.OpenExternal => "arrow.up.right.square"
+        UiIcon.Import => "square.and.arrow.down"
+        UiIcon.Export => "square.and.arrow.up"
+        UiIcon.Folder => "folder"
+        UiIcon.File => "doc"
+        UiIcon.FileText => "doc.text"
+        UiIcon.Image => "photo"
+        UiIcon.Code => "chevron.left.forwardslash.chevron.right"
+        UiIcon.Link => "link"
+        UiIcon.Window => "macwindow"
+        UiIcon.Display => "display"
+        UiIcon.Keyboard => "keyboard"
+        UiIcon.Memory => "memorychip"
+        UiIcon.Clock => "clock"
+        UiIcon.History => "clock.arrow.circlepath"
+        UiIcon.Timer => "timer"
+        UiIcon.Filter => "slider.horizontal.3"
+        UiIcon.Sort => "arrow.up.and.down"
+        UiIcon.More => "ellipsis"
+        UiIcon.Menu => "line.3.horizontal"
+        UiIcon.Lock => "lock"
+        UiIcon.Star => "star"
+        UiIcon.Contrast => "circle.lefthalf.filled"
+        UiIcon.Play => "play.fill"
+        UiIcon.Pause => "pause.fill"
+        UiIcon.Stop => "stop.fill"
+        UiIcon.Info => "info.circle"
+        UiIcon.Warning => "exclamationmark.triangle"
+        UiIcon.Error => "xmark.circle"
+    }
+}
+
+/// Standard glyph size beside 14 pt text.
+pub const ICON_16: f32 = 16.0
+/// Glyph size inside dense 24 pt controls.
+pub const ICON_12: f32 = 12.0
+/// Glyph size inside a 36 pt icon tile.
+pub const ICON_20: f32 = 20.0
+
+/// Draws `icon` with a `size` pt em in a square box 4 pt larger, which keeps the glyph at its full
+/// size. Ornamental: the control or text beside it carries the name.
+pub fn ui_icon<Msg>(mut v: ui.View<Msg>, key: str, icon: UiIcon, size: f32, ink: ui.Color) {
+    let box = size + 4.0
+    v.icon(key, icon.symbol(), ui.Size { w: box, h: box }, ui.IconSpec {
+        pt_size: size
+        tint: .Color { color: ink }
+    })
+    v.decorative()
+}
+
+/// Icon layered over a button inside the same `stack`. It fills `w x h`, centres the glyph and
+/// follows the button's hover ink.
+fn overlay_icon<Msg>(mut v: ui.View<Msg>, key: str, icon: UiIcon, w: f32, h: f32, size: f32, rest: ui.Color, hover: ui.Color) {
+    let st = v.style(ui.Style {
+        color: .Some(rest)
+        hover_color: .Some(hover)
+        inherit_hover: true
+    })
+    v.icon_styled(key, icon.symbol(), ui.Size { w, h }, ui.IconSpec { pt_size: size, tint: .StyleInk }, st)
+    v.decorative()
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+/// Interns a single-line text style: optically centred, ellipsised when it does not fit.
+fn line_style<Msg>(mut v: ui.View<Msg>, font: ui.Font, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink), font, text_trim: .Cap })
+}
+
+/// Interns a wrapping text style.
+fn wrap_style<Msg>(mut v: ui.View<Msg>, font: ui.Font, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink), font })
+}
+
+/// One line of text that fills the row and ends in an ellipsis instead of wrapping.
+pub fn text_line<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, line_h: f32, ink: ui.Color) {
+    let st = line_style(mut v, font, ink)
+    v.text_box(key, text, .Fill, .Fixed { pt: line_h }, st)
+}
+
+/// One line of text as wide as its content.
+pub fn text_hug<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, line_h: f32, ink: ui.Color) {
+    let st = line_style(mut v, font, ink)
+    v.text_box(key, text, .Hug, .Fixed { pt: line_h }, st)
+}
+
+/// Wrapping copy in a block at least `min_h` tall, so neighbouring blocks stay aligned when one
+/// has fewer lines.
+pub fn text_block<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, min_h: f32, ink: ui.Color) {
+    let st = wrap_style(mut v, font, ink)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, min_h }) { mut v =>
+        v.text_box("copy", text, .Fill, .Hug, st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Surfaces
+// ---------------------------------------------------------------------------
+
+/// Decorative one-pixel rule across the parent's width.
+pub fn divider_h<Msg>(mut v: ui.View<Msg>, th: Theme, key: str) {
+    let st = v.style(ui.Style { bg: .Some(th.pal.border_subtle), corners: .Sharp })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: st }) { mut v =>
+        v.decorative()
+    }
+}
+
+/// Decorative one-pixel rule down the parent's height.
+pub fn divider_v<Msg>(mut v: ui.View<Msg>, th: Theme, key: str) {
+    let st = v.style(ui.Style { bg: .Some(th.pal.border_subtle), corners: .Sharp })
+    v.col(key, ui.Box { w: .Fixed { pt: th.hair }, h: .Fill, style: st }) { mut v =>
+        v.decorative()
+    }
+}
+
+/// Light along the top edge of a raised surface, fading out before the corners.
+fn top_sheen<Msg>(mut v: ui.View<Msg>, th: Theme, base: ui.Color, radius: f32) {
+    let lit = over_surface(base, th.pal.sheen_top.with_alpha(1.0), th.pal.sheen_top.a)
+    let row_st = v.style(ui.Style { pad: ui.Insets.xy(radius, 0.0) })
+    let left_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: lit.with_alpha(0.0), to: lit }) })
+    let right_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: lit, to: lit.with_alpha(0.0) }) })
+    v.row("sheen", ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: row_st }) { mut v =>
+        v.decorative()
+        v.rect("l", ui.Box { w: .Fill, h: .Fill, style: left_st })
+        v.rect("r", ui.Box { w: .Fill, h: .Fill, style: right_st })
+    }
+}
+
+/// Size, padding and rhythm of a `card`.
+@derive(Copy)
+pub struct CardSpec {
+    pub pad: f32 = SP_16
+    pub gap: f32 = SP_12
+    /// `.Fill` stretches the card to the tallest card in its row.
+    pub h: ui.Sizing = ui.Sizing.Hug
+}
+
+/// Card surface and padded body styles, for components that build a card in place.
+fn card_styles<Msg>(mut v: ui.View<Msg>, th: Theme, pad: f32) -> (ui.StyleId, ui.StyleId) {
+    let surface = v.style(ui.Style {
+        bg: .Some(th.pal.bg_surface)
+        border_w: th.hair
+        border: .Some(th.pal.border_subtle)
+        radius: RADIUS_LG
+    })
+    (surface, v.style(ui.Style { pad: ui.Insets.all(pad) }))
+}
+
+/// Raised card: one tonal step, a one-pixel edge and a lit top edge.
+/// Content lives under `<key>/body`.
+@inline
+pub fn card<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, spec: CardSpec, body: |mut ui.View<Msg>| -> ()) {
+    let (st, body_st) = card_styles(mut v, th, spec.pad)
+    let body_h: ui.Sizing = if spec.h is ui.Sizing.Hug { .Hug } else { .Fill }
+    v.stack(key, ui.Box { w: .Fill, h: spec.h, style: st }) { mut v =>
+        top_sheen(mut v, th, th.pal.border_subtle, RADIUS_LG)
+        v.col("body", ui.Box { w: .Fill, h: body_h, gap: spec.gap, style: body_st }) { mut v =>
+            body(mut v)
+        }
+    }
+}
+
+/// Grouped settings list: a card whose rows run edge to edge. Fill it with `setting_row`s
+/// separated by `group_divider`.
+@inline
+pub fn group_card<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, body: |mut ui.View<Msg>| -> ()) {
+    card(mut v, th, key, CardSpec { pad: 0.0, gap: 0.0 }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Rule between rows of a `group_card`, inset to the rows' text.
+pub fn group_divider<Msg>(mut v: ui.View<Msg>, th: Theme, key: str) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: SP_16, top: 0.0, right: 0.0, bottom: 0.0 } })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: st }) { mut v =>
+        v.decorative()
+        divider_h(mut v, th, "line")
+    }
+}
+
+/// Size and backdrop of an `overlay_panel`.
+@derive(Copy)
+pub struct OverlayPanel {
+    pub w: ui.Sizing = ui.Sizing.Fill
+    pub h: ui.Sizing = ui.Sizing.Hug
+    pub pad: f32 = SP_8
+    pub gap: f32 = SP_4
+    /// Set when the window has a live OS Acrylic backdrop; the fill then thins to let it through.
+    pub acrylic: bool = false
+}
+
+/// Floating glass shell for the command palette, Peek, the color loupe and the zone editor bar.
+/// Without Acrylic the fill stays at least 95% opaque, so text never sits on the desktop.
+@inline
+pub fn overlay_panel<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, spec: OverlayPanel, body: |mut ui.View<Msg>| -> ()) {
+    let p = th.pal
+    let fill = if spec.acrylic { p.bg_glass.with_alpha(0.72) } else { p.bg_glass }
+    let st = v.style(ui.Style {
+        bg: .Some(fill)
+        border_w: th.hair
+        border: .Some(p.border_default)
+        radius: RADIUS_XL
+        shadow_blur: 32.0
+        shadow_dy: 12.0
+        shadow_alpha: 0.45
+    })
+    let body_st = v.style(ui.Style { pad: ui.Insets.all(spec.pad) })
+    let body_w: ui.Sizing = if spec.w is ui.Sizing.Hug { .Hug } else { .Fill }
+    let body_h: ui.Sizing = if spec.h is ui.Sizing.Hug { .Hug } else { .Fill }
+    v.stack(key, ui.Box { w: spec.w, h: spec.h, style: st }) { mut v =>
+        top_sheen(mut v, th, p.border_default, RADIUS_XL)
+        v.col("body", ui.Box { w: body_w, h: body_h, gap: spec.gap, style: body_st }) { mut v =>
+            body(mut v)
+        }
+    }
+}
+
+/// Vertically scrolling region that takes the space its parent has left.
+@inline
+pub fn scroll_view<Msg>(mut v: ui.View<Msg>, key: str, pad: ui.Insets, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { pad })
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill, gap, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Outer radius that keeps a frame concentric with a box of `inner` radius drawn `inset` pt inside.
+@budget(max_heap_allocs: 0)
+pub fn concentric_radius(inner: f32, inset: f32) -> f32 {
+    ui.nonneg_f32(inner) + ui.nonneg_f32(inset)
+}
+
+/// Accent frame geometry for Always on Top: the window's own corner `radius`, the empty `gap`
+/// around it and the stroke `thickness`.
+@derive(Copy)
+pub struct AccentFrame {
+    pub color: ui.Color
+    pub thickness: f32 = 2.0
+    pub gap: f32 = 2.0
+    pub radius: f32 = RADIUS_MD
+}
+
+/// Draws an accent stroke around `body` with corners concentric to the framed window.
+@inline
+pub fn accent_frame_box<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, frame: AccentFrame, body: |mut ui.View<Msg>| -> ()) {
+    let stroke = std.num.max<f32>(th.hair, th.snap(frame.thickness))
+    let inset = stroke + th.snap(ui.nonneg_f32(frame.gap))
+    let st = v.style(ui.Style {
+        border_w: stroke
+        border: .Some(frame.color)
+        radius: concentric_radius(frame.radius, inset)
+        pad: ui.Insets.all(inset)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inputs
+// ---------------------------------------------------------------------------
+
+/// Search box with a leading glyph and, once there is a query, a clear button. `label` is the
+/// accessible name and the placeholder.
+/// The editable node is `<key>/line/input`, the clear button `<key>/line/clear/action`.
+@inline
+pub fn search_field<Msg>(
+    mut v: ui.View<Msg>,
+    th: Theme,
+    key: str,
+    label: str,
+    value: str,
+    move on_clear: Msg,
+    send: |move str| -> Msg,
+) {
+    let p = th.pal
+    let input_id = v.scope_id().child(key).child("line").child("input")
+    let shell_st = v.style(ui.Style {
+        bg: .Some(p.bg_well)
+        border_w: th.hair
+        border: .Some(p.border_control)
+        radius: RADIUS_SM
+        focus_for: input_id
+    })
+    let input_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        border: .Some(ui.Color.clear())
+        color: .Some(if value.len() > 0u64 { p.text_primary } else { p.text_muted })
+        caret_ink: .Some(p.text_primary)
+        font: font_body()
+        pad: ui.Insets { left: 40.0, top: 0.0, right: SP_8, bottom: 0.0 }
+    })
+    let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: SP_4, bottom: 0.0 } })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_40 }, style: shell_st }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, style: line_st }) { mut v =>
+            v.field("input", label, value, ui.FieldSpec { w: .Fill, h: .Fill, style: input_st }, send)
+            if value.len() > 0u64 {
+                icon_button(mut v, th, "clear", IconButton { name: "Clear search", icon: .Close, size: CONTROL_32, glyph: ICON_12 }, move on_clear)
+            } else {
+                let _ = move on_clear
+            }
+        }
+        v.icon("glyph", UiIcon.Search.symbol(), ui.Size { w: CONTROL_40, h: CONTROL_40 }, ui.IconSpec {
+            pt_size: ICON_16
+            tint: .Color { color: p.text_muted }
+        })
+        v.decorative()
+    }
+}
+
+/// A labelled text input. Its value is passed separately, so views never copy it to draw.
+@derive(Eq, Show)
+pub struct TextInput {
+    pub label: str
+    /// Fixed text before the value, such as `#` or a folder.
+    pub prefix: str = ""
+    /// Hint under the input, replaced by `error` while there is one.
+    pub help: str = ""
+    /// What is wrong with `value`; turns the edge Rose and is announced when it appears.
+    pub error: str = ""
+    /// Monospace value for regexes, paths and codes.
+    pub mono: bool = false
+}
+
+/// Labelled single-line input with an optional prefix, help line and error state. The label sits
+/// inside the input while it is empty and above it once there is a value.
+/// The editable node is `<key>/box/input`.
+@inline
+pub fn text_input<Msg>(
+    mut v: ui.View<Msg>,
+    th: Theme,
+    key: str,
+    input: TextInput,
+    value: str,
+    send: |move str| -> Msg,
+) {
+    let p = th.pal
+    let failed = input.error.len() > 0u64
+    let filled = value.len() > 0u64
+    let input_id = v.scope_id().child(key).child("box").child("input")
+    let font = if input.mono { font_mono(TYPE_BODY) } else { font_body() }
+    let has_prefix = input.prefix.len() > 0u64
+    let prefix_w = if has_prefix { std.f32.ceil(v.measure_text(input.prefix, font)) + 8.0 } else { 0.0 }
+    let shell_st = v.style(ui.Style {
+        bg: .Some(p.bg_well)
+        border_w: th.hair
+        border: .Some(if failed { p.signal_rose } else { p.border_control })
+        radius: RADIUS_SM
+        focus_for: input_id
+    })
+    let input_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        border: .Some(ui.Color.clear())
+        color: .Some(if filled { p.text_primary } else { p.text_muted })
+        caret_ink: .Some(p.text_primary)
+        font
+        pad: ui.Insets { left: SP_12 + prefix_w, top: 0.0, right: SP_12, bottom: 0.0 }
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
+        // An empty input already shows its label in place of the value.
+        text_line(mut v, "label", if filled { input.label } else { "" }, font_caption(), LINE_CAPTION, p.text_secondary)
+        v.decorative()
+        v.stack("box", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_36 }, style: shell_st }) { mut v =>
+            v.field("input", input.label, value, ui.FieldSpec { h: .Fill, style: input_st }, send)
+            if has_prefix {
+                let pre_st = v.style(ui.Style { pad: ui.Insets { left: SP_12, top: 0.0, right: 0.0, bottom: 0.0 } })
+                v.row("prefix", ui.Box { w: .Hug, h: .Fill, align: .Center, style: pre_st }) { mut v =>
+                    v.decorative()
+                    text_hug(mut v, "txt", input.prefix, font, LINE_BODY, p.text_muted)
+                }
+            }
+        }
+        if failed {
+            v.row("error", ui.Box { w: .Fill, h: .Hug, gap: SP_4, align: .Center }) { mut v =>
+                v.describe_live_polite()
+                ui_icon(mut v, "icon", .Warning, ICON_12, p.signal_rose)
+                text_line(mut v, "txt", input.error, font_caption(), LINE_CAPTION, p.signal_rose)
+            }
+        } else if input.help.len() > 0u64 {
+            text_line(mut v, "help", input.help, font_caption(), LINE_CAPTION, p.text_muted)
+        }
+    }
+}
+
+/// Stepper state. `value` is preformatted so the caller owns units and precision.
+@derive(Eq, Show)
+pub struct NumberStepper {
+    /// What the number is, such as `Gap between zones`.
+    pub label: str
+    pub value: str
+    pub unit: str = ""
+    pub can_decrease: bool = true
+    pub can_increase: bool = true
+}
+
+/// `- 16 px +` stepper. Its buttons are `<key>/dec/action` and `<key>/inc/action`.
+pub fn number_stepper<Msg>(
+    mut v: ui.View<Msg>,
+    th: Theme,
+    key: str,
+    step: NumberStepper,
+    move on_decrease: Msg,
+    move on_increase: Msg,
+) {
+    let p = th.pal
+    let st = v.style(ui.Style {
+        bg: .Some(p.bg_well)
+        border_w: th.hair
+        border: .Some(p.border_control)
+        radius: RADIUS_SM
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_32 }, align: .Center, style: st }) { mut v =>
+        icon_button(mut v, th, "dec", IconButton { name: "Decrease ${step.label}", icon: .Minus, size: CONTROL_32, glyph: ICON_12, disabled: !step.can_decrease }, move on_decrease)
+        v.row("value", ui.Box { w: .Hug, h: .Fill, min_w: 56.0, gap: SP_4, align: .Center, justify: .Center }) { mut v =>
+            text_hug(mut v, "num", step.value, font_tabular(TYPE_BODY), LINE_BODY, p.text_primary)
+            if step.unit.len() > 0u64 {
+                text_hug(mut v, "unit", step.unit, font_caption(), LINE_BODY, p.text_muted)
+            }
+        }
+        icon_button(mut v, th, "inc", IconButton { name: "Increase ${step.label}", icon: .Plus, size: CONTROL_32, glyph: ICON_12, disabled: !step.can_increase }, move on_increase)
+    }
+}
+
+/// Checkbox with its label as one 32 pt target. The control is `<key>/action`.
+pub fn checkbox_row<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, checked: bool, move on_toggle: Msg) {
+    let p = th.pal
+    let action_id = v.scope_id().child(key).child("action")
+    let action_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(p.text_primary)
+        font: font_body()
+        text_trim: .Cap
+        pad: ui.Insets { left: 28.0, top: 0.0, right: SP_4, bottom: 0.0 }
+    })
+    let mark_st = v.style(ui.Style {
+        bg: .Some(if checked { p.signal_on } else { p.bg_well })
+        hover_bg: .Some(if checked { p.signal_on_hover } else { p.bg_hover })
+        border_w: th.hair
+        border: .Some(if checked { p.signal_on_hover } else { p.border_control })
+        radius: RADIUS_XS
+        inherit_hover: true
+        focus_for: action_id
+    })
+    let side = th.snap(18.0)
+    let lead_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: th.snap((CONTROL_32 - side) * 0.5), right: 0.0, bottom: 0.0 } })
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_32 } }) { mut v =>
+        v.button_box("action", label, .Hug, .Fill, action_st, move on_toggle)
+        v.describe_switch(checked)
+        v.col("lead", ui.Box { w: .Fixed { pt: side }, h: .Fill, style: lead_st }) { mut v =>
+            v.decorative()
+            v.stack("mark", ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: mark_st }) { mut v =>
+                if checked {
+                    v.icon("tick", UiIcon.Check.symbol(), ui.Size { w: side, h: side }, ui.IconSpec {
+                        weight: FACE_SEMIBOLD
+                        pt_size: ICON_12
+                        tint: .Color { color: p.text_on_accent }
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+/// Half-open byte range of a title that matched the query.
+@derive(Copy, Eq, Show)
+pub struct MatchSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Clamps `span` to `text`, returning `.None` when it is empty or would cut a UTF-8 character.
+fn clamp_span(text: str, span: MatchSpan, from: u64) -> Option<MatchSpan> {
+    let n = text.len()
+    let start = std.num.max<u64>(span.start, from)
+    let end = std.num.min<u64>(span.end, n)
+    if start >= end { return .None }
+    if !is_char_start(text, start) || !is_char_start(text, end) { return .None }
+    .Some(MatchSpan { start, end })
+}
+
+@budget(max_heap_allocs: 0)
+fn is_char_start(text: str, at: u64) -> bool {
+    at >= text.len() || (text.byte(at) & 0xC0u8) != 0x80u8
+}
+
+/// Everything about a `list_row` but its title and detail.
+@derive(Eq, Show)
+pub struct ListRow {
+    /// Right-aligned metadata such as `App` or `2.4 MB`.
+    pub meta: str = ""
+    pub icon: Option<UiIcon> = Option.None
+    /// One or two letters shown instead of `icon` for apps without one.
+    pub monogram: str = ""
+    pub selected: bool = false
+    /// Detail is a path or file name, so set it in monospace.
+    pub mono_detail: bool = false
+}
+
+/// Selectable 40 pt row for command palette results, files to rename and the like, with an Ice
+/// rail while selected. `detail` is quiet text after the title, such as a path or the new name.
+/// `matches` lights the parts of the title the query hit, in order. The control is `<key>/action`.
+pub fn list_row<Msg>(
+    mut v: ui.View<Msg>,
+    th: Theme,
+    key: str,
+    title: str,
+    detail: str,
+    matches: [MatchSpan],
+    row: ListRow,
+    move on_pick: Msg,
+) {
+    let p = th.pal
+    let action_id = v.scope_id().child(key).child("action")
+    let face = ButtonStyle {
+        bg: if row.selected { p.bg_elevated } else { ui.Color.clear() }
+        hover_bg: if row.selected { p.bg_elevated } else { p.bg_surface }
+        pressed_bg: p.bg_hover
+        border: ui.Color.clear()
+        hover_border: ui.Color.clear()
+        ink: p.text_primary
+        hover_ink: p.text_primary
+    }
+    let action_st = spoken_button_style(mut v)
+    let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 } })
+    let rail_st = v.style(ui.Style {
+        bg: .Some(if row.selected { p.accent_ice } else { ui.Color.clear() })
+        corners: .Capsule
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_40 } }) { mut v =>
+        control_face(mut v, th, face, RADIUS_SM, action_id)
+        v.button_box("action", title, .Fill, .Fill, action_st, move on_pick)
+        v.describe(if row.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, detail)
+        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: SP_12, align: .Center, style: line_st }) { mut v =>
+            v.decorative()
+            v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 16.0 }, style: rail_st })
+            if row.icon is .Some(icon) {
+                ui_icon(mut v, "icon", icon, ICON_16, if row.selected { p.text_primary } else { p.text_secondary })
+            } else if row.monogram.len() > 0u64 {
+                monogram(mut v, th, "mono", row.monogram)
+            }
+            let base_st = line_style(mut v, font_body(), p.text_primary)
+            let hit_st = line_style(mut v, font_body_strong(), p.accent_ice)
+            v.row("title", ui.Box { w: .Hug, h: .Fixed { pt: LINE_BODY }, align: .Center }) { mut v =>
+                let n = title.len()
+                let at: u64 = 0u64
+                let part: u64 = 0u64
+                for m in matches {
+                    if clamp_span(title, m, at) is .Some(hit) {
+                        if hit.start > at {
+                            title_run(mut v, part, title[at..hit.start], base_st)
+                            part += 1u64
+                        }
+                        title_run(mut v, part, title[hit.start..hit.end], hit_st)
+                        part += 1u64
+                        at = hit.end
+                    }
+                }
+                if at < n { title_run(mut v, part, title[at..n], base_st) }
+            }
+            text_line(mut v, "detail", detail, if row.mono_detail { font_mono(TYPE_CAPTION) } else { font_caption() }, LINE_CAPTION, p.text_muted)
+            if row.meta.len() > 0u64 {
+                text_hug(mut v, "meta", row.meta, font_caption(), LINE_CAPTION, p.text_muted)
+            }
+        }
+    }
+}
+
+fn title_run<Msg>(mut v: ui.View<Msg>, ix: u64, run: str, st: ui.StyleId) {
+    v.row_ix(ix, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+        v.text_box("t", run, .Hug, .Fixed { pt: LINE_BODY }, st)
+    }
+}
+
+/// Letter tile standing in for an app icon.
+fn monogram<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, letters: str) {
+    let p = th.pal
+    let st = v.style(ui.Style { bg: .Some(p.bg_active), radius: RADIUS_XS })
+    v.row(key, ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        text_hug(mut v, "t", letters, font_caption_strong(), LINE_CAPTION, p.text_primary)
+    }
+}
+
+/// Syntax role of one `CodeSpan`.
+@derive(Copy, Eq, Show)
+pub enum CodeInk {
+    Plain
+    Keyword
+    Text
+    Number
+    Comment
+    Name
+}
+
+/// A run of code with one syntax role.
+@derive(Eq, Show)
+pub struct CodeSpan {
+    pub text: str
+    pub ink: CodeInk = CodeInk.Plain
+}
+
+/// Ink for a syntax role. Hues stay clear of Crimson so code never reads as an action.
+@budget(max_heap_allocs: 0)
+pub fn code_ink(p: OledPalette, ink: CodeInk) -> ui.Color {
+    match ink {
+        CodeInk.Plain => p.text_primary
+        CodeInk.Keyword => p.accent_ice
+        CodeInk.Text => p.signal_emerald
+        CodeInk.Number => p.signal_amber_ink
+        CodeInk.Comment => p.text_muted
+        CodeInk.Name => p.text_secondary
+    }
+}
+
+/// One 20 pt line of code for Peek: a right-aligned line number in a `gutter_w` column, then the
+/// spans after `indent` columns.
+pub fn code_line_row<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, number: u64, gutter_w: f32, indent: u64, spans: [CodeSpan]) {
+    let p = th.pal
+    let font = font_mono(TYPE_BODY)
+    let num_st = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        font: ui.Font.aligned(TYPE_CAPTION, FACE_TABULAR_MONO, .Right)
+        text_trim: .Cap
+    })
+    let cell = v.measure_text("0", font)
+    let lead = SP_16 + indent.to_f32() * cell
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: LINE_BODY }, align: .Center }) { mut v =>
+        v.text_box("num", "$number", .Fixed { pt: gutter_w }, .Fixed { pt: LINE_BODY }, num_st)
+        v.decorative()
+        v.spacer("lead", .Fixed { pt: lead }, .Fixed { pt: 1.0 })
+        for i in 0u64..spans.len() {
+            let st = line_style(mut v, font, code_ink(p, spans[i].ink))
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                v.text_box("t", spans[i].text, .Hug, .Fixed { pt: LINE_BODY }, st)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feedback
+// ---------------------------------------------------------------------------
+
+/// Icon that goes with a tone, so meaning never rests on color alone.
+@budget(max_heap_allocs: 0)
+pub fn tone_icon(tone: Tone) -> UiIcon {
+    match tone {
+        Tone.Neutral | Tone.Ice => .Info
+        Tone.Emerald => .Check
+        Tone.Amber => .Warning
+        Tone.Crimson | Tone.Rose => .Error
+    }
+}
+
+/// Small tinted label for a state that needs a word, such as `Safe test`.
+pub fn status_pill<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, tone: Tone) {
+    let tc = tone_colors(th.pal, tone)
+    let st = v.style(ui.Style {
+        bg: .Some(tc.fill)
+        corners: .Capsule
+        pad: ui.Insets.xy(SP_8, 0.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: st }) { mut v =>
+        text_hug(mut v, "txt", label, ui.Font.sized(TYPE_CAPTION, FACE_MEDIUM), LINE_CAPTION, tc.ink)
+    }
+}
+
+/// Progress of a batch job.
+@derive(Eq, Show)
+pub struct Progress {
+    pub label: str
+    /// Right-aligned count such as `18 of 42`.
+    pub detail: str = ""
+    /// Completed share, clamped to `0..=1`.
+    pub fraction: f32 = 0.0
+}
+
+/// Labelled determinate progress bar. The track is `<key>/track`.
+pub fn progress_bar<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, job: Progress) {
+    let p = th.pal
+    let done = ui.clamp01(job.fraction)
+    let track_st = v.style(ui.Style {
+        bg: .Some(p.bg_active)
+        corners: .Capsule
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(p.accent_ice)
+        corners: .Capsule
+        transition: .Curve(SPRING_SMOOTH)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SP_8 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: SP_12, align: .Center }) { mut v =>
+            text_line(mut v, "label", job.label, font_body(), LINE_BODY, p.text_primary)
+            if job.detail.len() > 0u64 {
+                text_hug(mut v, "detail", job.detail, font_tabular(TYPE_CAPTION), LINE_BODY, p.text_secondary)
+            }
+        }
+        v.grid("track", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: track_st }, [.Fr { n: std.num.max<f32>(done, 0.0001) }, .Fr { n: std.num.max<f32>(1.0 - done, 0.0001) }]) { mut v =>
+            v.describe_range(done * 100.0, 0.0, 100.0)
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+        }
+    }
+}
+
+/// Message shown at the top of a view.
+@derive(Eq, Show)
+pub struct Banner {
+    pub title: str
+    pub body: str = ""
+    pub tone: Tone = Tone.Ice
+}
+
+/// Inline notice with room for actions on the right.
+@inline
+pub fn banner<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, note: Banner, actions: |mut ui.View<Msg>| -> ()) {
+    let p = th.pal
+    let tc = tone_colors(p, note.tone)
+    let st = v.style(ui.Style {
+        bg: .Some(tc.fill)
+        border_w: th.hair
+        border: .Some(tc.border)
+        radius: RADIUS_MD
+        pad: ui.Insets { left: SP_12, top: SP_12, right: SP_12, bottom: SP_12 }
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: SP_12, align: .Center, style: st }) { mut v =>
+        v.describe_live_polite()
+        ui_icon(mut v, "icon", tone_icon(note.tone), ICON_16, tc.ink)
+        v.col("copy", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            text_line(mut v, "title", note.title, font_body_strong(), LINE_BODY, p.text_primary)
+            if note.body.len() > 0u64 {
+                text_block(mut v, "body", note.body, font_caption(), LINE_CAPTION, p.text_secondary)
+            }
+        }
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+            actions(mut v)
+        }
+    }
+}
+
+/// What a view says when it has nothing to list.
+@derive(Eq, Show)
+pub struct EmptyState {
+    pub icon: UiIcon
+    pub title: str
+    pub body: str = ""
+}
+
+/// Centred empty state with the way forward underneath.
+@inline
+pub fn empty_state<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, empty: EmptyState, actions: |mut ui.View<Msg>| -> ()) {
+    let p = th.pal
+    let title_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.aligned(TYPE_SUBTITLE, FACE_SEMIBOLD, .Center), text_trim: .Cap })
+    let body_st = v.style(ui.Style { color: .Some(p.text_secondary), font: ui.Font.aligned(TYPE_BODY, FACE_REGULAR, .Center) })
+    let st = v.style(ui.Style { pad: ui.Insets.all(SP_24) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SP_12, align: .Center, justify: .Center, style: st }) { mut v =>
+        icon_tile(mut v, "tile", empty.icon, CONTROL_48, p.bg_elevated, p.text_secondary)
+        v.col("copy", ui.Box { w: .Fill, h: .Hug, max_w: 360.0, gap: SP_4 }) { mut v =>
+            v.text_box("title", empty.title, .Fill, .Fixed { pt: LINE_SUBTITLE }, title_st)
+            v.describe_heading()
+            if empty.body.len() > 0u64 { v.text_box("body", empty.body, .Fill, .Hug, body_st) }
+        }
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+            actions(mut v)
+        }
+    }
+}
+
+/// Square tile framing an icon.
+pub fn icon_tile<Msg>(mut v: ui.View<Msg>, key: str, icon: UiIcon, side: f32, fill: ui.Color, ink: ui.Color) {
+    let glyph = if side >= CONTROL_48 { ICON_20 } else { ICON_16 }
+    let st = v.style(ui.Style { bg: .Some(fill), radius: if side >= CONTROL_48 { RADIUS_LG } else { RADIUS_MD } })
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.decorative()
+        ui_icon(mut v, "glyph", icon, glyph, ink)
+    }
+}
+
+/// Floating confirmation such as `Copied #4CC9F0`. Announced politely; never takes focus.
+pub fn toast_pill<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, tone: Tone) {
+    let p = th.pal
+    let tc = tone_colors(p, tone)
+    let st = v.style(ui.Style {
+        bg: .Some(p.bg_elevated)
+        border_w: th.hair
+        border: .Some(p.border_default)
+        corners: .Capsule
+        pad: ui.Insets { left: SP_12, top: 0.0, right: 14.0, bottom: 0.0 }
+        shadow_blur: 20.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.40
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_36 }, gap: SP_8, align: .Center, style: st }) { mut v =>
+        v.describe_live_polite()
+        ui_icon(mut v, "icon", tone_icon(tone), ICON_16, tc.ink)
+        text_hug(mut v, "txt", label, font_body(), LINE_BODY, p.text_primary)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Color tools
+// ---------------------------------------------------------------------------
+
+/// Picked color in the history strip: swatch plus code. The control is `<key>/action`.
+pub fn swatch_chip<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, color: ui.Color, code: str, selected: bool, move on_pick: Msg) {
+    let p = th.pal
+    let action_id = v.scope_id().child(key).child("action")
+    let rest = button_style(p, .Secondary, false)
+    let face = if selected {
+        ButtonStyle { bg: p.bg_active, hover_bg: p.bg_active, border: p.accent_ice, hover_border: p.accent_ice, ..rest }
+    } else { rest }
+    let action_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(p.text_primary)
+        font: font_tabular(TYPE_CAPTION)
+        text_trim: .Cap
+        pad: ui.Insets { left: 32.0, top: 0.0, right: SP_12, bottom: 0.0 }
+    })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(color.with_alpha(1.0))
+        border_w: th.hair
+        border: .Some(over_surface(color.with_alpha(1.0), p.text_on_accent, 0.22))
+        radius: RADIUS_XS
+    })
+    let lead_st = v.style(ui.Style { pad: ui.Insets.all(SP_8) })
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_32 } }) { mut v =>
+        control_face(mut v, th, face, RADIUS_SM, action_id)
+        v.button_box("action", code, .Hug, .Fill, action_st, move on_pick)
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.col("lead", ui.Box { w: .Hug, h: .Fill, style: lead_st }) { mut v =>
+            v.decorative()
+            v.rect("chip", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: chip_st })
+        }
+    }
+}
+
+/// One color format or measurement with a copy button. The button is `<key>/copy/action`.
+pub fn readout_copy_row<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, value: str, move on_copy: Msg) {
+    let p = th.pal
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_36 }, gap: SP_12, align: .Center }) { mut v =>
+        let lbl_st = line_style(mut v, font_caption(), p.text_secondary)
+        v.text_box("label", label, .Fixed { pt: 80.0 }, .Fixed { pt: LINE_BODY }, lbl_st)
+        text_line(mut v, "value", value, font_tabular(TYPE_BODY), LINE_BODY, p.text_primary)
+        icon_button(mut v, th, "copy", IconButton { name: "Copy $label", icon: .Copy, size: CONTROL_32 }, move on_copy)
+    }
+}
+
+/// WCAG 2.1 result for normal-size text.
+@derive(Copy, Eq, Show)
+pub enum ContrastLevel {
+    Fail
+    LargeOnly
+    Aa
+    Aaa
+}
+
+/// Classifies a contrast ratio: 3, 4.5 and 7 are the thresholds.
+@budget(max_heap_allocs: 0)
+pub fn contrast_level(ratio: f64) -> ContrastLevel {
+    if ratio >= 7.0 { .Aaa } else if ratio >= 4.5 { .Aa } else if ratio >= 3.0 { .LargeOnly } else { .Fail }
+}
+
+/// Word shown for a contrast level.
+@budget(max_heap_allocs: 0)
+pub fn ContrastLevel.label(level: ContrastLevel) -> str {
+    match level {
+        ContrastLevel.Fail => "Fail"
+        ContrastLevel.LargeOnly => "Large text only"
+        ContrastLevel.Aa => "AA"
+        ContrastLevel.Aaa => "AAA"
+    }
+}
+
+/// Contrast ratio of `fg` on `bg` with its WCAG result.
+pub fn contrast_badge<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, fg: ui.Color, bg: ui.Color) {
+    let p = th.pal
+    let ratio = contrast_ratio(fg, bg)
+    let level = contrast_level(ratio)
+    let tone = match level {
+        ContrastLevel.Fail => Tone.Rose
+        ContrastLevel.LargeOnly => Tone.Amber
+        ContrastLevel.Aa | ContrastLevel.Aaa => Tone.Emerald
+    }
+    let txt = ""
+    txt.push_f64_trimmed(ratio, 2u8)
+    txt.push(":1")
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: LINE_BODY }, gap: SP_8, align: .Center }) { mut v =>
+        text_hug(mut v, "ratio", txt, font_tabular(TYPE_BODY), LINE_BODY, p.text_primary)
+        status_pill(mut v, th, "level", level.label(), tone)
+    }
+}

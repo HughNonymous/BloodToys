@@ -1,23 +1,13 @@
-/// Shared OLED-native `pkg/ui` components generic over `<Msg>`.
-/// All containers use scoped `ui.View<Msg>` builders and DirectWrite-safe
-/// geometric primitives (zero `CAP_ICONS` or emoji glyphs).
+/// BloodToys components: buttons, switches, segments, keycaps, headings, navigation, cards,
+/// settings rows, zone previews and stat tiles. Each one takes the window's `Theme`.
 namespace bloodtoys.ui_kit
 
 // ---------------------------------------------------------------------------
-// Shared data types & pure helpers
+// Zone rectangles and shortcut text
 // ---------------------------------------------------------------------------
 
-/// Visual hierarchy variant for `action_button`.
-@derive(Copy, Eq, Show)
-pub enum ButtonVariant {
-    Primary
-    Secondary
-    Ghost
-    Danger
-}
-
-/// Normalized (`0.0..=1.0`) zone rectangle passed to `mini_zone_preview`.
-/// Keeps `ui_kit` decoupled from `bloodtoys.zones` monitor pixel geometry.
+/// Zone rectangle in fractions of the work area, for `mini_zone_preview`. Keeps `ui_kit` free of
+/// `bloodtoys.zones` pixel geometry.
 @derive(Copy, Eq, Show)
 pub struct NormalizedRect {
     pub x: f32
@@ -102,792 +92,696 @@ pub fn split_shortcut_keys(shortcut: str) -> Vec<str> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Dividers & Surface Container
-// ---------------------------------------------------------------------------
-
-/// Emits a crisp decorative 1 pt horizontal hairline divider spanning its parent width.
-pub fn divider_h<Msg>(mut v: ui.View<Msg>, key: str) {
-    let p = OLED_DARK
-    let st = v.style(ui.Style {
-        bg: .Some(p.border_subtle)
-        corners: .Sharp
-    })
-    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st }) { mut v =>
-        v.decorative()
+/// Turns a virtual-key name into what is printed on the key: `Oem3` is `~`.
+pub fn format_key_label(token: str) -> str {
+    match token {
+        "Oem1" => ";"
+        "Oem2" => "/"
+        "Oem3" => "~"
+        "Oem4" => "["
+        "Oem5" => "\\"
+        "Oem6" => "]"
+        "Oem7" => "'"
+        "OemPlus" => "+"
+        "OemMinus" => "-"
+        "OemComma" => ","
+        "OemPeriod" => "."
+        "Control" => "Ctrl"
+        "Windows" | "LWin" | "RWin" => "Win"
+        "Escape" => "Esc"
+        "Return" => "Enter"
+        "Delete" => "Del"
+        "Insert" => "Ins"
+        "PageUp" | "Prior" => "PgUp"
+        "PageDown" | "Next" => "PgDn"
+        "Back" => "Backspace"
+        _ => token.clone()
     }
 }
 
-/// Emits a crisp decorative 1 pt vertical hairline divider spanning its parent height.
-pub fn divider_v<Msg>(mut v: ui.View<Msg>, key: str) {
-    let p = OLED_DARK
-    let st = v.style(ui.Style {
-        bg: .Some(p.border_subtle)
-        corners: .Sharp
-    })
-    v.col(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st }) { mut v =>
-        v.decorative()
-    }
-}
-
-/// Flat-elevated OLED surface card with 1 pt hairline border and generous padding.
-@inline
-pub fn surface_card<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    pad: f32,
-    gap: f32,
-    body: |mut ui.View<Msg>| -> (),
-) {
-    let p = OLED_DARK
-    let st = v.style(ui.Style {
-        bg: .Some(p.bg_surface)
-        border_w: 1.0
-        border: .Some(p.border_subtle)
-        radius: RADIUS_MD
-        pad: ui.Insets.all(pad)
-    })
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap, style: st }) { mut v =>
-        body(mut v)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Brand Mark (geometric BloodToys emblem: no CAP_ICONS, no emoji)
-// ---------------------------------------------------------------------------
-
-/// Distinctive machined BloodToys geometric emblem drawn from crisp rounded rects:
-/// an obsidian squircle housing framing a Forge Crimson monolith and twin stacked
-/// utility tiles (evoking the signature workspace grid).
-pub fn brand_mark<Msg>(mut v: ui.View<Msg>, key: str, size: f32) {
-    let p = OLED_DARK
-    let s = if std.f32.is_finite(size) && size >= 16.0 { size } else { 24.0 }
-    let pad = std.f32.round(s * 0.18)
-    let gap = std.num.max<f32>(2.0, std.f32.round(s * 0.10))
-    let inner = std.num.max<f32>(6.0, s - pad * 2.0 - 2.0)
-    let left_w = std.num.max<f32>(3.0, std.f32.round((inner - gap) * 0.48))
-    let right_w = std.num.max<f32>(3.0, inner - gap - left_w)
-    let tile_h = std.num.max<f32>(2.0, std.f32.floor((inner - gap) * 0.5))
-    let bottom_h = std.num.max<f32>(2.0, inner - gap - tile_h)
-    let outer_r = std.num.max<f32>(4.0, std.f32.round(s * 0.24))
-    let cell_r = std.num.max<f32>(1.5, std.f32.round(s * 0.08))
-
-    let frame_st = v.style(ui.Style {
-        bg: .Some(over_surface(p.bg_void, p.accent_crimson, 0.12))
-        border_w: 1.0
-        border: .Some(over_surface(p.bg_surface, p.accent_crimson, 0.52))
-        radius: outer_r
-        corners: .Squircle
-        pad: ui.Insets.all(pad)
-    })
-    let primary_bar_st = v.style(ui.Style {
-        bg: .Some(p.accent_crimson)
-        radius: cell_r
-    })
-    let top_tile_st = v.style(ui.Style {
-        bg: .Some(p.accent_crimson_ink)
-        radius: cell_r
-    })
-    let bottom_tile_st = v.style(ui.Style {
-        bg: .Some(p.accent_ice)
-        radius: cell_r
-    })
-
-    v.row(key, ui.Box { w: .Fixed { pt: s }, h: .Fixed { pt: s }, gap, align: .Center, justify: .Center, style: frame_st }) { mut v =>
-        v.decorative()
-        v.rect("monolith", ui.Box { w: .Fixed { pt: left_w }, h: .Fixed { pt: inner }, style: primary_bar_st })
-        v.col("stack", ui.Box { w: .Fixed { pt: right_w }, h: .Fixed { pt: inner }, gap }) { mut v =>
-            v.rect("top", ui.Box { w: .Fill, h: .Fixed { pt: tile_h }, style: top_tile_st })
-            v.rect("bot", ui.Box { w: .Fill, h: .Fixed { pt: bottom_h }, style: bottom_tile_st })
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Status Pill
-// ---------------------------------------------------------------------------
-
-/// Machined semantic status capsule with indicator dot and cap-trimmed micro label.
-pub fn status_pill<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: Tone) {
-    let p = OLED_DARK
-    let tc = tone_colors(p, tone)
-    let pill_st = v.style(ui.Style {
-        bg: .Some(tc.fill)
-        border_w: 1.0
-        border: .Some(tc.border)
-        corners: .Capsule
-        pad: ui.Insets.xy(8.0, 4.0)
-    })
-    let dot_st = v.style(ui.Style {
-        bg: .Some(tc.dot)
-        corners: .Circle
-    })
-    let text_st = v.style(ui.Style {
-        color: .Some(tc.ink)
-        font: font_tabular(TYPE_MICRO)
-        text_trim: .Cap
-    })
-    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: pill_st }) { mut v =>
-        v.rect("dot", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: dot_st })
-        v.text("lbl", label, text_st)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tactile Keycaps
-// ---------------------------------------------------------------------------
-
-/// Renders one tactile recessed OLED keycap in `FACE_TABULAR_MONO`.
-pub fn keycap<Msg>(mut v: ui.View<Msg>, key: str, label: str) {
-    let p = OLED_DARK
-    let cap_st = v.style(ui.Style {
-        bg: .Some(p.bg_well)
-        border_w: 1.0
-        border: .Some(p.border_default)
-        radius: 5.0
-        pad: ui.Insets.xy(7.0, 3.0)
-        shadow_dy: 1.0
-        shadow_blur: 0.5
-        shadow_alpha: 0.35
-    })
-    let text_st = v.style(ui.Style {
-        color: .Some(p.text_primary)
-        font: font_tabular_centered(11.0)
-        text_trim: .Cap
-    })
-    v.row(key, ui.Box {
-        w: .Hug
-        h: .Fixed { pt: 22.0 }
-        min_w: 22.0
-        align: .Center
-        justify: .Center
-        style: cap_st
-    }) { mut v =>
-        v.text("k", label, text_st)
-    }
-}
-
-/// Splits a shortcut string like `"Ctrl+Alt+Shift+Space"` into individual tactile keycaps.
-pub fn keycap_combo<Msg>(mut v: ui.View<Msg>, key: str, shortcut: str) {
+/// Formats a chord as plain text, such as `Alt Space`.
+pub fn format_shortcut(shortcut: str) -> str {
+    let out = ""
     let keys = split_shortcut_keys(shortcut)
-    if keys.len() == 0u64 { return }
-    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-        for i in 0u64..keys.len() {
-            v.row_ix(i, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
-                keycap(mut v, "cap", keys[i])
-            }
+    for i in 0u64..keys.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(format_key_label(keys[i]))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Buttons
+// ---------------------------------------------------------------------------
+
+/// Weight of an action. Use one `Primary` per view.
+@derive(Copy, Eq, Show)
+pub enum ButtonVariant {
+    Primary
+    Secondary
+    Ghost
+    Danger
+}
+
+/// Resolved paint of a button across its states.
+@derive(Eq)
+pub struct ButtonStyle {
+    pub bg: ui.Color
+    pub hover_bg: ui.Color
+    pub pressed_bg: ui.Color
+    pub border: ui.Color
+    pub hover_border: ui.Color
+    pub ink: ui.Color
+    pub hover_ink: ui.Color
+}
+
+/// Paint for `variant`, or for an unavailable button when `disabled`.
+@budget(max_heap_allocs: 0)
+pub fn button_style(p: OledPalette, variant: ButtonVariant, disabled: bool) -> ButtonStyle {
+    if disabled {
+        let ghost = variant is ButtonVariant.Ghost
+        let fill = if ghost { ui.Color.clear() } else { p.bg_disabled }
+        let edge = if ghost { ui.Color.clear() } else { p.border_disabled }
+        return ButtonStyle {
+            bg: fill, hover_bg: fill, pressed_bg: fill
+            border: edge, hover_border: edge
+            ink: p.text_disabled, hover_ink: p.text_disabled
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Editorial Section Headers
-// ---------------------------------------------------------------------------
-
-/// Descriptor for `section_header` (avoids positional `str` argument transposition).
-@derive(Eq, Show)
-pub struct SectionHeader {
-    pub eyebrow: str = ""
-    pub title: str
-    pub subtitle: str = ""
-}
-
-/// Sharp editorial section heading with optional muted micro-eyebrow and subtitle.
-pub fn section_header<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    header: SectionHeader,
-) {
-    let p = OLED_DARK
-    let eye_st = v.style(ui.Style {
-        color: .Some(p.text_muted)
-        font: font_micro()
-    })
-    let title_st = v.style(ui.Style {
-        color: .Some(p.text_primary)
-        font: font_display()
-    })
-    let sub_st = v.style(ui.Style {
-        color: .Some(p.text_secondary)
-        font: font_body()
-    })
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        if header.eyebrow.len() > 0u64 {
-            v.text("eyebrow", header.eyebrow, eye_st)
-        }
-        v.text("title", header.title, title_st)
-        if header.subtitle.len() > 0u64 {
-            v.text("subtitle", header.subtitle, sub_st)
-        }
-    }
-}
-
-/// Secondary subsection heading (`TYPE_TITLE`) for grouping settings inside a view.
-pub fn subsection_header<Msg>(mut v: ui.View<Msg>, key: str, title: str, subtitle: str) {
-    let p = OLED_DARK
-    let title_st = v.style(ui.Style {
-        color: .Some(p.text_primary)
-        font: font_title()
-    })
-    let sub_st = v.style(ui.Style {
-        color: .Some(p.text_secondary)
-        font: font_caption()
-    })
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-        v.text("title", title, title_st)
-        if subtitle.len() > 0u64 {
-            v.text("subtitle", subtitle, sub_st)
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Left Navigation Rail Item
-// ---------------------------------------------------------------------------
-
-/// Descriptor for one left-rail navigation entry (`nav_rail_item`).
-@derive(Eq, Show)
-pub struct NavRailItem {
-    pub label: str
-    pub badge: str = ""
-    pub active: bool = false
-    pub enabled_dot: bool = false
-}
-
-/// Left-rail navigation button with a 3 pt Forge Crimson active pill indicator,
-/// live module status dot, optional trailing badge, and zero-rebuild paint hover.
-pub fn nav_rail_item<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    item: NavRailItem,
-    move on_click: Msg,
-) {
-    let p = OLED_DARK
-    let item_id = v.scope_id().child(key)
-    let row_st = v.style(ui.Style {
-        bg: .Some(if item.active { p.bg_elevated } else { ui.Color.clear() })
-        hover_bg: .Some(if item.active { p.bg_elevated } else { p.bg_hover })
-        pressed_bg: .Some(p.bg_active)
-        border_w: if item.active { 1.0 } else { 0.0 }
-        border: if item.active { .Some(p.border_subtle) } else { .None }
-        radius: RADIUS_SM
-        pad: ui.Insets { left: 6.0, top: 0.0, right: 10.0, bottom: 0.0 }
-        focus_for: item_id
-    })
-    let bar_st = v.style(ui.Style {
-        bg: .Some(if item.active { p.accent_crimson } else { ui.Color.clear() })
-        corners: .Capsule
-        transition: .Curve(SPRING_SMOOTH)
-    })
-    let dot_st = v.style(ui.Style {
-        bg: .Some(if item.enabled_dot { p.signal_emerald } else { p.border_strong })
-        corners: .Circle
-    })
-    let label_st = v.style(ui.Style {
-        color: .Some(if item.active { p.text_primary } else { p.text_secondary })
-        hover_color: .Some(p.text_primary)
-        inherit_hover: true
-        font: ui.Font.sized(TYPE_BODY, if item.active { FACE_SEMIBOLD } else { FACE_REGULAR })
-        text_trim: .Cap
-    })
-    let badge_box_st = v.style(ui.Style {
-        bg: .Some(p.bg_well)
-        border_w: 1.0
-        border: .Some(p.border_subtle)
-        radius: RADIUS_XS
-        pad: ui.Insets.xy(5.0, 2.0)
-    })
-    let badge_txt_st = v.style(ui.Style {
-        color: .Some(p.text_muted)
-        font: font_tabular(TYPE_MICRO)
-        text_trim: .Cap
-    })
-
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, style: row_st }) { mut v =>
-        v.on_click(move on_click)
-        v.describe(if item.active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, item.label)
-        v.rect("indicator", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st })
-        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
-        v.text("label", item.label, label_st)
-        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-        if item.badge.len() > 0u64 {
-            v.row("badge", ui.Box { w: .Hug, h: .Hug, align: .Center, style: badge_box_st }) { mut v =>
-                v.decorative()
-                v.text("txt", item.badge, badge_txt_st)
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Machined Toggle Switch
-// ---------------------------------------------------------------------------
-
-/// Machined OLED toggle switch with Forge Crimson active track and smooth spring thumb.
-pub fn toggle_switch<Msg>(mut v: ui.View<Msg>, key: str, on: bool, move on_toggle: Msg) {
-    toggle_switch_toned(mut v, key, on, .Crimson, move on_toggle)
-}
-
-/// Machined OLED toggle switch parameterized by active accent `tone` (e.g. `Crimson` or `Emerald`).
-pub fn toggle_switch_toned<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    on: bool,
-    tone: Tone,
-    move on_toggle: Msg,
-) {
-    let p = OLED_DARK
-    let track_w: f32 = 40.0
-    let track_h: f32 = 22.0
-    let thumb_d: f32 = 16.0
-    let inset: f32 = 3.0
-    let travel: f32 = track_w - thumb_d - inset * 2.0
-
-    let active_bg = match tone {
-        Tone.Emerald => over_surface(p.bg_surface, p.signal_emerald, 0.78)
-        Tone.Ice => over_surface(p.bg_surface, p.accent_ice, 0.78)
-        Tone.Amber => over_surface(p.bg_surface, p.signal_amber, 0.80)
-        Tone.Rose => p.accent_crimson
-        Tone.Crimson => p.accent_crimson
-        Tone.Neutral => p.bg_active
-    }
-    let active_border = match tone {
-        Tone.Emerald => over_surface(p.bg_surface, p.signal_emerald, 0.90)
-        Tone.Ice => over_surface(p.bg_surface, p.accent_ice, 0.90)
-        Tone.Amber => over_surface(p.bg_surface, p.signal_amber, 0.90)
-        Tone.Rose => p.accent_crimson_hover
-        Tone.Crimson => p.accent_crimson_hover
-        Tone.Neutral => p.border_strong
-    }
-
-    let sw_id = v.scope_id().child(key)
-    let track_st = v.style(ui.Style {
-        corners: .Capsule
-        bg: .Some(if on { active_bg } else { p.bg_well })
-        hover_bg: .Some(if on { active_border } else { p.bg_hover })
-        border_w: 1.0
-        border: .Some(if on { active_border } else { p.border_default })
-        focus_for: sw_id
-        transition: .Curve(SPRING_SMOOTH)
-    })
-    let left_pad = if on { inset + travel } else { inset }
-    let right_pad = if on { inset } else { inset + travel }
-    let rail_st = v.style(ui.Style {
-        pad: ui.Insets { left: left_pad, top: inset, right: right_pad, bottom: inset }
-    })
-    let thumb_st = v.style(ui.Style {
-        corners: .Circle
-        bg: .Some(if on { p.text_on_accent } else { p.text_secondary })
-        shadow_blur: 2.0
-        shadow_dy: 0.5
-        shadow_alpha: 0.30
-        transition: .Curve(SPRING_SMOOTH)
-    })
-
-    v.stack(key, ui.Box { w: .Fixed { pt: track_w }, h: .Fixed { pt: track_h }, style: track_st }) { mut v =>
-        v.on_click(move on_toggle)
-        v.describe_switch(on)
-        v.col("rail", ui.Box { w: .Fill, h: .Fill, style: rail_st }) { mut v =>
-            v.decorative()
-            v.rect("thumb", ui.Box { w: .Fixed { pt: thumb_d }, h: .Fixed { pt: thumb_d }, style: thumb_st })
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Setting Row
-// ---------------------------------------------------------------------------
-
-/// Clean horizontal settings row with title, optional description, and right-aligned control slot.
-@inline
-pub fn setting_row<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    desc: str,
-    right_content: |mut ui.View<Msg>| -> (),
-) {
-    let p = OLED_DARK
-    let row_st = v.style(ui.Style {
-        pad: ui.Insets.xy(0.0, SP_8)
-    })
-    let label_st = v.style(ui.Style {
-        color: .Some(p.text_primary)
-        font: font_body_medium()
-    })
-    let desc_st = v.style(ui.Style {
-        color: .Some(p.text_secondary)
-        font: font_caption()
-    })
-
-    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 44.0, gap: SP_16, align: .Center, style: row_st }) { mut v =>
-        v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-            v.text("label", label, label_st)
-            if desc.len() > 0u64 {
-                v.text("desc", desc, desc_st)
-            }
-        }
-        v.row("control", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
-            right_content(mut v)
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Module Toggle Card
-// ---------------------------------------------------------------------------
-
-/// Descriptor for one BloodToys module card rendered by `module_toggle_card`.
-@derive(Eq, Show)
-pub struct ModuleCard {
-    pub title: str
-    pub subtitle: str
-    pub hotkey: str = ""
-    pub enabled: bool = false
-    pub status: str = ""
-}
-
-/// Flat-elevated OLED dashboard card for one BloodToys module: status indicator,
-/// toggle switch, description, hairline divider, hotkey keycaps, and `Configure >` trigger.
-pub fn module_toggle_card<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    card: ModuleCard,
-    move on_toggle: Msg,
-    move on_open: Msg,
-) {
-    let p = OLED_DARK
-    let card_st = v.style(ui.Style {
-        bg: .Some(p.bg_surface)
-        border_w: 1.0
-        border: .Some(if card.enabled { p.border_default } else { p.border_subtle })
-        hover_border: .Some(p.border_strong)
-        radius: RADIUS_MD
-        pad: ui.Insets.all(SP_16)
-    })
-    let dot_st = v.style(ui.Style {
-        bg: .Some(if card.enabled { p.signal_emerald } else { p.border_strong })
-        corners: .Circle
-    })
-    let title_st = v.style(ui.Style {
-        color: .Some(p.text_primary)
-        font: font_subtitle()
-    })
-    let sub_st = v.style(ui.Style {
-        color: .Some(p.text_secondary)
-        font: font_body()
-    })
-    let open_id = v.scope_id().child(key).child("footer").child("open")
-    let open_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(p.bg_hover)
-        pressed_bg: .Some(p.bg_active)
-        radius: RADIUS_SM
-        pad: ui.Insets.xy(10.0, 4.0)
-        focus_for: open_id
-    })
-    let open_txt_st = v.style(ui.Style {
-        color: .Some(p.text_secondary)
-        hover_color: .Some(p.text_primary)
-        inherit_hover: true
-        font: ui.Font.sized(TYPE_CAPTION, FACE_MEDIUM)
-        text_trim: .Cap
-    })
-
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SP_12, style: card_st }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: SP_10, align: .Center }) { mut v =>
-            v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
-            v.text("title", card.title, title_st)
-            if card.status.len() > 0u64 {
-                status_pill(mut v, "status", card.status, if card.enabled { .Emerald } else { .Neutral })
-            }
-            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-            toggle_switch(mut v, "toggle", card.enabled, move on_toggle)
-        }
-        v.text_box("subtitle", card.subtitle, .Fill, .Hug, sub_st)
-        divider_h(mut v, "sep")
-        v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
-            if card.hotkey.len() > 0u64 {
-                keycap_combo(mut v, "hotkey", card.hotkey)
-            }
-            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-            v.row("open", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: open_st }) { mut v =>
-                v.on_click(move on_open)
-                v.text("lbl", "Configure >", open_txt_st)
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Action Button
-// ---------------------------------------------------------------------------
-
-priv fn button_variant_styles(
-    p: OledPalette,
-    variant: ButtonVariant,
-) -> (ui.Color, ui.Color, ui.Color, ui.Color, ui.Color, ui.Color, ui.Color, f32) {
     match variant {
-        ButtonVariant.Primary => (
-            p.accent_crimson,
-            p.accent_crimson_hover,
-            p.accent_crimson_pressed,
-            p.accent_crimson_hover,
-            p.accent_crimson_hover,
-            p.text_on_accent,
-            p.text_on_accent,
-            1.0,
-        )
-        ButtonVariant.Secondary => (
-            p.bg_elevated,
-            p.bg_hover,
-            p.bg_active,
-            p.border_default,
-            p.border_strong,
-            p.text_primary,
-            p.text_primary,
-            1.0,
-        )
-        ButtonVariant.Ghost => (
-            ui.Color.clear(),
-            p.bg_hover,
-            p.bg_active,
-            ui.Color.clear(),
-            ui.Color.clear(),
-            p.text_secondary,
-            p.text_primary,
-            0.0,
-        )
-        ButtonVariant.Danger => (
-            over_surface(p.bg_surface, p.signal_rose, 0.14),
-            over_surface(p.bg_surface, p.signal_rose, 0.22),
-            over_surface(p.bg_surface, p.signal_rose, 0.30),
-            over_surface(p.bg_surface, p.signal_rose, 0.42),
-            p.signal_rose,
-            p.signal_rose,
-            p.signal_rose,
-            1.0,
-        )
-    }
-}
-
-/// Interactive OLED push button (`Primary`, `Secondary`, `Ghost`, or `Danger`).
-pub fn action_button<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    variant: ButtonVariant,
-    move on_click: Msg,
-) {
-    let p = OLED_DARK
-    let (bg, hover_bg, pressed_bg, border, hover_border, fg, hover_fg, border_w) = button_variant_styles(p, variant)
-    let id = v.scope_id().child(key)
-    let st = v.style(ui.Style {
-        bg: .Some(bg)
-        hover_bg: .Some(hover_bg)
-        pressed_bg: .Some(pressed_bg)
-        border_w
-        border: if border_w > 0.0 { .Some(border) } else { .None }
-        hover_border: if border_w > 0.0 { .Some(hover_border) } else { .None }
-        color: .Some(fg)
-        hover_color: .Some(hover_fg)
-        font: ui.Font.aligned(TYPE_BODY, if variant is ButtonVariant.Primary { FACE_SEMIBOLD } else { FACE_MEDIUM }, .Center)
-        text_trim: .Cap
-        radius: RADIUS_SM
-        pad: ui.Insets.xy(14.0, 6.0)
-        focus_for: id
-    })
-    v.button_box(key, label, .Hug, .Fixed { pt: 32.0 }, st, move on_click)
-}
-
-/// Non-interactive disabled push button retaining identical geometry to `action_button`.
-pub fn action_button_disabled<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    variant: ButtonVariant,
-) {
-    let p = OLED_DARK
-    let (bg, _, _, border, _, fg, _, border_w) = button_variant_styles(p, variant)
-    let st = v.style(ui.Style {
-        bg: .Some(bg)
-        border_w
-        border: if border_w > 0.0 { .Some(border) } else { .None }
-        radius: RADIUS_SM
-        pad: ui.Insets.xy(14.0, 6.0)
-        opacity: 0.45
-    })
-    let lbl_st = v.style(ui.Style {
-        color: .Some(fg)
-        font: ui.Font.aligned(TYPE_BODY, FACE_MEDIUM, .Center)
-        text_trim: .Cap
-    })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
-        v.describe(ui.DISABLED, label)
-        v.text("lbl", label, lbl_st)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Segmented Control Bar
-// ---------------------------------------------------------------------------
-
-/// Recessed obsidian segmented selector bar; calls `on_select(index)` on click.
-pub fn segmented_bar<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    labels: [str],
-    selected: u64,
-    on_select: |u64| -> Msg,
-) {
-    if labels.len() == 0u64 { return }
-    let p = OLED_DARK
-    let shell_st = v.style(ui.Style {
-        bg: .Some(p.bg_well)
-        border_w: 1.0
-        border: .Some(p.border_subtle)
-        radius: 8.0
-        pad: ui.Insets.all(2.0)
-    })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 2.0, align: .Center, style: shell_st }) { mut v =>
-        for i in 0u64..labels.len() {
-            let is_sel = i == selected
-            let seg_st = v.style(ui.Style {
-                bg: .Some(if is_sel { p.bg_elevated } else { ui.Color.clear() })
-                hover_bg: .Some(if is_sel { p.bg_elevated } else { p.bg_hover })
-                pressed_bg: .Some(p.bg_active)
-                border_w: if is_sel { 1.0 } else { 0.0 }
-                border: if is_sel { .Some(p.border_default) } else { .None }
-                radius: RADIUS_SM
-                pad: ui.Insets.xy(10.0, 4.0)
-                transition: .Curve(SPRING_SMOOTH)
-            })
-            let txt_st = v.style(ui.Style {
-                color: .Some(if is_sel { p.text_primary } else { p.text_secondary })
-                hover_color: .Some(p.text_primary)
-                inherit_hover: true
-                font: ui.Font.aligned(TYPE_CAPTION, if is_sel { FACE_SEMIBOLD } else { FACE_MEDIUM }, .Center)
-                text_trim: .Cap
-            })
-            v.row_ix(i, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: seg_st }) { mut v =>
-                v.on_click(on_select(i))
-                v.describe(if is_sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, labels[i])
-                v.text("lbl", labels[i], txt_st)
-            }
+        ButtonVariant.Primary => ButtonStyle {
+            bg: p.accent_crimson
+            hover_bg: p.accent_crimson_hover
+            pressed_bg: p.accent_crimson_pressed
+            border: over_surface(p.accent_crimson, p.text_on_accent, 0.14)
+            hover_border: over_surface(p.accent_crimson_hover, p.text_on_accent, 0.20)
+            ink: p.text_on_accent
+            hover_ink: p.text_on_accent
+        }
+        ButtonVariant.Secondary => ButtonStyle {
+            bg: p.bg_elevated
+            hover_bg: p.bg_hover
+            pressed_bg: p.bg_active
+            border: p.border_default
+            hover_border: p.border_strong
+            ink: p.text_primary
+            hover_ink: p.text_primary
+        }
+        ButtonVariant.Ghost => ButtonStyle {
+            bg: ui.Color.clear()
+            hover_bg: p.bg_hover
+            pressed_bg: p.bg_active
+            border: ui.Color.clear()
+            hover_border: ui.Color.clear()
+            ink: p.text_secondary
+            hover_ink: p.text_primary
+        }
+        ButtonVariant.Danger => ButtonStyle {
+            bg: p.bg_elevated
+            hover_bg: over_surface(p.bg_elevated, p.signal_rose, 0.16)
+            pressed_bg: over_surface(p.bg_elevated, p.signal_rose, 0.26)
+            border: p.border_default
+            hover_border: over_surface(p.bg_elevated, p.signal_rose, 0.50)
+            ink: p.signal_rose
+            hover_ink: p.signal_rose
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Miniature FancyZones Layout Preview (independent of `core/zones`)
-// ---------------------------------------------------------------------------
-
-/// Renders a scaled proportional miniature of any normalized FancyZones layout
-/// (`0.0..=1.0` coordinates) with obsidian zone wells, crisp hairline borders,
-/// and `accent_color` highlight on `active_idx`.
-pub fn mini_zone_preview<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    width: f32,
-    height: f32,
-    rects: [NormalizedRect],
-    active_idx: Option<u64>,
-    accent_color: ui.Color,
-) {
-    let p = OLED_DARK
-    let w = if std.f32.is_finite(width) && width >= 32.0 { width } else { 160.0 }
-    let h = if std.f32.is_finite(height) && height >= 20.0 { height } else { 90.0 }
-    let frame_pad: f32 = 5.0
-    let inner_w = std.num.max<f32>(8.0, w - frame_pad * 2.0 - 2.0)
-    let inner_h = std.num.max<f32>(8.0, h - frame_pad * 2.0 - 2.0)
-
-    let bezel_st = v.style(ui.Style {
-        bg: .Some(p.bg_void)
-        border_w: 1.0
-        border: .Some(p.border_default)
-        radius: RADIUS_SM
-        pad: ui.Insets.all(frame_pad)
-        clip_children: true
+/// Painted body of a control, declared before its button inside the same `stack`. The button
+/// stays transparent, so glyphs layered beside its label never skew its padding, and keyboard
+/// focus draws a ring without also looking pressed.
+fn control_face<Msg>(mut v: ui.View<Msg>, th: Theme, s: ButtonStyle, radius: f32, action: ui.Id) {
+    let st = v.style(ui.Style {
+        bg: .Some(s.bg)
+        hover_bg: .Some(s.hover_bg)
+        pressed_bg: .Some(s.pressed_bg)
+        border_w: th.hair
+        border: .Some(s.border)
+        hover_border: .Some(s.hover_border)
+        radius
+        inherit_hover: true
+        focus_for: action
     })
-    let idle_zone_st = v.style(ui.Style {
-        bg: .Some(p.bg_elevated)
-        border_w: 1.0
-        border: .Some(p.border_default)
-        radius: 3.0
-    })
-    let active_zone_st = v.style(ui.Style {
-        bg: .Some(over_surface(p.bg_surface, accent_color, 0.24))
-        border_w: 1.5
-        border: .Some(accent_color)
-        radius: 3.0
-    })
+    v.rect("face", ui.Box { w: .Fill, h: .Fill, style: st })
+    v.decorative()
+}
 
-    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: bezel_st }) { mut v =>
-        v.decorative()
-        for i in 0u64..rects.len() {
-            let r = rects[i].clamped()
-            if !(r.w > 0.0 && r.h > 0.0) { continue }
-            let raw_x = r.x * inner_w
-            let raw_y = r.y * inner_h
-            let raw_w = r.w * inner_w
-            let raw_h = r.h * inner_h
-            let gx = if raw_w > 8.0 { 1.5 } else { 0.0 }
-            let gy = if raw_h > 8.0 { 1.5 } else { 0.0 }
-            let px = raw_x + gx
-            let py = raw_y + gy
-            let pw = std.num.max<f32>(2.0, raw_w - gx * 2.0)
-            let ph = std.num.max<f32>(2.0, raw_h - gy * 2.0)
-            let is_active = match active_idx {
-                .Some(ix) => ix == i
-                .None => false
-            }
-            let pos_st = v.style(ui.Style {
-                pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 }
+/// Transparent button whose label is only spoken.
+fn spoken_button_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font_spoken_only() })
+}
+
+/// A text button. Only `label` is required.
+@derive(Eq, Show)
+pub struct Button {
+    pub label: str
+    pub variant: ButtonVariant = ButtonVariant.Secondary
+    /// Glyph before the label.
+    pub icon: Option<UiIcon> = Option.None
+    /// Glyph after the label, such as `ChevronRight` on a button that opens a page.
+    pub trailing: Option<UiIcon> = Option.None
+    /// Full accessible name when `label` alone is ambiguous on the page.
+    pub name: str = ""
+    pub height: f32 = CONTROL_32
+    /// Unavailable: keeps its place and its button role, but sends nothing.
+    pub disabled: bool = false
+}
+
+/// Push button sending `on_press`. The control is `<key>/action`.
+pub fn action_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Button, move on_press: Msg) {
+    let s = button_style(th.pal, button.variant, button.disabled)
+    let action_id = v.scope_id().child(key).child("action")
+    let face = if button.variant is ButtonVariant.Primary { FACE_SEMIBOLD } else { FACE_MEDIUM }
+    let edge = if button.height < CONTROL_32 { SP_8 } else { SP_12 }
+    let slot = edge * 2.0 + ICON_16
+    let label_font = ui.Font.sized(TYPE_BODY, face)
+    let pad = ui.Insets {
+        left: if button.icon is .Some(_) { edge + ICON_16 + SP_8 } else { edge }
+        top: 0.0
+        right: if button.trailing is .Some(_) { edge + ICON_12 + SP_4 } else { edge }
+        bottom: 0.0
+    }
+    // The painted label names the button. A longer name is spoken from a zero-size label instead.
+    let renamed = button.name.len() > 0u64 && button.name != button.label
+    let action_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(s.ink)
+        hover_color: .Some(s.hover_ink)
+        font: if renamed { font_spoken_only() } else { label_font }
+        text_trim: .Cap
+        pad
+    })
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: button.height } }) { mut v =>
+        control_face(mut v, th, s, RADIUS_SM, action_id)
+        if renamed {
+            v.button_box("action", button.name, .Fill, .Fill, action_st, move on_press)
+        } else {
+            v.button_box("action", button.label, .Hug, .Fill, action_st, move on_press)
+        }
+        if button.disabled { v.describe(ui.DISABLED, "") }
+        if renamed {
+            let label_st = v.style(ui.Style {
+                color: .Some(s.ink)
+                hover_color: .Some(s.hover_ink)
+                inherit_hover: true
+                font: label_font
+                text_trim: .Cap
+                pad
             })
-            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, style: pos_st }) { mut v =>
-                v.rect("zone", ui.Box {
-                    w: .Fixed { pt: pw }
-                    h: .Fixed { pt: ph }
-                    style: if is_active { active_zone_st } else { idle_zone_st }
+            v.text_box("label", button.label, .Hug, .Fill, label_st)
+            v.decorative()
+        }
+        if button.icon is .Some(icon) {
+            overlay_icon(mut v, "icon", icon, slot, button.height, ICON_16, s.ink, s.hover_ink)
+        }
+        if button.trailing is .Some(icon) {
+            v.row("trail", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                v.decorative()
+                v.icon("glyph", icon.symbol(), ui.Size { w: edge * 2.0 + ICON_12, h: button.height }, ui.IconSpec {
+                    pt_size: ICON_12
+                    tint: .Color { color: s.ink }
                 })
             }
         }
     }
 }
 
+/// An icon-only button. `name` is what a screen reader says.
+@derive(Eq, Show)
+pub struct IconButton {
+    pub name: str
+    pub icon: UiIcon
+    pub variant: ButtonVariant = ButtonVariant.Ghost
+    pub size: f32 = CONTROL_32
+    pub glyph: f32 = ICON_16
+    pub disabled: bool = false
+}
+
+/// Square icon button sending `on_press`. The control is `<key>/action`.
+pub fn icon_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: IconButton, move on_press: Msg) {
+    let s = button_style(th.pal, button.variant, button.disabled)
+    let action_id = v.scope_id().child(key).child("action")
+    let action_st = spoken_button_style(mut v)
+    v.stack(key, ui.Box { w: .Fixed { pt: button.size }, h: .Fixed { pt: button.size } }) { mut v =>
+        control_face(mut v, th, s, RADIUS_SM, action_id)
+        v.button_box("action", button.name, .Fill, .Fill, action_st, move on_press)
+        if button.disabled { v.describe(ui.DISABLED, "") }
+        overlay_icon(mut v, "icon", button.icon, button.size, button.size, button.glyph, s.ink, s.hover_ink)
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Metric Stat Chip (Tabular-Mono KPI)
+// Switch
 // ---------------------------------------------------------------------------
 
-/// Tabular-mono KPI metric chip (e.g. `12 MB RAM`, `120 Hz`, `9 Modules`).
-pub fn metric_stat_chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, tone: Tone) {
-    let p = OLED_DARK
-    let tc = tone_colors(p, tone)
-    let chip_st = v.style(ui.Style {
-        bg: .Some(p.bg_surface)
-        border_w: 1.0
-        border: .Some(p.border_subtle)
-        radius: RADIUS_SM
-        pad: ui.Insets.xy(SP_12, SP_8)
+pub const SWITCH_W: f32 = 44.0
+pub const SWITCH_H: f32 = 24.0
+
+/// Switch in the On green. `label` is its accessible name; the visible label sits beside it.
+/// The control is `<key>/action`.
+pub fn toggle_switch<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, on: bool, move on_toggle: Msg) {
+    toggle_switch_toned(mut v, th, key, label, on, .Emerald, move on_toggle)
+}
+
+/// Switch whose on state takes `tone`: Ice for overlays that draw in Ice, Amber for test modes.
+/// Everything else uses `toggle_switch`.
+pub fn toggle_switch_toned<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, on: bool, tone: Tone, move on_toggle: Msg) {
+    let p = th.pal
+    let (track_on, track_on_hover) = match tone {
+        Tone.Ice => (over_surface(p.bg_surface, p.accent_ice, 0.55), over_surface(p.bg_surface, p.accent_ice, 0.66))
+        Tone.Amber => (over_surface(p.bg_surface, p.signal_amber, 0.62), over_surface(p.bg_surface, p.signal_amber, 0.72))
+        Tone.Neutral | Tone.Emerald | Tone.Crimson | Tone.Rose => (p.signal_on, p.signal_on_hover)
+    }
+    let action_id = v.scope_id().child(key).child("action")
+    let action_st = spoken_button_style(mut v)
+    let off_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(p.bg_well)
+        hover_bg: .Some(p.bg_hover)
+        border_w: th.hair
+        border: .Some(p.border_control)
+        hover_border: .Some(p.text_muted)
+        inherit_hover: true
+        focus_for: action_id
     })
-    let dot_st = v.style(ui.Style {
-        bg: .Some(tc.dot)
+    let on_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(track_on)
+        hover_bg: .Some(track_on_hover)
+        inherit_hover: true
+        opacity: if on { 1.0 } else { 0.0 }
+        transition: .Curve(SPRING_SNAPPY)
+    })
+    let thumb: f32 = 16.0
+    let inset = (SWITCH_H - thumb) * 0.5
+    let far = SWITCH_W - thumb - inset
+    let rail_st = v.style(ui.Style {
+        pad: ui.Insets { left: if on { far } else { inset }, top: inset, right: if on { inset } else { far }, bottom: inset }
+    })
+    let thumb_st = v.style(ui.Style {
         corners: .Circle
+        bg: .Some(if on { p.text_on_accent } else { p.text_secondary })
+        shadow_blur: 3.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.30
+        transition: .Curve(SPRING_SNAPPY)
     })
-    let lbl_st = v.style(ui.Style {
-        color: .Some(p.text_muted)
-        font: font_micro()
-    })
-    let val_st = v.style(ui.Style {
-        color: .Some(p.text_primary)
-        font: font_tabular(TYPE_TITLE)
-    })
-
-    v.col(key, ui.Box { w: .Hug, h: .Hug, min_w: 108.0, gap: 4.0, style: chip_st }) { mut v =>
-        v.row("head", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.rect("dot", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: dot_st })
-            v.text("label", label, lbl_st)
+    v.stack(key, ui.Box { w: .Fixed { pt: SWITCH_W }, h: .Fixed { pt: SWITCH_H } }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, action_st, move on_toggle)
+        v.describe_switch(on)
+        v.rect("off", ui.Box { w: .Fill, h: .Fill, style: off_st })
+        v.decorative()
+        v.rect("on", ui.Box { w: .Fill, h: .Fill, style: on_st })
+        v.decorative()
+        v.col("rail", ui.Box { w: .Fill, h: .Fill, style: rail_st }) { mut v =>
+            v.decorative()
+            v.rect("thumb", ui.Box { w: .Fixed { pt: thumb }, h: .Fixed { pt: thumb }, style: thumb_st })
         }
-        v.text("value", value, val_st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Segmented control
+// ---------------------------------------------------------------------------
+
+/// Segmented control that fills its parent. The selection slides to the picked segment.
+/// Segment `i` is `<key>/items/<labels[i]>`, so labels must be unique.
+pub fn segmented_bar<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, labels: [str], selected: u64, on_select: |u64| -> Msg) {
+    if labels.len() == 0u64 { return }
+    let p = th.pal
+    let track_st = v.style(ui.Style {
+        bg: .Some(p.bg_well)
+        border_w: th.hair
+        border: .Some(p.border_default)
+        radius: RADIUS_MD
+    })
+    let lane_st = v.style(ui.Style { pad: ui.Insets.all(SP_4 * 0.5) })
+    let choice_st = v.style(ui.Style {
+        bg: .Some(p.bg_active)
+        border_w: th.hair
+        border: .Some(p.border_strong)
+        radius: RADIUS_SM
+        transition: .Curve(SPRING_SMOOTH)
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_32 }, style: track_st }) { mut v =>
+        v.row("rail", ui.Box { w: .Fill, h: .Fill, style: lane_st }) { mut v =>
+            v.decorative()
+            for i in 0u64..labels.len() {
+                if i == selected {
+                    v.rect("choice", ui.Box { w: .Fill, h: .Fill, style: choice_st })
+                } else {
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Fill }) { mut _v => }
+                }
+            }
+        }
+        v.row("items", ui.Box { w: .Fill, h: .Fill, style: lane_st }) { mut v =>
+            for i in 0u64..labels.len() {
+                let picked = i == selected
+                let id = v.scope_id().child(labels[i])
+                let item_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(if picked { ui.Color.clear() } else { p.bg_elevated })
+                    pressed_bg: .Some(if picked { ui.Color.clear() } else { p.bg_elevated })
+                    color: .Some(if picked { p.text_primary } else { p.text_secondary })
+                    hover_color: .Some(p.text_primary)
+                    font: ui.Font.aligned(TYPE_BODY, if picked { FACE_SEMIBOLD } else { FACE_REGULAR }, .Center)
+                    text_trim: .Cap
+                    radius: RADIUS_SM
+                    pad: ui.Insets.xy(SP_8, 0.0)
+                    focus_for: id
+                })
+                v.button_box(labels[i], labels[i], .Fill, .Fill, item_st, on_select(i))
+                v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keycaps
+// ---------------------------------------------------------------------------
+
+/// One key. Its width is fixed from the measured label, so a tight row never clips it.
+pub fn keycap<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str) {
+    let p = th.pal
+    let font = ui.Font.aligned(TYPE_CAPTION, FACE_MEDIUM, .Center)
+    let w = std.num.max<f32>(20.0, std.f32.ceil((v.measure_text(label, font) + 12.0) * 0.25) * 4.0)
+    let st = v.style(ui.Style {
+        bg: .Some(p.bg_elevated)
+        border_w: th.hair
+        border: .Some(p.border_default)
+        radius: RADIUS_XS
+    })
+    let ink_st = line_style(mut v, font, p.text_secondary)
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 }, align: .Center, style: st }) { mut v =>
+        v.text_box("k", label, .Fill, .Fixed { pt: LINE_CAPTION }, ink_st)
+    }
+}
+
+/// Chord as a run of keycaps: `"Win+Shift+Oem3"` draws `Win`, `Shift`, `~`.
+pub fn keycap_combo<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, shortcut: str) {
+    let keys = split_shortcut_keys(shortcut)
+    if keys.len() == 0u64 { return }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: SP_4, align: .Center }) { mut v =>
+        for i in 0u64..keys.len() {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                keycap(mut v, th, "cap", format_key_label(keys[i]))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headings
+// ---------------------------------------------------------------------------
+
+/// Title block at the top of a view.
+@derive(Eq, Show)
+pub struct SectionHeader {
+    pub title: str
+    pub subtitle: str = ""
+    /// Sentence-case line above the title.
+    pub eyebrow: str = ""
+}
+
+/// View title with an optional eyebrow and subtitle. The heading is `<key>/title`.
+pub fn section_header<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, header: SectionHeader) {
+    let p = th.pal
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
+        if header.eyebrow.len() > 0u64 {
+            text_line(mut v, "eyebrow", header.eyebrow, font_caption(), LINE_CAPTION, p.text_muted)
+        }
+        text_line(mut v, "title", header.title, font_display(), LINE_DISPLAY, p.text_primary)
+        v.describe_heading()
+        if header.subtitle.len() > 0u64 {
+            text_block(mut v, "subtitle", header.subtitle, font_body(), LINE_BODY, p.text_secondary)
+        }
+    }
+}
+
+/// Heading for a group inside a view. The heading is `<key>/title`.
+pub fn subsection_header<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, title: str, subtitle: str) {
+    let p = th.pal
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        text_line(mut v, "title", title, font_subtitle(), LINE_SUBTITLE, p.text_primary)
+        v.describe_heading()
+        if subtitle.len() > 0u64 {
+            text_block(mut v, "subtitle", subtitle, font_body(), LINE_BODY, p.text_secondary)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation rail
+// ---------------------------------------------------------------------------
+
+/// Rail width with labels.
+pub const NAV_WIDTH: f32 = 216.0
+/// Rail width with icons only, for windows narrower than `NAV_COMPACT_BELOW`.
+pub const NAV_WIDTH_COMPACT: f32 = 56.0
+/// Window width under which the rail should drop its labels.
+pub const NAV_COMPACT_BELOW: f32 = 840.0
+
+/// One destination in the navigation rail.
+@derive(Eq, Show)
+pub struct NavRailItem {
+    pub label: str
+    pub icon: UiIcon
+    pub active: bool = false
+    /// Module state, painted as a small On dot and spoken as `On` or `Off`. `.None` for pages that
+    /// are not modules.
+    pub enabled: Option<bool> = Option.None
+    /// Show the icon alone; the label is still the accessible name.
+    pub compact: bool = false
+}
+
+/// Navigation entry with a Crimson indicator while active. The control is `<key>/action`.
+pub fn nav_rail_item<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, item: NavRailItem, move on_open: Msg) {
+    let p = th.pal
+    let action_id = v.scope_id().child(key).child("action")
+    let icon_slot: f32 = 40.0
+    let rest_ink = if item.active { p.text_primary } else { p.text_secondary }
+    let face = ButtonStyle {
+        bg: if item.active { p.bg_elevated } else { ui.Color.clear() }
+        hover_bg: if item.active { p.bg_elevated } else { p.bg_surface }
+        pressed_bg: if item.active { p.bg_hover } else { p.bg_elevated }
+        border: ui.Color.clear()
+        hover_border: ui.Color.clear()
+        ink: rest_ink
+        hover_ink: p.text_primary
+    }
+    let action_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(rest_ink)
+        hover_color: .Some(p.text_primary)
+        pressed_color: .Some(p.text_primary)
+        font: if item.compact { font_spoken_only() } else { ui.Font.sized(TYPE_BODY, if item.active { FACE_SEMIBOLD } else { FACE_REGULAR }) }
+        text_trim: .Cap
+        pad: ui.Insets { left: icon_slot, top: 0.0, right: if item.enabled is .Some(_) { 28.0 } else { SP_8 }, bottom: 0.0 }
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(p.accent_crimson), corners: .Capsule, transition: .Curve(SPRING_SMOOTH) })
+    let dot_st = v.style(ui.Style { bg: .Some(p.signal_on_hover), corners: .Circle })
+    let trail_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 } })
+    let lead_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, (CONTROL_36 - 16.0) * 0.5) })
+    let spoken = match item.enabled {
+        .Some(on) => if on { "On" } else { "Off" }
+        .None => ""
+    }
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_36 } }) { mut v =>
+        control_face(mut v, th, face, RADIUS_SM, action_id)
+        v.button_box("action", item.label, .Fill, .Fill, action_st, move on_open)
+        v.describe(if item.active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, spoken)
+        overlay_icon(mut v, "icon", item.icon, icon_slot, CONTROL_36, ICON_16, rest_ink, p.text_primary)
+        if item.active {
+            v.col("lead", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fill, style: lead_st }) { mut v =>
+                v.decorative()
+                v.rect("bar", ui.Box { w: .Fill, h: .Fill, style: bar_st })
+                v.shared("bloodtoys.nav.indicator")
+            }
+        }
+        if !item.compact && item.enabled is .Some(on) && on {
+            v.row("trail", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, style: trail_st }) { mut v =>
+                v.decorative()
+                v.rect("dot", ui.Box { w: .Fixed { pt: th.snap(6.0) }, h: .Fixed { pt: th.snap(6.0) }, style: dot_st })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings rows and module cards
+// ---------------------------------------------------------------------------
+
+/// Settings row: label and description on the left, control on the right.
+@inline
+pub fn setting_row<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, desc: str, control: |mut ui.View<Msg>| -> ()) {
+    let p = th.pal
+    let st = v.style(ui.Style { pad: ui.Insets.xy(SP_16, SP_12) })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 60.0, gap: SP_24, align: .Center, style: st }) { mut v =>
+        v.col("copy", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            text_line(mut v, "label", label, font_body(), LINE_BODY, p.text_primary)
+            if desc.len() > 0u64 {
+                text_block(mut v, "desc", desc, font_caption(), LINE_CAPTION, p.text_secondary)
+            }
+        }
+        v.row("control", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+            control(mut v)
+        }
+    }
+}
+
+/// One module on the overview.
+@derive(Eq, Show)
+pub struct ModuleCard {
+    pub title: str
+    pub icon: UiIcon
+    pub summary: str
+    /// Chord such as `Win+Shift+Oem3`, or empty when the module has none.
+    pub hotkey: str = ""
+    pub enabled: bool = false
+}
+
+/// Module card: name and switch, what it does, its shortcut and a link to its page.
+/// Controls are `<key>/body/head/toggle/action` and `<key>/body/foot/open/action`.
+pub fn module_toggle_card<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, module: ModuleCard, move on_toggle: Msg, move on_open: Msg) {
+    let p = th.pal
+    let (card_st, _) = card_styles(mut v, th, SP_16)
+    // The ghost button carries its own padding, so it sits closer to the edge than the rest and its
+    // chevron still lines up under the switch.
+    let body_st = v.style(ui.Style { pad: ui.Insets { left: SP_16, top: SP_16, right: SP_4, bottom: SP_12 } })
+    let inset_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 } })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: card_st }) { mut v =>
+        top_sheen(mut v, th, p.border_subtle, RADIUS_LG)
+        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: SP_12, style: body_st }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_32 }, gap: SP_12, align: .Center, style: inset_st }) { mut v =>
+                icon_tile(mut v, "tile", module.icon, CONTROL_32,
+                    if module.enabled { p.bg_active } else { p.bg_elevated },
+                    if module.enabled { p.text_primary } else { p.text_muted })
+                text_line(mut v, "title", module.title, font_subtitle(), LINE_SUBTITLE, p.text_primary)
+                v.describe_heading()
+                toggle_switch(mut v, th, "toggle", module.title, module.enabled, move on_toggle)
+            }
+            // Fills the card's spare height, so shortcuts line up along the bottom of a row.
+            v.col("about", ui.Box { w: .Fill, h: .Fill, min_h: LINE_BODY * 2.0, style: inset_st }) { mut v =>
+                text_block(mut v, "summary", module.summary, font_body(), LINE_BODY * 2.0, p.text_secondary)
+            }
+            v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_28 }, gap: SP_8, align: .Center }) { mut v =>
+                keycap_combo(mut v, th, "keys", module.hotkey)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                action_button(mut v, th, "open", Button {
+                    label: "Configure"
+                    name: "Configure ${module.title}"
+                    variant: .Ghost
+                    trailing: .Some(UiIcon.ChevronRight)
+                    height: CONTROL_28
+                }, move on_open)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zone preview
+// ---------------------------------------------------------------------------
+
+/// Size and highlight of a `mini_zone_preview`.
+@derive(Copy)
+pub struct ZonePreview {
+    pub w: f32
+    pub h: f32
+    /// Zone a window would snap to.
+    pub active: Option<u64> = Option.None
+    /// Print each zone's number, as the drag overlay does.
+    pub numbered: bool = false
+}
+
+/// Miniature of a zone layout on its monitor. Zones keep an even gap and land on whole pixels.
+pub fn mini_zone_preview<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, view: ZonePreview, rects: [NormalizedRect]) {
+    let p = th.pal
+    let w = if std.f32.is_finite(view.w) && view.w >= 32.0 { view.w } else { 160.0 }
+    let h = if std.f32.is_finite(view.h) && view.h >= 20.0 { view.h } else { 90.0 }
+    let gap = if w >= 160.0 { th.snap(4.0) } else { th.snap(2.0) }
+    let pad = if w >= 160.0 { th.snap(8.0) } else { th.snap(4.0) }
+    let field_w = w - pad * 2.0 + gap
+    let field_h = h - pad * 2.0 + gap
+    let bed_st = v.style(ui.Style {
+        bg: .Some(p.bg_void)
+        border_w: th.hair
+        border: .Some(p.border_default)
+        radius: RADIUS_MD
+    })
+    let idle_st = v.style(ui.Style {
+        bg: .Some(p.bg_elevated)
+        border_w: th.hair
+        border: .Some(p.border_default)
+        radius: RADIUS_XS
+    })
+    let active_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: over_surface(p.bg_void, p.accent_ice, 0.34)
+            to: over_surface(p.bg_void, p.accent_ice, 0.12)
+            vertical: true
+        })
+        border_w: th.hair * 2.0
+        border: .Some(p.accent_ice)
+        radius: RADIUS_XS
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: bed_st }) { mut v =>
+        v.decorative()
+        for i in 0u64..rects.len() {
+            let r = rects[i].clamped()
+            if !(r.w > 0.0 && r.h > 0.0) { continue }
+            let x0 = th.snap(r.x * field_w)
+            let y0 = th.snap(r.y * field_h)
+            let x1 = th.snap((r.x + r.w) * field_w) - gap
+            let y1 = th.snap((r.y + r.h) * field_h) - gap
+            let is_active = view.active is .Some(ix) && ix == i
+            let at_st = v.style(ui.Style { pad: ui.Insets { left: pad + x0, top: pad + y0, right: 0.0, bottom: 0.0 } })
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, style: at_st }) { mut v =>
+                v.row("zone", ui.Box {
+                    w: .Fixed { pt: std.num.max<f32>(th.hair * 2.0, x1 - x0) }
+                    h: .Fixed { pt: std.num.max<f32>(th.hair * 2.0, y1 - y0) }
+                    align: .Center
+                    justify: .Center
+                    style: if is_active { active_st } else { idle_st }
+                }) { mut v =>
+                    if view.numbered {
+                        text_hug(mut v, "n", "${i + 1u64}", font_tabular(TYPE_BODY), LINE_BODY, if is_active { p.accent_ice } else { p.text_muted })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stat tile
+// ---------------------------------------------------------------------------
+
+/// One measured number.
+@derive(Eq, Show)
+pub struct Stat {
+    pub label: str
+    /// Digits only, so they stay put while they change.
+    pub value: str
+    /// Unit or context after the value, such as `MB` or `of 9`.
+    pub unit: str = ""
+    /// Tints the value when it needs attention.
+    pub tone: Tone = Tone.Neutral
+}
+
+/// Stat tile that stretches to an equal share of its row.
+pub fn metric_stat_chip<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, stat: Stat) {
+    let p = th.pal
+    let value_ink = if stat.tone is Tone.Neutral { p.text_primary } else { tone_colors(p, stat.tone).ink }
+    card(mut v, th, key, CardSpec { pad: SP_12, gap: SP_4, h: .Fill }) { mut v =>
+        text_line(mut v, "label", stat.label, font_caption(), LINE_CAPTION, p.text_secondary)
+        v.row("read", ui.Box { w: .Fill, h: .Fixed { pt: LINE_TITLE }, gap: SP_4, align: .Baseline }) { mut v =>
+            text_hug(mut v, "value", stat.value, ui.Font.sized(TYPE_TITLE, FACE_SEMIBOLD), LINE_TITLE, value_ink)
+            if stat.unit.len() > 0u64 {
+                text_hug(mut v, "unit", stat.unit, font_caption(), LINE_CAPTION, p.text_muted)
+            }
+        }
     }
 }

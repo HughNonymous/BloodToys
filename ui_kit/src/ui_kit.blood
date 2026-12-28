@@ -1,43 +1,27 @@
-/// BloodToys OLED-native design system entry helpers and smoke frame renderer.
+/// Smoke frame drawn by `--headless-smoke` and the first-run window.
 namespace bloodtoys.ui_kit
 
-/// Draws a BloodToys OLED smoke panel into `v` (used by `--headless-smoke` and shell checks).
-pub fn draw_smoke_panel<Msg>(title: str, subtitle: str, badge: str, mut v: ui.View<Msg>) {
-    let p = OLED_DARK
+/// Draws the smoke panel into `v`. `status` is `LIVE` or a safe-mode name; safe modes read Amber.
+pub fn draw_smoke_panel<Msg>(title: str, subtitle: str, status: str, mut v: ui.View<Msg>) {
+    let th = THEME_DARK
+    let p = th.pal
+    let live = status == "LIVE"
     let root_st = v.style(ui.Style {
-        bg: .Some(p.bg_base)
-        pad: ui.Insets.all(SP_24)
+        bg: .Some(p.bg_void)
+        pad: ui.Insets.all(SP_32)
     })
-    let card_st = v.style(ui.Style {
-        bg: .Some(p.bg_surface)
-        border_w: 1.0
-        border: .Some(p.border_default)
-        radius: RADIUS_LG
-        pad: ui.Insets.all(SP_20)
-    })
-    let title_st = v.style(ui.Style {
-        color: .Some(p.text_primary)
-        font: font_display()
-    })
-    let sub_st = v.style(ui.Style {
-        color: .Some(p.text_secondary)
-        font: font_body()
-    })
-    let pill_tone = if badge == "LIVE" { Tone.Emerald } else { Tone.Amber }
-
-    v.col("bt_root", ui.Box { w: .Fill, h: .Fill, style: root_st, justify: .Center }) { mut v =>
-        v.col("bt_card", ui.Box { w: .Fill, h: .Hug, gap: SP_12, style: card_st }) { mut v =>
-            v.row("bt_header", ui.Box { w: .Fill, h: .Hug, gap: SP_12, align: .Center }) { mut v =>
-                brand_mark(mut v, "bt_mark", 28.0)
-                v.text("bt_title", title, title_st)
-                status_pill(mut v, "bt_pill", badge, pill_tone)
+    v.col("bt_root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: root_st }) { mut v =>
+        v.col("bt_card", ui.Box { w: .Fill, h: .Hug, max_w: 480.0, gap: SP_16 }) { mut v =>
+            v.row("bt_header", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_48 }, gap: SP_16, align: .Center }) { mut v =>
+                brand_mark(mut v, th, "bt_mark", CONTROL_48)
+                text_line(mut v, "bt_title", title, font_display(), LINE_DISPLAY, p.text_primary)
+                v.describe_heading()
+                status_pill(mut v, th, "bt_pill", if live { "Live" } else { "Safe boot" }, if live { .Emerald } else { .Amber })
             }
-            v.text_box("bt_sub", subtitle, .Fill, .Hug, sub_st)
-            divider_h(mut v, "bt_rule")
-            v.row("bt_foot", ui.Box { w: .Fill, h: .Hug, gap: SP_10, align: .Center }) { mut v =>
-                keycap_combo(mut v, "bt_keys", "Ctrl+Alt+Shift+Space")
-                v.spacer("bt_sp", .Fill, .Fixed { pt: 1.0 })
-                status_pill(mut v, "bt_oled", "OLED 120 Hz", .Ice)
+            text_block(mut v, "bt_sub", subtitle, font_body(), LINE_BODY * 2.0, p.text_secondary)
+            v.row("bt_foot", ui.Box { w: .Fill, h: .Fixed { pt: LINE_BODY }, gap: SP_12, align: .Center }) { mut v =>
+                keycap_combo(mut v, th, "bt_keys", "Ctrl+Alt+Shift+Space")
+                text_line(mut v, "bt_hint", "Open the command palette", font_caption(), LINE_CAPTION, p.text_muted)
             }
         }
     }

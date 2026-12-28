@@ -1,9 +1,8 @@
-/// BloodToys OLED-native design tokens, color constructors, typography scale,
-/// radii, spacing, and DirectWrite face definitions.
+/// Design tokens: faces, type scale, control sizes, radii, spacing, palette and theme.
 namespace bloodtoys.ui_kit
 
 // ---------------------------------------------------------------------------
-// DirectWrite verified Windows face slots (mirrors `pkg/ui` FACE_* constants)
+// DirectWrite face slots (mirror `pkg/ui` FACE_* constants)
 // ---------------------------------------------------------------------------
 
 /// Segoe UI Variable Text 400 (optical sizing automatic on Windows 11).
@@ -14,48 +13,60 @@ pub const FACE_MEDIUM: u8 = ui.FACE_MEDIUM
 pub const FACE_SEMIBOLD: u8 = ui.FACE_SEMIBOLD
 /// Segoe UI Variable Text 700.
 pub const FACE_BOLD: u8 = ui.FACE_BOLD
-/// Cascadia Mono Regular (code, paths, regex inputs).
+/// Cascadia Mono Regular (code, paths, regex input).
 pub const FACE_MONO: u8 = ui.FACE_MONO
 /// Segoe UI Variable Text 300.
 pub const FACE_LIGHT: u8 = ui.FACE_LIGHT
-/// Cascadia Mono Regular with guaranteed tabular alignment for numbers, coords, hex, and keycaps.
+/// Cascadia Mono Regular for digits, hex codes and coordinates.
 pub const FACE_TABULAR_MONO: u8 = ui.FACE_TABULAR_MONO
 
 // ---------------------------------------------------------------------------
-// Typography scale (logical pt, calibrated for 48-inch 4K @ 125% + 1080p/1440p)
+// Type scale (logical pt): 12 / 14 / 16 / 20 / 28
 // ---------------------------------------------------------------------------
 
-/// Window / hero display title (triggers DirectWrite Display optical axis >= 20 pt).
-pub const TYPE_DISPLAY: f32 = 22.0
-/// Major section title / prominent KPI figure.
-pub const TYPE_TITLE: f32 = 16.0
-/// Card heading / chrome title / command palette primary row.
-pub const TYPE_SUBTITLE: f32 = 14.0
-/// Default body copy, controls, and descriptions.
-pub const TYPE_BODY: f32 = 13.0
-/// Secondary metadata, hotkey hints, and captions.
-pub const TYPE_CAPTION: f32 = 11.5
-/// Uppercase section eyebrows, status pills, and compact keycap labels.
-pub const TYPE_MICRO: f32 = 10.5
+/// View title, one per view.
+pub const TYPE_DISPLAY: f32 = 28.0
+/// Feature title and headline numbers.
+pub const TYPE_TITLE: f32 = 20.0
+/// Card and group title.
+pub const TYPE_SUBTITLE: f32 = 16.0
+/// Body copy, control labels, list rows.
+pub const TYPE_BODY: f32 = 14.0
+/// Metadata, hints, keycaps, pills.
+pub const TYPE_CAPTION: f32 = 12.0
+
+// Single-line box height for each size. They sit on the 4 pt grid, so text never pushes a
+// neighbouring hairline off the physical pixel grid at 100, 125, 150 or 200%.
+pub const LINE_DISPLAY: f32 = 36.0
+pub const LINE_TITLE: f32 = 28.0
+pub const LINE_SUBTITLE: f32 = 24.0
+pub const LINE_BODY: f32 = 20.0
+pub const LINE_CAPTION: f32 = 16.0
 
 // ---------------------------------------------------------------------------
-// Corner radii (logical pt)
+// Control heights, radii and spacing (logical pt, 4 pt grid)
 // ---------------------------------------------------------------------------
 
+pub const CONTROL_24: f32 = 24.0
+pub const CONTROL_28: f32 = 28.0
+pub const CONTROL_32: f32 = 32.0
+pub const CONTROL_36: f32 = 36.0
+pub const CONTROL_40: f32 = 40.0
+pub const CONTROL_48: f32 = 48.0
+
+/// Keycaps, checkboxes, zone tiles.
 pub const RADIUS_XS: f32 = 4.0
+/// Buttons, inputs, nav items, list rows.
 pub const RADIUS_SM: f32 = 6.0
-pub const RADIUS_MD: f32 = 10.0
-pub const RADIUS_LG: f32 = 14.0
-pub const RADIUS_PILL: f32 = 999.0
-
-// ---------------------------------------------------------------------------
-// Spacing scale (logical pt)
-// ---------------------------------------------------------------------------
+/// Icon tiles, wells and segmented tracks.
+pub const RADIUS_MD: f32 = 8.0
+/// Cards and the content sheet.
+pub const RADIUS_LG: f32 = 12.0
+/// Floating panels.
+pub const RADIUS_XL: f32 = 16.0
 
 pub const SP_4: f32 = 4.0
-pub const SP_6: f32 = 6.0
 pub const SP_8: f32 = 8.0
-pub const SP_10: f32 = 10.0
 pub const SP_12: f32 = 12.0
 pub const SP_16: f32 = 16.0
 pub const SP_20: f32 = 20.0
@@ -139,7 +150,7 @@ pub fn contrast_ratio(a: ui.Color, b: ui.Color) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// DirectWrite font presets
+// Font presets
 // ---------------------------------------------------------------------------
 
 @inline(always)
@@ -160,7 +171,7 @@ pub fn font_body() -> ui.Font { ui.Font.sized(TYPE_BODY, FACE_REGULAR) }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-pub fn font_body_medium() -> ui.Font { ui.Font.sized(TYPE_BODY, FACE_MEDIUM) }
+pub fn font_body_strong() -> ui.Font { ui.Font.sized(TYPE_BODY, FACE_SEMIBOLD) }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
@@ -168,27 +179,28 @@ pub fn font_caption() -> ui.Font { ui.Font.sized(TYPE_CAPTION, FACE_REGULAR) }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-pub fn font_micro() -> ui.Font { ui.Font.sized(TYPE_MICRO, FACE_SEMIBOLD) }
+pub fn font_caption_strong() -> ui.Font { ui.Font.sized(TYPE_CAPTION, FACE_SEMIBOLD) }
 
+/// Paths, code and regex input.
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn font_mono(size_pt: f32) -> ui.Font { ui.Font.sized(size_pt, FACE_MONO) }
 
+/// Digits, hex codes and coordinates that must not shift while they change.
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn font_tabular(size_pt: f32) -> ui.Font { ui.Font.sized(size_pt, FACE_TABULAR_MONO) }
 
+/// Zero-size font for a button whose label is spoken by a screen reader but never painted.
 @inline(always)
 @budget(max_heap_allocs: 0)
-pub fn font_tabular_centered(size_pt: f32) -> ui.Font {
-    ui.Font.aligned(size_pt, FACE_TABULAR_MONO, .Center)
-}
+fn font_spoken_only() -> ui.Font { ui.Font.aligned(0.0, FACE_REGULAR, .Center) }
 
 // ---------------------------------------------------------------------------
-// Semantic Tone vocabulary
+// Semantic tones
 // ---------------------------------------------------------------------------
 
-/// Semantic color tone shared by pills, chips, switches, and indicators.
+/// Meaning of a pill, banner or toast.
 @derive(Copy, Eq, Show)
 pub enum Tone {
     Neutral
@@ -199,202 +211,224 @@ pub enum Tone {
     Rose
 }
 
-/// Resolved fill, border, text ink, and indicator dot colors for one `Tone`.
+/// Opaque fill, edge and ink of one `Tone` on a card.
 @derive(Copy, Eq)
 pub struct ToneColors {
     pub fill: ui.Color
     pub border: ui.Color
     pub ink: ui.Color
-    pub dot: ui.Color
 }
 
 // ---------------------------------------------------------------------------
-// Complete OLED-native BloodToys Dark Palette
+// Palette
 // ---------------------------------------------------------------------------
 
-/// Machined dark-OLED surface hierarchy, hairline borders, typography inks,
-/// Forge Crimson brand accent, Precision Ice highlight, and signal tones.
+/// Colour roles of the BloodToys dark OLED theme.
 @derive(Eq)
 pub struct OledPalette {
-    // Deep obsidian surface hierarchy
+    // Tonal surface ladder: every step is one quiet lift above the last.
+    /// Window chrome: titlebar, navigation rail, footer.
     pub bg_void: ui.Color
+    /// Content sheet that sits on the chrome.
     pub bg_base: ui.Color
+    /// Cards and grouped lists.
     pub bg_surface: ui.Color
+    /// Controls, keycaps and icon tiles on a card.
     pub bg_elevated: ui.Color
+    /// Pointer hover on a control.
     pub bg_hover: ui.Color
+    /// Pressed control or selected segment.
     pub bg_active: ui.Color
-    pub bg_glass: ui.Color
+    /// Recessed inputs, tracks and preview beds.
     pub bg_well: ui.Color
+    /// Overlay fill while OS Acrylic is off (opaque enough to read on any desktop).
+    pub bg_glass: ui.Color
+    /// Fill of an unavailable control.
+    pub bg_disabled: ui.Color
 
-    // Specular 1px hairline borders
+    // Hairlines.
+    /// Card edge and dividers inside a card.
     pub border_subtle: ui.Color
+    /// Resting edge of a push button.
     pub border_default: ui.Color
+    /// Hovered edge.
     pub border_strong: ui.Color
-    pub border_glass_top: ui.Color
+    /// Edge that identifies an unfilled control (>= 3:1 on every card surface).
+    pub border_control: ui.Color
+    /// Edge of an unavailable control.
+    pub border_disabled: ui.Color
+    /// Specular light caught by a card's top edge.
+    pub sheen_top: ui.Color
 
-    // Typography inks (all readable pairs verified WCAG AA+ / AAA)
+    // Inks.
+    /// Titles, labels, values.
     pub text_primary: ui.Color
+    /// Descriptions and resting control labels.
     pub text_secondary: ui.Color
+    /// Metadata; AA on every surface up to `bg_hover`.
     pub text_muted: ui.Color
+    /// Label of an unavailable control.
     pub text_disabled: ui.Color
+    /// Label on Crimson or the On green.
     pub text_on_accent: ui.Color
 
-    // Forge Crimson (surgical brand accent; white text passes WCAG AA >= 5.0:1)
+    // Forge Crimson: brand mark, active nav indicator, the one primary action.
     pub accent_crimson: ui.Color
     pub accent_crimson_hover: ui.Color
     pub accent_crimson_pressed: ui.Color
+    /// Crimson as text on dark surfaces.
     pub accent_crimson_ink: ui.Color
-    pub accent_crimson_tint: ui.Color
-    pub accent_crimson_border: ui.Color
 
-    // Precision Ice (FancyZones active highlight, AlwaysOnTop default accent, focus rings)
+    // Precision Ice: zones, keyboard focus, selected rows, match highlights.
     pub accent_ice: ui.Color
-    pub accent_ice_tint: ui.Color
-    pub accent_ice_border: ui.Color
 
-    // Signal semantics
+    // On state of switches and checkboxes.
+    pub signal_on: ui.Color
+    pub signal_on_hover: ui.Color
+    pub signal_on_pressed: ui.Color
+
+    // Status inks.
+    /// Success.
     pub signal_emerald: ui.Color
-    pub signal_emerald_tint: ui.Color
-    pub signal_emerald_border: ui.Color
+    /// Warnings, safe-test and diffs.
     pub signal_amber: ui.Color
-    pub signal_amber_tint: ui.Color
-    pub signal_amber_border: ui.Color
+    /// Amber as text.
+    pub signal_amber_ink: ui.Color
+    /// Errors and collisions.
     pub signal_rose: ui.Color
-    pub signal_rose_tint: ui.Color
-    pub signal_rose_border: ui.Color
 }
 
-/// Canonical hex references for BloodToys OLED Dark (documented & test-checked).
+// sRGB source of every palette role. `OLED_DARK` stores the same values as linear channels.
 pub const HEX_BG_VOID: u32 = 0x07080Bu32
 pub const HEX_BG_BASE: u32 = 0x0B0D12u32
-pub const HEX_BG_SURFACE: u32 = 0x11141Cu32
-pub const HEX_BG_ELEVATED: u32 = 0x171B26u32
-pub const HEX_BG_HOVER: u32 = 0x1E2433u32
-pub const HEX_BG_ACTIVE: u32 = 0x252D40u32
+pub const HEX_BG_SURFACE: u32 = 0x12161Fu32
+pub const HEX_BG_ELEVATED: u32 = 0x1A202Du32
+pub const HEX_BG_HOVER: u32 = 0x232B3Cu32
+pub const HEX_BG_ACTIVE: u32 = 0x2D374Du32
 pub const HEX_BG_WELL: u32 = 0x090B10u32
-
-pub const HEX_BORDER_SUBTLE: u32 = 0x1F2536u32
-pub const HEX_BORDER_DEFAULT: u32 = 0x2B3347u32
-pub const HEX_BORDER_STRONG: u32 = 0x3D4863u32
-
+pub const HEX_BG_GLASS: u32 = 0x0E1117u32
+pub const HEX_BG_DISABLED: u32 = 0x151A24u32
+pub const HEX_BORDER_SUBTLE: u32 = 0x1F2635u32
+pub const HEX_BORDER_DEFAULT: u32 = 0x2E374Bu32
+pub const HEX_BORDER_STRONG: u32 = 0x46526Eu32
+pub const HEX_BORDER_CONTROL: u32 = 0x5F6B84u32
+pub const HEX_BORDER_DISABLED: u32 = 0x202736u32
+pub const HEX_SHEEN_TOP: u32 = 0xFFFFFFu32
 pub const HEX_TEXT_PRIMARY: u32 = 0xF1F4F9u32
-pub const HEX_TEXT_SECONDARY: u32 = 0x9FA9BCu32
-pub const HEX_TEXT_MUTED: u32 = 0x7A869Eu32
-pub const HEX_TEXT_DISABLED: u32 = 0x414B5Eu32
+pub const HEX_TEXT_SECONDARY: u32 = 0xB0B9CAu32
+pub const HEX_TEXT_MUTED: u32 = 0x8E99AEu32
+pub const HEX_TEXT_DISABLED: u32 = 0x566079u32
 pub const HEX_TEXT_ON_ACCENT: u32 = 0xFFFFFFu32
-
 pub const HEX_ACCENT_CRIMSON: u32 = 0xD42638u32
-pub const HEX_ACCENT_CRIMSON_HOVER: u32 = 0xDE2E3Fu32
+pub const HEX_ACCENT_CRIMSON_HOVER: u32 = 0xDE3244u32
 pub const HEX_ACCENT_CRIMSON_PRESSED: u32 = 0xB81D2Du32
-pub const HEX_ACCENT_CRIMSON_INK: u32 = 0xFF5C6Au32
-
+pub const HEX_ACCENT_CRIMSON_INK: u32 = 0xFF6B78u32
 pub const HEX_ACCENT_ICE: u32 = 0x4CC9F0u32
+pub const HEX_SIGNAL_ON: u32 = 0x1C8757u32
+pub const HEX_SIGNAL_ON_HOVER: u32 = 0x229B65u32
+pub const HEX_SIGNAL_ON_PRESSED: u32 = 0x166B45u32
 pub const HEX_SIGNAL_EMERALD: u32 = 0x34D399u32
 pub const HEX_SIGNAL_AMBER: u32 = 0xF59E0Bu32
+pub const HEX_SIGNAL_AMBER_INK: u32 = 0xFBBF24u32
 pub const HEX_SIGNAL_ROSE: u32 = 0xFB7185u32
 
-/// Compile-time OLED-native dark palette (exact IEC sRGB-to-linear channels matching `HEX_*`).
+/// Opacity of `bg_glass` when the OS backdrop is off.
+pub const GLASS_FALLBACK_ALPHA: f32 = 0.96
+/// Opacity of `sheen_top`.
+pub const SHEEN_ALPHA: f32 = 0.12
+
+/// The default palette as exact IEC sRGB-to-linear channels (tests hold it to `HEX_*`).
 pub const OLED_DARK: OledPalette = OledPalette {
-    // Deep obsidian hierarchy
     bg_void: ui.Color { r: 0.0021246888, g: 0.002428216, b: 0.0033465358, a: 1.0 }
     bg_base: ui.Color { r: 0.0033465358, g: 0.004024717, b: 0.006048833, a: 1.0 }
-    bg_surface: ui.Color { r: 0.0056053917, g: 0.00699541, b: 0.011612245, a: 1.0 }
-    bg_elevated: ui.Color { r: 0.008568126, g: 0.010960094, b: 0.019382361, a: 1.0 }
-    bg_hover: ui.Color { r: 0.0129830325, g: 0.017641954, b: 0.033104766, a: 1.0 }
-    bg_active: ui.Color { r: 0.01850022, g: 0.026241222, b: 0.051269457, a: 1.0 }
-    bg_glass: ui.Color { r: 0.0033465358, g: 0.004024717, b: 0.006048833, a: 0.78 }
+    bg_surface: ui.Color { r: 0.006048833, g: 0.008023193, b: 0.013702083, a: 1.0 }
+    bg_elevated: ui.Color { r: 0.010329823, g: 0.014443844, b: 0.026241222, a: 1.0 }
+    bg_hover: ui.Color { r: 0.016807375, g: 0.024157632, b: 0.045186203, a: 1.0 }
+    bg_active: ui.Color { r: 0.026241222, g: 0.038204372, b: 0.07421357, a: 1.0 }
     bg_well: ui.Color { r: 0.0027317428, g: 0.0033465358, b: 0.0051815165, a: 1.0 }
-
-    // Crisp 1px hairline borders
-    border_subtle: ui.Color { r: 0.013702083, g: 0.01850022, b: 0.03688945, a: 1.0 }
-    border_default: ui.Color { r: 0.024157632, g: 0.033104766, b: 0.063010015, a: 1.0 }
-    border_strong: ui.Color { r: 0.046665087, g: 0.064803265, b: 0.12477182, a: 1.0 }
-    border_glass_top: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.055 }
-
-    // Typography inks
+    bg_glass: ui.Color { r: 0.004391442, g: 0.0056053917, b: 0.008568126, a: 0.96 }
+    bg_disabled: ui.Color { r: 0.007499032, g: 0.010329823, b: 0.017641954, a: 1.0 }
+    border_subtle: ui.Color { r: 0.013702083, g: 0.019382361, b: 0.035601314, a: 1.0 }
+    border_default: ui.Color { r: 0.027320892, g: 0.038204372, b: 0.070360094, a: 1.0 }
+    border_strong: ui.Color { r: 0.061246052, g: 0.08437621, b: 0.15592647, a: 1.0 }
+    border_control: ui.Color { r: 0.114435375, g: 0.14702727, b: 0.23074006, a: 1.0 }
+    border_disabled: ui.Color { r: 0.014443844, g: 0.020288562, b: 0.03688945, a: 1.0 }
+    sheen_top: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }
     text_primary: ui.Color { r: 0.8796224, g: 0.9046612, b: 0.9473065, a: 1.0 }
-    text_secondary: ui.Color { r: 0.34670407, g: 0.39675522, b: 0.5028865, a: 1.0 }
-    text_muted: ui.Color { r: 0.19461784, g: 0.23839757, b: 0.34191442, a: 1.0 }
-    text_disabled: ui.Color { r: 0.052860647, g: 0.070360094, b: 0.11193243, a: 1.0 }
+    text_secondary: ui.Color { r: 0.43415365, g: 0.48514995, b: 0.59061885, a: 1.0 }
+    text_muted: ui.Color { r: 0.2704978, g: 0.31854677, b: 0.42326766, a: 1.0 }
+    text_disabled: ui.Color { r: 0.093058966, g: 0.116970666, b: 0.19120169, a: 1.0 }
     text_on_accent: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
-
-    // Forge Crimson (#D42638 base, #DE2E3F hover, #B81D2D pressed, #FF5C6A ink on dark)
     accent_crimson: ui.Color { r: 0.65837485, g: 0.019382361, b: 0.039546236, a: 1.0 }
-    accent_crimson_hover: ui.Color { r: 0.73046076, g: 0.027320892, b: 0.049706567, a: 1.0 }
+    accent_crimson_hover: ui.Color { r: 0.73046076, g: 0.031896032, b: 0.05780543, a: 1.0 }
     accent_crimson_pressed: ui.Color { r: 0.47932017, g: 0.012286488, b: 0.026241222, a: 1.0 }
-    accent_crimson_ink: ui.Color { r: 1.0, g: 0.107023105, b: 0.14412847, a: 1.0 }
-    accent_crimson_tint: ui.Color { r: 0.65837485, g: 0.019382361, b: 0.039546236, a: 0.14 }
-    accent_crimson_border: ui.Color { r: 0.65837485, g: 0.019382361, b: 0.039546236, a: 0.40 }
-
-    // Precision Ice (#4CC9F0)
+    accent_crimson_ink: ui.Color { r: 1.0, g: 0.14702727, b: 0.18782078, a: 1.0 }
     accent_ice: ui.Color { r: 0.07227185, g: 0.58407843, b: 0.8713671, a: 1.0 }
-    accent_ice_tint: ui.Color { r: 0.07227185, g: 0.58407843, b: 0.8713671, a: 0.15 }
-    accent_ice_border: ui.Color { r: 0.07227185, g: 0.58407843, b: 0.8713671, a: 0.42 }
-
-    // Signal Emerald (#34D399)
+    signal_on: ui.Color { r: 0.011612245, g: 0.24228112, b: 0.09530747, a: 1.0 }
+    signal_on_hover: ui.Color { r: 0.015996294, g: 0.3277781, b: 0.13013647, a: 1.0 }
+    signal_on_pressed: ui.Color { r: 0.008023193, g: 0.14702727, b: 0.059511237, a: 1.0 }
     signal_emerald: ui.Color { r: 0.034339808, g: 0.65140563, b: 0.31854677, a: 1.0 }
-    signal_emerald_tint: ui.Color { r: 0.034339808, g: 0.65140563, b: 0.31854677, a: 0.14 }
-    signal_emerald_border: ui.Color { r: 0.034339808, g: 0.65140563, b: 0.31854677, a: 0.38 }
-
-    // Signal Amber (#F59E0B)
     signal_amber: ui.Color { r: 0.91309863, g: 0.34191442, b: 0.0033465358, a: 1.0 }
-    signal_amber_tint: ui.Color { r: 0.91309863, g: 0.34191442, b: 0.0033465358, a: 0.14 }
-    signal_amber_border: ui.Color { r: 0.91309863, g: 0.34191442, b: 0.0033465358, a: 0.38 }
-
-    // Signal Rose (#FB7185)
+    signal_amber_ink: ui.Color { r: 0.9646863, g: 0.52099556, b: 0.017641954, a: 1.0 }
     signal_rose: ui.Color { r: 0.9646863, g: 0.1651322, b: 0.23455058, a: 1.0 }
-    signal_rose_tint: ui.Color { r: 0.9646863, g: 0.1651322, b: 0.23455058, a: 0.14 }
-    signal_rose_border: ui.Color { r: 0.9646863, g: 0.1651322, b: 0.23455058, a: 0.40 }
 }
 
-/// Returns the default OLED-tuned BloodToys dark palette (`OLED_DARK`).
+/// Returns `OLED_DARK`.
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn OledPalette.default() -> OledPalette {
     OLED_DARK
 }
 
-/// Resolves opaque sRGB-premixed surface colors for `tone` on OLED dark panels.
-/// Pre-mixing in encoded sRGB prevents linear-space wash-out on D3D12 sRGB swapchains
-/// while guaranteeing WCAG AA+ contrast for every tone pill and chip.
+/// Resolves `tone` to opaque colours, mixed over `bg_surface` in encoded sRGB so a tint keeps its
+/// hue instead of washing out in linear blending.
 @budget(max_heap_allocs: 0)
 pub fn tone_colors(p: OledPalette, tone: Tone) -> ToneColors {
-    match tone {
-        Tone.Neutral => ToneColors {
-            fill: p.bg_elevated
-            border: p.border_default
-            ink: p.text_secondary
-            dot: p.text_muted
-        }
-        Tone.Crimson => ToneColors {
-            fill: over_surface(p.bg_surface, p.accent_crimson, 0.16)
-            border: over_surface(p.bg_surface, p.accent_crimson, 0.42)
-            ink: p.accent_crimson_ink
-            dot: p.accent_crimson_ink
-        }
-        Tone.Ice => ToneColors {
-            fill: over_surface(p.bg_surface, p.accent_ice, 0.14)
-            border: over_surface(p.bg_surface, p.accent_ice, 0.38)
-            ink: p.accent_ice
-            dot: p.accent_ice
-        }
-        Tone.Emerald => ToneColors {
-            fill: over_surface(p.bg_surface, p.signal_emerald, 0.13)
-            border: over_surface(p.bg_surface, p.signal_emerald, 0.36)
-            ink: p.signal_emerald
-            dot: p.signal_emerald
-        }
-        Tone.Amber => ToneColors {
-            fill: over_surface(p.bg_surface, p.signal_amber, 0.14)
-            border: over_surface(p.bg_surface, p.signal_amber, 0.38)
-            ink: p.signal_amber
-            dot: p.signal_amber
-        }
-        Tone.Rose => ToneColors {
-            fill: over_surface(p.bg_surface, p.signal_rose, 0.14)
-            border: over_surface(p.bg_surface, p.signal_rose, 0.40)
-            ink: p.signal_rose
-            dot: p.signal_rose
-        }
+    let (hue, ink) = match tone {
+        Tone.Neutral => (p.text_muted, p.text_secondary)
+        Tone.Crimson => (p.accent_crimson, p.accent_crimson_ink)
+        Tone.Ice => (p.accent_ice, p.accent_ice)
+        Tone.Emerald => (p.signal_emerald, p.signal_emerald)
+        Tone.Amber => (p.signal_amber, p.signal_amber_ink)
+        Tone.Rose => (p.signal_rose, p.signal_rose)
     }
+    ToneColors {
+        fill: over_surface(p.bg_surface, hue, 0.12)
+        border: over_surface(p.bg_surface, hue, 0.30)
+        ink
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Theme: palette plus the monitor's hairline
+// ---------------------------------------------------------------------------
+
+/// Width in points of exactly one physical pixel at `scale_milli` (`0.8` at 125%).
+@budget(max_heap_allocs: 0)
+pub fn hairline_pt(scale_milli: u64) -> f32 {
+    if scale_milli == 0u64 { 1.0 } else { 1000.0 / scale_milli.to_f32() }
+}
+
+/// What every component draws with. Views keep one per window and rebuild it on a DPI change.
+@derive(Eq)
+pub struct Theme {
+    pub pal: OledPalette
+    /// One physical pixel in points.
+    pub hair: f32
+}
+
+/// `OLED_DARK` on a 125% monitor.
+pub const THEME_DARK: Theme = Theme { pal: OLED_DARK, hair: 0.8 }
+
+/// `OLED_DARK` with hairlines cut for a monitor at `scale_milli` (`1250` is 125%).
+@budget(max_heap_allocs: 0)
+pub fn Theme.dark(scale_milli: u64) -> Theme {
+    Theme { pal: OLED_DARK, hair: hairline_pt(scale_milli) }
+}
+
+/// Rounds a length to whole physical pixels so its edges stay sharp.
+@budget(max_heap_allocs: 0)
+pub fn Theme.snap(th: Theme, pt: f32) -> f32 {
+    if !(th.hair > 0.0) || !std.f32.is_finite(pt) { return pt }
+    std.f32.round(pt / th.hair) * th.hair
 }
