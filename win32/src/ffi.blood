@@ -543,6 +543,15 @@ pub shareable extern service Win32Sys {
     fn create_compatible_dc(hdc: u64) -> u64 = "CreateCompatibleDC"
     fn delete_dc(hdc: u64) -> i32 = "DeleteDC"
     fn create_compatible_bitmap(hdc: u64, cx: i32, cy: i32) -> u64 = "CreateCompatibleBitmap"
+    fn create_dib_section(
+        hdc: u64,
+        bmi: BitmapInfo,
+        usage: u32,
+        mut ppv_bits: u64,
+        h_section: u64,
+        offset: u32,
+    ) -> u64 = "CreateDIBSection"
+    fn gdi_flush() -> i32 = "GdiFlush"
     fn select_object(hdc: u64, hobj: u64) -> u64 = "SelectObject"
     fn delete_object(hobj: u64) -> i32 = "DeleteObject"
     fn bit_blt(
@@ -637,6 +646,7 @@ pub shareable extern service Win32Sys {
     fn set_thread_execution_state(flags: u32) -> u32 = "SetThreadExecutionState"
     fn memmove_u16_to_raw(dst: u64, @ptr src: [u16], bytes: std.ffi.CSize) -> u64 = "memmove"
     fn memmove_raw_to_u16(@ptr mut dst: [u16], src: u64, bytes: std.ffi.CSize) -> u64 = "memmove"
+    fn memmove_raw_to_u8(@ptr mut dst: [u8], src: u64, bytes: std.ffi.CSize) -> u64 = "memmove"
     fn memmove_accent_to_raw(dst: u64, src: AccentPolicy, bytes: std.ffi.CSize) -> u64 = "memmove"
 
     // --- comdlg32 ---

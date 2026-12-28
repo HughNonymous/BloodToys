@@ -189,10 +189,7 @@ priv fn capture_screen_patch_with_ops(
     }
 
     let byte_count = width.to_u64() * height.to_u64() * 4u64
-    let bgra: Vec<u8> = Vec.with_capacity(byte_count)
-    for _ in 0u64..byte_count {
-        bgra.push(0u8)
-    }
+    let bgra: Vec<u8> = Vec.filled<u8>(byte_count, 0u8)
 
     let bmi = BitmapInfo {
         bmi_header: BitmapInfoHeader {
@@ -225,6 +222,291 @@ priv fn capture_screen_patch_with_ops(
         height
         bgra: move bgra
     })
+}
+
+/// Persistent top-down 32-bit BGRA `CreateDIBSection` capture session for ColorPicker loupe.
+/// Allocates 1 compatible memory DC and 1 DIBSection once per session; each `capture_into`
+/// executes only `GetDC(0)` + `BitBlt` + `ReleaseDC(0)` + direct pixel copy from `bits_ptr`
+/// (zero per-frame GDI object alloc/free, zero `GetDIBits`, and never holds `GetDC(0)` across calls).
+pub struct LoupeCaptureSession {
+    priv mem_dc: u64 = 0u64
+    priv hbmp: u64 = 0u64
+    priv old_obj: u64 = 0u64
+    priv bits_ptr: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub active: bool = false
+    priv closed_guard: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+/// Mockable GDI DIBSection boundary so open/capture/close failure paths and strict teardown
+/// ordering (`SelectObject` failure -> `DeleteDC` strictly BEFORE `DeleteObject`) are verified
+/// deterministically in tests.
+priv service DibLoupeOps {
+    fn get_dc(hwnd: u64) -> u64
+    fn release_dc(hwnd: u64, hdc: u64) -> i32
+    fn create_compatible_dc(hdc: u64) -> u64
+    fn delete_dc(hdc: u64) -> i32
+    fn create_dib_section(
+        hdc: u64,
+        bmi: BitmapInfo,
+        usage: u32,
+        mut ppv_bits: u64,
+        h_section: u64,
+        offset: u32,
+    ) -> u64
+    fn select_object(hdc: u64, hobj: u64) -> u64
+    fn delete_object(hobj: u64) -> i32
+    fn bit_blt(
+        hdc_dst: u64,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdc_src: u64,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> i32
+    fn gdi_flush() -> i32
+    fn copy_bits_to_vec(mut dst: [u8], src_ptr: u64, byte_count: u64)
+}
+
+priv layer LiveDibLoupeOps: DibLoupeOps needs { Win32Sys } {
+    fn get_dc(hwnd: u64) -> u64 { Win32Sys.get_dc(hwnd) }
+    fn release_dc(hwnd: u64, hdc: u64) -> i32 { Win32Sys.release_dc(hwnd, hdc) }
+    fn create_compatible_dc(hdc: u64) -> u64 { Win32Sys.create_compatible_dc(hdc) }
+    fn delete_dc(hdc: u64) -> i32 { Win32Sys.delete_dc(hdc) }
+    fn create_dib_section(
+        hdc: u64,
+        bmi: BitmapInfo,
+        usage: u32,
+        mut ppv_bits: u64,
+        h_section: u64,
+        offset: u32,
+    ) -> u64 {
+        Win32Sys.create_dib_section(hdc, bmi, usage, mut ppv_bits, h_section, offset)
+    }
+    fn select_object(hdc: u64, hobj: u64) -> u64 { Win32Sys.select_object(hdc, hobj) }
+    fn delete_object(hobj: u64) -> i32 { Win32Sys.delete_object(hobj) }
+    fn bit_blt(
+        hdc_dst: u64,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdc_src: u64,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> i32 {
+        Win32Sys.bit_blt(hdc_dst, x, y, cx, cy, hdc_src, x1, y1, rop)
+    }
+    fn gdi_flush() -> i32 { Win32Sys.gdi_flush() }
+    fn copy_bits_to_vec(mut dst: [u8], src_ptr: u64, byte_count: u64) {
+        let _ = Win32Sys.memmove_raw_to_u8(mut dst, src_ptr, std.ffi.CSize.from_u64(byte_count))
+    }
+}
+
+/// Opens a persistent top-down 32-bit BGRA `CreateDIBSection` session over `DibLoupeOps`.
+/// Acquires and releases `GetDC(0)` strictly within `open` (never retained across calls).
+priv fn open_loupe_capture_session_with_ops(
+    width: u32,
+    height: u32,
+) -> Option<LoupeCaptureSession> needs { DibLoupeOps } {
+    if width == 0u32 || height == 0u32 || width > 4096u32 || height > 4096u32 {
+        return .None
+    }
+    let screen_dc = DibLoupeOps.get_dc(0u64)
+    if screen_dc == 0u64 {
+        return .None
+    }
+    defer { let _ = DibLoupeOps.release_dc(0u64, screen_dc) }
+
+    let mem_dc = DibLoupeOps.create_compatible_dc(screen_dc)
+    if mem_dc == 0u64 {
+        return .None
+    }
+    let w_i32 = width.to_i32()
+    let h_i32 = height.to_i32()
+    let byte_count = width.to_u64() * height.to_u64() * 4u64
+    let bmi = BitmapInfo {
+        bmi_header: BitmapInfoHeader {
+            bi_size: 40u32
+            bi_width: w_i32
+            bi_height: -h_i32
+            bi_planes: 1u16
+            bi_bit_count: 32u16
+            bi_compression: BI_RGB
+            bi_size_image: byte_count.to_u32()
+        }
+        bmi_color_0: 0u32
+    }
+    let bits_ptr: u64 = 0u64
+    let hbmp = DibLoupeOps.create_dib_section(
+        mem_dc,
+        bmi,
+        DIB_RGB_COLORS,
+        mut bits_ptr,
+        0u64,
+        0u32,
+    )
+    if hbmp == 0u64 || bits_ptr == 0u64 {
+        if hbmp != 0u64 {
+            let _ = DibLoupeOps.delete_object(hbmp)
+        }
+        let _ = DibLoupeOps.delete_dc(mem_dc)
+        return .None
+    }
+    let old_obj = DibLoupeOps.select_object(mem_dc, hbmp)
+    if old_obj == 0u64 {
+        let _ = DibLoupeOps.delete_object(hbmp)
+        let _ = DibLoupeOps.delete_dc(mem_dc)
+        return .None
+    }
+    .Some(LoupeCaptureSession {
+        mem_dc
+        hbmp
+        old_obj
+        bits_ptr
+        width
+        height
+        active: true
+    })
+}
+
+/// Captures a `session.width x session.height` top-down BGRA rectangle at `(origin_x, origin_y)`
+/// into `out_bgra` via `DibLoupeOps`, resizing `out_bgra` only when its length differs so steady-state
+/// captures perform zero heap allocations and zero GDI object allocations.
+priv fn capture_loupe_into_with_ops(
+    session: LoupeCaptureSession,
+    origin_x: i32,
+    origin_y: i32,
+    mut out_bgra: Vec<u8>,
+) -> bool needs { DibLoupeOps } {
+    if !session.active
+        || session.mem_dc == 0u64
+        || session.hbmp == 0u64
+        || session.bits_ptr == 0u64
+        || session.width == 0u32
+        || session.height == 0u32
+    {
+        return false
+    }
+    let byte_count = session.width.to_u64() * session.height.to_u64() * 4u64
+    let screen_dc = DibLoupeOps.get_dc(0u64)
+    if screen_dc == 0u64 {
+        return false
+    }
+    defer { let _ = DibLoupeOps.release_dc(0u64, screen_dc) }
+
+    if DibLoupeOps.bit_blt(
+        session.mem_dc,
+        0i32,
+        0i32,
+        session.width.to_i32(),
+        session.height.to_i32(),
+        screen_dc,
+        origin_x,
+        origin_y,
+        SRCCOPY | CAPTUREBLT,
+    ) == 0 {
+        return false
+    }
+    let _ = DibLoupeOps.gdi_flush()
+    if out_bgra.len() != byte_count {
+        out_bgra.resize_u8(byte_count, 0u8)
+    }
+    DibLoupeOps.copy_bits_to_vec(mut out_bgra, session.bits_ptr, byte_count)
+    true
+}
+
+/// Safely tears down `session` via `DibLoupeOps`.
+/// When `SelectObject(mem_dc, old_obj)` succeeds, deletes `hbmp` then `mem_dc`.
+/// When `SelectObject` fails (or `old_obj == 0`), strictly calls `DeleteDC(mem_dc)` BEFORE
+/// `DeleteObject(hbmp)` so a selected bitmap is never deleted while bound to an active DC.
+priv fn close_loupe_capture_session_with_ops(
+    mut session: LoupeCaptureSession,
+) needs { DibLoupeOps } {
+    if !session.active {
+        session.mem_dc = 0u64
+        session.hbmp = 0u64
+        session.old_obj = 0u64
+        session.bits_ptr = 0u64
+        return
+    }
+    let mem_dc = session.mem_dc
+    let hbmp = session.hbmp
+    let old_obj = session.old_obj
+    session.active = false
+    session.closed_guard.store(true, std.sync.Ordering.Release)
+    session.mem_dc = 0u64
+    session.hbmp = 0u64
+    session.old_obj = 0u64
+    session.bits_ptr = 0u64
+
+    if mem_dc != 0u64 && hbmp != 0u64 {
+        if old_obj != 0u64 && DibLoupeOps.select_object(mem_dc, old_obj) != 0u64 {
+            let _ = DibLoupeOps.delete_object(hbmp)
+            let _ = DibLoupeOps.delete_dc(mem_dc)
+        } else {
+            let _ = DibLoupeOps.delete_dc(mem_dc)
+            let _ = DibLoupeOps.delete_object(hbmp)
+        }
+    } else {
+        if mem_dc != 0u64 {
+            let _ = DibLoupeOps.delete_dc(mem_dc)
+        }
+        if hbmp != 0u64 {
+            let _ = DibLoupeOps.delete_object(hbmp)
+        }
+    }
+}
+
+/// Opens a persistent top-down 32-bit BGRA `CreateDIBSection` session sized `width x height`.
+pub fn LoupeCaptureSession.open(
+    width: u32,
+    height: u32,
+) -> Option<LoupeCaptureSession> needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        provide { DibLoupeOps = LiveDibLoupeOps } {
+            open_loupe_capture_session_with_ops(width, height)
+        }
+    } else {
+        .None
+    }
+}
+
+/// Captures a `session.width x session.height` desktop patch at top-left physical `(origin_x, origin_y)`
+/// into `out_bgra` using `GetDC(0)` + `BitBlt` + `ReleaseDC(0)` + direct DIBSection copy.
+pub fn LoupeCaptureSession.capture_into(
+    session: LoupeCaptureSession,
+    origin_x: i32,
+    origin_y: i32,
+    mut out_bgra: Vec<u8>,
+) -> bool needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        provide { DibLoupeOps = LiveDibLoupeOps } {
+            capture_loupe_into_with_ops(session, origin_x, origin_y, mut out_bgra)
+        }
+    } else {
+        false
+    }
+}
+
+/// Releases the persistent DIBSection and memory DC owned by `session` (idempotent on double close).
+pub fn LoupeCaptureSession.close(mut session: LoupeCaptureSession) needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        provide { DibLoupeOps = LiveDibLoupeOps } {
+            close_loupe_capture_session_with_ops(mut session)
+        }
+    } else {
+        session.active = false
+        session.mem_dc = 0u64
+        session.hbmp = 0u64
+        session.old_obj = 0u64
+        session.bits_ptr = 0u64
+    }
 }
 
 /// Captures a `width x height` 32-bit top-down BGRA patch centered at `(center_x, center_y)`.

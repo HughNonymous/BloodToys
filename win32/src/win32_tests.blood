@@ -228,8 +228,33 @@ test "read-only live Windows probes: monitors, cursor, WCA proc, screen capture,
                     assert g1 != 0u64 && g1 != g2 && g1 != g3
                 }
 
-                // Dynamic @indirect export check (strictly read-only GetProcAddress).
+                // Dynamic @indirect export check (strictly read-only GetProcAddress) + WcaProcCache.
                 assert has_set_window_composition_attribute()
+                let wca_cache = WcaProcCache {}
+                let fp1 = wca_cache.resolve()
+                let fp2 = wca_cache.resolve()
+                assert fp1.is_some()
+                assert fp1 == fp2
+
+                // Lightweight 4-call scalar desktop heartbeat (read-only).
+                let hb = probe_desktop_heartbeat()
+                assert hb.colorization == hb.colorization
+
+                // Persistent CreateDIBSection LoupeCaptureSession open/capture/close (read-only).
+                if move LoupeCaptureSession.open(15u32, 15u32) is .Some(sess) {
+                    assert sess.active
+                    assert sess.width == 15u32 && sess.height == 15u32
+                    let loupe_buf: Vec<u8> = []
+                    assert sess.capture_into(0i32, 0i32, mut loupe_buf)
+                    assert loupe_buf.len() == 900u64
+                    assert sess.capture_into(1i32, 1i32, mut loupe_buf)
+                    assert loupe_buf.len() == 900u64
+                    sess.close()
+                    assert !sess.active
+                    assert !sess.capture_into(0i32, 0i32, mut loupe_buf)
+                } else {
+                    assert false
+                }
 
                 // GDI 15x15 BGRA capture at (0, 0) with reverse-order defer cleanup.
                 let opt_patch = capture_screen_patch(0, 0, 15, 15)
@@ -370,10 +395,23 @@ test "non-blocking WinEventListener uses bounded ring queue, tracks overflows, a
                 dispatch_win_event(EVENT_SYSTEM_FOREGROUND, 0x2000u64 + i, OBJID_WINDOW, CHILDID_SELF)
             }
             assert listener.overflow_event_count() >= 4u64
-            assert listener.take_overflow_flag()
-            assert !listener.take_overflow_flag()
-            let drained = listener.poll_events(WINEVENT_RING_CAP + 16u64)
-            assert drained.len() == WINEVENT_RING_CAP
+            let batch_out: Vec<DesktopEvent> = []
+            assert poll_events_and_overflow(mut listener, mut batch_out)
+            assert batch_out.len() == WINEVENT_RING_CAP
+            assert !poll_events_and_overflow(mut listener, mut batch_out)
+            assert batch_out.is_empty()
+
+            // Verify AoT locationchange filter suppresses unrelated windows and allows tracked HWND.
+            set_tracked_aot_hwnd(listener, 0u64)
+            dispatch_win_event(EVENT_OBJECT_LOCATIONCHANGE, 0x7001u64, OBJID_WINDOW, CHILDID_SELF)
+            assert !poll_events_and_overflow(mut listener, mut batch_out)
+            assert batch_out.is_empty()
+            set_tracked_aot_hwnd(listener, 0x7001u64)
+            dispatch_win_event(EVENT_OBJECT_LOCATIONCHANGE, 0x7002u64, OBJID_WINDOW, CHILDID_SELF)
+            dispatch_win_event(EVENT_OBJECT_LOCATIONCHANGE, 0x7001u64, OBJID_WINDOW, CHILDID_SELF)
+            assert !poll_events_and_overflow(mut listener, mut batch_out)
+            assert batch_out == [DesktopEvent.WinEvent { kind: .WindowLocationChanged, hwnd: 0x7001u64 }]
+            set_tracked_aot_hwnd(listener, 0u64)
 
             let (removed, pub_ok) = listener.try_uninstall()
             assert removed == 2u64
@@ -1456,6 +1494,12 @@ priv layer MockWinEventOps(box_id: u64): WinEventOps {
             }
         })
     }
+    fn state_box_id() -> u64 { box_id }
+    fn tracked_aot_hwnd() -> u64 {
+        std.hot.with_box<MockHookState, u64>(box_id, |st| {
+            st.ring_state.tracked_aot_hwnd.load(std.sync.Ordering.Acquire)
+        })
+    }
     fn enqueue_event(event: u32, hwnd: u64) -> bool {
         std.hot.with_box_mut<MockHookState, bool>(box_id, |mut st| {
             enqueue_win_event_in_state(mut st.ring_state, event, hwnd, WINEVENT_RING_CAP)
@@ -1464,6 +1508,11 @@ priv layer MockWinEventOps(box_id: u64): WinEventOps {
     fn drain_events(max_events: u64) -> Vec<DesktopEvent> {
         std.hot.with_box_mut<MockHookState, Vec<DesktopEvent>>(box_id, |mut st| {
             drain_win_events_in_state(mut st.ring_state, max_events)
+        })
+    }
+    fn drain_events_and_overflow(mut out: Vec<DesktopEvent>) -> bool {
+        std.hot.with_box_mut<MockHookState, bool>(box_id, |mut st| {
+            drain_win_events_and_overflow_in_state(mut st.ring_state, mut out)
         })
     }
     fn overflow_count() -> Option<u64> {
@@ -1830,77 +1879,76 @@ priv struct MockRenameFsState {
     rollback_move_calls: u64 = 0u64
 }
 
-priv layer MockRenameFsOps(box_id: u64): RenameFsOps {
-    fn query_file_identity(path: str) -> Option<WinFileIdentity> {
-        std.hot.with_box<MockRenameFsState, Option<WinFileIdentity>>(box_id, |st| {
-            if path.ends_with("\\a.txt") {
-                if st.id_a_present {
-                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 })
-                } else {
-                    .None
-                }
-            } else if path.ends_with("\\b.txt") {
-                if st.id_b_present {
-                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 20u32 })
-                } else {
-                    .None
-                }
-            } else if path.ends_with("\\a_new.txt") {
-                if !st.id_a_moved_present {
-                    .None
-                } else if st.id_a_moved_matches {
-                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 })
-                } else {
-                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 99u32 })
-                }
+priv fn mock_rename_query_id(box_id: u64, path: str) -> Option<WinFileIdentity> {
+    std.hot.with_box<MockRenameFsState, Option<WinFileIdentity>>(box_id, |st| {
+        if path.ends_with("\\a.txt") {
+            if st.id_a_present {
+                .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 })
             } else {
                 .None
             }
-        })
+        } else if path.ends_with("\\b.txt") {
+            if st.id_b_present {
+                .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 20u32 })
+            } else {
+                .None
+            }
+        } else if path.ends_with("\\a_new.txt") {
+            if !st.id_a_moved_present {
+                .None
+            } else if st.id_a_moved_matches {
+                .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 })
+            } else {
+                .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 99u32 })
+            }
+        } else {
+            .None
+        }
+    })
+}
+
+priv fn mock_rename_verified(
+    box_id: u64,
+    src_path: str,
+    expected_id: WinFileIdentity,
+) -> Result<(), str> {
+    let .Some(actual) = mock_rename_query_id(box_id, src_path) else {
+        return .Err("mock source missing")
+    }
+    if actual != expected_id {
+        return .Err("source file identity changed before rename")
+    }
+    std.hot.with_box_mut<MockRenameFsState, ()>(box_id, |mut st| {
+        st.move_calls += 1u64
+        if src_path.ends_with("\\a_new.txt") {
+            st.rollback_move_calls += 1u64
+        }
+    })
+    .Ok(())
+}
+
+priv layer MockRenameFsOps(box_id: u64): RenameFsOps {
+    fn query_file_identity(path: str) -> Option<WinFileIdentity> {
+        mock_rename_query_id(box_id, path)
+    }
+    fn rename_capturing_identity(
+        src_path: str,
+        _dst_path: str,
+    ) -> Result<WinFileIdentity, str> {
+        let .Some(actual) = mock_rename_query_id(box_id, src_path) else {
+            return .Err("mock source missing")
+        }
+        match mock_rename_verified(box_id, src_path, actual) {
+            .Ok(_) => .Ok(actual)
+            .Err(msg) => .Err(move msg)
+        }
     }
     fn rename_verified_handle(
         src_path: str,
         _dst_path: str,
         expected_id: WinFileIdentity,
     ) -> Result<(), str> {
-        let actual_opt = std.hot.with_box<MockRenameFsState, Option<WinFileIdentity>>(box_id, |st| {
-            if src_path.ends_with("\\a.txt") {
-                if st.id_a_present {
-                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 })
-                } else {
-                    .None
-                }
-            } else if src_path.ends_with("\\b.txt") {
-                if st.id_b_present {
-                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 20u32 })
-                } else {
-                    .None
-                }
-            } else if src_path.ends_with("\\a_new.txt") {
-                if !st.id_a_moved_present {
-                    .None
-                } else if st.id_a_moved_matches {
-                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 })
-                } else {
-                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 99u32 })
-                }
-            } else {
-                .None
-            }
-        })
-        let .Some(actual) = actual_opt else {
-            return .Err("mock source missing")
-        }
-        if actual != expected_id {
-            return .Err("source file identity changed before rename")
-        }
-        std.hot.with_box_mut<MockRenameFsState, ()>(box_id, |mut st| {
-            st.move_calls += 1u64
-            if src_path.ends_with("\\a_new.txt") {
-                st.rollback_move_calls += 1u64
-            }
-        })
-        .Ok(())
+        mock_rename_verified(box_id, src_path, expected_id)
     }
 }
 
@@ -3035,4 +3083,490 @@ test "check_failed_write_cleanup_stages rejects unrelated errors and any missing
     assert !check_failed_write_cleanup_stages(ok_err, FailWriteCleanupProbe { disposition_ok: false, ..all_ok }, true)
     assert !check_failed_write_cleanup_stages(ok_err, FailWriteCleanupProbe { closed_ok: false, ..all_ok }, true)
     assert !check_failed_write_cleanup_stages(ok_err, all_ok, false)
+}
+
+test "pure WinEvent pre-filter, stack title formatting, Steam ACF filter, and taskbar title check" {
+    // 1. Exact 9 handled WinEvent IDs pass; noisy WinEvent IDs are rejected immediately.
+    assert is_handled_win_event(EVENT_SYSTEM_FOREGROUND)
+    assert is_handled_win_event(EVENT_SYSTEM_MOVESIZESTART)
+    assert is_handled_win_event(EVENT_SYSTEM_MOVESIZEEND)
+    assert is_handled_win_event(EVENT_OBJECT_DESTROY)
+    assert is_handled_win_event(EVENT_OBJECT_SHOW)
+    assert is_handled_win_event(EVENT_OBJECT_HIDE)
+    assert is_handled_win_event(EVENT_OBJECT_LOCATIONCHANGE)
+    assert is_handled_win_event(EVENT_OBJECT_CLOAKED)
+    assert is_handled_win_event(EVENT_OBJECT_UNCLOAKED)
+
+    // Unhandled noisy events inside [0x0003..0x000B] and [0x8001..0x8018] MUST be rejected.
+    assert !is_handled_win_event(0x0004u32) // EVENT_SYSTEM_MENUSTART
+    assert !is_handled_win_event(0x0008u32) // EVENT_SYSTEM_CAPTURESTART
+    assert !is_handled_win_event(0x0009u32) // EVENT_SYSTEM_CAPTUREEND
+    assert !is_handled_win_event(0x800Cu32) // EVENT_OBJECT_NAMECHANGE
+    assert !is_handled_win_event(0x800Au32) // EVENT_OBJECT_STATECHANGE
+    assert !is_handled_win_event(0x800Eu32) // EVENT_OBJECT_VALUECHANGE
+    assert !is_handled_win_event(0x9999u32)
+
+    // 2. Stack-formatted runtime state message window title matches exact UTF-16LE encoding.
+    let buf: [u16; 40] = [0u16; 40]
+    let len0 = format_runtime_state_title_wide(0u32, mut buf)
+    assert from_wide_len(buf, len0) == "bt_win32_rt_state_0"
+    assert buf[len0 - 1u64] == 0u16
+    let len1 = format_runtime_state_title_wide(42_949u32, mut buf)
+    assert from_wide_len(buf, len1) == "bt_win32_rt_state_42949"
+    assert buf[len1 - 1u64] == 0u16
+    let len_max = format_runtime_state_title_wide(4_294_967_295u32, mut buf)
+    assert from_wide_len(buf, len_max) == "bt_win32_rt_state_4294967295"
+    assert buf[len_max - 1u64] == 0u16
+
+    // 3. Static UTF-16LE window class constants decode cleanly.
+    assert from_wide_nul(STATIC_CLASS_WIDE) == "STATIC"
+    assert from_wide_nul(SHELL_TRAY_WND_WIDE) == "Shell_TrayWnd"
+    assert from_wide_nul(SHELL_SECONDARY_TRAY_WND_WIDE) == "Shell_SecondaryTrayWnd"
+
+    // 4. Foreground title query skip check: only CoreWindow and XamlExplorerHostIslandWindow need title.
+    assert fg_class_needs_title_check("Windows.UI.Core.CoreWindow")
+    assert fg_class_needs_title_check("windows.ui.core.corewindow")
+    assert fg_class_needs_title_check("XamlExplorerHostIslandWindow")
+    assert !fg_class_needs_title_check("Chrome_WidgetWin_1")
+    assert !fg_class_needs_title_check("Notepad")
+    assert !fg_class_needs_title_check("MultitaskingViewFrame")
+
+    // 5. Zero-alloc Steam appmanifest filename matcher.
+    assert is_steam_appmanifest_filename("appmanifest_730.acf")
+    assert is_steam_appmanifest_filename("APPMANIFEST_1245620.ACF")
+    assert !is_steam_appmanifest_filename("appmanifest_.acf")
+    assert !is_steam_appmanifest_filename("libraryfolders.vdf")
+    assert !is_steam_appmanifest_filename("short.acf")
+}
+
+test "pure destroy_epochs batch eviction evicts 256 oldest non-pinned while protecting pinned and live HWNDs" {
+    let st = Win32SharedRuntimeState {}
+    let pinned_a: u64 = 0x10u64
+    let pinned_b: u64 = 0x20u64
+    assert mark_hwnd_pinned_in_state(mut st, pinned_a)
+    assert mark_hwnd_pinned_in_state(mut st, pinned_b)
+    let ep_pa = record_destroy_epoch_in_state(mut st, pinned_a, DESTROY_EPOCH_MAP_CAP)
+    let ep_pb = record_destroy_epoch_in_state(mut st, pinned_b, DESTROY_EPOCH_MAP_CAP)
+
+    // Fill to exact cap (4,096 total entries: 2 pinned + 4,094 unpinned).
+    for i in 0u64..4094u64 {
+        let _ = record_destroy_epoch_in_state(mut st, 0x10_0000u64 + i, DESTROY_EPOCH_MAP_CAP)
+    }
+    assert st.destroy_epochs.len() == DESTROY_EPOCH_MAP_CAP
+
+    // Next distinct destroy triggers one batch eviction of 256 oldest non-pinned entries:
+    // len drops from 4,096 -> 3,840 + 1 = 3,841 (amortized O(1) for the next 255 destroys!).
+    let ep_trigger = record_destroy_epoch_in_state(mut st, 0x20_0000u64, DESTROY_EPOCH_MAP_CAP)
+    assert ep_trigger > ep_pb
+    assert st.destroy_epochs.len() == DESTROY_EPOCH_MAP_CAP - DESTROY_EPOCH_EVICT_BATCH + 1u64
+
+    // Pinned entries remain untouched; oldest 256 unpinned (0..255) evicted; 256..4093 preserved; live reads 0.
+    assert read_destroy_epoch_in_state(st, pinned_a) == ep_pa
+    assert read_destroy_epoch_in_state(st, pinned_b) == ep_pb
+    assert read_destroy_epoch_in_state(st, 0x10_0000u64) == 0u64
+    assert read_destroy_epoch_in_state(st, 0x10_0000u64 + 255u64) == 0u64
+    assert read_destroy_epoch_in_state(st, 0x10_0000u64 + 256u64) > 0u64
+    assert read_destroy_epoch_in_state(st, 0x20_0000u64) == ep_trigger
+    assert read_destroy_epoch_in_state(st, 0x99_9999u64) == 0u64
+}
+
+test "pure read-only taskbar ProbeMetaCache verifies (pid, destroy_epoch), evicts on destroy, and flushes on overflow" {
+    let st = Win32SharedRuntimeState {}
+    let h1: u64 = 0x3001u64
+    let h2: u64 = 0x3002u64
+
+    // Store class-only first (need_process=false hit, need_process=true partial miss).
+    probe_meta_cache_store_in_state(mut st, h1, 100u32, "Notepad", "", false)
+    assert probe_meta_cache_lookup_in_state(st, h1, 100u32, false) == (.Some("Notepad"), .Some(""))
+    assert probe_meta_cache_lookup_in_state(st, h1, 100u32, true) == (.Some("Notepad"), .None)
+
+    // Upgrade with process name -> full hit.
+    probe_meta_cache_store_in_state(mut st, h1, 100u32, "Notepad", "notepad.exe", true)
+    assert probe_meta_cache_lookup_in_state(st, h1, 100u32, true)
+        == (.Some("Notepad"), .Some("notepad.exe"))
+
+    // PID mismatch MUST miss!
+    assert probe_meta_cache_lookup_in_state(st, h1, 101u32, true) == (.None, .None)
+
+    // EVENT_OBJECT_DESTROY immediately evicts h1 and bumps its epoch.
+    assert enqueue_win_event_in_state(mut st, EVENT_OBJECT_DESTROY, h1, 4u64)
+    assert probe_meta_cache_lookup_in_state(st, h1, 100u32, false) == (.None, .None)
+
+    // Store h2 and trigger ring overflow -> flushes entire read-only metadata cache!
+    probe_meta_cache_store_in_state(mut st, h2, 200u32, "Chrome_WidgetWin_1", "msedge.exe", true)
+    assert probe_meta_cache_lookup_in_state(st, h2, 200u32, true)
+        == (.Some("Chrome_WidgetWin_1"), .Some("msedge.exe"))
+    assert enqueue_win_event_in_state(mut st, EVENT_SYSTEM_FOREGROUND, 0x1u64, 2u64)
+    assert !enqueue_win_event_in_state(mut st, EVENT_SYSTEM_FOREGROUND, 0x2u64, 2u64)
+    assert probe_meta_cache_lookup_in_state(st, h2, 200u32, false) == (.None, .None)
+
+    // Single-lock drain_win_events_and_overflow_in_state drains FIFO and clears overflow atomically.
+    let out: Vec<DesktopEvent> = []
+    assert drain_win_events_and_overflow_in_state(mut st, mut out)
+    assert out == [
+        DesktopEvent.WinEvent { kind: .WindowDestroyed, hwnd: h1 },
+        DesktopEvent.WinEvent { kind: .ForegroundChanged, hwnd: 0x1u64 },
+    ]
+    out.clear()
+    assert !drain_win_events_and_overflow_in_state(mut st, mut out)
+    assert out.is_empty()
+}
+
+test "pure FILE_RENAME_INFO direct Vec<u64> packing matches byte layout across lengths and Unicode" {
+    let samples: Vec<str> = [
+        "a",
+        "ab",
+        "abc",
+        "abcd",
+        "abcde",
+        "C:\\a.txt",
+        "C:\\Temp\\file_012345.txt",
+        "C:\\Temp\\日本語_テスト.png",
+        "\\\\server\\share\\folder\\alpha_beta_gamma.bin",
+    ]
+    assert build_file_rename_info_words("").is_none()
+    for path in samples {
+        let .Some(bytes) = build_file_rename_info_bytes(path) else {
+            assert false
+            return
+        }
+        let .Some((words, total_len)) = build_file_rename_info_words(path) else {
+            assert false
+            return
+        }
+        assert total_len.to_u64() == bytes.len()
+        assert words.len() == (bytes.len() + 7u64) / 8u64
+        for idx in 0u64..bytes.len() {
+            let w = words[idx / 8u64]
+            let shift = (idx % 8u64) * 8u64
+            let got_byte = ((w >> shift) & 0xFFu64).to_u8()
+            assert got_byte == bytes[idx]
+        }
+    }
+}
+
+test "mocked WinEvent dispatch pre-filters noisy events and AoT EVENT_OBJECT_LOCATIONCHANGE" {
+    let h_box = std.hot.box_new<MockHookState>(MockHookState {})
+    defer std.hot.box_drop<MockHookState>(h_box)
+    provide { WinEventOps = MockWinEventOps(h_box) } {
+        let listener = install_win_event_listener_with_ops()
+        assert listener.is_active()
+
+        // Noisy unhandled events (NAMECHANGE / STATECHANGE / CAPTURESTART) MUST be dropped!
+        assert !dispatch_win_event_with_ops(0x800Cu32, 0x1111u64, OBJID_WINDOW, CHILDID_SELF)
+        assert !dispatch_win_event_with_ops(0x800Au32, 0x1111u64, OBJID_WINDOW, CHILDID_SELF)
+        assert !dispatch_win_event_with_ops(0x0008u32, 0x1111u64, OBJID_WINDOW, CHILDID_SELF)
+
+        // EVENT_OBJECT_LOCATIONCHANGE dropped when tracked_aot_hwnd == 0!
+        assert !dispatch_win_event_with_ops(EVENT_OBJECT_LOCATIONCHANGE, 0x2222u64, OBJID_WINDOW, CHILDID_SELF)
+
+        // Set tracked_aot_hwnd = 0x2222: other HWNDs dropped, 0x2222 enqueued!
+        std.hot.with_box<MockHookState, ()>(h_box, |st| {
+            st.ring_state.tracked_aot_hwnd.store(0x2222u64, std.sync.Ordering.Release)
+        })
+        assert !dispatch_win_event_with_ops(EVENT_OBJECT_LOCATIONCHANGE, 0x3333u64, OBJID_WINDOW, CHILDID_SELF)
+        assert dispatch_win_event_with_ops(EVENT_OBJECT_LOCATIONCHANGE, 0x2222u64, OBJID_WINDOW, CHILDID_SELF)
+        assert dispatch_win_event_with_ops(EVENT_OBJECT_CLOAKED, 0x4444u64, OBJID_WINDOW, CHILDID_SELF)
+        assert dispatch_win_event_with_ops(EVENT_OBJECT_UNCLOAKED, 0x4444u64, OBJID_WINDOW, CHILDID_SELF)
+
+        let out: Vec<DesktopEvent> = []
+        assert !poll_events_and_overflow_with_ops(mut listener, mut out)
+        assert out == [
+            DesktopEvent.WinEvent { kind: .WindowLocationChanged, hwnd: 0x2222u64 },
+            DesktopEvent.WinEvent { kind: .WindowCloaked, hwnd: 0x4444u64 },
+            DesktopEvent.WinEvent { kind: .WindowUncloaked, hwnd: 0x4444u64 },
+        ]
+        // Second idle poll empties `out` with zero overflow.
+        assert !poll_events_and_overflow_with_ops(mut listener, mut out)
+        assert out.is_empty()
+
+        let _ = uninstall_win_event_listener_with_ops(mut listener)
+    }
+}
+
+priv struct MockDibState {
+    fail_dib: bool = false
+    fail_select_in: bool = false
+    fail_unselect: bool = false
+    fail_bit_blt: bool = false
+    get_dc_calls: u64 = 0u64
+    release_dc_calls: u64 = 0u64
+    create_dc_calls: u64 = 0u64
+    create_dib_calls: u64 = 0u64
+    bit_blt_calls: u64 = 0u64
+    gdi_flush_calls: u64 = 0u64
+    copy_calls: u64 = 0u64
+    seq: u64 = 0u64
+    delete_dc_seq: u64 = 0u64
+    delete_obj_seq: u64 = 0u64
+    fill_byte: u8 = 0x5Au8
+}
+
+priv layer MockDibLoupeOps(box_id: u64): DibLoupeOps {
+    fn get_dc(_hwnd: u64) -> u64 {
+        std.hot.with_box_mut<MockDibState, u64>(box_id, |mut st| {
+            st.get_dc_calls += 1u64
+            100u64
+        })
+    }
+    fn release_dc(_hwnd: u64, _hdc: u64) -> i32 {
+        std.hot.with_box_mut<MockDibState, i32>(box_id, |mut st| {
+            st.release_dc_calls += 1u64
+            1i32
+        })
+    }
+    fn create_compatible_dc(_hdc: u64) -> u64 {
+        std.hot.with_box_mut<MockDibState, u64>(box_id, |mut st| {
+            st.create_dc_calls += 1u64
+            200u64
+        })
+    }
+    fn delete_dc(_hdc: u64) -> i32 {
+        std.hot.with_box_mut<MockDibState, i32>(box_id, |mut st| {
+            st.seq += 1u64
+            st.delete_dc_seq = st.seq
+            1i32
+        })
+    }
+    fn create_dib_section(
+        _hdc: u64,
+        bmi: BitmapInfo,
+        _usage: u32,
+        mut ppv_bits: u64,
+        _h_section: u64,
+        _offset: u32,
+    ) -> u64 {
+        assert bmi.bmi_header.bi_height < 0i32
+        assert bmi.bmi_header.bi_bit_count == 32u16
+        std.hot.with_box_mut<MockDibState, u64>(box_id, |mut st| {
+            st.create_dib_calls += 1u64
+            if st.fail_dib {
+                ppv_bits = 0u64
+                0u64
+            } else {
+                ppv_bits = 0xCAFE_0000u64
+                300u64
+            }
+        })
+    }
+    fn select_object(_hdc: u64, hobj: u64) -> u64 {
+        std.hot.with_box<MockDibState, u64>(box_id, |st| {
+            if hobj == 300u64 {
+                if st.fail_select_in { 0u64 } else { 400u64 }
+            } else if st.fail_unselect {
+                0u64
+            } else {
+                300u64
+            }
+        })
+    }
+    fn delete_object(_hobj: u64) -> i32 {
+        std.hot.with_box_mut<MockDibState, i32>(box_id, |mut st| {
+            st.seq += 1u64
+            st.delete_obj_seq = st.seq
+            1i32
+        })
+    }
+    fn bit_blt(
+        _hdc_dst: u64,
+        _x: i32,
+        _y: i32,
+        _cx: i32,
+        _cy: i32,
+        _hdc_src: u64,
+        _x1: i32,
+        _y1: i32,
+        _rop: u32,
+    ) -> i32 {
+        std.hot.with_box_mut<MockDibState, i32>(box_id, |mut st| {
+            st.bit_blt_calls += 1u64
+            if st.fail_bit_blt { 0i32 } else { 1i32 }
+        })
+    }
+    fn gdi_flush() -> i32 {
+        std.hot.with_box_mut<MockDibState, i32>(box_id, |mut st| {
+            st.gdi_flush_calls += 1u64
+            1i32
+        })
+    }
+    fn copy_bits_to_vec(mut dst: [u8], _src_ptr: u64, byte_count: u64) {
+        let fill = std.hot.with_box_mut<MockDibState, u8>(box_id, |mut st| {
+            st.copy_calls += 1u64
+            st.fill_byte
+        })
+        let n = std.num.min(dst.len(), byte_count)
+        for i in 0u64..n {
+            dst[i] = fill
+        }
+    }
+}
+
+test "mocked LoupeCaptureSession: persistent DIBSection, zero held GetDC, and strict close cleanup ordering" {
+    // 1. Happy path: 1 open -> 3 captures (0 extra CreateCompatibleDC/CreateDIBSection!) -> normal close.
+    let b1 = std.hot.box_new<MockDibState>(MockDibState {})
+    defer std.hot.box_drop<MockDibState>(b1)
+    provide { DibLoupeOps = MockDibLoupeOps(b1) } {
+        assert open_loupe_capture_session_with_ops(0u32, 15u32).is_none()
+        assert open_loupe_capture_session_with_ops(15u32, 5000u32).is_none()
+        let .Some(sess) = open_loupe_capture_session_with_ops(4u32, 4u32) else {
+            assert false
+            return
+        }
+        assert sess.active && sess.width == 4u32 && sess.height == 4u32
+        // GetDC(0) MUST already be released after open!
+        let (g0, r0) = std.hot.with_box<MockDibState, (u64, u64)>(b1, |st| {
+            (st.get_dc_calls, st.release_dc_calls)
+        })
+        assert g0 == 1u64 && r0 == 1u64
+
+        let buf: Vec<u8> = []
+        assert capture_loupe_into_with_ops(sess, 10i32, 20i32, mut buf)
+        assert buf.len() == 64u64 && buf[0u64] == 0x5Au8
+        std.hot.with_box_mut<MockDibState, ()>(b1, |mut st| { st.fill_byte = 0xA5u8 })
+        assert capture_loupe_into_with_ops(sess, 11i32, 21i32, mut buf)
+        assert buf.len() == 64u64 && buf[0u64] == 0xA5u8
+        assert capture_loupe_into_with_ops(sess, 12i32, 22i32, mut buf)
+
+        // Still only 1 mem_dc + 1 DIBSection created; every GetDC matched by ReleaseDC!
+        let (g1, r1, cdc, cdib, blts, copies) =
+            std.hot.with_box<MockDibState, (u64, u64, u64, u64, u64, u64)>(b1, |st| {
+                (st.get_dc_calls, st.release_dc_calls, st.create_dc_calls, st.create_dib_calls, st.bit_blt_calls, st.copy_calls)
+            })
+        assert g1 == 4u64 && r1 == 4u64 && cdc == 1u64 && cdib == 1u64 && blts == 3u64 && copies == 3u64
+
+        // Normal close: SelectObject succeeds -> DeleteObject (seq 1) then DeleteDC (seq 2).
+        close_loupe_capture_session_with_ops(mut sess)
+        assert !sess.active
+        let (dc_seq, obj_seq) = std.hot.with_box<MockDibState, (u64, u64)>(b1, |st| {
+            (st.delete_dc_seq, st.delete_obj_seq)
+        })
+        assert obj_seq == 1u64 && dc_seq == 2u64
+
+        // Double close is a safe no-op, and capture after close fails with zero GDI calls!
+        close_loupe_capture_session_with_ops(mut sess)
+        assert !capture_loupe_into_with_ops(sess, 0i32, 0i32, mut buf)
+        assert std.hot.with_box<MockDibState, u64>(b1, |st| st.bit_blt_calls) == 3u64
+    }
+
+    // 2. Failed SelectObject(mem_dc, old_obj) on close -> MUST DeleteDC BEFORE DeleteObject!
+    let b2 = std.hot.box_new<MockDibState>(MockDibState { fail_unselect: true })
+    defer std.hot.box_drop<MockDibState>(b2)
+    provide { DibLoupeOps = MockDibLoupeOps(b2) } {
+        let .Some(sess) = open_loupe_capture_session_with_ops(4u32, 4u32) else {
+            assert false
+            return
+        }
+        close_loupe_capture_session_with_ops(mut sess)
+        assert !sess.active
+        let (dc_seq, obj_seq) = std.hot.with_box<MockDibState, (u64, u64)>(b2, |st| {
+            (st.delete_dc_seq, st.delete_obj_seq)
+        })
+        assert dc_seq == 1u64 && obj_seq == 2u64
+    }
+
+    // 3. Open failure (CreateDIBSection fails) cleans up mem_dc and releases screen_dc!
+    let b3 = std.hot.box_new<MockDibState>(MockDibState { fail_dib: true })
+    defer std.hot.box_drop<MockDibState>(b3)
+    provide { DibLoupeOps = MockDibLoupeOps(b3) } {
+        assert open_loupe_capture_session_with_ops(4u32, 4u32).is_none()
+        let (g, r, dc_seq, obj_seq) = std.hot.with_box<MockDibState, (u64, u64, u64, u64)>(b3, |st| {
+            (st.get_dc_calls, st.release_dc_calls, st.delete_dc_seq, st.delete_obj_seq)
+        })
+        assert g == 1u64 && r == 1u64 && dc_seq == 1u64 && obj_seq == 0u64
+    }
+}
+
+test "pure build_verified_forward_steps uses keyed SecureMap, caches normalized dirs, and preserves cycle IDs" {
+    let id_a = WinFileIdentity { volume_serial: 7u32, file_index_high: 0u32, file_index_low: 101u32 }
+    let id_b = WinFileIdentity { volume_serial: 7u32, file_index_high: 0u32, file_index_low: 202u32 }
+    let id_c = WinFileIdentity { volume_serial: 7u32, file_index_high: 0u32, file_index_low: 303u32 }
+
+    let multi_plan = bloodtoys.utilities.RenamePlan {
+        previews: [
+            bloodtoys.utilities.RenameItemPreview {
+                index: 0u64
+                dir: "C:\\Work\\Sub\\"
+                original_name: "Alpha.txt"
+                proposed_name: "Beta.txt"
+                changed: true
+                status: .Ready
+            },
+            bloodtoys.utilities.RenameItemPreview {
+                index: 1u64
+                dir: "c:/work/sub"
+                original_name: "beta.txt"
+                proposed_name: "Alpha.txt"
+                changed: true
+                status: .Ready
+            },
+            bloodtoys.utilities.RenameItemPreview {
+                index: 2u64
+                dir: "D:\\Other"
+                original_name: "Gamma.TXT"
+                proposed_name: "Delta.txt"
+                changed: true
+                status: .Ready
+            },
+        ]
+        ordered_steps: [
+            bloodtoys.utilities.RenameStep {
+                dir: "C:\\Work\\Sub"
+                from_name: "ALPHA.TXT"
+                to_name: "__stage_0_alpha.txt"
+                is_staging: true
+            },
+            bloodtoys.utilities.RenameStep {
+                dir: "C:\\Work\\Sub"
+                from_name: "Beta.txt"
+                to_name: "Alpha.txt"
+                is_staging: false
+            },
+            bloodtoys.utilities.RenameStep {
+                dir: "C:\\Work\\Sub"
+                from_name: "__stage_0_alpha.txt"
+                to_name: "Beta.txt"
+                is_staging: false
+            },
+            bloodtoys.utilities.RenameStep {
+                dir: "d:/other/"
+                from_name: "gamma.txt"
+                to_name: "Delta.txt"
+                is_staging: false
+            },
+        ]
+        undo_steps: []
+        ready_count: 3u64
+        error_count: 0u64
+    }
+    let .Ok(built) = build_verified_forward_steps(multi_plan, [.Some(id_a), .Some(id_b), .Some(id_c)]) else {
+        assert false
+        return
+    }
+    assert built.len() == 4u64
+    assert built[0u64].expected_src_id == .Some(id_a)
+    assert built[1u64].expected_src_id == .Some(id_b)
+    assert built[2u64].expected_src_id == .Some(id_a)
+    assert built[3u64].expected_src_id == .Some(id_c)
+
+    // Missing concrete identity fails closed.
+    assert build_verified_forward_steps(multi_plan, [.Some(id_a), .Some(id_b), .None]).is_err()
+
+    // DesktopProbeHeartbeat equality distinguishes every scalar field including Battery Saver flag.
+    let hb0 = DesktopProbeHeartbeat {
+        fg_hwnd: 0x10u64
+        notif_state: QUNS_ACCEPTS_NOTIFICATIONS
+        ac_status: 1u8
+        battery_flag: 8u8
+        system_status_flag: 0u8
+        colorization: 0xFF00_78D4u32
+    }
+    let hb1 = DesktopProbeHeartbeat { system_status_flag: SYSTEM_STATUS_FLAG_POWER_SAVER, ..hb0 }
+    assert hb0 != hb1
+    assert hb0 == DesktopProbeHeartbeat {
+        fg_hwnd: 0x10u64
+        notif_state: QUNS_ACCEPTS_NOTIFICATIONS
+        ac_status: 1u8
+        battery_flag: 8u8
+        colorization: 0xFF00_78D4u32
+    }
 }

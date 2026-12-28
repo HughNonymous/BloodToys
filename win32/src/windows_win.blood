@@ -72,8 +72,20 @@ pub enum DesktopEvent {
 pub const WINEVENT_RING_CAP: u64 = 256u64
 
 /// Upper bound on distinct HWNDs stored in `Win32SharedRuntimeState.destroy_epochs` before
-/// evicting the oldest non-pinned entry (never raising a global floor for live windows).
+/// evicting the oldest non-pinned entries in a batch (never raising a global floor for live windows).
 priv const DESTROY_EPOCH_MAP_CAP: u64 = 4096u64
+
+/// Number of oldest non-pinned entries evicted in one batch when `destroy_epochs` reaches
+/// `DESTROY_EPOCH_MAP_CAP` (amortized O(1) per destroy instead of O(4096) on every destroy).
+priv const DESTROY_EPOCH_EVICT_BATCH: u64 = 256u64
+
+/// Upper bound on entries stored in the read-only taskbar probe metadata cache.
+priv const PROBE_META_CACHE_CAP: u64 = 512u64
+
+/// Static UTF-16LE `"STATIC\0"` window class name (zero heap allocation in hot lookup path).
+priv const STATIC_CLASS_WIDE: [u16; 7] = [
+    83u16, 84u16, 65u16, 84u16, 73u16, 67u16, 0u16,
+]
 
 /// Raw WinEvent callback record stored directly inside `Win32SharedRuntimeState`'s bounded ring queue.
 @derive(Copy, Eq, Show)
@@ -82,15 +94,35 @@ priv struct WinEventRecord {
     hwnd: u64 = 0u64
 }
 
+/// Bounded read-only window metadata cache entry strictly for taskbar desktop appearance probes
+/// (keyed by `hwnd` and verified against live `(pid, destroy_epoch)`; NEVER used by mutating
+/// safety guards).
+priv struct ProbeMetaEntry {
+    pid: u32 = 0u32
+    destroy_epoch: u64 = 0u64
+    class_name: str = ""
+    process_name: str = ""
+    has_process_name: bool = false
+}
+
+/// Max-heap element used for single-pass O(N) batch eviction of the oldest non-pinned destroy epochs.
+@derive(Copy, Eq)
+priv struct DestroyEpochVictim {
+    epoch: u64 = 0u64
+    hwnd: u64 = 0u64
+}
+
 /// Process-wide thread-safe runtime state shared across WinEvent callbacks, bounded ring queue,
-/// hook teardown, same-thread installation guards, and AlwaysOnTop generation observation via
-/// `std.hot.try_box_new_shared`.
+/// hook teardown, same-thread installation guards, AlwaysOnTop generation observation, and
+/// read-only taskbar probe metadata caching via `std.hot.try_box_new_shared`.
 priv struct Win32SharedRuntimeState {
     retained_failed_hooks: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    tracked_aot_hwnd: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     active_listener_threads: Set<u32> = Set.new()
     global_destroy_seq: u64 = 1u64
     destroy_epochs: Map<u64, u64> = Map.new()
     pinned_hwnds: Set<u64> = Set.new()
+    probe_meta_cache: Map<u64, ProbeMetaEntry> = Map.new()
     ring_buf: Vec<WinEventRecord> = []
     ring_head: u64 = 0u64
     ring_len: u64 = 0u64
@@ -158,36 +190,89 @@ priv fn unmark_hwnd_pinned_in_state(mut st: Win32SharedRuntimeState, hwnd: u64) 
     true
 }
 
-/// Finds the oldest (smallest-epoch) non-pinned HWND in `st.destroy_epochs`, if any exists.
-priv fn find_oldest_non_pinned_destroy_entry(st: Win32SharedRuntimeState) -> Option<u64> {
+/// Sifts element `idx` up inside a max-heap ordered by `DestroyEpochVictim.epoch`.
+priv fn victim_heap_sift_up(mut heap: Vec<DestroyEpochVictim>, idx: u64) {
+    let cur = idx
+    while cur > 0u64 {
+        let parent = (cur - 1u64) / 2u64
+        if heap[cur].epoch > heap[parent].epoch {
+            let tmp = heap[cur]
+            heap[cur] = heap[parent]
+            heap[parent] = tmp
+            cur = parent
+        } else {
+            break
+        }
+    }
+}
+
+/// Sifts the root element down inside a max-heap ordered by `DestroyEpochVictim.epoch`.
+priv fn victim_heap_sift_down(mut heap: Vec<DestroyEpochVictim>) {
+    let n = heap.len()
+    let cur: u64 = 0u64
+    while true {
+        let left = cur * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let right = left + 1u64
+        let largest = if right < n && heap[right].epoch > heap[left].epoch {
+            right
+        } else {
+            left
+        }
+        if heap[largest].epoch > heap[cur].epoch {
+            let tmp = heap[cur]
+            heap[cur] = heap[largest]
+            heap[largest] = tmp
+            cur = largest
+        } else {
+            break
+        }
+    }
+}
+
+/// Evicts up to `batch_size` oldest (smallest-epoch) non-pinned entries from `st.destroy_epochs`
+/// in a single O(N) pass using a bounded max-heap of size `<= batch_size`.
+priv fn evict_oldest_non_pinned_batch(mut st: Win32SharedRuntimeState, batch_size: u64) -> u64 {
+    if batch_size == 0u64 {
+        return 0u64
+    }
     let keys = st.destroy_epochs.keys_view()
     let vals = st.destroy_epochs.values_view()
     let n = std.num.min(keys.len(), vals.len())
-    let found = false
-    let victim_hwnd: u64 = 0u64
-    let victim_epoch: u64 = 0u64
+    let victims: Vec<DestroyEpochVictim> = Vec.with_capacity(std.num.min(batch_size, n))
     for i in 0u64..n {
         let k = keys[i]
         if st.pinned_hwnds.contains(k) {
             continue
         }
         let ep = vals[i]
-        if !found || ep < victim_epoch {
-            found = true
-            victim_hwnd = k
-            victim_epoch = ep
+        if victims.len() < batch_size {
+            let pos = victims.len()
+            victims.push(DestroyEpochVictim { epoch: ep, hwnd: k })
+            victim_heap_sift_up(mut victims, pos)
+        } else if ep < victims[0u64].epoch {
+            victims[0u64] = DestroyEpochVictim { epoch: ep, hwnd: k }
+            victim_heap_sift_down(mut victims)
         }
     }
-    if found { .Some(victim_hwnd) } else { .None }
+    let evicted: u64 = 0u64
+    for v in victims {
+        if st.destroy_epochs.remove(v.hwnd).is_some() {
+            evicted += 1u64
+        }
+    }
+    evicted
 }
 
 /// Pure strictly monotonic, bounded per-HWND destruction-epoch recorder.
 /// Tracks `global_destroy_seq` starting at `1`; un-destroyed windows ALWAYS read epoch `0`,
 /// and only destroyed windows are stamped with `global_destroy_seq += 1`.
-/// When `destroy_epochs` reaches `cap`, evicts ONLY the oldest non-pinned entry and NEVER raises
-/// a global floor, so unrelated live or pinned windows' generations never change on compaction.
-/// When a pinned HWND is destroyed, stamps its epoch immediately while keeping it protected from
-/// eviction until AlwaysOnTop unmarks it.
+/// When `destroy_epochs` reaches `cap`, evicts ONLY the oldest non-pinned entries (in a batch
+/// of up to 256 for large caps so eviction is amortized O(1)) and NEVER raises a global floor,
+/// so unrelated live or pinned windows' generations never change on compaction.
+/// Also invalidates `hwnd` from the read-only taskbar probe metadata cache.
 priv fn record_destroy_epoch_in_state(
     mut st: Win32SharedRuntimeState,
     hwnd: u64,
@@ -196,11 +281,15 @@ priv fn record_destroy_epoch_in_state(
     if hwnd == 0u64 {
         return 0u64
     }
-    if !st.destroy_epochs.contains(hwnd) && cap > 0u64 {
-        while st.destroy_epochs.len() >= cap {
-            let .Some(victim_hwnd) = find_oldest_non_pinned_destroy_entry(st) else { break }
-            let _ = st.destroy_epochs.remove(victim_hwnd)
+    let _ = st.probe_meta_cache.remove(hwnd)
+    if !st.destroy_epochs.contains(hwnd) && cap > 0u64 && st.destroy_epochs.len() >= cap {
+        let excess = st.destroy_epochs.len() + 1u64 - cap
+        let batch = if cap <= 16u64 {
+            excess
+        } else {
+            std.num.max<u64>(excess, std.num.min<u64>(DESTROY_EPOCH_EVICT_BATCH, cap / 4u64))
         }
+        let _ = evict_oldest_non_pinned_batch(mut st, batch)
     }
     st.global_destroy_seq = st.global_destroy_seq.saturating_add(1u64)
     let next = st.global_destroy_seq
@@ -216,18 +305,78 @@ priv fn read_destroy_epoch_in_state(st: Win32SharedRuntimeState, hwnd: u64) -> u
     st.destroy_epochs.lookup(hwnd) ?? 0u64
 }
 
-/// Resets the bounded WinEvent ring queue and overflow flags inside `st` for a fresh listener.
+/// Pure lookup in the read-only taskbar probe metadata cache verifying exact `(pid, destroy_epoch)`.
+/// Returns `(cached_class, cached_process)` where `.None` signals a cache miss for that field.
+priv fn probe_meta_cache_lookup_in_state(
+    st: Win32SharedRuntimeState,
+    hwnd: u64,
+    pid: u32,
+    need_process: bool,
+) -> (Option<str>, Option<str>) {
+    if hwnd == 0u64 || pid == 0u32 {
+        return (.None, .None)
+    }
+    let cur_epoch = read_destroy_epoch_in_state(st, hwnd)
+    if st.probe_meta_cache.get_view(hwnd) is .Some(entry) {
+        if entry.pid == pid && entry.destroy_epoch == cur_epoch {
+            let cls: Option<str> = .Some(entry.class_name.clone())
+            let proc_opt: Option<str> = if entry.has_process_name {
+                .Some(entry.process_name.clone())
+            } else if !need_process {
+                .Some("")
+            } else {
+                .None
+            }
+            return (move cls, move proc_opt)
+        }
+    }
+    (.None, .None)
+}
+
+/// Inserts or updates a bounded entry in the read-only taskbar probe metadata cache tagged with
+/// `(pid, current destroy_epoch)`.
+priv fn probe_meta_cache_store_in_state(
+    mut st: Win32SharedRuntimeState,
+    hwnd: u64,
+    pid: u32,
+    class_name: str,
+    process_name: str,
+    has_process_name: bool,
+) {
+    if hwnd == 0u64 || pid == 0u32 || class_name.is_empty() {
+        return
+    }
+    let cur_epoch = read_destroy_epoch_in_state(st, hwnd)
+    if !st.probe_meta_cache.contains(hwnd) && st.probe_meta_cache.len() >= PROBE_META_CACHE_CAP {
+        st.probe_meta_cache.clear()
+    }
+    st.probe_meta_cache.insert(
+        hwnd,
+        ProbeMetaEntry {
+            pid
+            destroy_epoch: cur_epoch
+            class_name: class_name.clone()
+            process_name: process_name.clone()
+            has_process_name
+        },
+    )
+}
+
+/// Resets the bounded WinEvent ring queue, overflow flags, tracked AoT filter, and read-only
+/// probe metadata cache.
 priv fn reset_ring_queue_in_state(mut st: Win32SharedRuntimeState) {
     st.ring_head = 0u64
     st.ring_len = 0u64
     st.ring_overflow_count = 0u64
     st.ring_overflow_flag = false
+    st.tracked_aot_hwnd.store(0u64, std.sync.Ordering.Release)
+    st.probe_meta_cache.clear()
 }
 
 /// Enqueues `(event, hwnd)` into `st`'s bounded FIFO ring queue (`cap` entries), recording
 /// `EVENT_OBJECT_DESTROY`'s destruction epoch ONCE inside the same state update even if the ring
-/// queue is full. Returns `false` and increments `ring_overflow_count` + `ring_overflow_flag`
-/// whenever the queue is full.
+/// queue is full. Returns `false`, increments `ring_overflow_count` + `ring_overflow_flag`, and
+/// flushes the read-only probe metadata cache whenever the queue is full.
 priv fn enqueue_win_event_in_state(
     mut st: Win32SharedRuntimeState,
     event: u32,
@@ -243,6 +392,7 @@ priv fn enqueue_win_event_in_state(
     if cap == 0u64 || st.ring_len >= cap {
         st.ring_overflow_count = st.ring_overflow_count.saturating_add(1u64)
         st.ring_overflow_flag = true
+        st.probe_meta_cache.clear()
         return false
     }
     if st.ring_buf.len() < cap {
@@ -281,6 +431,31 @@ priv fn drain_win_events_in_state(
         })
     }
     out
+}
+
+/// Atomically takes and clears the sticky overflow flag AND drains all queued FIFO WinEvents
+/// into `out` in a single lock. Performs zero heap allocations when the ring queue is empty.
+priv fn drain_win_events_and_overflow_in_state(
+    mut st: Win32SharedRuntimeState,
+    mut out: Vec<DesktopEvent>,
+) -> bool {
+    let overflowed = take_overflow_flag_in_state(mut st)
+    let buf_cap = st.ring_buf.len()
+    if st.ring_len == 0u64 || buf_cap == 0u64 {
+        return overflowed
+    }
+    let take = st.ring_len
+    out.reserve(take)
+    for _ in 0u64..take {
+        let rec = st.ring_buf[st.ring_head]
+        st.ring_head = (st.ring_head + 1u64) % buf_cap
+        st.ring_len -= 1u64
+        out.push(DesktopEvent.WinEvent {
+            kind: decode_win_event_kind(rec.event)
+            hwnd: rec.hwnd
+        })
+    }
+    overflowed
 }
 
 /// Returns and clears the sticky ring-queue overflow flag inside `st`.
@@ -369,21 +544,142 @@ priv fn try_reset_ring_queue_in_box(box_id: Option<u64>) -> bool {
     false
 }
 
-/// Builds the per-process message-only window title anchoring `Win32SharedRuntimeState`.
-priv fn runtime_state_window_title(pid: u32) -> str {
-    "bt_win32_rt_state_${pid}"
+/// Drains all queued WinEvents into `out` and atomically takes/clears the sticky overflow flag
+/// in a single lock (`false` on shared-state failure). Performs zero heap allocs when empty.
+priv fn try_drain_win_events_and_overflow_from_box(
+    box_id: Option<u64>,
+    mut out: Vec<DesktopEvent>,
+) -> bool {
+    let .Some(raw) = box_id else { return false }
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box_mut<Win32SharedRuntimeState, bool>(raw, |mut st| {
+            drain_win_events_and_overflow_in_state(mut st, mut out)
+        }) is .Some(ov) {
+            return ov
+        }
+    }
+    false
 }
 
-/// Finds a `STATIC` message-only (`HWND_MESSAGE`) window with exact `title` owned by `pid`
-/// (rejecting any window created by another process on the desktop).
-priv fn find_own_message_window(pid: u32, title: str) -> u64 needs { Win32Sys } {
+/// Reads the tracked AlwaysOnTop HWND atomically from `box_id` via a shared read lock (no `mut`).
+priv fn try_load_tracked_aot_hwnd_from_box(box_id: Option<u64>) -> u64 {
+    let .Some(raw) = box_id else { return 0u64 }
+    let tries: u64 = 0u64
+    while tries < 8u64 {
+        tries += 1u64
+        if std.hot.try_with_box<Win32SharedRuntimeState, u64>(raw, |st| {
+            st.tracked_aot_hwnd.load(std.sync.Ordering.Acquire)
+        }) is .Some(hwnd) {
+            return hwnd
+        }
+    }
+    0u64
+}
+
+/// Stores the tracked AlwaysOnTop HWND atomically inside `box_id` (zero Win32 syscalls).
+priv fn try_store_tracked_aot_hwnd_in_box(box_id: Option<u64>, hwnd: u64) -> bool {
+    let .Some(raw) = box_id else { return false }
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box<Win32SharedRuntimeState, bool>(raw, |st| {
+            st.tracked_aot_hwnd.store(hwnd, std.sync.Ordering.Release)
+            true
+        }) is .Some(ok) {
+            return ok
+        }
+    }
+    false
+}
+
+/// Read-only cached `(class_name, process_name)` lookup strictly for taskbar appearance probes.
+/// Verifies exact `(pid, destroy_epoch)` inside `rt_box` and falls back to live queries on miss.
+/// CRITICAL PC-SAFETY: NEVER call this from mutating safety checks (WCA apply, FancyZones snap,
+/// AlwaysOnTop pin/unpin/evict/shutdown).
+priv fn probe_cached_window_meta(
+    rt_box: Option<u64>,
+    hwnd: u64,
+    need_process: bool,
+) -> (str, str) needs { Win32Sys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return ("", "")
+    }
+    let pid = get_window_pid(hwnd)
+    if pid == 0u32 {
+        return ("", "")
+    }
+    if rt_box is .Some(raw) {
+        if std.hot.try_with_box<Win32SharedRuntimeState, (Option<str>, Option<str>)>(raw, |st| {
+            probe_meta_cache_lookup_in_state(st, hwnd, pid, need_process)
+        }) is .Some((cls_opt, proc_opt)) {
+            match (move cls_opt, move proc_opt) {
+                (.Some(cls), .Some(proc_name)) => return (move cls, move proc_name)
+                (.Some(cls), .None) => {
+                    let proc_name = get_process_name_by_pid(pid)
+                    let _ = std.hot.try_with_box_mut<Win32SharedRuntimeState, ()>(raw, |mut st| {
+                        probe_meta_cache_store_in_state(mut st, hwnd, pid, cls, proc_name, true)
+                    })
+                    return (move cls, move proc_name)
+                }
+                _ => {}
+            }
+        }
+    }
+    let cls = get_window_class(hwnd)
+    let proc_name = if need_process { get_process_name_by_pid(pid) } else { "" }
+    if !cls.is_empty() {
+        if rt_box is .Some(raw) {
+            let _ = std.hot.try_with_box_mut<Win32SharedRuntimeState, ()>(raw, |mut st| {
+                probe_meta_cache_store_in_state(mut st, hwnd, pid, cls, proc_name, need_process)
+            })
+        }
+    }
+    (move cls, move proc_name)
+}
+
+/// Formats `"bt_win32_rt_state_<pid>\0"` directly into a stack `[u16; 40]` buffer (zero heap allocs)
+/// and returns the total UTF-16 length including the trailing NUL.
+priv fn format_runtime_state_title_wide(pid: u32, mut out: [u16; 40]) -> u64 {
+    // Prefix: "bt_win32_rt_state_" (18 ASCII bytes)
+    let prefix: [u16; 18] = [
+        98u16, 116u16, 95u16, 119u16, 105u16, 110u16, 51u16, 50u16, 95u16,
+        114u16, 116u16, 95u16, 115u16, 116u16, 97u16, 116u16, 101u16, 95u16,
+    ]
+    for i in 0u64..18u64 {
+        out[i] = prefix[i]
+    }
+    let pos: u64 = 18u64
+    if pid == 0u32 {
+        out[pos] = 48u16
+        pos += 1u64
+    } else {
+        let digits: [u16; 10] = [0u16; 10]
+        let count: u64 = 0u64
+        let rem = pid
+        while rem > 0u32 && count < 10u64 {
+            digits[count] = (48u32 + (rem % 10u32)).to_u16()
+            rem = rem / 10u32
+            count += 1u64
+        }
+        let k = count
+        while k > 0u64 {
+            k -= 1u64
+            out[pos] = digits[k]
+            pos += 1u64
+        }
+    }
+    out[pos] = 0u16
+    pos + 1u64
+}
+
+/// Finds the first own-PID `STATIC` message-only window matching `title_w` (1 `FindWindowExW` in
+/// steady state, zero heap allocations).
+priv fn find_own_message_window_wide(pid: u32, title_w: [u16]) -> u64 needs { Win32Sys } {
     if !(std.os.target() is .Windows) || pid == 0u32 {
         return 0u64
     }
-    let cls_w = to_wide_nul("STATIC")
-    defer keep_buf(cls_w)
-    let title_w = to_wide_nul(title)
-    defer keep_buf(title_w)
     let after: u64 = 0u64
     let hops: u64 = 0u64
     while hops < 64u64 {
@@ -391,8 +687,8 @@ priv fn find_own_message_window(pid: u32, title: str) -> u64 needs { Win32Sys } 
         let hwnd = Win32Sys.find_window_ex_w(
             HWND_MESSAGE,
             after,
-            .Some(cls_w.view_of()),
-            .Some(title_w.view_of()),
+            .Some(STATIC_CLASS_WIDE),
+            .Some(title_w),
         )
         if hwnd == 0u64 {
             return 0u64
@@ -406,16 +702,13 @@ priv fn find_own_message_window(pid: u32, title: str) -> u64 needs { Win32Sys } 
 }
 
 /// Finds the canonical (oldest / bottom-most in Z-order) `STATIC` message-only (`HWND_MESSAGE`)
-/// window with exact `title` owned by `pid` so concurrent creators always converge on the
-/// first-created window. Returns `0` if none exists or if the bounded hop limit is exceeded.
-priv fn find_canonical_own_message_window(pid: u32, title: str) -> u64 needs { Win32Sys } {
+/// window with exact `title_w` owned by `pid` so concurrent creators always converge on the
+/// first-created window (zero heap allocations). Returns `0` if none exists or if the bounded
+/// hop limit is exceeded.
+priv fn find_canonical_own_message_window_wide(pid: u32, title_w: [u16]) -> u64 needs { Win32Sys } {
     if !(std.os.target() is .Windows) || pid == 0u32 {
         return 0u64
     }
-    let cls_w = to_wide_nul("STATIC")
-    defer keep_buf(cls_w)
-    let title_w = to_wide_nul(title)
-    defer keep_buf(title_w)
     let after: u64 = 0u64
     let oldest_own: u64 = 0u64
     let hops: u64 = 0u64
@@ -424,8 +717,8 @@ priv fn find_canonical_own_message_window(pid: u32, title: str) -> u64 needs { W
         let hwnd = Win32Sys.find_window_ex_w(
             HWND_MESSAGE,
             after,
-            .Some(cls_w.view_of()),
-            .Some(title_w.view_of()),
+            .Some(STATIC_CLASS_WIDE),
+            .Some(title_w),
         )
         if hwnd == 0u64 {
             return oldest_own
@@ -457,7 +750,9 @@ priv fn read_message_window_box_id(hwnd: u64) -> u64 needs { Win32Sys } {
 
 /// Lazily initializes (once per process) and returns the shared `Win32SharedRuntimeState`
 /// `std.hot` box handle anchored on an own-PID `HWND_MESSAGE` window.
-/// Returns `.None` if initialization or lookup fails so every caller can fail closed.
+/// Uses stack-allocated UTF-16 buffers (zero heap allocations) and a single-`FindWindowExW` fast
+/// path in steady state (only the unique canonical oldest window ever publishes non-zero
+/// `GWLP_USERDATA`). Returns `.None` if initialization or lookup fails so callers fail closed.
 priv fn try_get_runtime_state_box() -> Option<u64> needs { Win32Sys } {
     if !(std.os.target() is .Windows) {
         return .None
@@ -466,28 +761,39 @@ priv fn try_get_runtime_state_box() -> Option<u64> needs { Win32Sys } {
     if pid == 0u32 {
         return .None
     }
-    let title = runtime_state_window_title(pid)
-    let existing = find_canonical_own_message_window(pid, title)
-    if existing != 0u64 {
-        let box_id = read_message_window_box_id(existing)
-        if box_id != 0u64 {
-            return .Some(box_id)
+    let title_buf: [u16; 40] = [0u16; 40]
+    let title_len = format_runtime_state_title_wide(pid, mut title_buf)
+    let title_slice = title_buf[0u64..title_len]
+
+    // Fast steady-state lookup: 1 FindWindowExW + 0 heap allocs.
+    let fast = find_own_message_window_wide(pid, title_slice)
+    if fast != 0u64 {
+        let fast_box = Win32Sys.get_window_long_ptr_w(fast, GWLP_USERDATA).to_u64()
+        if fast_box != 0u64 {
+            return .Some(fast_box)
+        }
+        // Concurrent creation race in progress: resolve canonical oldest window.
+        let canonical = find_canonical_own_message_window_wide(pid, title_slice)
+        if canonical != 0u64 {
+            let box_id = read_message_window_box_id(canonical)
+            if box_id != 0u64 {
+                return .Some(box_id)
+            }
         }
         return .None
     }
+
     let .Ok(new_box) = std.hot.try_box_new_shared<Win32SharedRuntimeState>(
         Win32SharedRuntimeState {},
     ) else {
         return .None
     }
-    let cls_w = to_wide_nul("STATIC")
-    defer keep_buf(cls_w)
-    let title_w = to_wide_nul(title)
-    defer keep_buf(title_w)
+    // Create window with GWLP_USERDATA == 0 first; publish ONLY after winning canonical check so
+    // no transient losing window ever carries a non-zero GWLP_USERDATA.
     let hwnd = Win32Sys.create_window_ex_w(
         0u32,
-        cls_w.view_of(),
-        .Some(title_w.view_of()),
+        STATIC_CLASS_WIDE,
+        .Some(title_slice),
         0u32,
         0i32,
         0i32,
@@ -502,26 +808,26 @@ priv fn try_get_runtime_state_box() -> Option<u64> needs { Win32Sys } {
         let _ = std.hot.try_box_drop<Win32SharedRuntimeState>(new_box)
         return .None
     }
-    Win32Sys.set_last_error(0u32)
-    let prev_ud = Win32Sys.set_window_long_ptr_w(hwnd, GWLP_USERDATA, new_box.to_i64())
-    if prev_ud == 0i64 && Win32Sys.get_last_error() != 0u32 {
-        let _ = Win32Sys.destroy_window(hwnd)
-        let _ = std.hot.try_box_drop<Win32SharedRuntimeState>(new_box)
-        return .None
-    }
-    let winner = find_canonical_own_message_window(pid, title)
+    let winner = find_canonical_own_message_window_wide(pid, title_slice)
     if winner == 0u64 {
         let _ = Win32Sys.destroy_window(hwnd)
         let _ = std.hot.try_box_drop<Win32SharedRuntimeState>(new_box)
         return .None
     }
     if winner != hwnd {
-        let win_box = read_message_window_box_id(winner)
         let _ = Win32Sys.destroy_window(hwnd)
         let _ = std.hot.try_box_drop<Win32SharedRuntimeState>(new_box)
+        let win_box = read_message_window_box_id(winner)
         if win_box != 0u64 {
             return .Some(win_box)
         }
+        return .None
+    }
+    Win32Sys.set_last_error(0u32)
+    let prev_ud = Win32Sys.set_window_long_ptr_w(hwnd, GWLP_USERDATA, new_box.to_i64())
+    if prev_ud == 0i64 && Win32Sys.get_last_error() != 0u32 {
+        let _ = Win32Sys.destroy_window(hwnd)
+        let _ = std.hot.try_box_drop<Win32SharedRuntimeState>(new_box)
         return .None
     }
     let published = read_message_window_box_id(hwnd)
@@ -821,23 +1127,28 @@ pub fn note_window_destroyed_and_evict_aot(
 
 /// Non-blocking out-of-context `SetWinEventHook` listener owning hook handles and backed by the
 /// bounded ring queue inside `Win32SharedRuntimeState` (zero `PostThreadMessageW` usage).
+/// Caches `state_box_id` so steady-state polling executes with zero `FindWindowExW` syscalls.
 pub struct WinEventListener {
     priv hooks: Vec<u64> = []
     priv owner_thread_id: u32 = 0u32
     priv retained_failed_count: u64 = 0u64
     priv install_guard_held: bool = false
     priv teardown_published: bool = true
+    priv state_box_id: u64 = 0u64
 }
 
 /// Internal service isolating hook install/teardown, retained-hook guard, same-thread guard,
-/// thread-ID checks, and bounded ring-queue operations for deterministic unit testing.
+/// thread-ID checks, AoT location filter, and bounded ring-queue operations for unit testing.
 priv service WinEventOps {
     fn current_thread_id() -> u32
     fn set_win_event_hook(event_min: u32, event_max: u32) -> u64
     fn unhook_win_event(hook: u64) -> bool
     fn init_event_queue() -> bool
+    fn state_box_id() -> u64
+    fn tracked_aot_hwnd() -> u64
     fn enqueue_event(event: u32, hwnd: u64) -> bool
     fn drain_events(max_events: u64) -> Vec<DesktopEvent>
+    fn drain_events_and_overflow(mut out: Vec<DesktopEvent>) -> bool
     fn overflow_count() -> Option<u64>
     fn take_overflow_flag() -> Option<bool>
     fn acquire_thread_install_guard(tid: u32) -> bool
@@ -868,6 +1179,18 @@ priv layer LiveWinEventOps: WinEventOps needs { Win32Sys } {
         }
         try_reset_ring_queue_in_box(try_get_runtime_state_box())
     }
+    fn state_box_id() -> u64 {
+        if !(std.os.target() is .Windows) {
+            return 0u64
+        }
+        try_get_runtime_state_box() ?? 0u64
+    }
+    fn tracked_aot_hwnd() -> u64 {
+        if !(std.os.target() is .Windows) {
+            return 0u64
+        }
+        try_load_tracked_aot_hwnd_from_box(try_get_runtime_state_box())
+    }
     fn enqueue_event(event: u32, hwnd: u64) -> bool {
         if !(std.os.target() is .Windows) {
             return false
@@ -879,6 +1202,12 @@ priv layer LiveWinEventOps: WinEventOps needs { Win32Sys } {
             return []
         }
         try_drain_win_events_from_box(try_get_runtime_state_box(), max_events)
+    }
+    fn drain_events_and_overflow(mut out: Vec<DesktopEvent>) -> bool {
+        if !(std.os.target() is .Windows) {
+            return false
+        }
+        try_drain_win_events_and_overflow_from_box(try_get_runtime_state_box(), mut out)
     }
     fn overflow_count() -> Option<u64> {
         if !(std.os.target() is .Windows) {
@@ -933,6 +1262,21 @@ pub fn take_overflow_flag() -> bool needs { Win32Sys } {
     try_take_overflow_flag_from_box(try_get_runtime_state_box()) ?? false
 }
 
+/// Returns `true` ONLY for the 9 handled WinEvent IDs processed by BloodToys so noisy Windows
+/// events (`NAMECHANGE`, `STATECHANGE`, `VALUECHANGE`, `CAPTURE*`, etc.) are rejected immediately
+/// before any box lookup, lock, or ring-queue insertion.
+priv fn is_handled_win_event(event: u32) -> bool {
+    event == EVENT_SYSTEM_FOREGROUND
+        || event == EVENT_SYSTEM_MOVESIZESTART
+        || event == EVENT_SYSTEM_MOVESIZEEND
+        || event == EVENT_OBJECT_DESTROY
+        || event == EVENT_OBJECT_SHOW
+        || event == EVENT_OBJECT_HIDE
+        || event == EVENT_OBJECT_LOCATIONCHANGE
+        || event == EVENT_OBJECT_CLOAKED
+        || event == EVENT_OBJECT_UNCLOAKED
+}
+
 /// Decodes a raw Win32 `EVENT_*` identifier into `DesktopEventKind`.
 pub fn decode_win_event_kind(raw_event: u32) -> DesktopEventKind {
     match raw_event {
@@ -951,27 +1295,50 @@ pub fn decode_win_event_kind(raw_event: u32) -> DesktopEventKind {
 
 /// Internal testable WinEvent dispatch storing filtered top-level window events directly into the
 /// bounded ring queue via `WinEventOps` (never calling `PostThreadMessageW`).
+/// Immediately drops non-window events, all unhandled `EVENT_*` IDs, and any
+/// `EVENT_OBJECT_LOCATIONCHANGE` whose `hwnd` does not match `tracked_aot_hwnd`.
 priv fn dispatch_win_event_with_ops(
     event: u32,
     hwnd: u64,
     id_object: i32,
     id_child: i32,
 ) -> bool needs { WinEventOps } {
-    if id_object == OBJID_WINDOW && id_child == CHILDID_SELF && hwnd != 0u64 {
-        return WinEventOps.enqueue_event(event, hwnd)
+    if id_object != OBJID_WINDOW || id_child != CHILDID_SELF || hwnd == 0u64 {
+        return false
     }
-    false
+    if !is_handled_win_event(event) {
+        return false
+    }
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        let tracked = WinEventOps.tracked_aot_hwnd()
+        if tracked == 0u64 || hwnd != tracked {
+            return false
+        }
+    }
+    WinEventOps.enqueue_event(event, hwnd)
 }
 
 /// Plain Blood dispatch body shared by `@c_fn("bt_win_event_proc")` and unit tests.
-/// Stores filtered window-level WinEvents directly into `Win32SharedRuntimeState`'s bounded
-/// 256-entry ring queue (recording `EVENT_OBJECT_DESTROY`'s destruction epoch ONCE inside the
-/// same shared-state update) with zero `PostThreadMessageW` usage.
+/// Immediately pre-filters to the 9 handled top-level window events before looking up shared
+/// runtime state, drops non-AoT `EVENT_OBJECT_LOCATIONCHANGE` via an atomic shared read before
+/// taking any exclusive lock, and records `EVENT_OBJECT_DESTROY`'s destruction epoch ONCE inside
+/// the bounded 256-entry ring queue with zero `PostThreadMessageW` usage.
 pub fn dispatch_win_event(event: u32, hwnd: u64, id_object: i32, id_child: i32) needs { Win32Sys } {
+    if id_object != OBJID_WINDOW || id_child != CHILDID_SELF || hwnd == 0u64 {
+        return
+    }
+    if !is_handled_win_event(event) {
+        return
+    }
     if std.os.target() is .Windows {
-        provide { WinEventOps = LiveWinEventOps } {
-            let _ = dispatch_win_event_with_ops(event, hwnd, id_object, id_child)
+        let rt_box = try_get_runtime_state_box()
+        if event == EVENT_OBJECT_LOCATIONCHANGE {
+            let tracked = try_load_tracked_aot_hwnd_from_box(rt_box)
+            if tracked == 0u64 || hwnd != tracked {
+                return
+            }
         }
+        let _ = try_enqueue_win_event_in_box(rt_box, event, hwnd)
     }
 }
 
@@ -1031,6 +1398,7 @@ priv fn install_win_event_listener_with_ops() -> WinEventListener needs { WinEve
             retained_failed_count: 0u64
             install_guard_held: true
             teardown_published: false
+            state_box_id: 0u64
         }
     }
     if !WinEventOps.init_event_queue() {
@@ -1050,6 +1418,7 @@ priv fn install_win_event_listener_with_ops() -> WinEventListener needs { WinEve
                 retained_failed_count: 0u64
                 install_guard_held: true
                 teardown_published: false
+                state_box_id: 0u64
             }
         }
         let retained_len = retained.len()
@@ -1060,6 +1429,7 @@ priv fn install_win_event_listener_with_ops() -> WinEventListener needs { WinEve
             retained_failed_count: if published { retained_len } else { 0u64 }
             install_guard_held: true
             teardown_published: published
+            state_box_id: 0u64
         }
     }
     WinEventListener {
@@ -1068,6 +1438,7 @@ priv fn install_win_event_listener_with_ops() -> WinEventListener needs { WinEve
         retained_failed_count: 0u64
         install_guard_held: true
         teardown_published: true
+        state_box_id: WinEventOps.state_box_id()
     }
 }
 
@@ -1106,13 +1477,28 @@ pub fn WinEventListener.teardown_published(listener: WinEventListener) -> bool {
     listener.teardown_published
 }
 
+/// Updates the single tracked AlwaysOnTop HWND allowed through `EVENT_OBJECT_LOCATIONCHANGE`
+/// filtering (`0` disables location-change enqueuing for all windows). Uses the cached box handle
+/// inside `listener` (zero Win32 syscalls).
+pub fn set_tracked_aot_hwnd(listener: WinEventListener, hwnd: u64) {
+    if listener.state_box_id != 0u64 {
+        let _ = try_store_tracked_aot_hwnd_in_box(.Some(listener.state_box_id), hwnd)
+    }
+}
+
 /// Returns the cumulative count of ring-queue overflow events observed by `listener`.
-pub fn WinEventListener.overflow_event_count(_listener: WinEventListener) -> u64 needs { Win32Sys } {
+pub fn WinEventListener.overflow_event_count(listener: WinEventListener) -> u64 needs { Win32Sys } {
+    if listener.state_box_id != 0u64 {
+        return try_read_overflow_count_from_box(.Some(listener.state_box_id)) ?? 0u64
+    }
     overflow_event_count()
 }
 
 /// Atomically reads and clears the sticky ring-queue overflow flag for `listener`.
-pub fn WinEventListener.take_overflow_flag(_listener: WinEventListener) -> bool needs { Win32Sys } {
+pub fn WinEventListener.take_overflow_flag(listener: WinEventListener) -> bool needs { Win32Sys } {
+    if listener.state_box_id != 0u64 {
+        return try_take_overflow_flag_from_box(.Some(listener.state_box_id)) ?? false
+    }
     take_overflow_flag()
 }
 
@@ -1133,20 +1519,69 @@ priv fn poll_win_events_with_ops(
     WinEventOps.drain_events(max_events)
 }
 
+/// Internal testable single-lock poll loop clearing `out`, draining all queued FIFO WinEvents
+/// into `out`, and atomically taking/clearing the sticky overflow flag on `listener.owner_thread_id`.
+priv fn poll_events_and_overflow_with_ops(
+    mut listener: WinEventListener,
+    mut out: Vec<DesktopEvent>,
+) -> bool needs { WinEventOps } {
+    out.clear()
+    if listener.owner_thread_id != 0u32
+        && WinEventOps.current_thread_id() != listener.owner_thread_id
+    {
+        return false
+    }
+    let _ = listener.state_box_id
+    WinEventOps.drain_events_and_overflow(mut out)
+}
+
+/// Atomically drains all queued WinEvents into `out` and returns (and clears) the sticky ring
+/// overflow flag in a single lock on `listener.owner_thread_id`.
+/// Uses `listener`'s cached shared-state handle so steady-state idle ticks execute with **0 kernel
+/// syscalls and 0 heap allocations**.
+pub fn poll_events_and_overflow(
+    mut listener: WinEventListener,
+    mut out: Vec<DesktopEvent>,
+) -> bool needs { Win32Sys } {
+    out.clear()
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    if listener.owner_thread_id != 0u32
+        && Win32Sys.get_current_thread_id() != listener.owner_thread_id
+    {
+        return false
+    }
+    if listener.state_box_id == 0u64 {
+        let .Some(box_id) = try_get_runtime_state_box() else {
+            return false
+        }
+        listener.state_box_id = box_id
+    }
+    try_drain_win_events_and_overflow_from_box(.Some(listener.state_box_id), mut out)
+}
+
 /// Non-blockingly drains up to `max_events` queued WinEvents directly from the bounded ring queue
 /// inside `Win32SharedRuntimeState` on `listener.owner_thread_id` (never touches Win32 thread
-/// messages or Blood UI's message pump).
+/// messages or Blood UI's message pump). Uses cached `state_box_id` (zero `FindWindowExW` calls).
 pub fn WinEventListener.poll_events(
     listener: WinEventListener,
     max_events: u64,
 ) -> Vec<DesktopEvent> needs { Win32Sys } {
-    if std.os.target() is .Windows {
-        provide { WinEventOps = LiveWinEventOps } {
-            poll_win_events_with_ops(listener, max_events)
-        }
-    } else {
-        []
+    if max_events == 0u64 || !(std.os.target() is .Windows) {
+        return []
     }
+    if listener.owner_thread_id != 0u32
+        && Win32Sys.get_current_thread_id() != listener.owner_thread_id
+    {
+        return []
+    }
+    let box_opt: Option<u64> = if listener.state_box_id != 0u64 {
+        .Some(listener.state_box_id)
+    } else {
+        try_get_runtime_state_box()
+    }
+    try_drain_win_events_from_box(box_opt, max_events)
 }
 
 /// Publishes any retained-failed-hooks counter delta for `listener`, updating
@@ -1443,6 +1878,7 @@ pub fn get_primary_refresh_hz() -> u32 needs { Win32Sys } {
 }
 
 /// Reads the UTF-8 title of `hwnd`, returning `""` if empty or inaccessible.
+/// Uses a stack `[u16; 256]` buffer on the common fast path (zero heap allocation).
 pub fn get_window_title(hwnd: u64) -> str needs { Win32Sys } {
     if hwnd == 0u64 {
         return ""
@@ -1453,10 +1889,15 @@ pub fn get_window_title(hwnd: u64) -> str needs { Win32Sys } {
             return ""
         }
         let cap = std.num.min(len_i32.to_u64() + 1u64, 4096u64)
-        let buf: Vec<u16> = Vec.with_capacity(cap)
-        for _ in 0u64..cap {
-            buf.push(0u16)
+        if cap <= 256u64 {
+            let stack_buf: [u16; 256] = [0u16; 256]
+            let copied = Win32Sys.get_window_text_w(hwnd, mut stack_buf, cap.to_i32())
+            if copied <= 0 {
+                return ""
+            }
+            return from_wide_len(stack_buf, copied.to_u64())
         }
+        let buf: Vec<u16> = Vec.filled<u16>(cap, 0u16)
         defer keep_buf(buf)
         let copied = Win32Sys.get_window_text_w(hwnd, mut buf, cap.to_i32())
         if copied <= 0 {
@@ -1468,23 +1909,19 @@ pub fn get_window_title(hwnd: u64) -> str needs { Win32Sys } {
     }
 }
 
-/// Reads the Win32 window class name of `hwnd`, returning `""` on failure.
+/// Reads the Win32 window class name of `hwnd` using a stack `[u16; 256]` buffer (zero heap alloc),
+/// returning `""` on failure.
 pub fn get_window_class(hwnd: u64) -> str needs { Win32Sys } {
     if hwnd == 0u64 {
         return ""
     }
     if std.os.target() is .Windows {
-        let cap: u64 = 256u64
-        let buf: Vec<u16> = Vec.with_capacity(cap)
-        for _ in 0u64..cap {
-            buf.push(0u16)
-        }
-        defer keep_buf(buf)
-        let copied = Win32Sys.get_class_name_w(hwnd, mut buf, cap.to_i32())
+        let buf: [u16; 256] = [0u16; 256]
+        let copied = Win32Sys.get_class_name_w(hwnd, mut buf, 256i32)
         if copied <= 0 {
             return ""
         }
-        from_wide_len(buf.view_of(), copied.to_u64())
+        from_wide_len(buf, copied.to_u64())
     } else {
         ""
     }
@@ -1713,37 +2150,34 @@ pub fn try_observe_window_generation(hwnd: u64, expected_pid: u32) -> Option<u64
     )
 }
 
-/// Reads the executable basename (e.g. `notepad.exe`) owning `hwnd`, or `""` if inaccessible.
-pub fn get_window_process_name(hwnd: u64) -> str needs { Win32Sys } {
-    if hwnd == 0u64 {
+/// Reads the executable basename (e.g. `notepad.exe`) for already-resolved `pid` using a stack
+/// `[u16; 1024]` buffer (zero heap buffer allocation), or `""` if inaccessible.
+priv fn get_process_name_by_pid(pid: u32) -> str needs { Win32Sys } {
+    if pid == 0u32 || !(std.os.target() is .Windows) {
         return ""
     }
-    if std.os.target() is .Windows {
-        let pid = get_window_pid(hwnd)
-        if pid == 0u32 {
-            return ""
-        }
-        let hproc = Win32Sys.open_process(PROCESS_QUERY_LIMITED_INFORMATION, 0i32, pid)
-        if hproc == 0u64 {
-            return ""
-        }
-        defer { let _ = Win32Sys.close_handle(hproc) }
-
-        let cap: u64 = 1024u64
-        let buf: Vec<u16> = Vec.with_capacity(cap)
-        for _ in 0u64..cap {
-            buf.push(0u16)
-        }
-        defer keep_buf(buf)
-        let size: u32 = cap.to_u32()
-        if Win32Sys.query_full_process_image_name_w(hproc, 0u32, mut buf, mut size) == 0 {
-            return ""
-        }
-        let full = from_wide_len(buf.view_of(), size.to_u64())
-        path_basename_win(full)
-    } else {
-        ""
+    let hproc = Win32Sys.open_process(PROCESS_QUERY_LIMITED_INFORMATION, 0i32, pid)
+    if hproc == 0u64 {
+        return ""
     }
+    defer { let _ = Win32Sys.close_handle(hproc) }
+
+    let buf: [u16; 1024] = [0u16; 1024]
+    let size: u32 = 1024u32
+    if Win32Sys.query_full_process_image_name_w(hproc, 0u32, mut buf, mut size) == 0 {
+        return ""
+    }
+    let full = from_wide_len(buf, size.to_u64())
+    path_basename_win(full)
+}
+
+/// Reads the executable basename (e.g. `notepad.exe`) owning `hwnd`, or `""` if inaccessible.
+pub fn get_window_process_name(hwnd: u64) -> str needs { Win32Sys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return ""
+    }
+    let pid = get_window_pid(hwnd)
+    get_process_name_by_pid(pid)
 }
 
 /// Returns `true` if `hwnd` is DWM-cloaked (e.g., suspended UWP window or another virtual desktop).
@@ -1882,7 +2316,7 @@ pub fn list_visible_windows() -> Vec<WindowSummary> needs { Win32Sys } {
             }
             let extended_bounds = get_window_extended_bounds(hwnd) ?? rect
             let pid = get_window_pid(hwnd)
-            let process_name = get_window_process_name(hwnd)
+            let process_name = get_process_name_by_pid(pid)
             let is_maximized = Win32Sys.is_zoomed(hwnd) != 0
             let is_topmost = (ex_style & WS_EX_TOPMOST) != 0u32
             let monitor_id = Win32Sys.monitor_from_window(hwnd, MONITOR_DEFAULTTONEAREST)

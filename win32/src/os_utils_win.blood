@@ -924,6 +924,7 @@ pub fn reveal_in_explorer(path: str) -> bool needs { Win32Sys } {
 }
 
 /// Reads a string value from `HKCU\<subkey>\<value_name>` strictly read-only via `RegGetValueW`.
+/// Uses a stack `[u16; 512]` buffer on the common fast path (zero heap buffer allocation).
 pub fn read_hkcu_string(subkey: str, value_name: str) -> Option<str> needs { Win32Sys } {
     if std.os.target() is .Windows {
         let key_w = to_wide_nul(subkey)
@@ -932,14 +933,9 @@ pub fn read_hkcu_string(subkey: str, value_name: str) -> Option<str> needs { Win
         defer keep_buf(val_w)
         let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ
 
-        let cap: u64 = 512u64
-        let buf: Vec<u16> = Vec.with_capacity(cap)
-        for _ in 0u64..cap {
-            buf.push(0u16)
-        }
-        defer keep_buf(buf)
+        let buf: [u16; 512] = [0u16; 512]
         let reg_type: u32 = 0u32
-        let cb_data: u32 = (cap * 2u64).to_u32()
+        let cb_data: u32 = 1024u32
         let status = Win32Sys.reg_get_value_w(
             HKEY_CURRENT_USER,
             key_w.view_of(),
@@ -951,14 +947,11 @@ pub fn read_hkcu_string(subkey: str, value_name: str) -> Option<str> needs { Win
         )
         if status == 0 {
             let units = (cb_data / 2u32).to_u64()
-            return .Some(from_wide_len(buf.view_of(), units))
+            return .Some(from_wide_len(buf, units))
         }
         if status == ERROR_MORE_DATA && cb_data > 0u32 && cb_data <= 65536u32 {
             let needed = (cb_data.to_u64() + 1u64) / 2u64 + 1u64
-            let big: Vec<u16> = Vec.with_capacity(needed)
-            for _ in 0u64..needed {
-                big.push(0u16)
-            }
+            let big: Vec<u16> = Vec.filled<u16>(needed, 0u16)
             defer keep_buf(big)
             let big_cb: u32 = (needed * 2u64).to_u32()
             let retry_type: u32 = 0u32
@@ -1008,11 +1001,9 @@ priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Reads a UTF-8 file up to `max_bytes`, returning `.None` if absent or unreadable.
+/// Opens directly via `read_regular_bounded` without a redundant pre-open `Fs.exists` stat.
 priv fn read_text_file_bounded_opt(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
     try {
-        if !std.sys.Fs.exists(path)? {
-            return .None
-        }
         let bytes = std.sys.Fs.read_regular_bounded(path, max_bytes)?
         .Some(std.text.from_utf8_lossy(bytes.view_of()))
     } catch {
@@ -1101,8 +1092,21 @@ priv fn push_unique_ci(mut libs: Vec<str>, path: str) {
     libs.push(move norm)
 }
 
+/// Zero-allocation ASCII case-insensitive check for Steam `appmanifest_*.acf` filenames.
+priv fn is_steam_appmanifest_filename(name: str) -> bool {
+    let n = name.len()
+    if n < 17u64 {
+        return false
+    }
+    let head: view str = name[0u64..12u64]
+    let tail: view str = name[(n - 4u64)..n]
+    std.text.eq_ignore_ascii_case(head, "appmanifest_")
+        && std.text.eq_ignore_ascii_case(tail, ".acf")
+}
+
 /// Indexes installed Steam games by reading `HKCU\Software\Valve\Steam\SteamPath` (read-only),
-/// parsing `libraryfolders.vdf`, and scanning `appmanifest_*.acf` manifests via `bloodtoys.launcher`.
+/// parsing `libraryfolders.vdf`, and stream-parsing `appmanifest_*.acf` manifests (capped at
+/// 64 KiB each with zero pre-open `Fs.exists` stats) via `bloodtoys.launcher`.
 pub fn index_steam_games() -> Vec<bloodtoys.launcher.LauncherEntry> needs { Win32Sys, std.sys.Fs } {
     let .Some(raw_steam) = read_hkcu_string("Software\\Valve\\Steam", "SteamPath") else {
         return []
@@ -1123,7 +1127,8 @@ pub fn index_steam_games() -> Vec<bloodtoys.launcher.LauncherEntry> needs { Win3
         }
     }
 
-    let manifests: Vec<str> = []
+    let seen_appids: Set<u64> = Set.new()
+    let entries: Vec<bloodtoys.launcher.LauncherEntry> = []
     for lib in libraries {
         let steamapps = join_win_path(lib, "steamapps")
         let listing: Vec<std.sys.DirEntry> = try {
@@ -1132,17 +1137,19 @@ pub fn index_steam_games() -> Vec<bloodtoys.launcher.LauncherEntry> needs { Win3
             std.sys.IoError { .. } => []
         }
         for item in listing {
-            let lower = std.text.ascii_lower_str(item.name)
-            if lower.starts_with("appmanifest_") && lower.ends_with(".acf") {
+            if is_steam_appmanifest_filename(item.name) {
                 let full_path = join_win_path(steamapps, item.name)
-                if read_text_file_bounded_opt(full_path, 1_048_576u64) is .Some(acf) {
-                    manifests.push(move acf)
+                if read_text_file_bounded_opt(full_path, 65_536u64) is .Some(acf) {
+                    if bloodtoys.launcher.parse_app_manifest_acf(acf) is .Some(meta) {
+                        if !meta.is_tool && seen_appids.insert(meta.appid) {
+                            entries.push(meta.to_launcher_entry())
+                        }
+                    }
                 }
             }
         }
     }
-
-    bloodtoys.launcher.steam_entries_from_manifests(manifests.view_of())
+    entries
 }
 
 /// Indexes files and folders under `%USERPROFILE%\{Desktop,Documents,Downloads}` via `pkg/walk`,
@@ -1865,23 +1872,108 @@ priv fn build_file_rename_info_bytes(dst_path: str) -> Option<Vec<u8>> {
     .Some(move buf)
 }
 
-/// Packs `FILE_RENAME_INFO` bytes into an 8-byte-aligned `Vec<u64>` along with exact `total_len`.
+/// Packs Win64 `FILE_RENAME_INFO` directly into an 8-byte-aligned `Vec<u64>` along with exact
+/// `total_len` (zero intermediate `Vec<u8>` copy).
 priv fn build_file_rename_info_words(dst_path: str) -> Option<(Vec<u64>, u32)> {
-    let bytes = build_file_rename_info_bytes(dst_path)?
-    let total_len = bytes.len()
+    if dst_path.is_empty() {
+        return .None
+    }
+    let wide = to_wide_nul(dst_path)
+    if wide.len() <= 1u64 {
+        return .None
+    }
+    let units_no_nul = wide.len() - 1u64
+    let name_bytes_u64 = units_no_nul * 2u64
+    if name_bytes_u64 == 0u64 || name_bytes_u64 > 65_530u64 {
+        return .None
+    }
+    let raw_total = 20u64 + name_bytes_u64 + 2u64
+    let total_len = std.num.max<u64>(24u64, raw_total)
     let word_count = (total_len + 7u64) / 8u64
     let words: Vec<u64> = Vec.with_capacity(word_count)
-    for w in 0u64..word_count {
+    // Word 0 (bytes 0..8): ReplaceIfExists = 0 (+ padding).
+    words.push(0u64)
+    // Word 1 (bytes 8..16): RootDirectory = NULL.
+    words.push(0u64)
+    // Word 2 (bytes 16..24): FileNameLength (u32) + wide[0] @ +20 + wide[1] @ +22.
+    let u0 = wide[0u64].to_u64()
+    let u1 = if units_no_nul > 1u64 { wide[1u64].to_u64() } else { 0u64 }
+    words.push((name_bytes_u64 & 0xFFFF_FFFFu64) | (u0 << 32u64) | (u1 << 48u64))
+    // Words 3..word_count: 4 UTF-16LE code units per word starting at wide[w * 4 - 10].
+    for w in 3u64..word_count {
+        let base_u = w * 4u64 - 10u64
         let acc: u64 = 0u64
-        for b in 0u64..8u64 {
-            let idx = w * 8u64 + b
-            if idx < total_len {
-                acc = acc | (bytes[idx].to_u64() << (b * 8u64))
-            }
+        if base_u < units_no_nul {
+            acc = acc | wide[base_u].to_u64()
+        }
+        if base_u + 1u64 < units_no_nul {
+            acc = acc | (wide[base_u + 1u64].to_u64() << 16u64)
+        }
+        if base_u + 2u64 < units_no_nul {
+            acc = acc | (wide[base_u + 2u64].to_u64() << 32u64)
+        }
+        if base_u + 3u64 < units_no_nul {
+            acc = acc | (wide[base_u + 3u64].to_u64() << 48u64)
         }
         words.push(acc)
     }
     .Some((move words, total_len.to_u32()))
+}
+
+/// Atomically captures the NTFS file identity AND renames `src_path` to `dst_path` strictly
+/// non-replacing (`ReplaceIfExists = 0`) using a SINGLE `DELETE | SYNCHRONIZE` Win32 handle.
+priv fn rename_capturing_identity_live(
+    src_path: str,
+    dst_path: str,
+) -> Result<WinFileIdentity, str> needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .Err("SetFileInformationByHandle(FileRenameInfo) is only available on Windows")
+    }
+    if src_path.is_empty() || dst_path.is_empty() {
+        return .Err("source or destination path is empty")
+    }
+    let .Some((rename_words, total_len)) = build_file_rename_info_words(dst_path) else {
+        return .Err("could not encode FILE_RENAME_INFO for destination path")
+    }
+    defer keep_buf(rename_words)
+
+    let src_w = to_wide_nul(src_path)
+    defer keep_buf(src_w)
+    let h = Win32Sys.create_file_w(
+        src_w.view_of(),
+        DELETE_ACCESS | SYNCHRONIZE_ACCESS,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        0u64,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        0u64,
+    )
+    if h == 0u64 || h == INVALID_HANDLE_VALUE {
+        let err = Win32Sys.get_last_error()
+        return .Err("CreateFileW failed opening source for rename (Win32 error ${err})")
+    }
+    defer { let _ = Win32Sys.close_handle(h) }
+
+    let info = ByHandleFileInformation {}
+    if Win32Sys.get_file_information_by_handle(h, mut info) == 0 {
+        let err = Win32Sys.get_last_error()
+        return .Err("GetFileInformationByHandle failed on rename handle (Win32 error ${err})")
+    }
+    let captured_id = WinFileIdentity {
+        volume_serial: info.dw_volume_serial_number
+        file_index_high: info.n_file_index_high
+        file_index_low: info.n_file_index_low
+    }
+    if Win32Sys.set_file_rename_info_by_handle(
+        h,
+        FILE_RENAME_INFO_CLASS,
+        rename_words.view_of(),
+        total_len,
+    ) == 0 {
+        let err = Win32Sys.get_last_error()
+        return .Err("SetFileInformationByHandle(FileRenameInfo) failed (Win32 error ${err})")
+    }
+    .Ok(captured_id)
 }
 
 /// Atomically renames `src_path` to `dst_path` strictly non-replacing (`ReplaceIfExists = 0`)
@@ -2047,6 +2139,10 @@ pub fn is_safe_rename_dir(dir: str) -> bool {
 /// fail-closed rollback.
 priv service RenameFsOps {
     fn query_file_identity(path: str) -> Option<WinFileIdentity>
+    fn rename_capturing_identity(
+        src_path: str,
+        dst_path: str,
+    ) -> Result<WinFileIdentity, str>
     fn rename_verified_handle(
         src_path: str,
         dst_path: str,
@@ -2057,6 +2153,12 @@ priv service RenameFsOps {
 priv layer LiveRenameFsOps: RenameFsOps needs { Win32Sys } {
     fn query_file_identity(path: str) -> Option<WinFileIdentity> {
         query_file_identity(path)
+    }
+    fn rename_capturing_identity(
+        src_path: str,
+        dst_path: str,
+    ) -> Result<WinFileIdentity, str> {
+        rename_capturing_identity_live(src_path, dst_path)
     }
     fn rename_verified_handle(
         src_path: str,
@@ -2147,30 +2249,20 @@ priv fn execute_rename_steps_with_ops(
     for step in steps {
         let from_path = join_win_path(step.dir, step.from_name)
         let to_path = join_win_path(step.dir, step.to_name)
-        let .Some(src_id) = RenameFsOps.query_file_identity(from_path) else {
-            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
-            return RenameExecReport {
-                completed_steps: executed.len()
-                rolled_back_steps: rolled
-                unrecovered_steps: move unrecovered
-                undo_steps_with_ids: []
-                succeeded: false
-                error_message: .Some(
-                    "rename aborted (${step.from_name} -> ${step.to_name}): failed to capture source file identity",
-                )
-            }
-        }
-        if RenameFsOps.rename_verified_handle(from_path, to_path, src_id) is .Err(reason) {
-            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
-            return RenameExecReport {
-                completed_steps: executed.len()
-                rolled_back_steps: rolled
-                unrecovered_steps: move unrecovered
-                undo_steps_with_ids: []
-                succeeded: false
-                error_message: .Some(
-                    "rename failed (${step.from_name} -> ${step.to_name}): ${reason}",
-                )
+        let src_id = match RenameFsOps.rename_capturing_identity(from_path, to_path) {
+            .Ok(fid) => fid
+            .Err(reason) => {
+                let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
+                return RenameExecReport {
+                    completed_steps: executed.len()
+                    rolled_back_steps: rolled
+                    unrecovered_steps: move unrecovered
+                    undo_steps_with_ids: []
+                    succeeded: false
+                    error_message: .Some(
+                        "rename failed (${step.from_name} -> ${step.to_name}): ${reason}",
+                    )
+                }
             }
         }
         executed.push(ExecutedRenameStep {
@@ -2303,8 +2395,27 @@ pub fn execute_rename_steps(
     }
 }
 
-/// Normalizes `(dir, name)` into a case-folded NTFS lookup key matching `bloodtoys.utilities`.
-priv fn normalize_rename_path_key(dir: str, name: str) -> str {
+/// Pure 128-bit SipHash key for PowerRename path-key maps (HashDoS defense on untrusted filenames).
+priv fn rename_win32_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x54u8, 0x57u8, 0x33u8,
+        0x32u8, 0x52u8, 0x65u8, 0x6Eu8,
+        0x61u8, 0x6Du8, 0x65u8, 0x4Bu8,
+        0x65u8, 0x79u8, 0x30u8, 0x31u8,
+    ])
+}
+
+/// Constructs a keyed `std.SecureMap<str, WinFileIdentity>` pre-sized for `cap` entries.
+priv fn new_rename_id_map(cap: u64) -> std.SecureMap<str, WinFileIdentity> {
+    if cap == 0u64 {
+        std.SecureMap.with_key<str, WinFileIdentity>(rename_win32_sip_key())
+    } else {
+        std.SecureMap.with_key_and_capacity<str, WinFileIdentity>(rename_win32_sip_key(), cap)
+    }
+}
+
+/// Normalizes a directory path once for case-folded NTFS lookup keys.
+priv fn normalize_rename_dir_key(dir: str) -> str {
     let folded_dir = bloodtoys.utilities.fold_filename_case(dir.trim())
     let db: [u8] = folded_dir
     let out = std.bytes.Bytes.with_capacity(db.len())
@@ -2322,13 +2433,19 @@ priv fn normalize_rename_path_key(dir: str, name: str) -> str {
         end -= 1u64
     }
     let dir_v: view str = norm[0u64..end]
+    dir_v.to_owned()
+}
+
+/// Combines a pre-normalized directory key and leaf filename into a case-folded NTFS lookup key.
+priv fn normalize_rename_path_key_with_dir(norm_dir: str, name: str) -> str {
     let folded_name = bloodtoys.utilities.fold_filename_case(name)
-    "${dir_v.to_owned()}\n${folded_name}"
+    "${norm_dir}\n${folded_name}"
 }
 
 /// Pairs EVERY executable step in `plan.ordered_steps` with a concrete previewed NTFS
 /// `WinFileIdentity` from `expected_ids` (parallel to `plan.previews`), carrying `A`'s verified
 /// identity across staging moves (`A -> tmp` into `tmp -> B`).
+/// Uses keyed `SecureMap`s (HashDoS-safe) and caches normalized directory keys across steps.
 /// Fails closed immediately if ANY executable step lacks a concrete `WinFileIdentity`!
 priv fn build_verified_forward_steps(
     plan: bloodtoys.utilities.RenamePlan,
@@ -2339,20 +2456,45 @@ priv fn build_verified_forward_steps(
             "expected file identity count (${expected_ids.len()}) does not match plan previews (${plan.previews.len()})",
         )
     }
-    let expected_by_key: Map<str, WinFileIdentity> = Map.new()
+    let expected_by_key = new_rename_id_map(plan.previews.len())
+    let last_raw_dir = ""
+    let last_norm_dir = ""
+    let has_last_dir = false
     for i in 0u64..plan.previews.len() {
         if expected_ids[i] is .Some(fid) {
             let p = plan.previews[i]
-            expected_by_key.insert(normalize_rename_path_key(p.dir, p.original_name), fid)
+            if !has_last_dir || p.dir != last_raw_dir {
+                last_raw_dir = p.dir.clone()
+                last_norm_dir = normalize_rename_dir_key(p.dir)
+                has_last_dir = true
+            }
+            let key = normalize_rename_path_key_with_dir(last_norm_dir, p.original_name)
+            expected_by_key.insert(move key, fid)
         }
     }
-    let staged_by_key: Map<str, WinFileIdentity> = Map.new()
+    let staged_by_key = new_rename_id_map(0u64)
     let out: Vec<ForwardStepWithExpectedId> = Vec.with_capacity(plan.ordered_steps.len())
     for step in plan.ordered_steps {
-        let from_key = normalize_rename_path_key(step.dir, step.from_name)
-        let resolved_id: Option<WinFileIdentity> = match expected_by_key.lookup(from_key) {
-            .Some(fid) => .Some(fid)
-            .None => staged_by_key.lookup(from_key)
+        if !has_last_dir || step.dir != last_raw_dir {
+            last_raw_dir = step.dir.clone()
+            last_norm_dir = normalize_rename_dir_key(step.dir)
+            has_last_dir = true
+        }
+        let from_key = normalize_rename_path_key_with_dir(last_norm_dir, step.from_name)
+        let resolved_id: Option<WinFileIdentity> = match expected_by_key.get_view_str(from_key) {
+            .Some(v) => .Some(WinFileIdentity {
+                volume_serial: v.volume_serial
+                file_index_high: v.file_index_high
+                file_index_low: v.file_index_low
+            })
+            .None => match staged_by_key.get_view_str(from_key) {
+                .Some(v) => .Some(WinFileIdentity {
+                    volume_serial: v.volume_serial
+                    file_index_high: v.file_index_high
+                    file_index_low: v.file_index_low
+                })
+                .None => .None
+            }
         }
         let .Some(concrete_id) = resolved_id else {
             return .Err(
@@ -2360,7 +2502,7 @@ priv fn build_verified_forward_steps(
             )
         }
         if step.is_staging {
-            let to_key = normalize_rename_path_key(step.dir, step.to_name)
+            let to_key = normalize_rename_path_key_with_dir(last_norm_dir, step.to_name)
             staged_by_key.insert(move to_key, concrete_id)
         }
         out.push(ForwardStepWithExpectedId {

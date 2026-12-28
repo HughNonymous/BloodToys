@@ -39,13 +39,79 @@ pub fn policy_spec_to_win32(spec: bloodtoys.taskbar.AccentPolicySpec) -> AccentP
     }
 }
 
+/// Static UTF-16LE `"Shell_TrayWnd\0"` class name (zero heap alloc per probe).
+priv const SHELL_TRAY_WND_WIDE: [u16; 14] = [
+    83u16, 104u16, 101u16, 108u16, 108u16, 95u16, 84u16, 114u16, 97u16, 121u16, 87u16, 110u16,
+    100u16, 0u16,
+]
+
+/// Static UTF-16LE `"Shell_SecondaryTrayWnd\0"` class name (zero heap alloc per probe).
+priv const SHELL_SECONDARY_TRAY_WND_WIDE: [u16; 23] = [
+    83u16, 104u16, 101u16, 108u16, 108u16, 95u16, 83u16, 101u16, 99u16, 111u16, 110u16, 100u16,
+    97u16, 114u16, 121u16, 84u16, 114u16, 97u16, 121u16, 87u16, 110u16, 100u16, 0u16,
+]
+
+/// Lightweight 4-call scalar desktop heartbeat for gating full taskbar `EnumWindows` probes.
+@derive(Copy, Eq, Show)
+pub struct DesktopProbeHeartbeat {
+    pub fg_hwnd: u64 = 0u64
+    pub notif_state: u32 = 0u32
+    pub ac_status: u8 = 0u8
+    pub battery_flag: u8 = 0u8
+    pub system_status_flag: u8 = 0u8
+    pub colorization: u32 = 0u32
+}
+
+/// Process-lifetime cache for the dynamically resolved `user32!SetWindowCompositionAttribute` pointer.
+/// Eliminates repeated `GetModuleHandleA` + `GetProcAddress` calls on live taskbar WCA updates.
+@derive(Copy, Eq, Show)
+pub struct WcaProcCache {
+    priv fp: u64 = 0u64
+    priv resolved: bool = false
+}
+
+/// Resolves and caches `user32!SetWindowCompositionAttribute` once in `cache`.
+pub fn WcaProcCache.resolve(mut cache: WcaProcCache) -> Option<u64> needs { WinUserDynSys } {
+    if !cache.resolved {
+        cache.fp = resolve_set_wca_proc() ?? 0u64
+        cache.resolved = true
+    }
+    if cache.fp != 0u64 { .Some(cache.fp) } else { .None }
+}
+
+/// Probes 4 cheap scalar desktop signals (`GetForegroundWindow`, `SHQueryUserNotificationState`,
+/// `GetSystemPowerStatus`, `DwmGetColorizationColor`) without running `EnumWindows`.
+pub fn probe_desktop_heartbeat() -> DesktopProbeHeartbeat needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return DesktopProbeHeartbeat {}
+    }
+    let fg_hwnd = Win32Sys.get_foreground_window()
+    let notif_state: u32 = 0u32
+    let _ = Win32Sys.sh_query_user_notification_state(mut notif_state)
+    let ps = SystemPowerStatus {}
+    let _ = Win32Sys.get_system_power_status(mut ps)
+    let argb: u32 = 0u32
+    let opaque: i32 = 0i32
+    let colorization = if Win32Sys.dwm_get_colorization_color(mut argb, mut opaque) == 0 {
+        argb
+    } else {
+        0u32
+    }
+    DesktopProbeHeartbeat {
+        fg_hwnd
+        notif_state
+        ac_status: ps.ac_line_status
+        battery_flag: ps.battery_flag
+        system_status_flag: ps.system_status_flag
+        colorization
+    }
+}
+
 /// Enumerates the primary `Shell_TrayWnd` and all secondary `Shell_SecondaryTrayWnd` HWNDs.
 pub fn enumerate_taskbar_trays() -> Vec<TaskbarTray> needs { Win32Sys } {
     let trays: Vec<TaskbarTray> = []
     if std.os.target() is .Windows {
-        let primary_cls = to_wide_nul("Shell_TrayWnd")
-        defer keep_buf(primary_cls)
-        let primary_hwnd = Win32Sys.find_window_ex_w(0u64, 0u64, .Some(primary_cls.view_of()), .None)
+        let primary_hwnd = Win32Sys.find_window_ex_w(0u64, 0u64, .Some(SHELL_TRAY_WND_WIDE), .None)
         if primary_hwnd != 0u64 {
             let mon = Win32Sys.monitor_from_window(primary_hwnd, MONITOR_DEFAULTTONEAREST)
             trays.push(TaskbarTray {
@@ -56,15 +122,13 @@ pub fn enumerate_taskbar_trays() -> Vec<TaskbarTray> needs { Win32Sys } {
             })
         }
 
-        let sec_cls = to_wide_nul("Shell_SecondaryTrayWnd")
-        defer keep_buf(sec_cls)
         let cursor: u64 = 0u64
         let guard: u64 = 0u64
         while guard < 64u64 {
             let next_hwnd = Win32Sys.find_window_ex_w(
                 0u64,
                 cursor,
-                .Some(sec_cls.view_of()),
+                .Some(SHELL_SECONDARY_TRAY_WND_WIDE),
                 .None,
             )
             if next_hwnd == 0u64 || next_hwnd == cursor {
@@ -129,6 +193,23 @@ priv fn is_task_view_foreground(class_name: str, title: str) -> bool {
     false
 }
 
+/// Returns `true` ONLY when `class_name` is a Windows shell class whose title is inspected to
+/// distinguish Start, Search, or Task View (avoiding `GetWindowTextW` on normal app windows).
+priv fn fg_class_needs_title_check(class_name: str) -> bool {
+    std.text.eq_ignore_ascii_case(class_name, "Windows.UI.Core.CoreWindow")
+        || std.text.eq_ignore_ascii_case(class_name, "XamlExplorerHostIslandWindow")
+}
+
+/// Finds the flat monitor slot index for `mon` inside `mon_ids`, or `.None` if absent.
+priv fn find_monitor_slot(mon_ids: [u64], mon: u64) -> Option<u64> {
+    for i in 0u64..mon_ids.len() {
+        if mon_ids[i] == mon {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 /// Per-monitor window occupancy and topmost maximized window identity computed during probing.
 @derive(Eq)
 priv struct MonitorOccupancy {
@@ -139,6 +220,10 @@ priv struct MonitorOccupancy {
 }
 
 /// Probes live Windows 11 desktop state across all taskbar trays into pure `DesktopSnapshot` records.
+/// Uses bounded read-only `(hwnd, pid, destroy_epoch)` metadata caching, skips foreground title
+/// queries on non-shell classes, skips process-name lookups unless `ignored_processes` is non-empty
+/// or the window is the first maximized window on its monitor, mutates `MonitorOccupancy` in-place,
+/// and exits early once every tray monitor has both `has_visible && has_maximized`.
 pub fn probe_desktop_snapshots(
     rules: bloodtoys.taskbar.TaskbarRules,
 ) -> Vec<bloodtoys.taskbar.DesktopSnapshot> needs { Win32Sys } {
@@ -149,14 +234,23 @@ pub fn probe_desktop_snapshots(
             return snapshots
         }
 
+        let rt_box = try_get_runtime_state_box()
+        let shell_hwnd = Win32Sys.get_shell_window()
         let fullscreen_active = is_fullscreen_game_active()
         let battery_saver = is_battery_saver_active()
         let system_accent_rgba = get_system_accent_rgba()
 
         let fg_hwnd = Win32Sys.get_foreground_window()
-        let fg_process = get_window_process_name(fg_hwnd)
-        let fg_class = get_window_class(fg_hwnd)
-        let fg_title = get_window_title(fg_hwnd)
+        let (fg_class, fg_process) = if fg_hwnd != 0u64 && fg_hwnd != shell_hwnd {
+            probe_cached_window_meta(rt_box, fg_hwnd, true)
+        } else {
+            ("", "")
+        }
+        let fg_title = if fg_hwnd != 0u64 && fg_hwnd != shell_hwnd && fg_class_needs_title_check(fg_class) {
+            get_window_title(fg_hwnd)
+        } else {
+            ""
+        }
         let fg_monitor = if fg_hwnd != 0u64 {
             Win32Sys.monitor_from_window(fg_hwnd, MONITOR_DEFAULTTONULL)
         } else {
@@ -167,74 +261,106 @@ pub fn probe_desktop_snapshots(
         let fg_is_search = is_search_foreground(fg_process, fg_class, fg_title)
         let fg_is_task_view = is_task_view_foreground(fg_class, fg_title)
 
-        let occ_by_mon: Map<u64, MonitorOccupancy> = Map.new()
-        let shell_hwnd = Win32Sys.get_shell_window()
+        let mon_ids: Vec<u64> = Vec.with_capacity(trays.len())
+        let mon_occs: Vec<MonitorOccupancy> = Vec.with_capacity(trays.len())
+        for tray in trays {
+            if find_monitor_slot(mon_ids.view_of(), tray.monitor_id).is_none() {
+                mon_ids.push(tray.monitor_id)
+                mon_occs.push(MonitorOccupancy {})
+            }
+        }
+        let incomplete_mons = mon_ids.len()
+        let has_ignored_procs = !rules.ignored_processes.is_empty()
+        let has_ignored_classes = !rules.ignored_classes.is_empty()
+
         let hwnds = collect_top_level_hwnds()
         for hwnd in hwnds {
+            if incomplete_mons == 0u64 {
+                break
+            }
             if hwnd == shell_hwnd {
                 continue
             }
             if Win32Sys.is_window_visible(hwnd) == 0 || Win32Sys.is_iconic(hwnd) != 0 {
                 continue
             }
-            if is_window_cloaked(hwnd) {
-                continue
-            }
             let ex_style = Win32Sys.get_window_long_w(hwnd, GWL_EXSTYLE).to_u32()
             if (ex_style & WS_EX_TOOLWINDOW) != 0u32 && (ex_style & WS_EX_APPWINDOW) == 0u32 {
-                continue
-            }
-            let class_name = get_window_class(hwnd)
-            if is_shell_chrome_class(class_name) {
-                continue
-            }
-            let .Some(rect) = get_window_rect(hwnd) else { continue }
-            if rect.is_empty() {
-                continue
-            }
-            let proc_name = get_window_process_name(hwnd)
-            if bloodtoys.taskbar.is_window_ignored(rules, proc_name, class_name) {
                 continue
             }
             let mon = Win32Sys.monitor_from_window(hwnd, MONITOR_DEFAULTTONULL)
             if mon == 0u64 {
                 continue
             }
-            let cur = occ_by_mon.get_cloned(mon) ?? MonitorOccupancy {}
+            let .Some(slot) = find_monitor_slot(mon_ids.view_of(), mon) else {
+                continue
+            }
+            if mon_occs[slot].has_visible && mon_occs[slot].has_maximized {
+                continue
+            }
             let zoomed = Win32Sys.is_zoomed(hwnd) != 0
-            let next_max_proc = if zoomed && !cur.has_maximized {
-                proc_name.clone()
-            } else {
-                cur.maximized_process
+            if mon_occs[slot].has_visible && !zoomed {
+                continue
             }
-            let next_max_class = if zoomed && !cur.has_maximized {
-                class_name.clone()
-            } else {
-                cur.maximized_class
+            if is_window_cloaked(hwnd) {
+                continue
             }
-            occ_by_mon.insert(
-                mon,
-                MonitorOccupancy {
-                    has_visible: true
-                    has_maximized: cur.has_maximized || zoomed
-                    maximized_process: move next_max_proc
-                    maximized_class: move next_max_class
-                },
-            )
+            let .Some(rect) = get_window_rect(hwnd) else { continue }
+            if rect.is_empty() {
+                continue
+            }
+            let need_proc = has_ignored_procs || (zoomed && !mon_occs[slot].has_maximized)
+            let (class_name, proc_name) = probe_cached_window_meta(rt_box, hwnd, need_proc)
+            if is_shell_chrome_class(class_name) {
+                continue
+            }
+            if has_ignored_classes && bloodtoys.taskbar.is_window_ignored(rules, "", class_name) {
+                continue
+            }
+            if has_ignored_procs && bloodtoys.taskbar.is_window_ignored(rules, proc_name, "") {
+                continue
+            }
+            let was_complete = mon_occs[slot].has_visible && mon_occs[slot].has_maximized
+            mon_occs[slot].has_visible = true
+            if zoomed && !mon_occs[slot].has_maximized {
+                mon_occs[slot].has_maximized = true
+                mon_occs[slot].maximized_process = move proc_name
+                mon_occs[slot].maximized_class = move class_name
+            }
+            if !was_complete && mon_occs[slot].has_visible && mon_occs[slot].has_maximized {
+                incomplete_mons -= 1u64
+            }
         }
 
+        let fg_is_app_win = fg_hwnd != 0u64
+            && fg_hwnd != shell_hwnd
+            && !is_shell_chrome_class(fg_class)
+        snapshots.reserve(trays.len())
         for tray in trays {
-            let occ = occ_by_mon.get_cloned(tray.monitor_id) ?? MonitorOccupancy {}
+            let slot_opt = find_monitor_slot(mon_ids.view_of(), tray.monitor_id)
+            let has_visible_window = match slot_opt {
+                .Some(i) => mon_occs[i].has_visible
+                .None => false
+            }
+            let has_maximized_window = match slot_opt {
+                .Some(i) => mon_occs[i].has_maximized
+                .None => false
+            }
+            let maximized_process = match slot_opt {
+                .Some(i) => mon_occs[i].maximized_process.clone()
+                .None => ""
+            }
+            let maximized_class = match slot_opt {
+                .Some(i) => mon_occs[i].maximized_class.clone()
+                .None => ""
+            }
             let on_fg_mon = fg_monitor == 0u64 || fg_monitor == tray.monitor_id
-            let fg_is_app_win = fg_hwnd != 0u64
-                && fg_hwnd != shell_hwnd
-                && !is_shell_chrome_class(fg_class)
             snapshots.push(bloodtoys.taskbar.DesktopSnapshot {
                 monitor_id: tray.monitor_id
                 tray_hwnd: tray.tray_hwnd
                 tray_pid: tray.tray_pid
-                has_visible_window: occ.has_visible
-                has_maximized_window: occ.has_maximized
+                has_visible_window
+                has_maximized_window
                 start_open: fg_is_start && (on_fg_mon || tray.is_primary)
                 search_open: fg_is_search && (on_fg_mon || tray.is_primary)
                 task_view_open: fg_is_task_view
@@ -242,8 +368,8 @@ pub fn probe_desktop_snapshots(
                 battery_saver
                 foreground_process: if on_fg_mon && fg_is_app_win { fg_process.clone() } else { "" }
                 foreground_class: if on_fg_mon && fg_is_app_win { fg_class.clone() } else { "" }
-                maximized_process: move occ.maximized_process
-                maximized_class: move occ.maximized_class
+                maximized_process: move maximized_process
+                maximized_class: move maximized_class
                 system_accent_rgba
             })
         }
@@ -258,19 +384,21 @@ priv service TaskbarOps {
     fn notify_theme_changed(hwnd: u64, expected_pid: u32) -> bool
 }
 
-/// Raw Win32 WCA executor (private — reachable only through `apply_wca_accent_policy`).
-priv fn live_apply_wca_raw(
+/// Raw Win32 WCA executor using a pre-resolved `SetWindowCompositionAttribute` function pointer
+/// (private — reachable only through `apply_wca_accent_policy`). Always runs live uncached
+/// `classify_window_identity`.
+priv fn live_apply_wca_with_fp(
     hwnd: u64,
     expected_pid: u32,
     policy: AccentPolicy,
+    fp: u64,
 ) -> bool needs { Win32Sys, WinUserDynSys } {
-    if hwnd == 0u64 || expected_pid == 0u32 || !(std.os.target() is .Windows) {
+    if hwnd == 0u64 || expected_pid == 0u32 || fp == 0u64 || !(std.os.target() is .Windows) {
         return false
     }
     if !(classify_window_identity(hwnd, expected_pid) is .Matches) {
         return false
     }
-    let .Some(fp) = resolve_set_wca_proc() else { return false }
     let heap = Win32Sys.get_process_heap()
     if heap == 0u64 {
         return false
@@ -289,6 +417,19 @@ priv fn live_apply_wca_raw(
         cb_data: 16u32
     }
     WinUserDynSys.call_set_wca(fp, hwnd, data) != 0
+}
+
+/// Raw Win32 WCA executor (private — reachable only through `apply_wca_accent_policy`).
+priv fn live_apply_wca_raw(
+    hwnd: u64,
+    expected_pid: u32,
+    policy: AccentPolicy,
+) -> bool needs { Win32Sys, WinUserDynSys } {
+    if hwnd == 0u64 || expected_pid == 0u32 || !(std.os.target() is .Windows) {
+        return false
+    }
+    let .Some(fp) = resolve_set_wca_proc() else { return false }
+    live_apply_wca_with_fp(hwnd, expected_pid, policy, fp)
 }
 
 /// Raw Win32 theme-change notifier (private — reachable only through `notify_tray_theme_changed`).
@@ -480,6 +621,9 @@ priv fn execute_taskbar_commands_with(
     notify_fn: (u64, u32) -> bool from { notify_fn },
 ) -> TaskbarExecReport {
     let report = TaskbarExecReport {}
+    if cmds.is_empty() {
+        return report
+    }
     for cmd in cmds {
         match cmd {
             .ApplyPolicy { hwnd, policy } => {
@@ -571,11 +715,18 @@ pub fn execute_taskbar_commands(
     cmds: [bloodtoys.taskbar.TaskbarCommand],
     mode: SafetyMode,
 ) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
+    if cmds.is_empty() {
+        return TaskbarExecReport {}
+    }
+    let wca_cache = WcaProcCache {}
     execute_taskbar_commands_with(
         cmds,
         mode,
         |h, pid| classify_window_identity(h, pid),
-        |h, pid, pol| live_apply_wca_raw(h, pid, pol),
+        |h, pid, pol| match wca_cache.resolve() {
+            .Some(fp) => live_apply_wca_with_fp(h, pid, pol, fp)
+            .None => false
+        },
         |h, pid| live_notify_theme_changed_raw(h, pid),
     )
 }
@@ -605,6 +756,9 @@ priv fn execute_taskbar_commands_acked_with(
     notify_fn: (u64, u32) -> bool from { notify_fn },
 ) -> TaskbarExecReport {
     let report = TaskbarExecReport {}
+    if cmds.is_empty() {
+        return report
+    }
     if !allows_live_taskbar(mode) {
         for cmd in cmds {
             match cmd {
@@ -807,6 +961,30 @@ priv fn execute_taskbar_commands_acked_with_ops(
     )
 }
 
+/// Internal helper executing `cmds` against Win32 with a caller-owned `WcaProcCache` so
+/// `user32!SetWindowCompositionAttribute` is resolved at most once across batches/trays.
+priv fn execute_taskbar_commands_acked_with_cache(
+    mut ctrl: bloodtoys.taskbar.TaskbarController,
+    cmds: [bloodtoys.taskbar.TaskbarCommand],
+    mode: SafetyMode,
+    mut wca_cache: WcaProcCache,
+) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
+    if cmds.is_empty() {
+        return TaskbarExecReport {}
+    }
+    execute_taskbar_commands_acked_with(
+        mut ctrl,
+        cmds,
+        mode,
+        |h, pid| classify_window_identity(h, pid),
+        |h, pid, pol| match wca_cache.resolve() {
+            .Some(fp) => live_apply_wca_with_fp(h, pid, pol, fp)
+            .None => false
+        },
+        |h, pid| live_notify_theme_changed_raw(h, pid),
+    )
+}
+
 /// Executes `cmds` against Win32 with strict safety-mode gating and identity verification, feeding
 /// exact OS results back into `ctrl` (`ack_apply_ok`, `ack_apply_failed`, `ack_wca_restored`,
 /// `ack_notify_ok`, `ack_tray_destroyed`).
@@ -815,21 +993,17 @@ pub fn execute_taskbar_commands_acked(
     cmds: [bloodtoys.taskbar.TaskbarCommand],
     mode: SafetyMode,
 ) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
-    execute_taskbar_commands_acked_with(
-        mut ctrl,
-        cmds,
-        mode,
-        |h, pid| classify_window_identity(h, pid),
-        |h, pid, pol| live_apply_wca_raw(h, pid, pol),
-        |h, pid| live_notify_theme_changed_raw(h, pid),
-    )
+    let wca_cache = WcaProcCache {}
+    execute_taskbar_commands_acked_with_cache(mut ctrl, cmds, mode, mut wca_cache)
 }
 
 /// Runs one live probe + pure `TaskbarController` evaluation + guarded Win32 command execution
-/// cycle with explicit controller acknowledgments.
-pub fn step_taskbar(
+/// cycle using a persistent `WcaProcCache` so `user32!SetWindowCompositionAttribute` is resolved
+/// at most once per process.
+pub fn step_taskbar_cached(
     mut ctrl: bloodtoys.taskbar.TaskbarController,
     mode: SafetyMode,
+    mut wca_cache: WcaProcCache,
 ) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
     if !allows_live_taskbar(mode) {
         ctrl.set_mode(.ObserveOnly)
@@ -848,7 +1022,17 @@ pub fn step_taskbar(
         }
     }
     let cmds = ctrl.evaluate_batch(snapshots.view_of())
-    execute_taskbar_commands_acked(mut ctrl, cmds.view_of(), mode)
+    execute_taskbar_commands_acked_with_cache(mut ctrl, cmds.view_of(), mode, mut wca_cache)
+}
+
+/// Runs one live probe + pure `TaskbarController` evaluation + guarded Win32 command execution
+/// cycle with explicit controller acknowledgments.
+pub fn step_taskbar(
+    mut ctrl: bloodtoys.taskbar.TaskbarController,
+    mode: SafetyMode,
+) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
+    let wca_cache = WcaProcCache {}
+    step_taskbar_cached(mut ctrl, mode, mut wca_cache)
 }
 
 /// Core authorized shutdown cleanup executing ONLY restore/notify commands for trays that `ctrl`
@@ -896,10 +1080,14 @@ priv fn shutdown_restore_taskbar_with_ops(
 pub fn shutdown_restore_taskbar(
     mut ctrl: bloodtoys.taskbar.TaskbarController,
 ) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
+    let wca_cache = WcaProcCache {}
     shutdown_restore_taskbar_with(
         mut ctrl,
         |h, pid| classify_window_identity(h, pid),
-        |h, pid, pol| live_apply_wca_raw(h, pid, pol),
+        |h, pid, pol| match wca_cache.resolve() {
+            .Some(fp) => live_apply_wca_with_fp(h, pid, pol, fp)
+            .None => false
+        },
         |h, pid| live_notify_theme_changed_raw(h, pid),
     )
 }
