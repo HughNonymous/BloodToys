@@ -861,3 +861,66 @@ test "built-in OLED presets resolve cleanly by name" {
     assert norm.desktop.style == .Normal
     assert norm.desktop.to_policy_spec(0).is_disabled()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_steady_evaluate_into_noalloc(
+    mut ctrl: TaskbarController,
+    snap: DesktopSnapshot,
+    mut out: Vec<TaskbarCommand>,
+) {
+    evaluate_into(mut ctrl, snap, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_steady_evaluate_batch_noalloc(
+    mut ctrl: TaskbarController,
+    snaps: [DesktopSnapshot],
+) -> Vec<TaskbarCommand> {
+    evaluate_batch(mut ctrl, snaps)
+}
+
+test "resolve_appearance, steady-state evaluate_into, and evaluate_batch achieve 0 heap allocs" {
+    // 1. Empty priority_order + populated overrides + ignored lists still runs with 0 heap allocs.
+    let rules = TaskbarRules.default()
+    rules.priority_order = []
+    rules.overrides.push(WindowOverrideRule {
+        enabled: true
+        scope: .AnyWindow
+        process_name: "code.exe"
+        window_class: ""
+        appearance: TaskbarAppearance.opaque(0x181A_20FF)
+    })
+    rules.ignored_processes.push("ignored.exe")
+
+    let snap_code = DesktopSnapshot {
+        monitor_id: 1
+        tray_hwnd: 0x5100
+        tray_pid: 900
+        has_visible_window: true
+        foreground_process: "C:\\Apps\\Code.exe"
+    }
+    let resolved = resolve_appearance(rules, snap_code)
+    assert resolved.matched_override && resolved.appearance.style == .Opaque
+
+    // 2. Converged Live evaluate_into and evaluate_batch MUST do 0 heap allocations and 0 Map writes!
+    let ctrl = TaskbarController.new_live(rules.clone())
+    let out: Vec<TaskbarCommand> = Vec.with_capacity(4)
+    evaluate_into(mut ctrl, snap_code, mut out)
+    assert out.len() == 1
+    ack_all_commands(mut ctrl, 900, out.view_of())
+    out.clear()
+
+    run_steady_evaluate_into_noalloc(mut ctrl, snap_code, mut out)
+    assert out.is_empty()
+
+    let snaps: [DesktopSnapshot; 1] = [snap_code.clone()]
+    assert run_steady_evaluate_batch_noalloc(mut ctrl, snaps).is_empty()
+
+    // 3. Converged DryRun evaluate_into MUST also do 0 heap allocations!
+    let dry_ctrl = TaskbarController.new_dry_run(move rules)
+    evaluate_into(mut dry_ctrl, snap_code, mut out)
+    assert out.len() == 1
+    out.clear()
+    run_steady_evaluate_into_noalloc(mut dry_ctrl, snap_code, mut out)
+    assert out.is_empty()
+}

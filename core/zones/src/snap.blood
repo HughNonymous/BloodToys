@@ -15,6 +15,26 @@ pub enum SnapSelection {
     }
 }
 
+/// Zero-allocation bitmask hit-test result for up to 64 zones (120 Hz drag hot path).
+@derive(Copy, Eq, Show)
+pub struct HitMask {
+    pub mask: u64
+    pub count: u8
+    pub rect: Rect
+}
+
+/// Returns `true` when no zone matched in `m`.
+@inline
+pub fn HitMask.is_empty(m: HitMask) -> bool {
+    m.count == 0u8
+}
+
+/// Returns `true` when zone index `idx` (`0..64`) is set in `m`.
+@inline
+pub fn HitMask.contains(m: HitMask, idx: u64) -> bool {
+    idx < 64u64 && ((m.mask >> idx) & 1u64) != 0u64
+}
+
 /// Interactive anchor-to-cursor multi-zone span state (Shift+Ctrl or middle-click drag).
 @derive(Copy, Eq, Show)
 pub struct SpanRange {
@@ -75,6 +95,7 @@ pub fn SpanRange.extend(span: SpanRange, next_index: u64) -> SpanRange {
 
 /// Pixel distance from `p` to a non-empty rect's closed pixel span `[x, x + w - 1]` along X and Y.
 /// Yields `(0, 0)` iff `rect_contains(r, p)` holds.
+@inline
 priv fn rect_axis_distance(r: Rect, p: Point) -> (i64, i64) {
     let px = p.x.to_i64()
     let py = p.y.to_i64()
@@ -100,11 +121,124 @@ priv fn rect_axis_distance(r: Rect, p: Point) -> (i64, i64) {
     (dx, dy)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn hit_test_single(zones: [Rect], cursor: Point, rad: i64) -> SnapSelection {
+    let n = zones.len()
+    let best_idx: Option<u64> = .None
+    let best_cheb = 0i64
+    let best_l1 = 0i64
+    let best_area = 0u64
+
+    for i in 0u64..n {
+        let z = zones[i]
+        if z.is_empty() { continue }
+        let (dx, dy) = rect_axis_distance(z, cursor)
+        if dx > rad || dy > rad { continue }
+        let cheb = std.num.max(dx, dy)
+        let l1 = dx + dy
+        let area = z.area()
+        let better = match best_idx {
+            .None => true
+            .Some(_) => {
+                if cheb != best_cheb {
+                    cheb < best_cheb
+                } else if l1 != best_l1 {
+                    l1 < best_l1
+                } else {
+                    area < best_area
+                }
+            }
+        }
+        if better {
+            best_idx = .Some(i)
+            best_cheb = cheb
+            best_l1 = l1
+            best_area = area
+        }
+    }
+    match best_idx {
+        .None => .None
+        .Some(idx) => .Single { index: idx, rect: zones[idx] }
+    }
+}
+
+/// Zero-allocation 120 Hz hit-test returning a 64-bit zone bitmask and bounding union `Rect`.
+/// Inspects up to the first 64 zones; callers with `> 64` zones should fall back to `hit_test`.
+@budget(max_heap_allocs: 0)
+pub fn hit_test_mask(
+    zones: [Rect],
+    cursor: Point,
+    sensitivity_radius: i32,
+    allow_multi: bool,
+) -> HitMask {
+    let empty_rect = Rect { x: 0, y: 0, w: 0, h: 0 }
+    let limit = std.num.min<u64>(zones.len(), 64u64)
+    if limit == 0u64 {
+        return HitMask { mask: 0u64, count: 0u8, rect: empty_rect }
+    }
+    let rad = std.num.max(sensitivity_radius, 0).to_i64()
+
+    if allow_multi {
+        let mask: u64 = 0u64
+        let count: u8 = 0u8
+        let combined = empty_rect
+        for i in 0u64..limit {
+            let z = zones[i]
+            if z.is_empty() { continue }
+            let (dx, dy) = rect_axis_distance(z, cursor)
+            if dx <= rad && dy <= rad {
+                mask = mask | (1u64 << i)
+                combined = if count == 0u8 { z } else { rect_union(combined, z) }
+                count = count + 1u8
+            }
+        }
+        return HitMask { mask, count, rect: combined }
+    }
+
+    let best_idx: Option<u64> = .None
+    let best_cheb = 0i64
+    let best_l1 = 0i64
+    let best_area = 0u64
+
+    for i in 0u64..limit {
+        let z = zones[i]
+        if z.is_empty() { continue }
+        let (dx, dy) = rect_axis_distance(z, cursor)
+        if dx > rad || dy > rad { continue }
+        let cheb = std.num.max(dx, dy)
+        let l1 = dx + dy
+        let area = z.area()
+        let better = match best_idx {
+            .None => true
+            .Some(_) => {
+                if cheb != best_cheb {
+                    cheb < best_cheb
+                } else if l1 != best_l1 {
+                    l1 < best_l1
+                } else {
+                    area < best_area
+                }
+            }
+        }
+        if better {
+            best_idx = .Some(i)
+            best_cheb = cheb
+            best_l1 = l1
+            best_area = area
+        }
+    }
+    match best_idx {
+        .None => HitMask { mask: 0u64, count: 0u8, rect: empty_rect }
+        .Some(idx) => HitMask { mask: 1u64 << idx, count: 1u8, rect: zones[idx] }
+    }
+}
+
 /// Hit-tests `cursor` against resolved `zones`.
 ///
 /// - When `allow_multi_zone` is `true`, selects all non-empty zones within `sensitivity_radius`
 ///   of `cursor` (enabling boundary hovering across two or more adjacent zones) and returns
-///   their exact bounding union as `.Multi`, or `.Single` when only one zone matches.
+///   their exact bounding union as `.Multi`, or `.Single` when only one zone matches
+///   (allocating zero heap memory for 0 or 1 matched zone).
 /// - When `allow_multi_zone` is `false`, returns at most one `.Single` zone: preferring the
 ///   smallest containing zone if hovered directly, otherwise the closest zone within
 ///   `sensitivity_radius`.
@@ -119,68 +253,41 @@ pub fn hit_test(
     let rad = std.num.max(sensitivity_radius, 0).to_i64()
 
     if allow_multi_zone {
+        let first_idx: u64 = 0u64
+        let first_rect = Rect { x: 0, y: 0, w: 0, h: 0 }
+        let combined = first_rect
+        let match_count: u64 = 0u64
         let matched: Vec<u64> = []
-        let combined: Option<Rect> = .None
-        for i in 0u64..n {
-            let z = zones[i]
-            if z.is_empty() { continue }
-            let (dx, dy) = rect_axis_distance(z, cursor)
-            if dx <= rad && dy <= rad {
-                matched.push(i)
-                combined = match combined {
-                    .None => .Some(z)
-                    .Some(acc) => .Some(rect_union(acc, z))
-                }
-            }
-        }
-        if matched.is_empty() {
-            return .None
-        }
-        if matched.len() == 1u64 {
-            let idx = matched[0u64]
-            return .Single { index: idx, rect: zones[idx] }
-        }
-        match combined {
-            .Some(u) => .Multi { indices: matched, rect: u }
-            .None => .None
-        }
-    } else {
-        let best_idx: Option<u64> = .None
-        let best_cheb = 0i64
-        let best_l1 = 0i64
-        let best_area = 0u64
 
         for i in 0u64..n {
             let z = zones[i]
             if z.is_empty() { continue }
             let (dx, dy) = rect_axis_distance(z, cursor)
-            if dx > rad || dy > rad { continue }
-            let cheb = std.num.max(dx, dy)
-            let l1 = dx + dy
-            let area = z.area()
-            let better = match best_idx {
-                .None => true
-                .Some(_) => {
-                    if cheb != best_cheb {
-                        cheb < best_cheb
-                    } else if l1 != best_l1 {
-                        l1 < best_l1
-                    } else {
-                        area < best_area
+            if dx <= rad && dy <= rad {
+                if match_count == 0u64 {
+                    first_idx = i
+                    first_rect = z
+                    combined = z
+                    match_count = 1u64
+                } else {
+                    if match_count == 1u64 {
+                        matched.push(first_idx)
                     }
+                    matched.push(i)
+                    combined = rect_union(combined, z)
+                    match_count = match_count + 1u64
                 }
             }
-            if better {
-                best_idx = .Some(i)
-                best_cheb = cheb
-                best_l1 = l1
-                best_area = area
-            }
         }
-        match best_idx {
-            .None => .None
-            .Some(idx) => .Single { index: idx, rect: zones[idx] }
+        if match_count == 0u64 {
+            return .None
         }
+        if match_count == 1u64 {
+            return .Single { index: first_idx, rect: first_rect }
+        }
+        .Multi { indices: matched, rect: combined }
+    } else {
+        hit_test_single(zones, cursor, rad)
     }
 }
 

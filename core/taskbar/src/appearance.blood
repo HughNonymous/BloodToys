@@ -62,6 +62,7 @@ pub enum AccentStyle {
 }
 
 /// Returns the Win32 `ACCENT_STATE` discriminant corresponding to `style`.
+@inline
 pub fn AccentStyle.to_accent_state(style: AccentStyle) -> u32 {
     match style {
         .Normal => ACCENT_DISABLED
@@ -186,6 +187,7 @@ pub struct AccentPolicySpec {
 }
 
 /// Returns the canonical `ACCENT_DISABLED` restore policy (`0, 0, 0, 0`).
+@inline
 pub fn AccentPolicySpec.disabled() -> AccentPolicySpec {
     AccentPolicySpec {
         accent_state: ACCENT_DISABLED
@@ -197,21 +199,25 @@ pub fn AccentPolicySpec.disabled() -> AccentPolicySpec {
 }
 
 /// Returns `true` when `p` represents `ACCENT_DISABLED` (native Windows taskbar).
+@inline
 pub fn AccentPolicySpec.is_disabled(p: AccentPolicySpec) -> bool {
     p.accent_state == ACCENT_DISABLED
 }
 
 /// Extracts the 8-bit alpha channel (`0xAA`) from `p.abgr_gradient_color` (`0xAABBGGRR`).
+@inline
 pub fn AccentPolicySpec.alpha(p: AccentPolicySpec) -> u8 {
     ((p.abgr_gradient_color >> 24) & 0xFF).to_u8()
 }
 
 /// Packs 8-bit RGBA components into `0xRRGGBBAA`.
+@inline
 pub fn rgba_from_parts(r: u8, g: u8, b: u8, a: u8) -> u32 {
     (r.to_u32() << 24) | (g.to_u32() << 16) | (b.to_u32() << 8) | a.to_u32()
 }
 
 /// Converts `0xRRGGBBAA` to Win32 `ACCENT_POLICY.GradientColor` byte order (`0xAABBGGRR`).
+@inline
 pub fn rgba_to_abgr(color_rgba: u32) -> u32 {
     let r = (color_rgba >> 24) & 0xFF
     let g = (color_rgba >> 16) & 0xFF
@@ -221,6 +227,7 @@ pub fn rgba_to_abgr(color_rgba: u32) -> u32 {
 }
 
 /// Converts Win32 `0xAABBGGRR` back to `0xRRGGBBAA`.
+@inline
 pub fn abgr_to_rgba(color_abgr: u32) -> u32 {
     let r = color_abgr & 0xFF
     let g = (color_abgr >> 8) & 0xFF
@@ -231,6 +238,7 @@ pub fn abgr_to_rgba(color_abgr: u32) -> u32 {
 
 /// Converts `appearance` into a Win32 `AccentPolicySpec`, applying system accent resolution
 /// and the Windows 11 Acrylic non-zero alpha floor (`alpha >= 1`).
+@inline
 pub fn appearance_to_policy(
     appearance: TaskbarAppearance,
     system_accent_rgba: u32,
@@ -301,6 +309,7 @@ pub fn format_hex_rgba(color_rgba: u32) -> str {
     out.to_str() ?? "#00000000"
 }
 
+@inline
 priv fn resolve_effective_rgba(appearance: TaskbarAppearance, system_accent_rgba: u32) -> u32 {
     if !appearance.use_system_accent {
         return appearance.color_rgba
@@ -313,6 +322,7 @@ priv fn resolve_effective_rgba(appearance: TaskbarAppearance, system_accent_rgba
     }
 }
 
+@inline
 priv fn enforce_acrylic_alpha_floor(color_rgba: u32) -> u32 {
     if (color_rgba & 0x0000_00FF) == 0 {
         color_rgba | ACRYLIC_MIN_ALPHA.to_u32()
@@ -342,6 +352,7 @@ priv fn hex_upper_char(nib: u8) -> u8 {
     }
 }
 
+@inline
 priv fn ascii_lower(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' {
         b + 32
@@ -350,13 +361,16 @@ priv fn ascii_lower(b: u8) -> u8 {
     }
 }
 
+@inline
 priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
-    let n = a.len()
-    if n != b.len() {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = ab.len()
+    if n != bb.len() {
         return false
     }
     for i in 0..n {
-        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+        if ascii_lower(ab[i]) != ascii_lower(bb[i]) {
             return false
         }
     }

@@ -2,6 +2,81 @@
 /// bounded deduplicated history, PowerToys settings import, and loupe texture generation.
 namespace bloodtoys.color_peek
 
+/// Bit-exact IEEE-754 `f64` sRGB u8-to-linear lookup table (0 ULP error vs `Transfer.Srgb.decode`).
+/// Preserves exact WCAG 2.1 AA boundary ratios (e.g. `#13C545` vs `#5E0C9E = 4.5000000695...`).
+priv const SRGB_U8_TO_LINEAR_F64: [f64; 256] = [
+    0.0, 0.0003035269835488375, 0.000607053967097675, 0.0009105809506465125,
+    0.00121410793419535, 0.0015176349177441874, 0.001821161901293025, 0.0021246888848418626,
+    0.0024282158683907, 0.0027317428519395373, 0.003035269835488375, 0.003346535763899161,
+    0.003676507324047436, 0.004024717018496307, 0.004391442037410293, 0.004776953480693729,
+    0.005181516702338386, 0.005605391624202723, 0.006048833022857054, 0.006512090792594475,
+    0.006995410187265387, 0.007499032043226175, 0.008023192985384994, 0.008568125618069307,
+    0.009134058702220787, 0.00972121732023785, 0.010329823029626936, 0.010960094006488246,
+    0.011612245179743885, 0.012286488356915872, 0.012983032342173012, 0.013702083047289686,
+    0.014443843596092545, 0.01520851442291271, 0.01599629336550963, 0.016807375752887384,
+    0.017641954488384078, 0.018500220128379697, 0.019382360956935723, 0.0202885630566524,
+    0.021219010376003555, 0.02217388479338738, 0.02315336617811041, 0.024157632448504756,
+    0.02518685962736163, 0.026241221894849898, 0.027320891639074894, 0.028426039504420793,
+    0.0295568344378088, 0.030713443732993635, 0.03189603307301153, 0.033104766570885055,
+    0.03433980680868217, 0.03560131487502034, 0.03688945040110004, 0.0382043715953465,
+    0.03954623527673284, 0.04091519690685319, 0.042311410620809675, 0.043735029256973465,
+    0.04518620438567554, 0.046665086336880095, 0.04817182422688942, 0.04970656598412723,
+    0.05126945837404324, 0.052860647023180246, 0.05448027644244237, 0.05612849004960009,
+    0.05780543019106723, 0.0595112381629812, 0.06124605423161761, 0.06301001765316767,
+    0.06480326669290577, 0.06662593864377289, 0.06847816984440017, 0.07036009569659588,
+    0.07227185068231748, 0.07421356838014963, 0.07618538148130785, 0.07818742180518633,
+    0.08021982031446832, 0.0822827071298148, 0.08437621154414882, 0.08650046203654976,
+    0.08865558628577294, 0.09084171118340768, 0.09305896284668745, 0.0953074666309647,
+    0.09758734714186246, 0.09989872824711389, 0.10224173308810132, 0.10461648409110419,
+    0.10702310297826761, 0.10946171077829933, 0.1119324278369056, 0.11443537382697373,
+    0.11697066775851084, 0.11953842798834562, 0.12213877222960187, 0.12477181756095049,
+    0.12743768043564743, 0.1301364766903643, 0.13286832155381798, 0.13563332965520566,
+    0.13843161503245183, 0.14126329114027164, 0.14412847085805777, 0.14702726649759498,
+    0.14995978981060856, 0.15292615199615017, 0.1559264637078274, 0.1589608350608804,
+    0.162029375639111, 0.1651321945016676, 0.16826940018969075, 0.1714411007328226,
+    0.17464740365558504, 0.17788841598362912, 0.18116424424986022, 0.184474994500441,
+    0.18782077230067787, 0.19120168274079138, 0.1946178304415758, 0.19806931955994886,
+    0.20155625379439707, 0.20507873639031693, 0.20863687014525575, 0.21223075741405523,
+    0.21586050011389926, 0.2195261997292692, 0.2232279573168085, 0.22696587351009836,
+    0.23074004852434915, 0.23455058216100522, 0.238397573812271, 0.24228112246555486,
+    0.24620132670783548, 0.25015828472995344, 0.25415209433082675, 0.2581828529215958,
+    0.26225065752969623, 0.26635560480286247, 0.2704977910130658, 0.27467731206038465,
+    0.2788942634768104, 0.2831487404299921, 0.2874408377269175, 0.29177064981753587,
+    0.2961382707983211, 0.3005437944157765, 0.3049873140698863, 0.30946892281750854,
+    0.31398871337571754, 0.31854677812509186, 0.32314320911295075, 0.3277780980565422,
+    0.33245153634617935, 0.33716361504833037, 0.3419144249086609, 0.3467040563550296,
+    0.35153259950043936, 0.3564001441459435, 0.3613067797835095, 0.3662525955988395,
+    0.3712376804741491, 0.3762621229909065, 0.38132601143253014, 0.386429433787049,
+    0.39157247774972326, 0.39675523072562685, 0.4019777798321958, 0.4072402119017367,
+    0.41254261348390375, 0.4178850708481375, 0.4232676699860717, 0.4286904966139066,
+    0.43415363617474895, 0.4396571738409188, 0.44520119451622786, 0.45078578283822346,
+    0.45641102318040466, 0.4620769996544071, 0.467783796112159, 0.47353149614800955,
+    0.4793201831008268, 0.4851499400560704, 0.4910208498478356, 0.4969329950608704,
+    0.5028864580325687, 0.5088813208549338, 0.5149176653765214, 0.5209955732043543,
+    0.5271151257058131, 0.5332764040105052, 0.5394794890121072, 0.5457244613701866,
+    0.5520114015120001, 0.5583403896342679, 0.5647115057049292, 0.5711248294648731,
+    0.5775804404296506, 0.5840784178911641, 0.5906188409193369, 0.5972017883637634,
+    0.6038273388553378, 0.6104955708078648, 0.6172065624196511, 0.6239603916750761,
+    0.6307571363461468, 0.6375968739940326, 0.6444796819705821, 0.6514056374198242,
+    0.6583748172794485, 0.665387298282272, 0.6724431569576875, 0.6795424696330938,
+    0.6866853124353135, 0.6938717612919899, 0.7011018919329731, 0.7083757798916868,
+    0.7156935005064807, 0.7230551289219693, 0.7304607400903537, 0.7379104087727308,
+    0.7454042095403874, 0.7529422167760779, 0.7605245046752924, 0.768151147247507,
+    0.7758222183174236, 0.7835377915261935, 0.7912979403326302, 0.799102738014409,
+    0.8069522576692516, 0.8148465722161012, 0.8227857543962835, 0.8307698767746546,
+    0.83879901174074, 0.846873231509858, 0.8549926081242338, 0.8631572134541023,
+    0.8713671191987972, 0.8796223968878317, 0.8879231178819663, 0.8962693533742664,
+    0.9046611743911496, 0.9130986517934192, 0.9215818562772946, 0.9301108583754237,
+    0.938685728457888, 0.9473065367331999, 0.9559733532492861, 0.9646862478944651,
+    0.9734452903984125, 0.9822505503331171, 0.9911020971138298, 1.0,
+]
+
+/// Precomputed WCAG 2.1 relative luminance of `OLED_DARK` (`#090A0D`).
+priv const OLED_DARK_LUM: f64 = 0.0030421780853990645
+
+/// Precomputed WCAG 2.1 relative luminance of `PURE_WHITE` (`#FFFFFF`).
+priv const PURE_WHITE_LUM: f64 = 1.0
+
 /// Reference OLED dark canvas (`#090A0D`) used for contrast checks and out-of-bounds loupe fill.
 pub const OLED_DARK: Rgb8 = Rgb8 { r: 9u8, g: 10u8, b: 13u8 }
 
@@ -127,6 +202,17 @@ pub struct ImportedColorSettings {
     pub valid: bool
 }
 
+/// Metadata returned by `build_loupe_grid_into` describing the populated RGBA8 buffer.
+@derive(Copy, Eq, Show)
+pub struct LoupeGridMeta {
+    pub cells_wide: u32
+    pub cells_high: u32
+    pub cell_scale: u32
+    pub texture_width: u32
+    pub texture_height: u32
+    pub center_color: Rgb8
+}
+
 /// Zoomed nearest-neighbor RGBA8 pixel loupe ready for direct upload to `ui.ExternalSlot`.
 @derive(Eq, Show)
 pub struct LoupeGrid {
@@ -139,10 +225,8 @@ pub struct LoupeGrid {
     pub rgba: Vec<u8>
 }
 
-/// Computes the symmetric WCAG 2.1 contrast report between two sRGB colors using full `f64` math.
-pub fn contrast_between(a: Rgb8, b: Rgb8) -> ContrastReport {
-    let la = wcag_relative_luminance(a)
-    let lb = wcag_relative_luminance(b)
+@inline
+priv fn contrast_from_luminance(la: f64, lb: f64) -> ContrastReport {
     let hi = if la >= lb { la } else { lb }
     let lo = if la >= lb { lb } else { la }
     let ratio = (hi + 0.05) / (lo + 0.05)
@@ -154,25 +238,48 @@ pub fn contrast_between(a: Rgb8, b: Rgb8) -> ContrastReport {
     }
 }
 
+/// Computes the symmetric WCAG 2.1 contrast report between two sRGB colors using full `f64` math.
+@budget(max_heap_allocs: 0)
+pub fn contrast_between(a: Rgb8, b: Rgb8) -> ContrastReport {
+    contrast_from_luminance(wcag_relative_luminance(a), wcag_relative_luminance(b))
+}
+
+priv fn format_hex_rgb_upper(c: Rgb8) -> str {
+    let rgb24 = (c.r.to_u64() << 16u64) | (c.g.to_u64() << 8u64) | c.b.to_u64()
+    let out = std.text.Builder.with_capacity(7u64)
+    out.push_byte('#')
+    out.push_hex(rgb24, 6u64, .Upper)
+    out.finish()
+}
+
+priv fn format_hex_rgb_lower(c: Rgb8) -> str {
+    let rgb24 = (c.r.to_u64() << 16u64) | (c.g.to_u64() << 8u64) | c.b.to_u64()
+    let out = std.text.Builder.with_capacity(7u64)
+    out.push_byte('#')
+    out.push_hex(rgb24, 6u64, .Lower)
+    out.finish()
+}
+
+priv fn format_hex_rgb_int(c: Rgb8) -> str {
+    let rgb24 = (c.r.to_u64() << 16u64) | (c.g.to_u64() << 8u64) | c.b.to_u64()
+    let out = std.text.Builder.with_capacity(10u64)
+    out.push_str("0xFF")
+    out.push_hex(rgb24, 6u64, .Upper)
+    out.finish()
+}
+
 /// Computes all color-space representations and WCAG contrast metrics for `c`.
 pub fn analyze_color(c: Rgb8) -> ColorReadout {
-    let r_hi = std.text.fmt_hex_u64_upper(c.r.to_u64(), 2u64)
-    let g_hi = std.text.fmt_hex_u64_upper(c.g.to_u64(), 2u64)
-    let b_hi = std.text.fmt_hex_u64_upper(c.b.to_u64(), 2u64)
-    let r_lo = std.text.fmt_hex_u64(c.r.to_u64(), 2u64)
-    let g_lo = std.text.fmt_hex_u64(c.g.to_u64(), 2u64)
-    let b_lo = std.text.fmt_hex_u64(c.b.to_u64(), 2u64)
-
-    let hex_upper = "#${r_hi}${g_hi}${b_hi}"
-    let hex_lower = "#${r_lo}${g_lo}${b_lo}"
-    let hex_int = "0xFF${r_hi}${g_hi}${b_hi}"
+    let hex_upper = format_hex_rgb_upper(c)
+    let hex_lower = format_hex_rgb_lower(c)
+    let hex_int = format_hex_rgb_int(c)
     let rgb_css = "rgb(${c.r}, ${c.g}, ${c.b})"
     let hsl_css = format_hsl_css(c)
 
-    // High-precision linear sRGB in f64 for OKLCH and CSS srgb-linear formatting.
-    let lr = color.Transfer.Srgb.decode(c.r.to_f64() / 255.0)
-    let lg = color.Transfer.Srgb.decode(c.g.to_f64() / 255.0)
-    let lb = color.Transfer.Srgb.decode(c.b.to_f64() / 255.0)
+    // Bit-exact f64 linear sRGB via 256-entry LUT (0 `pow` calls).
+    let lr = SRGB_U8_TO_LINEAR_F64[c.r.to_u64()]
+    let lg = SRGB_U8_TO_LINEAR_F64[c.g.to_u64()]
+    let lb = SRGB_U8_TO_LINEAR_F64[c.b.to_u64()]
     let linear_srgb_css = "color(srgb-linear ${fmt_fixed(lr, 3u64)} ${fmt_fixed(lg, 3u64)} ${fmt_fixed(lb, 3u64)})"
 
     let (oklch_l, oklch_c, oklch_h) = linear_srgb_to_oklch(lr, lg, lb)
@@ -189,9 +296,9 @@ pub fn analyze_color(c: Rgb8) -> ColorReadout {
     let aces = color.convert_space(lin_rgb, .LinearSrgb, .AcesCg)
     let acescg_css = "acescg(${fmt_fixed(aces.r.to_f64(), 3u64)}, ${fmt_fixed(aces.g.to_f64(), 3u64)}, ${fmt_fixed(aces.b.to_f64(), 3u64)})"
 
-    let relative_luminance = wcag_relative_luminance(c)
-    let wcag_on_oled_dark = contrast_between(c, OLED_DARK)
-    let wcag_on_white = contrast_between(c, PURE_WHITE)
+    let relative_luminance = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb
+    let wcag_on_oled_dark = contrast_from_luminance(relative_luminance, OLED_DARK_LUM)
+    let wcag_on_white = contrast_from_luminance(relative_luminance, PURE_WHITE_LUM)
 
     ColorReadout {
         rgb: c,
@@ -222,10 +329,18 @@ pub fn ColorReadout.from_rgb8(c: Rgb8) -> ColorReadout {
 /// 2 darker shades, the exact base color at index 2, and 2 lighter shades,
 /// using binary-search chroma reduction to stay inside sRGB without hue shift.
 pub fn shade_strip(c: Rgb8) -> Vec<Rgb8> {
-    let lr = color.Transfer.Srgb.decode(c.r.to_f64() / 255.0)
-    let lg = color.Transfer.Srgb.decode(c.g.to_f64() / 255.0)
-    let lb = color.Transfer.Srgb.decode(c.b.to_f64() / 255.0)
+    let lr = SRGB_U8_TO_LINEAR_F64[c.r.to_u64()]
+    let lg = SRGB_U8_TO_LINEAR_F64[c.g.to_u64()]
+    let lb = SRGB_U8_TO_LINEAR_F64[c.b.to_u64()]
     let (base_l, base_c, base_h) = linear_srgb_to_oklch(lr, lg, lb)
+
+    // Hoist trig and Oklab ray slopes once across all 4 generated shades.
+    let rad = base_h * (std.f64.PI / 180.0)
+    let (sh, ch) = std.f64.sin_cos(rad)
+    let dl = 0.3963377774 * ch + 0.2158037573 * sh
+    let dm = -0.1055613458 * ch - 0.0638541728 * sh
+    let ds = -0.0894841775 * ch - 1.2914855480 * sh
+    let clamped_c = if base_c < 0.0 { 0.0 } else { base_c }
 
     let offsets: [f64; 5] = [-0.20, -0.10, 0.0, 0.10, 0.20]
     let out: Vec<Rgb8> = Vec.with_capacity<Rgb8>(5u64)
@@ -234,7 +349,7 @@ pub fn shade_strip(c: Rgb8) -> Vec<Rgb8> {
             out.push(c)
         } else {
             let target_l = std.f64.clamp(base_l + offsets[i], 0.0, 1.0)
-            out.push(oklch_to_srgb_gamut_clamped(target_l, base_c, base_h))
+            out.push(oklch_ray_to_srgb_gamut_clamped(target_l, clamped_c, dl, dm, ds))
         }
     }
     out
@@ -287,21 +402,53 @@ pub fn ColorHistory.set_capacity(mut h: ColorHistory, new_capacity: u64) {
     }
 }
 
-/// Records `c` at the front of the ring, deduplicating any prior occurrence and enforcing capacity.
+/// Records `c` at the front of the ring in place, deduplicating any prior occurrence and enforcing
+/// capacity with zero heap allocations once the buffer has reached `capacity`.
 pub fn ColorHistory.push(mut h: ColorHistory, c: Rgb8) {
     if h.capacity == 0u64 {
         h.items.clear()
         return
     }
-    let next: Vec<Rgb8> = Vec.with_capacity<Rgb8>(std.num.min<u64>(h.items.len() + 1u64, h.capacity))
-    next.push(c)
-    for existing in h.items {
-        if next.len() >= h.capacity { break }
-        if existing != c {
-            next.push(existing)
+    if h.items.len() > h.capacity {
+        h.items.truncate(h.capacity)
+    }
+    let n = h.items.len()
+    let found_idx: Option<u64> = .None
+    for i in 0u64..n {
+        if h.items[i] == c {
+            found_idx = .Some(i)
+            break
         }
     }
-    h.items = move next
+    match found_idx {
+        .Some(0u64) => return
+        .Some(pos) => {
+            let i = pos
+            while i > 0u64 {
+                h.items[i] = h.items[i - 1u64]
+                i -= 1u64
+            }
+            h.items[0u64] = c
+        }
+        .None => {
+            if n < h.capacity {
+                h.items.push(c)
+                let i = n
+                while i > 0u64 {
+                    h.items[i] = h.items[i - 1u64]
+                    i -= 1u64
+                }
+                h.items[0u64] = c
+            } else {
+                let i = n - 1u64
+                while i > 0u64 {
+                    h.items[i] = h.items[i - 1u64]
+                    i -= 1u64
+                }
+                h.items[0u64] = c
+            }
+        }
+    }
 }
 
 /// Parses PowerToys `ColorPicker/settings.json` via `std.json.Cursor` (read-only).
@@ -363,6 +510,158 @@ pub fn import_powertoys_color_history_json(json: str, capacity: u64) -> ColorHis
     }
 }
 
+/// Zero-allocation inner loupe rasterizer operating on a pre-sized destination RGBA8 slice.
+/// Hoists all division and row-bounds checks outside the `dim × dim` loop, writes packed `u32`
+/// RGBA pixels with `u32x4` SIMD on the first scanline of each band, and replicates vertical
+/// scanlines via `std.slice.copy_bytes`.
+@budget(max_heap_allocs: 0)
+priv fn fill_loupe_rgba_noalloc(
+    bgra: [u8],
+    src_width: u32,
+    src_height: u32,
+    center_x: i32,
+    center_y: i32,
+    dim: u32,
+    cell_scale: u32,
+    mut dst: [u8],
+) -> Rgb8 {
+    let half_u32 = dim / 2u32
+    let half_i64 = half_u32.to_i64()
+    let dim_u64 = dim.to_u64()
+    let scale_u64 = cell_scale.to_u64()
+    let tex_w_u64 = dim_u64 * scale_u64
+    let row_stride = tex_w_u64 * 4u64
+    let w = src_width.to_u64()
+    let h = src_height.to_u64()
+    let pixel_count = bgra.len() / 4u64
+    let has_pixels = w > 0u64 && h > 0u64 && pixel_count > 0u64
+    let max_valid_row_incl = if has_pixels { pixel_count / w } else { 0u64 }
+
+    let center_color = OLED_DARK
+    // Max possible `row_stride` is `31 * 32 * 4 = 3968` bytes; stack row buffer stays in L1.
+    let row_buf: [u8; 3968] = [0u8; 3968]
+
+    for gy in 0u32..dim {
+        let sy = center_y.to_i64() + (gy.to_i64() - half_i64)
+        let row_valid = has_pixels && sy >= 0i64 && sy.to_u64() < h && sy.to_u64() <= max_valid_row_incl
+        let row_base_px = if row_valid { sy.to_u64() * w } else { 0u64 }
+        let row_col_limit = if row_valid { std.num.min<u64>(w, pixel_count - row_base_px) } else { 0u64 }
+
+        for gx in 0u32..dim {
+            let sx = center_x.to_i64() + (gx.to_i64() - half_i64)
+            let px = if row_valid && sx >= 0i64 && sx.to_u64() < row_col_limit {
+                let off = (row_base_px + sx.to_u64()) * 4u64
+                Rgb8 {
+                    r: bgra[off + 2u64],
+                    g: bgra[off + 1u64],
+                    b: bgra[off],
+                }
+            } else {
+                OLED_DARK
+            }
+            if gx == half_u32 && gy == half_u32 {
+                center_color = px
+            }
+
+            let px_u32: u32 = px.r.to_u32()
+                | (px.g.to_u32() << 8u32)
+                | (px.b.to_u32() << 16u32)
+                | 0xFF00_0000u32
+            let cell_off = gx.to_u64() * scale_u64 * 4u64
+            let dx: u64 = 0u64
+            if scale_u64 >= 4u64 {
+                let v4 = std.simd.u32x4.splat(px_u32)
+                while dx + 4u64 <= scale_u64 {
+                    std.simd.u32x4.store(v4, mut row_buf, cell_off + dx * 4u64)
+                    dx += 4u64
+                }
+            }
+            while dx < scale_u64 {
+                std.bytes.store_u32_le_slice(mut row_buf, cell_off + dx * 4u64, px_u32)
+                dx += 1u64
+            }
+        }
+
+        let band_start = gy.to_u64() * scale_u64 * row_stride
+        let src_row: [u8] = row_buf[0u64..row_stride]
+        for dy in 0u64..scale_u64 {
+            let dst_off = band_start + dy * row_stride
+            let _ = std.slice.copy_bytes(mut dst[dst_off..dst_off + row_stride], src_row)
+        }
+    }
+
+    center_color
+}
+
+/// Populates a caller-owned RGBA8 buffer `rgba` with a zoomed nearest-neighbor loupe texture
+/// (`dim * cell_scale` square) from raw Windows BGRA8 screen capture bytes and returns its
+/// `LoupeGridMeta`. Performs zero heap allocations once `rgba` is already sized to `tex_w * tex_h * 4`.
+pub fn build_loupe_grid_into(
+    bgra: [u8],
+    src_width: u32,
+    src_height: u32,
+    center_x: i32,
+    center_y: i32,
+    grid_dim: u32,
+    cell_scale: u32,
+    mut rgba: Vec<u8>,
+) -> LoupeGridMeta {
+    let dim = std.num.clamp<u32>(grid_dim, 1u32, 31u32)
+    let scale = std.num.clamp<u32>(cell_scale, 1u32, 32u32)
+    let tex_w = dim * scale
+    let tex_h = dim * scale
+    let total_bytes = tex_w.to_u64() * tex_h.to_u64() * 4u64
+
+    if rgba.len() < total_bytes {
+        rgba.resize_u8(total_bytes, 0u8)
+    } else if rgba.len() > total_bytes {
+        rgba.truncate(total_bytes)
+    }
+
+    let center_color = fill_loupe_rgba_noalloc(
+        bgra,
+        src_width,
+        src_height,
+        center_x,
+        center_y,
+        dim,
+        scale,
+        mut rgba.view_of_mut(),
+    )
+
+    LoupeGridMeta {
+        cells_wide: dim,
+        cells_high: dim,
+        cell_scale: scale,
+        texture_width: tex_w,
+        texture_height: tex_h,
+        center_color,
+    }
+}
+
+/// Populates `rgba` with a default `LOUPE_GRID_DIM` (`15x15`) loupe at `cell_scale` magnification.
+/// Performs zero heap allocations once `rgba` is pre-sized to `(15 * cell_scale)^2 * 4` bytes.
+pub fn build_default_loupe_into(
+    bgra: [u8],
+    src_width: u32,
+    src_height: u32,
+    center_x: i32,
+    center_y: i32,
+    cell_scale: u32,
+    mut rgba: Vec<u8>,
+) -> LoupeGridMeta {
+    build_loupe_grid_into(
+        bgra,
+        src_width,
+        src_height,
+        center_x,
+        center_y,
+        LOUPE_GRID_DIM,
+        cell_scale,
+        mut rgba,
+    )
+}
+
 /// Builds a zoomed nearest-neighbor RGBA8 loupe texture (`grid_dim * scale` square) and extracts
 /// the exact center pixel from a raw Windows BGRA8 capture buffer (`src_width * src_height * 4`).
 /// Out-of-bounds or truncated capture pixels safely fall back to `OLED_DARK`.
@@ -377,43 +676,25 @@ pub fn build_loupe_grid(
 ) -> LoupeGrid {
     let dim = std.num.clamp<u32>(grid_dim, 1u32, 31u32)
     let cell_scale = std.num.clamp<u32>(scale, 1u32, 32u32)
-    let tex_w = dim * cell_scale
-    let tex_h = dim * cell_scale
-    let half = (dim / 2u32).to_i32()
-    let total_bytes = tex_w.to_u64() * tex_h.to_u64() * 4u64
-    let rgba = Vec.filled<u8>(total_bytes, 255u8)
-    let center_color = OLED_DARK
-
-    for gy in 0u32..dim {
-        let sy = center_y.to_i64() + (gy.to_i64() - half.to_i64())
-        for gx in 0u32..dim {
-            let sx = center_x.to_i64() + (gx.to_i64() - half.to_i64())
-            let px = sample_bgra_pixel(bgra, src_width, src_height, sx, sy)
-            if gx == (dim / 2u32) && gy == (dim / 2u32) {
-                center_color = px
-            }
-            let base_y = gy.to_u64() * cell_scale.to_u64()
-            let base_x = gx.to_u64() * cell_scale.to_u64()
-            for dy in 0u64..cell_scale.to_u64() {
-                let row_off = (base_y + dy) * tex_w.to_u64()
-                for dx in 0u64..cell_scale.to_u64() {
-                    let dst = (row_off + base_x + dx) * 4u64
-                    rgba[dst] = px.r
-                    rgba[dst + 1u64] = px.g
-                    rgba[dst + 2u64] = px.b
-                    rgba[dst + 3u64] = 255u8
-                }
-            }
-        }
-    }
-
-    LoupeGrid {
-        cells_wide: dim,
-        cells_high: dim,
+    let total_bytes = (dim * cell_scale).to_u64() * (dim * cell_scale).to_u64() * 4u64
+    let rgba = Vec.with_capacity<u8>(total_bytes)
+    let meta = build_loupe_grid_into(
+        bgra,
+        src_width,
+        src_height,
+        center_x,
+        center_y,
+        dim,
         cell_scale,
-        texture_width: tex_w,
-        texture_height: tex_h,
-        center_color,
+        mut rgba,
+    )
+    LoupeGrid {
+        cells_wide: meta.cells_wide,
+        cells_high: meta.cells_high,
+        cell_scale: meta.cell_scale,
+        texture_width: meta.texture_width,
+        texture_height: meta.texture_height,
+        center_color: meta.center_color,
         rgba,
     }
 }
@@ -431,6 +712,7 @@ pub fn build_default_loupe(
 
 /// Draws a high-contrast 1px border around the center pixel cell of `grid` for UI overlay clarity.
 /// Overflow-safe even when called on manually constructed grids with malformed dimensions.
+@budget(max_heap_allocs: 0)
 pub fn LoupeGrid.overlay_center_reticle(mut grid: LoupeGrid) {
     if grid.cells_wide == 0u32 || grid.cells_high == 0u32 || grid.cell_scale < 3u32 { return }
     if grid.texture_width == 0u32 || grid.texture_height == 0u32 { return }
@@ -445,9 +727,10 @@ pub fn LoupeGrid.overlay_center_reticle(mut grid: LoupeGrid) {
     if cx >= tw || s > tw - cx { return }
     if cy >= th || s > th - cy { return }
 
-    // Choose white or dark border for maximum WCAG contrast against the sampled center pixel.
-    let on_white = contrast_between(grid.center_color, PURE_WHITE).ratio
-    let on_dark = contrast_between(grid.center_color, OLED_DARK).ratio
+    // Choose white or dark border for maximum WCAG contrast using LUT luminance (0 `pow` calls).
+    let lum = wcag_relative_luminance(grid.center_color)
+    let on_white = contrast_from_luminance(lum, PURE_WHITE_LUM).ratio
+    let on_dark = contrast_from_luminance(lum, OLED_DARK_LUM).ratio
     let border = if on_white >= on_dark { PURE_WHITE } else { OLED_DARK }
 
     for i in 0u64..s {
@@ -460,19 +743,11 @@ pub fn LoupeGrid.overlay_center_reticle(mut grid: LoupeGrid) {
 
 // --- Private color-space and parsing helpers ---
 
-priv fn srgb_channel_to_linear_f64(c: u8) -> f64 {
-    let s = c.to_f64() / 255.0
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        std.f64.pow((s + 0.055) / 1.055, 2.4)
-    }
-}
-
+@inline
 priv fn wcag_relative_luminance(c: Rgb8) -> f64 {
-    0.2126 * srgb_channel_to_linear_f64(c.r)
-        + 0.7152 * srgb_channel_to_linear_f64(c.g)
-        + 0.0722 * srgb_channel_to_linear_f64(c.b)
+    0.2126 * SRGB_U8_TO_LINEAR_F64[c.r.to_u64()]
+        + 0.7152 * SRGB_U8_TO_LINEAR_F64[c.g.to_u64()]
+        + 0.0722 * SRGB_U8_TO_LINEAR_F64[c.b.to_u64()]
 }
 
 priv fn strip_utf8_bom(bytes: [u8]) -> [u8] from { bytes } {
@@ -517,26 +792,6 @@ priv fn put_rgba_px(mut rgba: Vec<u8>, width: u64, height: u64, x: u64, y: u64, 
     rgba[off + 1u64] = c.g
     rgba[off + 2u64] = c.b
     rgba[off + 3u64] = 255u8
-}
-
-priv fn sample_bgra_pixel(bgra: [u8], src_width: u32, src_height: u32, sx: i64, sy: i64) -> Rgb8 {
-    if src_width == 0u32 || src_height == 0u32 { return OLED_DARK }
-    if sx < 0i64 || sy < 0i64 { return OLED_DARK }
-    let ux = sx.to_u64()
-    let uy = sy.to_u64()
-    let w = src_width.to_u64()
-    let h = src_height.to_u64()
-    if ux >= w || uy >= h { return OLED_DARK }
-    let pixel_count = bgra.len() / 4u64
-    if pixel_count == 0u64 || uy > pixel_count / w { return OLED_DARK }
-    let row = uy * w
-    if ux >= pixel_count - row { return OLED_DARK }
-    let off = (row + ux) * 4u64
-    Rgb8 {
-        r: bgra[off + 2u64],
-        g: bgra[off + 1u64],
-        b: bgra[off],
-    }
 }
 
 priv fn unpack_rgba_u32(packed: u32) -> Rgb8 {
@@ -636,10 +891,11 @@ priv fn linear_srgb_to_oklch(lr: f64, lg: f64, lb: f64) -> (f64, f64, f64) {
     (okl, okc, okh)
 }
 
-priv fn oklab_to_linear_srgb(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
-    let l_ = l + 0.3963377774 * a + 0.2158037573 * b
-    let m_ = l - 0.1055613458 * a - 0.0638541728 * b
-    let s_ = l - 0.0894841775 * a - 1.2914855480 * b
+@inline
+priv fn oklab_ray_to_linear_srgb(l: f64, c: f64, dl: f64, dm: f64, ds: f64) -> (f64, f64, f64) {
+    let l_ = l + c * dl
+    let m_ = l + c * dm
+    let s_ = l + c * ds
     let x = l_ * l_ * l_
     let y = m_ * m_ * m_
     let z = s_ * s_ * s_
@@ -650,27 +906,25 @@ priv fn oklab_to_linear_srgb(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
     )
 }
 
+@inline
 priv fn in_srgb_gamut(r: f64, g: f64, b: f64) -> bool {
     let eps = 1e-6
     r >= -eps && r <= 1.0 + eps && g >= -eps && g <= 1.0 + eps && b >= -eps && b <= 1.0 + eps
 }
 
-/// Maps OKLCH `(l, chroma, hue_deg)` into sRGB by preserving `l` and `hue_deg` while binary-searching
-/// the largest in-gamut chroma when needed.
-priv fn oklch_to_srgb_gamut_clamped(l: f64, chroma: f64, hue_deg: f64) -> Rgb8 {
+/// Maps OKLCH `(l, chroma)` along a precomputed constant-hue Oklab ray `(dl, dm, ds)` into sRGB
+/// by binary-searching the largest in-gamut chroma when needed.
+priv fn oklch_ray_to_srgb_gamut_clamped(l: f64, c: f64, dl: f64, dm: f64, ds: f64) -> Rgb8 {
     let clamped_l = std.f64.clamp(l, 0.0, 1.0)
     if clamped_l <= 0.0 { return Rgb8 { r: 0u8, g: 0u8, b: 0u8 } }
     if clamped_l >= 1.0 { return PURE_WHITE }
-    let rad = hue_deg * (std.f64.PI / 180.0)
-    let (sh, ch) = std.f64.sin_cos(rad)
-    let c = if chroma < 0.0 { 0.0 } else { chroma }
 
-    let (r0, g0, b0) = oklab_to_linear_srgb(clamped_l, c * ch, c * sh)
+    let (r0, g0, b0) = oklab_ray_to_linear_srgb(clamped_l, c, dl, dm, ds)
     if in_srgb_gamut(r0, g0, b0) {
         return Rgb8 {
-            r: color.to_srgb_u8_f64(r0),
-            g: color.to_srgb_u8_f64(g0),
-            b: color.to_srgb_u8_f64(b0),
+            r: color.to_srgb_u8(r0.to_f32()),
+            g: color.to_srgb_u8(g0.to_f32()),
+            b: color.to_srgb_u8(b0.to_f32()),
         }
     }
 
@@ -678,18 +932,18 @@ priv fn oklch_to_srgb_gamut_clamped(l: f64, chroma: f64, hue_deg: f64) -> Rgb8 {
     let hi = c
     for _step in 0u64..16u64 {
         let mid = (lo + hi) * 0.5
-        let (rm, gm, bm) = oklab_to_linear_srgb(clamped_l, mid * ch, mid * sh)
+        let (rm, gm, bm) = oklab_ray_to_linear_srgb(clamped_l, mid, dl, dm, ds)
         if in_srgb_gamut(rm, gm, bm) {
             lo = mid
         } else {
             hi = mid
         }
     }
-    let (rf, gf, bf) = oklab_to_linear_srgb(clamped_l, lo * ch, lo * sh)
+    let (rf, gf, bf) = oklab_ray_to_linear_srgb(clamped_l, lo, dl, dm, ds)
     Rgb8 {
-        r: color.to_srgb_u8_f64(rf),
-        g: color.to_srgb_u8_f64(gf),
-        b: color.to_srgb_u8_f64(bf),
+        r: color.to_srgb_u8(rf.to_f32()),
+        g: color.to_srgb_u8(gf.to_f32()),
+        b: color.to_srgb_u8(bf.to_f32()),
     }
 }
 

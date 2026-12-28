@@ -35,12 +35,14 @@ pub struct Insets {
 }
 
 /// Saturates an `i64` into the valid `i32` range without wrapping or trapping.
+@inline
 priv fn sat_i32(v: i64) -> i32 {
     std.num.clamp(v, I32_MIN_64, I32_MAX_64).to_i32()
 }
 
 /// Overflow-safe rounding of `num / den` half away from zero (`den > 0`).
 /// Uses quotient-remainder decomposition so `num + den / 2` can never overflow `i64`.
+@inline
 priv fn round_div_i64(num: i64, den: i64) -> i64 {
     if den <= 0i64 { return 0i64 }
     let q = num / den
@@ -55,8 +57,9 @@ priv fn round_div_i64(num: i64, den: i64) -> i64 {
 }
 
 /// Exact overflow-free `round((a * b) / den)` (half up) for `0 <= a <= den` and `den > 0`.
-/// Uses binary long multiplication modulo `den`, guaranteeing zero `u64`/`i64` overflow even for
-/// arbitrary `u32.MAX` track weights summed across thousands of tracks and `i32.MAX` work areas.
+/// Uses single 64-bit hardware multiply/divide whenever both operands fit in 32 bits, falling back
+/// to binary long multiplication modulo `den` only for >32-bit operands.
+@inline
 priv fn mul_div_round_u64(a: u64, b: u64, den: u64) -> u64 {
     if den == 0u64 || a == 0u64 || b == 0u64 {
         return 0u64
@@ -64,6 +67,17 @@ priv fn mul_div_round_u64(a: u64, b: u64, den: u64) -> u64 {
     if a >= den {
         return b
     }
+    if (a | b) <= 0xFFFF_FFFFu64 {
+        let prod = a * b
+        let q = prod / den
+        let r = prod % den
+        return if r >= den - r { q + 1u64 } else { q }
+    }
+    mul_div_round_u64_wide(a, b, den)
+}
+
+@cold
+priv fn mul_div_round_u64_wide(a: u64, b: u64, den: u64) -> u64 {
     let shift: u32 = 63u32
     while shift > 0u32 && ((b >> shift) & 1u64) == 0u64 {
         shift = shift - 1u32
@@ -100,6 +114,7 @@ priv fn mul_div_round_u64(a: u64, b: u64, den: u64) -> u64 {
 
 /// Clamps a single 1D interval `[pos, pos + size)` inside `[wa_start, wa_start + wa_len)`,
 /// guaranteeing positive length `>= 1` whenever `wa_len >= 1`.
+@inline
 priv fn clamp_axis_interval(pos: i64, size: i64, wa_start: i64, wa_len: i64) -> (i64, i64) {
     if wa_len <= 0i64 {
         return (wa_start, 0i64)
@@ -112,11 +127,13 @@ priv fn clamp_axis_interval(pos: i64, size: i64, wa_start: i64, wa_len: i64) -> 
 }
 
 /// Constructs a `Rect` from origin and dimensions.
+@inline
 pub fn Rect.new(x: i32, y: i32, w: i32, h: i32) -> Rect {
     Rect { x, y, w, h }
 }
 
 /// Constructs a `Rect` from `(left, top, right, bottom)` edges, clamping negative extents to `0`.
+@inline
 pub fn Rect.from_ltrb(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
     let w64 = std.num.max(right.to_i64() - left.to_i64(), 0i64)
     let h64 = std.num.max(bottom.to_i64() - top.to_i64(), 0i64)
@@ -124,27 +141,32 @@ pub fn Rect.from_ltrb(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
 }
 
 /// Right edge `x + w` saturated to `i32`.
+@inline
 pub fn Rect.right(r: Rect) -> i32 {
     sat_i32(r.x.to_i64() + r.w.to_i64())
 }
 
 /// Bottom edge `y + h` saturated to `i32`.
+@inline
 pub fn Rect.bottom(r: Rect) -> i32 {
     sat_i32(r.y.to_i64() + r.h.to_i64())
 }
 
 /// Returns `true` when width or height is non-positive.
+@inline
 pub fn Rect.is_empty(r: Rect) -> bool {
     r.w <= 0 || r.h <= 0
 }
 
 /// Area in square pixels (`0` if empty).
+@inline
 pub fn Rect.area(r: Rect) -> u64 {
     if r.is_empty() { return 0u64 }
     r.w.to_u64() * r.h.to_u64()
 }
 
 /// Center point of a rectangle (integer floor division).
+@inline
 pub fn Rect.center(r: Rect) -> Point {
     let cx = r.x.to_i64() + r.w.to_i64() / 2i64
     let cy = r.y.to_i64() + r.h.to_i64() / 2i64
@@ -152,11 +174,13 @@ pub fn Rect.center(r: Rect) -> Point {
 }
 
 /// Zero insets on all four sides.
+@inline
 pub fn Insets.zero() -> Insets {
     Insets { left: 0, top: 0, right: 0, bottom: 0 }
 }
 
 /// Clamps raw DWM shadow insets to the safe range `[0, MAX_DWM_SHADOW_INSET]` per side.
+@inline
 pub fn clamp_dwm_insets(insets: Insets) -> Insets {
     Insets {
         left: std.num.clamp(insets.left, 0, MAX_DWM_SHADOW_INSET)
@@ -170,6 +194,7 @@ pub fn clamp_dwm_insets(insets: Insets) -> Insets {
 ///
 /// Pathological negative, huge, empty, or disjoint rectangles are safely clamped so window
 /// placement never pushes windows offscreen or collapses their visible bounds.
+@budget(max_heap_allocs: 0)
 pub fn dwm_shadow_insets(window_rect: Rect, extended_frame_bounds: Rect) -> Insets {
     if window_rect.is_empty() || extended_frame_bounds.is_empty() {
         return Insets.zero()
@@ -200,6 +225,7 @@ pub fn dwm_shadow_insets(window_rect: Rect, extended_frame_bounds: Rect) -> Inse
 
 /// Computes the exact `SetWindowPos` outer rectangle so a window's visible
 /// `DWMWA_EXTENDED_FRAME_BOUNDS` aligns pixel-perfectly with `target_zone`.
+@budget(max_heap_allocs: 0)
 pub fn compensate_dwm_frame(target_zone: Rect, insets: Insets) -> Rect {
     let safe = clamp_dwm_insets(insets)
     let left = safe.left.to_i64()
@@ -219,6 +245,7 @@ pub fn compensate_dwm_frame(target_zone: Rect, insets: Insets) -> Rect {
 }
 
 /// Projects the visible `DWMWA_EXTENDED_FRAME_BOUNDS` rectangle from a `SetWindowPos` rect and insets.
+@budget(max_heap_allocs: 0)
 pub fn visible_frame_from_window_rect(window_rect: Rect, insets: Insets) -> Rect {
     let safe = clamp_dwm_insets(insets)
     let left = safe.left.to_i64()
@@ -238,6 +265,7 @@ pub fn visible_frame_from_window_rect(window_rect: Rect, insets: Insets) -> Rect
 }
 
 /// Returns the bounding union of two rectangles (ignoring an empty operand).
+@inline
 pub fn rect_union(a: Rect, b: Rect) -> Rect {
     if a.is_empty() { return b }
     if b.is_empty() { return a }
@@ -296,6 +324,7 @@ pub fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
 }
 
 /// Half-open point containment check (`x in [r.x, r.x + r.w)`, `y in [r.y, r.y + r.h)`).
+@inline
 pub fn rect_contains(r: Rect, p: Point) -> bool {
     if r.is_empty() { return false }
     let px = p.x.to_i64()
@@ -323,6 +352,7 @@ pub fn rect_contains_rect(outer: Rect, inner: Rect) -> bool {
 
 /// Clamps `r` inside `work_area` with guaranteed positive dimensions (`w >= 1, h >= 1`)
 /// whenever `work_area` itself is non-empty.
+@inline
 pub fn rect_clamp_to_work_area(r: Rect, work_area: Rect) -> Rect {
     if work_area.is_empty() {
         return Rect { x: work_area.x, y: work_area.y, w: 0, h: 0 }

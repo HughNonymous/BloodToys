@@ -187,4 +187,13 @@ test "overflow-safe round_div_i64 and mul_div_round_u64 handle extreme 64-bit bo
     assert mul_div_round_u64(1u64, 100u64, 10_000u64) == 0u64
     assert mul_div_round_u64(5000u64, 100u64, 10_000u64) == 50u64
     assert mul_div_round_u64(3333u64, 3776u64, 10_000u64) == 1259u64
+
+    // Fast path ((a | b) <= u32.MAX) MUST match binary long-mul wide path bit-for-bit including half-up ties.
+    assert mul_div_round_u64(1u64, 1u64, 2u64) == mul_div_round_u64_wide(1u64, 1u64, 2u64)
+    assert mul_div_round_u64(0xFFFF_FFFFu64, 0xFFFF_FFFFu64, 0x1_0000_0000u64)
+        == mul_div_round_u64_wide(0xFFFF_FFFFu64, 0xFFFF_FFFFu64, 0x1_0000_0000u64)
+    assert mul_div_round_u64(3333u64, 3776u64, 10_000u64)
+        == mul_div_round_u64_wide(3333u64, 3776u64, 10_000u64)
+    assert mul_div_round_u64(2_147_483_647u64, 4_294_967_294u64, 4_294_967_295u64)
+        == mul_div_round_u64_wide(2_147_483_647u64, 4_294_967_294u64, 4_294_967_295u64)
 }

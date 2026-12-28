@@ -158,6 +158,18 @@ pub struct TaskbarRules {
     pub ignored_classes: Vec<str> = []
 }
 
+/// Default precedence order stored statically so empty `priority_order` never heap-allocates.
+priv const DEFAULT_PRIORITY_ORDER: [RuleState; 8] = [
+    .Fullscreen,
+    .StartOpened,
+    .SearchOpened,
+    .TaskViewOpened,
+    .MaximizedWindow,
+    .VisibleWindow,
+    .BatterySaver,
+    .Desktop,
+]
+
 /// Returns the default precedence order:
 /// `Fullscreen` > `Start` > `Search` > `TaskView` > `Maximized` > `VisibleWindow` > `BatterySaver` > `Desktop`.
 pub fn default_priority_order() -> Vec<RuleState> {
@@ -237,42 +249,12 @@ priv fn is_window_ignored_with_base(
 ///
 /// `MaximizedWindow` scope overrides match strictly against `(maximized_process, maximized_class)`,
 /// while `VisibleWindow` and `AnyWindow` overrides match against `(foreground_process, foreground_class)`.
+@budget(max_heap_allocs: 0)
 pub fn resolve_appearance(rules: TaskbarRules, snapshot: DesktopSnapshot) -> ResolvedAppearance {
-    let fg_base: view str = path_basename_view(snapshot.foreground_process)
-    let max_base: view str = path_basename_view(snapshot.maximized_process)
-    let fg_ignored = is_window_ignored_with_base(
-        rules,
-        snapshot.foreground_process,
-        fg_base,
-        snapshot.foreground_class,
-    )
-    let max_ignored = is_window_ignored_with_base(
-        rules,
-        snapshot.maximized_process,
-        max_base,
-        snapshot.maximized_class,
-    )
     if rules.priority_order.is_empty() {
-        let fallback_order = default_priority_order()
-        return resolve_with_order(
-            rules,
-            snapshot,
-            fallback_order,
-            fg_base,
-            max_base,
-            fg_ignored,
-            max_ignored,
-        )
+        return resolve_with_order(rules, snapshot, DEFAULT_PRIORITY_ORDER)
     }
-    resolve_with_order(
-        rules,
-        snapshot,
-        rules.priority_order,
-        fg_base,
-        max_base,
-        fg_ignored,
-        max_ignored,
-    )
+    resolve_with_order(rules, snapshot, rules.priority_order)
 }
 
 /// Execution mode for `TaskbarController`.
@@ -297,14 +279,43 @@ pub enum TaskbarCommand {
     LogDryRun { hwnd: u64, policy: AccentPolicySpec }
 }
 
+@inline
+priv fn pack_policy_opt(p: Option<AccentPolicySpec>) -> u64 {
+    match p {
+        .None => 0u64
+        .Some(spec) => {
+            (1u64 << 63u64)
+                | (if spec.show_line { 1u64 << 62u64 } else { 0u64 })
+                | ((spec.accent_flags.to_u64() & 0x3FFFu64) << 48u64)
+                | ((spec.accent_state.to_u64() & 0xFFFFu64) << 32u64)
+                | spec.abgr_gradient_color.to_u64()
+        }
+    }
+}
+
+@inline
+priv fn unpack_policy_opt(packed: u64) -> Option<AccentPolicySpec> {
+    if (packed & (1u64 << 63u64)) == 0u64 {
+        return .None
+    }
+    .Some(AccentPolicySpec {
+        accent_state: ((packed >> 32u64) & 0xFFFFu64).to_u32()
+        accent_flags: ((packed >> 48u64) & 0x3FFFu64).to_u32()
+        abgr_gradient_color: (packed & 0xFFFF_FFFFu64).to_u32()
+        animation_id: 0u32
+        show_line: (packed & (1u64 << 62u64)) != 0u64
+    })
+}
+
 /// Per-tray state separating desired policy, OS-confirmed applied policy, and separate
 /// WCA restore vs Explorer theme-change notification completion tracking.
-@derive(Eq, Hash, Show)
+/// Compact 48-byte `Copy` layout fits in a single cache line.
+@derive(Copy, Eq, Hash, Show)
 priv struct TrayRecord {
-    tray_pid: u32 = 0
-    desired_policy: Option<AccentPolicySpec> = .None
+    desired_packed: u64 = 0u64
+    observed_packed: u64 = 0u64
     applied_policy: Option<AccentPolicySpec> = .None
-    last_observed_policy: Option<AccentPolicySpec> = .None
+    tray_pid: u32 = 0
     last_state: Option<RuleState> = .None
     needs_wca_restore: bool = false
     needs_theme_notify: bool = false
@@ -359,6 +370,19 @@ pub fn TaskbarController.mode(ctrl: TaskbarController) -> ExecutionMode {
     if ctrl.dry_run { .ObserveOnly } else { .Live }
 }
 
+@inline
+priv fn copy_tray_record(v: view TrayRecord) -> TrayRecord {
+    TrayRecord {
+        desired_packed: v.desired_packed
+        observed_packed: v.observed_packed
+        applied_policy: v.applied_policy
+        tray_pid: v.tray_pid
+        last_state: v.last_state
+        needs_wca_restore: v.needs_wca_restore
+        needs_theme_notify: v.needs_theme_notify
+    }
+}
+
 /// Switches `dry_run` mode. Clears dry-run observation cache so switching modes emits immediately,
 /// while preserving OS-confirmed `applied_policy` and `modified_hwnds` for shutdown restore.
 pub fn TaskbarController.set_dry_run(mut ctrl: TaskbarController, dry_run: bool) {
@@ -368,8 +392,9 @@ pub fn TaskbarController.set_dry_run(mut ctrl: TaskbarController, dry_run: bool)
         let keys = ctrl.trays.keys_view()
         for i in 0..keys.len() {
             let hwnd = keys[i]
-            if ctrl.trays.get_cloned(hwnd) is .Some(rec) {
-                updated.insert(hwnd, TrayRecord { last_observed_policy: .None, ..rec })
+            if ctrl.trays.get_view(hwnd) is .Some(v) {
+                let rec = copy_tray_record(v)
+                updated.insert(hwnd, TrayRecord { observed_packed: 0u64, ..rec })
             }
         }
         ctrl.trays = updated
@@ -393,12 +418,13 @@ pub fn TaskbarController.invalidate_cache(mut ctrl: TaskbarController) {
     let keys = ctrl.trays.keys_view()
     for i in 0..keys.len() {
         let hwnd = keys[i]
-        if ctrl.trays.get_cloned(hwnd) is .Some(rec) {
+        if ctrl.trays.get_view(hwnd) is .Some(v) {
+            let rec = copy_tray_record(v)
             updated.insert(
                 hwnd,
                 TrayRecord {
                     applied_policy: .None
-                    last_observed_policy: .None
+                    observed_packed: 0u64
                     last_state: .None
                     ..rec
                 },
@@ -421,7 +447,10 @@ pub fn TaskbarController.ack_apply_ok(
     if hwnd == 0 {
         return
     }
-    let rec = ctrl.trays.get_cloned(hwnd) ?? TrayRecord {}
+    let rec = match ctrl.trays.get_view(hwnd) {
+        .Some(v) => copy_tray_record(v)
+        .None => TrayRecord {}
+    }
     let had_live_mod =
         rec.needs_wca_restore || rec.needs_theme_notify || ctrl.modified_set.contains(hwnd)
     if tray_pid != 0 {
@@ -455,12 +484,8 @@ pub fn TaskbarController.ack_apply_ok(
 /// Preserves the last confirmed `applied_policy` and pending restore/notify flags so the next
 /// `evaluate` or `plan_shutdown_restore` automatically retries only what remains incomplete.
 pub fn TaskbarController.ack_apply_failed(mut ctrl: TaskbarController, hwnd: u64) {
-    if hwnd == 0 {
-        return
-    }
-    if ctrl.trays.get_cloned(hwnd) is .Some(rec) {
-        ctrl.trays.insert(hwnd, rec)
-    }
+    let _ = ctrl.dry_run
+    let _ = hwnd
 }
 
 /// Confirms that Win32 restored `hwnd` back to `ACCENT_DISABLED` (`RestoreTray` succeeded)
@@ -469,7 +494,10 @@ pub fn TaskbarController.ack_wca_restored(mut ctrl: TaskbarController, hwnd: u64
     if hwnd == 0 {
         return
     }
-    let rec = ctrl.trays.get_cloned(hwnd) ?? TrayRecord {}
+    let rec = match ctrl.trays.get_view(hwnd) {
+        .Some(v) => copy_tray_record(v)
+        .None => TrayRecord {}
+    }
     rec.applied_policy = .Some(AccentPolicySpec.disabled())
     rec.needs_wca_restore = false
     if !tray_has_pending_restore(rec) {
@@ -486,7 +514,10 @@ pub fn TaskbarController.ack_notify_ok(mut ctrl: TaskbarController, hwnd: u64) {
     if hwnd == 0 {
         return
     }
-    let rec = ctrl.trays.get_cloned(hwnd) ?? TrayRecord {}
+    let rec = match ctrl.trays.get_view(hwnd) {
+        .Some(v) => copy_tray_record(v)
+        .None => TrayRecord {}
+    }
     rec.needs_theme_notify = false
     if !tray_has_pending_restore(rec) {
         if ctrl.modified_set.remove(hwnd) {
@@ -503,7 +534,10 @@ pub fn TaskbarController.ack_restore_ok(mut ctrl: TaskbarController, hwnd: u64) 
     if hwnd == 0 {
         return
     }
-    let rec = ctrl.trays.get_cloned(hwnd) ?? TrayRecord {}
+    let rec = match ctrl.trays.get_view(hwnd) {
+        .Some(v) => copy_tray_record(v)
+        .None => TrayRecord {}
+    }
     rec.applied_policy = .Some(AccentPolicySpec.disabled())
     rec.needs_wca_restore = false
     rec.needs_theme_notify = false
@@ -534,7 +568,8 @@ pub fn TaskbarController.clear_restored(mut ctrl: TaskbarController) {
     let keys = ctrl.trays.keys_view()
     for i in 0..keys.len() {
         let hwnd = keys[i]
-        if ctrl.trays.get_cloned(hwnd) is .Some(rec) {
+        if ctrl.trays.get_view(hwnd) is .Some(v) {
+            let rec = copy_tray_record(v)
             if tray_has_pending_restore(rec) {
                 kept.insert(hwnd, rec)
             }
@@ -550,7 +585,7 @@ pub fn TaskbarController.last_policy(
 ) -> Option<AccentPolicySpec> {
     let .Some(rec) = ctrl.trays.get_view(hwnd) else { return .None }
     if ctrl.dry_run {
-        match rec.last_observed_policy {
+        match unpack_policy_opt(rec.observed_packed) {
             .Some(p) => .Some(p)
             .None => rec.applied_policy
         }
@@ -574,7 +609,7 @@ pub fn TaskbarController.desired_policy(
     hwnd: u64,
 ) -> Option<AccentPolicySpec> {
     let .Some(rec) = ctrl.trays.get_view(hwnd) else { return .None }
-    rec.desired_policy
+    unpack_policy_opt(rec.desired_packed)
 }
 
 /// Returns the policy still awaiting OS confirmation for `hwnd`, or `.None` when converged.
@@ -583,7 +618,7 @@ pub fn TaskbarController.pending_policy(
     hwnd: u64,
 ) -> Option<AccentPolicySpec> {
     let .Some(rec) = ctrl.trays.get_view(hwnd) else { return .None }
-    let .Some(desired) = rec.desired_policy else { return .None }
+    let .Some(desired) = unpack_policy_opt(rec.desired_packed) else { return .None }
     if desired.is_disabled() {
         if rec.needs_wca_restore || rec.needs_theme_notify { .Some(desired) } else { .None }
     } else if rec.applied_policy == .Some(desired) {
@@ -645,6 +680,15 @@ pub fn TaskbarController.evaluate(
     evaluate(mut ctrl, snapshot)
 }
 
+/// Method alias for `evaluate_into(mut ctrl, snapshot, mut out)`.
+pub fn TaskbarController.evaluate_into(
+    mut ctrl: TaskbarController,
+    snapshot: DesktopSnapshot,
+    mut out: Vec<TaskbarCommand>,
+) {
+    evaluate_into(mut ctrl, snapshot, mut out)
+}
+
 /// Method alias for `evaluate_batch(mut ctrl, snapshots)`.
 pub fn TaskbarController.evaluate_batch(
     mut ctrl: TaskbarController,
@@ -700,6 +744,132 @@ pub fn clear_restored(mut ctrl: TaskbarController) {
     ctrl.clear_restored()
 }
 
+/// Evaluates `snapshot` against `ctrl.rules` and appends minimal dirty-diff commands to `out`.
+///
+/// On steady-state unchanged ticks (converged PID, state, and policy), performs zero heap
+/// allocations and zero `Map.insert` writes.
+pub fn evaluate_into(
+    mut ctrl: TaskbarController,
+    snapshot: DesktopSnapshot,
+    mut out: Vec<TaskbarCommand>,
+) {
+    let hwnd = snapshot.tray_hwnd
+    if hwnd == 0 {
+        return
+    }
+
+    let resolved = resolve_appearance(ctrl.rules, snapshot)
+    let policy = resolved.policy
+    let policy_packed = pack_policy_opt(.Some(policy))
+
+    let existing_opt = ctrl.trays.get_view(hwnd)
+    let existing_present = existing_opt is .Some(_)
+    let rec = match existing_opt {
+        .Some(v) => copy_tray_record(v)
+        .None => TrayRecord {}
+    }
+
+    let pid_recycled = rec.tray_pid != 0 && snapshot.tray_pid != 0 && rec.tray_pid != snapshot.tray_pid
+    if !pid_recycled && existing_present {
+        let pid_unchanged = snapshot.tray_pid == 0 || rec.tray_pid != 0
+        let meta_unchanged =
+            pid_unchanged && rec.desired_packed == policy_packed && rec.last_state == .Some(resolved.state)
+
+        if ctrl.dry_run {
+            if rec.observed_packed == policy_packed {
+                if meta_unchanged {
+                    return
+                }
+                if snapshot.tray_pid != 0 && rec.tray_pid == 0 {
+                    rec.tray_pid = snapshot.tray_pid
+                }
+                rec.desired_packed = policy_packed
+                rec.last_state = .Some(resolved.state)
+                ctrl.trays.insert(hwnd, rec)
+                return
+            }
+            if snapshot.tray_pid != 0 && rec.tray_pid == 0 {
+                rec.tray_pid = snapshot.tray_pid
+            }
+            rec.desired_packed = policy_packed
+            rec.last_state = .Some(resolved.state)
+            rec.observed_packed = policy_packed
+            ctrl.trays.insert(hwnd, rec)
+            out.push(TaskbarCommand.LogDryRun { hwnd, policy })
+            return
+        }
+
+        if !meta_unchanged {
+            if snapshot.tray_pid != 0 && rec.tray_pid == 0 {
+                rec.tray_pid = snapshot.tray_pid
+            }
+            rec.desired_packed = policy_packed
+            rec.last_state = .Some(resolved.state)
+            ctrl.trays.insert(hwnd, rec)
+        }
+
+        if policy.is_disabled() {
+            if rec.needs_wca_restore {
+                out.push(TaskbarCommand.RestoreTray { hwnd })
+            }
+            if rec.needs_theme_notify {
+                out.push(TaskbarCommand.NotifyThemeChanged { hwnd })
+            }
+            return
+        }
+
+        if rec.applied_policy == .Some(policy) {
+            return
+        }
+
+        out.push(TaskbarCommand.ApplyPolicy { hwnd, policy })
+        return
+    }
+
+    if pid_recycled {
+        // Explorer restarted and recycled this numeric tray HWND; evict stale OS assumptions.
+        ctrl.ack_tray_destroyed(hwnd)
+        rec = TrayRecord { tray_pid: snapshot.tray_pid }
+    } else if snapshot.tray_pid != 0 && rec.tray_pid == 0 {
+        rec.tray_pid = snapshot.tray_pid
+    }
+
+    rec.desired_packed = policy_packed
+    rec.last_state = .Some(resolved.state)
+
+    if ctrl.dry_run {
+        if rec.observed_packed == policy_packed {
+            ctrl.trays.insert(hwnd, rec)
+            return
+        }
+        rec.observed_packed = policy_packed
+        ctrl.trays.insert(hwnd, rec)
+        out.push(TaskbarCommand.LogDryRun { hwnd, policy })
+        return
+    }
+
+    let needs_wca = rec.needs_wca_restore
+    let needs_notify = rec.needs_theme_notify
+    let applied_matches = rec.applied_policy == .Some(policy)
+    ctrl.trays.insert(hwnd, rec)
+
+    if policy.is_disabled() {
+        if needs_wca {
+            out.push(TaskbarCommand.RestoreTray { hwnd })
+        }
+        if needs_notify {
+            out.push(TaskbarCommand.NotifyThemeChanged { hwnd })
+        }
+        return
+    }
+
+    if applied_matches {
+        return
+    }
+
+    out.push(TaskbarCommand.ApplyPolicy { hwnd, policy })
+}
+
 /// Evaluates `snapshot` against `ctrl.rules` and emits minimal dirty-diff commands for its tray HWND.
 ///
 /// Guarantees:
@@ -712,56 +882,9 @@ pub fn clear_restored(mut ctrl: TaskbarController) {
 ///   `needs_restore` is true, retrying until `ack_restore_ok` or `ack_tray_destroyed` confirms it.
 /// - `dry_run == true` emits only `LogDryRun` and never mutates `applied_policy` or `modified_hwnds`.
 pub fn evaluate(mut ctrl: TaskbarController, snapshot: DesktopSnapshot) -> Vec<TaskbarCommand> {
-    let hwnd = snapshot.tray_hwnd
-    if hwnd == 0 {
-        return []
-    }
-
-    let rec = ctrl.trays.get_cloned(hwnd) ?? TrayRecord {}
-    if rec.tray_pid != 0 && snapshot.tray_pid != 0 && rec.tray_pid != snapshot.tray_pid {
-        // Explorer restarted and recycled this numeric tray HWND; evict stale OS assumptions.
-        ctrl.ack_tray_destroyed(hwnd)
-        rec = TrayRecord { tray_pid: snapshot.tray_pid }
-    } else if snapshot.tray_pid != 0 && rec.tray_pid == 0 {
-        rec.tray_pid = snapshot.tray_pid
-    }
-
-    let resolved = resolve_appearance(ctrl.rules, snapshot)
-    let policy = resolved.policy
-    rec.desired_policy = .Some(policy)
-    rec.last_state = .Some(resolved.state)
-
-    if ctrl.dry_run {
-        if rec.last_observed_policy == .Some(policy) {
-            ctrl.trays.insert(hwnd, rec)
-            return []
-        }
-        rec.last_observed_policy = .Some(policy)
-        ctrl.trays.insert(hwnd, rec)
-        return [TaskbarCommand.LogDryRun { hwnd, policy }]
-    }
-
-    let needs_wca = rec.needs_wca_restore
-    let needs_notify = rec.needs_theme_notify
-    let applied_matches = rec.applied_policy == .Some(policy)
-    ctrl.trays.insert(hwnd, move rec)
-
-    if policy.is_disabled() {
-        let cmds: Vec<TaskbarCommand> = []
-        if needs_wca {
-            cmds.push(TaskbarCommand.RestoreTray { hwnd })
-        }
-        if needs_notify {
-            cmds.push(TaskbarCommand.NotifyThemeChanged { hwnd })
-        }
-        return cmds
-    }
-
-    if applied_matches {
-        return []
-    }
-
-    [TaskbarCommand.ApplyPolicy { hwnd, policy }]
+    let out: Vec<TaskbarCommand> = []
+    evaluate_into(mut ctrl, snapshot, mut out)
+    out
 }
 
 /// Evaluates a slice of per-monitor snapshots in order and concatenates emitted commands.
@@ -771,8 +894,7 @@ pub fn evaluate_batch(
 ) -> Vec<TaskbarCommand> {
     let out: Vec<TaskbarCommand> = []
     for i in 0..snapshots.len() {
-        let step = evaluate(mut ctrl, snapshots[i])
-        out.append_copy(step)
+        evaluate_into(mut ctrl, snapshots[i], mut out)
     }
     out
 }
@@ -789,13 +911,14 @@ pub fn plan_shutdown_restore(mut ctrl: TaskbarController) -> Vec<TaskbarCommand>
     let cmds: Vec<TaskbarCommand> = Vec.with_capacity(count * 2)
     for i in 0..count {
         let hwnd = ctrl.modified_hwnds[i]
-        if ctrl.trays.get_cloned(hwnd) is .Some(rec) {
+        if ctrl.trays.get_view(hwnd) is .Some(v) {
+            let rec = copy_tray_record(v)
             let need_wca = rec.needs_wca_restore
             let need_notify = rec.needs_theme_notify
             ctrl.trays.insert(
                 hwnd,
                 TrayRecord {
-                    desired_policy: .Some(AccentPolicySpec.disabled())
+                    desired_packed: pack_policy_opt(.Some(AccentPolicySpec.disabled()))
                     ..rec
                 },
             )
@@ -814,11 +937,16 @@ priv fn resolve_with_order(
     rules: TaskbarRules,
     snapshot: DesktopSnapshot,
     order: [RuleState],
-    fg_base: view str,
-    max_base: view str,
-    fg_ignored: bool,
-    max_ignored: bool,
 ) -> ResolvedAppearance {
+    let has_overrides = !rules.overrides.is_empty()
+    let fg_checked = false
+    let fg_ignored = false
+    let fg_base: view str = snapshot.foreground_process[0..0]
+    let max_checked = false
+    let max_ignored = false
+    let max_base: view str = snapshot.maximized_process[0..0]
+    let any_checked = false
+
     for i in 0..order.len() {
         let slot = order[i]
         match slot {
@@ -849,26 +977,51 @@ priv fn resolve_with_order(
             }
             .MaximizedWindow => {
                 if snapshot.has_maximized_window {
-                    if !max_ignored {
-                        if find_override(
-                            rules.overrides,
-                            .MaximizedWindow,
-                            snapshot.maximized_process,
-                            max_base,
-                            snapshot.maximized_class,
-                        ) is .Some(app) {
-                            return build_resolved(.MaximizedWindow, true, app, snapshot)
+                    if has_overrides {
+                        if !max_checked {
+                            max_base = path_basename_view(snapshot.maximized_process)
+                            max_ignored = is_window_ignored_with_base(
+                                rules,
+                                snapshot.maximized_process,
+                                max_base,
+                                snapshot.maximized_class,
+                            )
+                            max_checked = true
                         }
-                    }
-                    if !fg_ignored {
-                        if find_override(
-                            rules.overrides,
-                            .AnyWindow,
-                            snapshot.foreground_process,
-                            fg_base,
-                            snapshot.foreground_class,
-                        ) is .Some(app) {
-                            return build_resolved(.MaximizedWindow, true, app, snapshot)
+                        if !any_checked && !fg_checked {
+                            fg_base = path_basename_view(snapshot.foreground_process)
+                            fg_ignored = is_window_ignored_with_base(
+                                rules,
+                                snapshot.foreground_process,
+                                fg_base,
+                                snapshot.foreground_class,
+                            )
+                            fg_checked = true
+                        }
+                        let check_max = !max_ignored
+                        let check_any = !any_checked && !fg_ignored
+                        if check_max || check_any {
+                            let (m_hit, a_hit) = find_override_pair(
+                                rules.overrides,
+                                .MaximizedWindow,
+                                snapshot.maximized_process,
+                                max_base,
+                                snapshot.maximized_class,
+                                check_max,
+                                snapshot.foreground_process,
+                                fg_base,
+                                snapshot.foreground_class,
+                                check_any,
+                            )
+                            if check_any {
+                                any_checked = true
+                            }
+                            if m_hit is .Some(app) {
+                                return build_resolved(.MaximizedWindow, true, app, snapshot)
+                            }
+                            if a_hit is .Some(app) {
+                                return build_resolved(.MaximizedWindow, true, app, snapshot)
+                            }
                         }
                     }
                     if rules.maximized_window.enabled {
@@ -883,24 +1036,40 @@ priv fn resolve_with_order(
             }
             .VisibleWindow => {
                 if snapshot.has_visible_window {
-                    if !fg_ignored {
-                        if find_override(
-                            rules.overrides,
-                            .VisibleWindow,
-                            snapshot.foreground_process,
-                            fg_base,
-                            snapshot.foreground_class,
-                        ) is .Some(app) {
-                            return build_resolved(.VisibleWindow, true, app, snapshot)
+                    if has_overrides {
+                        if !fg_checked {
+                            fg_base = path_basename_view(snapshot.foreground_process)
+                            fg_ignored = is_window_ignored_with_base(
+                                rules,
+                                snapshot.foreground_process,
+                                fg_base,
+                                snapshot.foreground_class,
+                            )
+                            fg_checked = true
                         }
-                        if find_override(
-                            rules.overrides,
-                            .AnyWindow,
-                            snapshot.foreground_process,
-                            fg_base,
-                            snapshot.foreground_class,
-                        ) is .Some(app) {
-                            return build_resolved(.VisibleWindow, true, app, snapshot)
+                        if !fg_ignored {
+                            let check_any = !any_checked
+                            let (v_hit, a_hit) = find_override_pair(
+                                rules.overrides,
+                                .VisibleWindow,
+                                snapshot.foreground_process,
+                                fg_base,
+                                snapshot.foreground_class,
+                                true,
+                                snapshot.foreground_process,
+                                fg_base,
+                                snapshot.foreground_class,
+                                check_any,
+                            )
+                            if check_any {
+                                any_checked = true
+                            }
+                            if v_hit is .Some(app) {
+                                return build_resolved(.VisibleWindow, true, app, snapshot)
+                            }
+                            if a_hit is .Some(app) {
+                                return build_resolved(.VisibleWindow, true, app, snapshot)
+                            }
                         }
                     }
                     if rules.visible_window.enabled {
@@ -919,15 +1088,28 @@ priv fn resolve_with_order(
                 }
             }
             .Desktop => {
-                if !fg_ignored {
-                    if find_override(
-                        rules.overrides,
-                        .AnyWindow,
-                        snapshot.foreground_process,
-                        fg_base,
-                        snapshot.foreground_class,
-                    ) is .Some(app) {
-                        return build_resolved(.Desktop, true, app, snapshot)
+                if has_overrides && !any_checked {
+                    if !fg_checked {
+                        fg_base = path_basename_view(snapshot.foreground_process)
+                        fg_ignored = is_window_ignored_with_base(
+                            rules,
+                            snapshot.foreground_process,
+                            fg_base,
+                            snapshot.foreground_class,
+                        )
+                        fg_checked = true
+                    }
+                    any_checked = true
+                    if !fg_ignored {
+                        if find_override(
+                            rules.overrides,
+                            .AnyWindow,
+                            snapshot.foreground_process,
+                            fg_base,
+                            snapshot.foreground_class,
+                        ) is .Some(app) {
+                            return build_resolved(.Desktop, true, app, snapshot)
+                        }
                     }
                 }
                 return build_resolved(.Desktop, false, rules.desktop, snapshot)
@@ -935,20 +1117,32 @@ priv fn resolve_with_order(
         }
     }
 
-    if !fg_ignored {
-        if find_override(
-            rules.overrides,
-            .AnyWindow,
-            snapshot.foreground_process,
-            fg_base,
-            snapshot.foreground_class,
-        ) is .Some(app) {
-            return build_resolved(.Desktop, true, app, snapshot)
+    if has_overrides && !any_checked {
+        if !fg_checked {
+            fg_base = path_basename_view(snapshot.foreground_process)
+            fg_ignored = is_window_ignored_with_base(
+                rules,
+                snapshot.foreground_process,
+                fg_base,
+                snapshot.foreground_class,
+            )
+        }
+        if !fg_ignored {
+            if find_override(
+                rules.overrides,
+                .AnyWindow,
+                snapshot.foreground_process,
+                fg_base,
+                snapshot.foreground_class,
+            ) is .Some(app) {
+                return build_resolved(.Desktop, true, app, snapshot)
+            }
         }
     }
     build_resolved(.Desktop, false, rules.desktop, snapshot)
 }
 
+@inline
 priv fn build_resolved(
     state: RuleState,
     matched_override: bool,
@@ -962,6 +1156,42 @@ priv fn build_resolved(
         appearance
         policy
     }
+}
+
+/// Scans `overrides` once for `primary_scope` (returning immediately on hit because `primary_scope`
+/// strictly outranks `.AnyWindow`) while recording the first `.AnyWindow` match in the same pass.
+priv fn find_override_pair(
+    overrides: [WindowOverrideRule],
+    primary_scope: OverrideScope,
+    primary_proc: str,
+    primary_base: view str,
+    primary_class: str,
+    check_primary: bool,
+    fg_proc: str,
+    fg_base: view str,
+    fg_class: str,
+    check_any: bool,
+) -> (Option<TaskbarAppearance>, Option<TaskbarAppearance>) {
+    let any_hit: Option<TaskbarAppearance> = .None
+    for i in 0..overrides.len() {
+        let rule = overrides[i]
+        if !rule.enabled {
+            continue
+        }
+        if check_primary && rule.scope == primary_scope {
+            if override_matches(rule, primary_proc, primary_base, primary_class) {
+                return (.Some(rule.appearance), any_hit)
+            }
+        } else if check_any && any_hit is .None && rule.scope == .AnyWindow {
+            if override_matches(rule, fg_proc, fg_base, fg_class) {
+                any_hit = .Some(rule.appearance)
+                if !check_primary {
+                    return (.None, any_hit)
+                }
+            }
+        }
+    }
+    (.None, any_hit)
 }
 
 priv fn find_override(
@@ -1014,9 +1244,11 @@ priv fn matches_process_name(pattern: str, full_proc: str, base_proc: view str) 
     }
 }
 
+@inline
 priv fn pattern_has_separator(s: str) -> bool {
-    for i in 0..s.len() {
-        let b = s.byte(i)
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
         if b == '\\' || b == '/' {
             return true
         }
@@ -1025,11 +1257,13 @@ priv fn pattern_has_separator(s: str) -> bool {
 }
 
 /// Borrows the final filename segment of `path` without allocating.
+@inline
 priv fn path_basename_view(path: str) -> view str {
-    let n = path.len()
+    let bytes: [u8] = path
+    let n = bytes.len()
     let start: u64 = 0
     for i in 0..n {
-        let b = path.byte(i)
+        let b = bytes[i]
         if b == '\\' || b == '/' {
             start = i + 1
         }
@@ -1057,10 +1291,10 @@ priv fn controller_seed_tray(
     ctrl.trays.insert(
         hwnd,
         TrayRecord {
-            tray_pid
-            desired_policy: applied_policy
+            desired_packed: pack_policy_opt(applied_policy)
+            observed_packed: pack_policy_opt(observed_policy)
             applied_policy
-            last_observed_policy: observed_policy
+            tray_pid
             last_state: .None
             needs_wca_restore
             needs_theme_notify

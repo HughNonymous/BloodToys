@@ -822,3 +822,281 @@ test "verify: classify_file and build_preview never trap on arbitrary or truncat
         }
     }
 }
+
+/// Inserts a valid RFC 9639 SEEKTABLE (type 3) + VORBIS_COMMENT (type 4) after STREAMINFO.
+priv fn inject_seektable_and_comments(
+    raw_flac: [u8],
+    frame_count: u64,
+    block_size: u64,
+    frame_stride: u64,
+    title: str,
+) -> Vec<u8> {
+    if raw_flac.len() < 42u64 { return [] }
+    let st = std.bytes.Bytes.new()
+    let step: u64 = 24u64
+    let fi: u64 = 0u64
+    while fi < frame_count {
+        st.push_u64_be(fi * block_size)
+        st.push_u64_be(fi * frame_stride)
+        st.push_u16_be(block_size.to_u16())
+        fi += step
+    }
+
+    let vc = std.bytes.Bytes.new()
+    let vendor = "BloodToysSeek"
+    vc.push_u32_le(vendor.len().to_u32())
+    vc.push_str(vendor)
+    vc.push_u32_le(1u32)
+    let t_line = "TITLE=${title}"
+    vc.push_u32_le(t_line.len().to_u32())
+    vc.push_str(t_line)
+
+    let out = std.bytes.Bytes.with_capacity(raw_flac.len() + st.len() + vc.len() + 8u64)
+    out.push_bytes(raw_flac[0u64..4u64])
+    out.push_byte(raw_flac[4u64] & 0x7Fu8)
+    out.push_bytes(raw_flac[5u64..42u64])
+    // SEEKTABLE block (type 3, not last).
+    out.push_byte(0x03u8)
+    out.push_u24_be(st.len().to_u32())
+    out.push_bytes(st.view_of())
+    // VORBIS_COMMENT block (type 4, is_last = 1 -> 0x84).
+    out.push_byte(0x84u8)
+    out.push_u24_be(vc.len().to_u32())
+    out.push_bytes(vc.view_of())
+    out.push_bytes(raw_flac[42u64..raw_flac.len()])
+    out.into_vec()
+}
+
+test "probe_image_header and fast JPEG fractional IDCT preview preserve exact original dimensions" {
+    let png = make_synthetic_png(64u32, 32u32, 76u8, 201u8, 240u8)
+    let png_info = probe_image_header(png.view_of())
+    assert png_info is .Some(_)
+    if png_info is .Some(info) {
+        assert info.width == 64u32
+        assert info.height == 32u32
+        assert info.format_label == "PNG"
+    }
+    assert probe_image_dimensions(png.view_of()) == .Some((64u32, 32u32))
+    assert probe_image_header([]).is_none()
+    assert probe_image_header([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x00u8]).is_none()
+
+    // Synthetic 64x32 JPEG: exercises 4x shrink (scale=2 + Box), 8x shrink (scale=1), and <2x shrink (scale=8 + Bilinear).
+    let img64 = image.Image { w: 64u32, h: 32u32, pixels: Vec.filled<u8>(64u64 * 32u64 * 4u64, 200u8) }
+    let jpg64 = try { image.jpeg_encode(img64, 90u32)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => []
+    }
+    assert !jpg64.is_empty()
+    assert probe_image_dimensions(jpg64.view_of()) == .Some((64u32, 32u32))
+
+    match build_preview("wide.jpg", jpg64.view_of(), 16u32) {
+        .ImagePreview { rgba, width, height, orig_width, orig_height, format_label } => {
+            assert orig_width == 64u32 && orig_height == 32u32
+            assert width == 16u32 && height == 8u32
+            assert format_label == "JPEG"
+            assert rgba.len() == 16u64 * 8u64 * 4u64
+        },
+        _ => assert false,
+    }
+    match build_preview("thumb.jpg", jpg64.view_of(), 8u32) {
+        .ImagePreview { rgba, width, height, orig_width, orig_height, .. } => {
+            assert orig_width == 64u32 && orig_height == 32u32
+            assert width == 8u32 && height == 4u32
+            assert rgba.len() == 8u64 * 4u64 * 4u64
+        },
+        _ => assert false,
+    }
+    match build_preview("mid.jpg", jpg64.view_of(), 48u32) {
+        .ImagePreview { rgba, width, height, orig_width, orig_height, .. } => {
+            assert orig_width == 64u32 && orig_height == 32u32
+            assert width == 48u32 && height == 24u32
+            assert rgba.len() == 48u64 * 24u64 * 4u64
+        },
+        _ => assert false,
+    }
+}
+
+/// Synthesizes a compact valid RFC 9639 44.1 kHz mono 16-bit FLAC stream (`block_size = 192`,
+/// `size_code = 1`, CONSTANT subframe) to exercise both the 16-bit LE peak fast path and the
+/// >192-frame sparse 96-bar sampler quickly inside the Blood VM.
+priv fn make_compact_mono16_flac(frame_count: u64) -> Vec<u8> {
+    let block_size: u64 = 192u64
+    let total_samples = frame_count * block_size
+    let out = std.bytes.Bytes.with_capacity(64u64 + frame_count * 14u64)
+    out.push_bytes(b"fLaC")
+    out.push_byte(0x80u8)
+    out.push_u24_be(34u32)
+    out.push_u16_be(block_size.to_u16())
+    out.push_u16_be(block_size.to_u16())
+    out.push_u24_be(0u32)
+    out.push_u24_be(0u32)
+    // 44100 Hz, 1 channel (0), 16 bits/sample (15), total_samples (36 bits).
+    let sr: u64 = 44_100u64
+    let ch_m1: u64 = 0u64
+    let bps_m1: u64 = 15u64
+    let word = (sr << 44u64) | (ch_m1 << 41u64) | (bps_m1 << 36u64) | (total_samples & ((1u64 << 36u64) - 1u64))
+    out.push_u64_be(word)
+    for _ in 0u64..16u64 {
+        out.push_byte(0u8)
+    }
+
+    for fi in 0u64..frame_count {
+        let f_start = out.len()
+        // Sync 0xFF 0xF8 (fixed blocksize).
+        out.push_byte(0xFFu8)
+        out.push_byte(0xF8u8)
+        // size_code = 1 (192), rate_code = 9 (44100 Hz) -> 0x19.
+        out.push_byte(0x19u8)
+        // channel assignment = 0 (mono), depth_code = 4 (16-bit), reserved = 0 -> 0x08.
+        out.push_byte(0x08u8)
+        push_test_flac_coded_num(mut out, fi)
+        let hdr_crc = flac_crc8(out.view_of()[f_start..out.len()])
+        out.push_byte(hdr_crc)
+
+        // 1 CONSTANT subframe: 1 header byte `0x00` + 2-byte BE signed 16-bit sample.
+        let sample_val: i16 = if fi == 0u64 || fi + 1u64 == frame_count {
+            30_000i16
+        } else {
+            6_000i16
+        }
+        out.push_byte(0x00u8)
+        out.push_u16_be(sample_val.to_u16())
+        let crc16 = test_flac_crc16(out.view_of()[f_start..out.len()])
+        out.push_u16_be(crc16)
+    }
+    out.into_vec()
+}
+
+test "FLAC CRC-8 LUT matches bit-by-bit reference and sparse 96-bar sampler handles >192 frames safely" {
+    // 1. Verify 256-entry CRC-8 LUT against exact RFC 9639 bit-by-bit polynomial 0x07.
+    for v in 0u64..256u64 {
+        let ref_crc: u8 = v.to_u8()
+        for _ in 0u64..8u64 {
+            let tap = if ref_crc >= 128u8 { 7u8 } else { 0u8 }
+            ref_crc = ((ref_crc & 0x7Fu8) << 1u8) ^ tap
+        }
+        let one: [u8; 1] = [v.to_u8()]
+        assert flac_crc8(one) == ref_crc
+    }
+
+    // 2. Long known-length mono 16-bit FLAC (> 192 frames: 240 frames) exercises sparse 96-bar path WITHOUT seektable.
+    let raw240 = make_compact_mono16_flac(240u64)
+    assert !raw240.is_empty()
+    match build_preview("long240.flac", raw240.view_of(), 1280u32) {
+        .FlacPreview {
+            total_samples,
+            duration_ms,
+            waveform_available,
+            waveform_peaks,
+            ..
+        } => {
+            assert total_samples == 240u64 * 192u64
+            assert duration_ms == (total_samples / 44_100u64) * 1000u64 + ((total_samples % 44_100u64) * 1000u64) / 44_100u64
+            assert waveform_available
+            assert waveform_peaks.len() == FLAC_WAVEFORM_BARS
+            assert waveform_peaks[0u64] >= 0.95f32
+            assert waveform_peaks[48u64] >= 0.15f32 && waveform_peaks[48u64] <= 0.25f32
+            assert waveform_peaks[95u64] >= 0.95f32
+        },
+        _ => assert false,
+    }
+
+    // 3. Long FLAC WITH SEEKTABLE + VORBIS_COMMENT exercises single-pass metadata + seektable interpolation.
+    let frame_stride = (raw240.len() - 42u64) / 240u64
+    let with_seek = inject_seektable_and_comments(
+        raw240.view_of(),
+        240u64,
+        192u64,
+        frame_stride,
+        "Seek Symphony",
+    )
+    match build_preview("seek240.flac", with_seek.view_of(), 1280u32) {
+        .FlacPreview {
+            total_samples,
+            title,
+            waveform_available,
+            waveform_peaks,
+            ..
+        } => {
+            assert total_samples == 240u64 * 192u64
+            assert title == "Seek Symphony"
+            assert waveform_available
+            assert waveform_peaks.len() == FLAC_WAVEFORM_BARS
+            assert waveform_peaks[0u64] >= 0.95f32
+            assert waveform_peaks[48u64] >= 0.15f32 && waveform_peaks[48u64] <= 0.25f32
+            assert waveform_peaks[95u64] >= 0.95f32
+        },
+        _ => assert false,
+    }
+
+    // 4. Truncated long FLAC (missing final 6 bytes) MUST fail closed to BinaryPreview!
+    let trunc_long: Vec<u8> = Vec.with_capacity<u8>(raw240.len() - 6u64)
+    for i in 0u64..(raw240.len() - 6u64) {
+        trunc_long.push(raw240[i])
+    }
+    match build_preview("trunc240.flac", trunc_long.view_of(), 1280u32) {
+        .BinaryPreview { magic_label, .. } => assert magic_label == "Corrupt FLAC audio",
+        _ => assert false,
+    }
+}
+
+test "Markdown past-400-line streaming, SIMD text boundaries, and code span coalescing stay exact" {
+    // 1. 430-line Markdown document: lines cap at 400 while headings & words after line 400 stay exact!
+    let md_buf = std.text.Builder.new()
+    md_buf.push_str("# Doc Title\n\n")
+    for i in 0u64..420u64 {
+        md_buf.push_str("Paragraph line ${i} alpha **beta**.\n\n")
+    }
+    md_buf.push_str("## Late Heading\n\nFinal words here.\n")
+    let md_str = md_buf.finish()
+    match build_preview("long.md", std.bytes.of_str(md_str).view_of(), 1280u32) {
+        .MarkdownPreview { title, plain_lines, heading_count, word_count } => {
+            assert title == "Doc Title"
+            assert plain_lines.len() == PEEK_MAX_PREVIEW_LINES
+            assert heading_count == 2u32
+            // 2 (title) + 420 * 5 (paragraphs) + 2 (late heading) + 3 (final) = 2107 words!
+            assert word_count == 2107u32
+        },
+        _ => assert false,
+    }
+
+    // 2. SIMD C0 control byte rejection at SIMD lane boundaries (0, 31, 32, 33, 63, 64).
+    let offsets: [u64; 6] = [0u64, 31u64, 32u64, 33u64, 63u64, 64u64]
+    for off in offsets {
+        let buf = Vec.filled<u8>(72u64, 'a')
+        buf[off] = 0x07u8
+        assert !is_likely_utf8_text(buf.view_of(), false)
+    }
+
+    // 3. SIMD newline counting past line 400 matches both trailing-newline and no-trailing-newline files.
+    let no_trail = std.bytes.Bytes.new()
+    for i in 0u64..450u64 {
+        if i > 0u64 { no_trail.push_byte('\n') }
+        no_trail.push_str("line_${i}_padding_text_for_simd_lanes")
+    }
+    match build_preview("notrail.txt", no_trail.view_of(), 1280u32) {
+        .TextPreview { lines, total_lines, truncated } => {
+            assert lines.len() == PEEK_MAX_PREVIEW_LINES
+            assert total_lines == 450u32
+            assert truncated
+        },
+        _ => assert false,
+    }
+
+    // 4. Code span coalescing preserves verbatim line text and merges adjacent identical kinds.
+    let code_line = "let sum = a + b + c // comment text\n"
+    match build_preview("sum.blood", std.bytes.of_str(code_line).view_of(), 1280u32) {
+        .CodePreview { lines, .. } => {
+            assert lines.len() == 1u64
+            let rebuilt = std.text.Builder.new()
+            let spans = lines[0u64].spans
+            for k in 0u64..spans.len() {
+                rebuilt.push_str(spans[k].text)
+                if k > 0u64 {
+                    assert spans[k].kind != spans[k - 1u64].kind
+                }
+            }
+            assert rebuilt.finish() == "let sum = a + b + c // comment text"
+        },
+        _ => assert false,
+    }
+}

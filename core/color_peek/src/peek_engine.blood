@@ -187,6 +187,41 @@ pub fn classify_file(filename: str, header_bytes: [u8]) -> PeekKind {
     .BinaryInfo
 }
 
+/// Lightweight raster image header metadata returned by `probe_image_header`
+/// without decoding or resizing pixel buffers.
+@derive(Eq, Show)
+pub struct ImageHeaderInfo {
+    pub width: u32
+    pub height: u32
+    pub format_label: str
+    pub has_alpha: bool
+}
+
+/// Probes raster image dimensions and format from `bytes` without decoding pixel data.
+/// Enforces `PEEK_MAX_IMAGE_PIXELS` and returns `.None` on empty, corrupt, or unsupported input.
+pub fn probe_image_header(bytes: [u8]) -> Option<ImageHeaderInfo> {
+    if bytes.is_empty() {
+        return .None
+    }
+    let caps = image.Caps { max_pixels: PEEK_MAX_IMAGE_PIXELS, max_chunks: 4096u64 }
+    let header = image.probe(bytes, caps)?
+    if header.w == 0u32 || header.h == 0u32 {
+        return .None
+    }
+    .Some(ImageHeaderInfo {
+        width: header.w,
+        height: header.h,
+        format_label: image_format_label(header.format),
+        has_alpha: header.has_alpha,
+    })
+}
+
+/// Probes raster image `(width, height)` from `bytes` without decoding pixel data.
+pub fn probe_image_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    let info = probe_image_header(bytes)?
+    .Some((info.width, info.height))
+}
+
 /// Builds a bounded, UI-ready `PeekPreview` for `filename` and raw file `bytes`.
 /// Never traps on empty, corrupt, truncated, or oversized inputs; corrupt media degrades
 /// cleanly to `PeekPreview.BinaryPreview`.
@@ -207,25 +242,112 @@ pub fn build_preview(filename: str, bytes: [u8], max_preview_dim: u32) -> PeekPr
 
 // --- Per-format preview builders ---
 
+@inline
+priv fn jpeg_scaled_dim(dim: u32, scale_eighths: u32) -> u32 {
+    ((dim.to_u64() * scale_eighths.to_u64() + 7u64) / 8u64).to_u32()
+}
+
+priv fn pick_jpeg_preview_scale(orig_w: u32, orig_h: u32, fit_w: u32, fit_h: u32) -> u32 {
+    // Only use fractional IDCT scaling when downscaling >= 2x (scale == 8 uses the fused YCbCr path).
+    if orig_w.to_u64() < fit_w.to_u64() * 2u64 && orig_h.to_u64() < fit_h.to_u64() * 2u64 {
+        return 8u32
+    }
+    if jpeg_scaled_dim(orig_w, 1u32) >= fit_w && jpeg_scaled_dim(orig_h, 1u32) >= fit_h {
+        return 1u32
+    }
+    if jpeg_scaled_dim(orig_w, 2u32) >= fit_w && jpeg_scaled_dim(orig_h, 2u32) >= fit_h {
+        return 2u32
+    }
+    if jpeg_scaled_dim(orig_w, 4u32) >= fit_w && jpeg_scaled_dim(orig_h, 4u32) >= fit_h {
+        return 4u32
+    }
+    8u32
+}
+
+priv fn downscale_preview_image(
+    move decoded: image.Image,
+    fit_w: u32,
+    fit_h: u32,
+) -> image.Image fails { image.Error } {
+    if decoded.w == fit_w && decoded.h == fit_h {
+        return decoded
+    }
+    let src_pixels = decoded.w.to_u64() * decoded.h.to_u64()
+    if src_pixels <= image.DEFAULT_MAX_PIXELS {
+        let filter = if decoded.w.to_u64() >= fit_w.to_u64() * 2u64
+            || decoded.h.to_u64() >= fit_h.to_u64() * 2u64
+        {
+            image.Filter.Box
+        } else {
+            image.Filter.Bilinear
+        }
+        return image.resample(decoded, fit_w, fit_h, filter)?
+    }
+    image.resize_with_cap(decoded, fit_w, fit_h, PEEK_MAX_IMAGE_PIXELS)?
+}
+
 priv fn build_image_preview(bytes: [u8], max_dim: u32) -> PeekPreview {
     if bytes.is_empty() {
         return build_binary_preview(bytes, "Empty image file")
     }
     let caps = image.Caps { max_pixels: PEEK_MAX_IMAGE_PIXELS, max_chunks: 4096u64 }
-    let .Some(header) = image.probe(bytes, caps) else {
-        return build_binary_preview(bytes, "Corrupt or unsupported image")
-    }
-    let format_label = image_format_label(header.format)
     try {
-        let decoded = image.decode(bytes, caps)?
-        let orig_w = decoded.w
-        let orig_h = decoded.h
+        // Fast JPEG path: SOF-only inspect + fractional IDCT scaling (1/8, 2/8, 4/8) when shrinking >= 2x.
+        if bytes.len() >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 {
+            let header = image.inspect(bytes, caps)?
+            let orig_w = header.w
+            let orig_h = header.h
+            if orig_w == 0u32 || orig_h == 0u32 {
+                return build_binary_preview(bytes, "Invalid image dimensions")
+            }
+            let format_label = image_format_label(header.format)
+            if orig_w > max_dim || orig_h > max_dim {
+                let (fit_w, fit_h) = fit_dimensions(orig_w, orig_h, max_dim)
+                let scale = pick_jpeg_preview_scale(orig_w, orig_h, fit_w, fit_h)
+                let decoded = image.jpeg_decode_with(
+                    bytes,
+                    caps,
+                    image.JpegOptions { scale, conversion: .Pillow },
+                )?
+                let resized = downscale_preview_image(move decoded, fit_w, fit_h)?
+                return PeekPreview.ImagePreview {
+                    rgba: move resized.pixels,
+                    width: resized.w,
+                    height: resized.h,
+                    orig_width: orig_w,
+                    orig_height: orig_h,
+                    format_label,
+                }
+            }
+            let decoded = image.jpeg_decode_with(
+                bytes,
+                caps,
+                image.JpegOptions { scale: 8u32, conversion: .Pillow },
+            )?
+            return PeekPreview.ImagePreview {
+                rgba: move decoded.pixels,
+                width: decoded.w,
+                height: decoded.h,
+                orig_width: orig_w,
+                orig_height: orig_h,
+                format_label,
+            }
+        }
+
+        // Non-JPEG formats: single container parse via `image_source` + `decode_source_into`.
+        let source = image.image_source(bytes, caps)?
+        let pixels: Vec<u8> = []
+        let header = image.decode_source_into(bytes, move source, caps, .Fancy, mut pixels)?
+        let orig_w = header.w
+        let orig_h = header.h
         if orig_w == 0u32 || orig_h == 0u32 {
             return build_binary_preview(bytes, "Invalid image dimensions")
         }
+        let format_label = image_format_label(header.format)
+        let decoded = image.Image { w: orig_w, h: orig_h, pixels: move pixels }
         if orig_w > max_dim || orig_h > max_dim {
             let (fit_w, fit_h) = fit_dimensions(orig_w, orig_h, max_dim)
-            let resized = image.resize(decoded, fit_w, fit_h)?
+            let resized = downscale_preview_image(move decoded, fit_w, fit_h)?
             return PeekPreview.ImagePreview {
                 rgba: move resized.pixels,
                 width: resized.w,
@@ -306,35 +428,40 @@ priv fn build_svg_preview(bytes: [u8], max_dim: u32) -> PeekPreview {
     }
 }
 
-priv fn build_markdown_preview(filename: str, bytes: [u8]) -> PeekPreview {
-    let .Some(src) = decode_preview_text(bytes) else {
-        return build_binary_preview(bytes, "Binary data in markdown file")
-    }
-    let plain_lines: Vec<str> = []
-    let first_heading = ""
-    let first_h1 = ""
-    let heading_count = 0u32
-    let word_count = 0u32
-    let pending_prefix = ""
+priv struct MdPreviewState {
+    plain_lines: Vec<str>
+    first_heading: str
+    first_h1: str
+    heading_count: u32
+    word_count: u32
+    pending_prefix: str
+}
 
-    md.parse_events(src, .Gfm) { batch, mut inlines =>
-        for event in batch.events {
-            match event {
-                .Heading { level, text } => {
-                    heading_count += 1u32
+priv fn process_md_batch(batch: md.Batch, mut inlines: md.Inlines, mut st: MdPreviewState) {
+    for event in batch.events {
+        let collecting = st.plain_lines.len() < PEEK_MAX_PREVIEW_LINES
+        match event {
+            .Heading { level, text } => {
+                st.heading_count += 1u32
+                let need_title = st.first_heading.is_empty() || (level == 1u64 && st.first_h1.is_empty())
+                if collecting || need_title {
                     let rendered = render_md_inline_text(mut inlines, text.slice(batch.text))
                     let clean = rendered.trim()
                     if !clean.is_empty() {
-                        if first_heading.is_empty() { first_heading = clean.clone() }
-                        if level == 1u64 && first_h1.is_empty() { first_h1 = clean.clone() }
-                        word_count += count_words(clean)
-                        if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
-                            plain_lines.push(clean)
+                        if st.first_heading.is_empty() { st.first_heading = clean.clone() }
+                        if level == 1u64 && st.first_h1.is_empty() { st.first_h1 = clean.clone() }
+                        st.word_count += count_words(clean)
+                        if collecting {
+                            st.plain_lines.push(clean)
                         }
                     }
-                    pending_prefix = ""
-                },
-                .Item { kind, position: _, task } => {
+                } else {
+                    st.word_count += count_md_inline_words(mut inlines, text.slice(batch.text))
+                }
+                st.pending_prefix = ""
+            },
+            .Item { kind, position: _, task } => {
+                if collecting {
                     let marker = match task {
                         .Unchecked => "[ ] ",
                         .Checked => "[x] ",
@@ -343,38 +470,44 @@ priv fn build_markdown_preview(filename: str, bytes: [u8]) -> PeekPreview {
                             .Ordered { start } => "${start}. ",
                         },
                     }
-                    pending_prefix = marker
-                },
-                .Para { text, parent: _ } => {
+                    st.pending_prefix = marker
+                } else {
+                    st.pending_prefix = ""
+                }
+            },
+            .Para { text, parent: _ } => {
+                if collecting {
                     let rendered = render_md_inline_text(mut inlines, text.slice(batch.text))
                     let clean = rendered.trim()
                     if !clean.is_empty() {
-                        word_count += count_words(clean)
-                        let line = if pending_prefix.is_empty() {
+                        st.word_count += count_words(clean)
+                        let line = if st.pending_prefix.is_empty() {
                             clean
                         } else {
-                            "${pending_prefix}${clean}"
+                            "${st.pending_prefix}${clean}"
                         }
-                        if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
-                            plain_lines.push(line)
-                        }
+                        st.plain_lines.push(line)
                     }
-                    pending_prefix = ""
-                },
-                .Code { info: _, text } => {
-                    let code_slice = text.slice(batch.text)
-                    word_count += count_words_bytes(code_slice)
-                    if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
-                        let remain = PEEK_MAX_PREVIEW_LINES - plain_lines.len()
-                        let extracted = extract_preview_lines(code_slice, remain, PEEK_MAX_LINE_BYTES)
-                        for cl in move extracted.lines {
-                            plain_lines.push("    ${cl}")
-                        }
+                } else {
+                    st.word_count += count_md_inline_words(mut inlines, text.slice(batch.text))
+                }
+                st.pending_prefix = ""
+            },
+            .Code { info: _, text } => {
+                let code_slice = text.slice(batch.text)
+                st.word_count += count_words_bytes(code_slice)
+                if collecting {
+                    let remain = PEEK_MAX_PREVIEW_LINES - st.plain_lines.len()
+                    let extracted = extract_preview_lines(code_slice, remain, PEEK_MAX_LINE_BYTES)
+                    for cl in move extracted.lines {
+                        st.plain_lines.push("    ${cl}")
                     }
-                    pending_prefix = ""
-                },
-                .Table { text, layout } => {
-                    let tbl = text.slice(batch.text)
+                }
+                st.pending_prefix = ""
+            },
+            .Table { text, layout } => {
+                let tbl = text.slice(batch.text)
+                if collecting {
                     let header_row = std.text.Builder.new()
                     let col_idx = layout.start
                     while col_idx < layout.end && col_idx < batch.columns.len() {
@@ -386,63 +519,98 @@ priv fn build_markdown_preview(filename: str, bytes: [u8]) -> PeekPreview {
                     }
                     let hdr = header_row.finish()
                     if !hdr.is_empty() {
-                        word_count += count_words(hdr)
-                        if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
-                            plain_lines.push(hdr)
-                        }
+                        st.word_count += count_words(hdr)
+                        st.plain_lines.push(hdr)
                     }
-                    if layout.body < tbl.len() {
-                        let body_slice = tbl[layout.body..tbl.len()]
-                        word_count += count_words_bytes(body_slice)
-                        if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
-                            let remain = PEEK_MAX_PREVIEW_LINES - plain_lines.len()
-                            let extracted = extract_preview_lines(body_slice, remain, PEEK_MAX_LINE_BYTES)
-                            for raw_row in move extracted.lines {
-                                let row_trim = raw_row.trim()
-                                if !row_trim.is_empty() && plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
-                                    plain_lines.push(row_trim)
-                                }
+                } else {
+                    let col_idx = layout.start
+                    let cols_seen = 0u32
+                    while col_idx < layout.end && col_idx < batch.columns.len() {
+                        let cell_bytes = batch.columns[col_idx].cell.slice(tbl)
+                        st.word_count += count_md_cell_words(mut inlines, cell_bytes)
+                        cols_seen += 1u32
+                        col_idx += 1u64
+                    }
+                    if cols_seen > 1u32 {
+                        st.word_count += cols_seen - 1u32
+                    }
+                }
+                if layout.body < tbl.len() {
+                    let body_slice = tbl[layout.body..tbl.len()]
+                    st.word_count += count_words_bytes(body_slice)
+                    if st.plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
+                        let remain = PEEK_MAX_PREVIEW_LINES - st.plain_lines.len()
+                        let extracted = extract_preview_lines(body_slice, remain, PEEK_MAX_LINE_BYTES)
+                        for raw_row in move extracted.lines {
+                            let row_trim = raw_row.trim()
+                            if !row_trim.is_empty() && st.plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
+                                st.plain_lines.push(row_trim)
                             }
                         }
                     }
-                    pending_prefix = ""
-                },
-                .Rule => {
-                    if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
-                        plain_lines.push("---")
-                    }
-                    pending_prefix = ""
-                },
-                .Raw { text } => {
-                    let raw_txt = std.text.from_utf8_lossy(text.slice(batch.text)).trim()
+                }
+                st.pending_prefix = ""
+            },
+            .Rule => {
+                if collecting {
+                    st.plain_lines.push("---")
+                }
+                st.pending_prefix = ""
+            },
+            .Raw { text } => {
+                let raw_slice = text.slice(batch.text)
+                if collecting {
+                    let raw_txt = std.text.from_utf8_lossy(raw_slice).trim()
                     if !raw_txt.is_empty() {
-                        word_count += count_words(raw_txt)
-                        if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
-                            plain_lines.push(raw_txt)
-                        }
+                        st.word_count += count_words(raw_txt)
+                        st.plain_lines.push(raw_txt)
                     }
-                    pending_prefix = ""
-                },
-                .Quote { .. } | .EndQuote { .. } | .EndList { .. } | .EndItem => {
-                    pending_prefix = ""
-                },
-            }
+                } else {
+                    st.word_count += count_words_bytes(raw_slice)
+                }
+                st.pending_prefix = ""
+            },
+            .Quote { .. } | .EndQuote { .. } | .EndList { .. } | .EndItem => {
+                st.pending_prefix = ""
+            },
         }
     }
+}
 
-    let title = if !first_h1.is_empty() {
-        first_h1
-    } else if !first_heading.is_empty() {
-        first_heading
+priv fn build_markdown_preview(filename: str, bytes: [u8]) -> PeekPreview {
+    let .Some(text_bytes) = validate_preview_text_bytes(bytes) else {
+        return build_binary_preview(bytes, "Binary data in markdown file")
+    }
+    let st = MdPreviewState {
+        plain_lines: []
+        first_heading: ""
+        first_h1: ""
+        heading_count: 0u32
+        word_count: 0u32
+        pending_prefix: ""
+    }
+
+    let stream = md.EventStream.new(.Gfm)
+    stream.feed(text_bytes) { batch, mut inlines =>
+        process_md_batch(batch, mut inlines, mut st)
+    }
+    stream.finish() { batch, mut inlines =>
+        process_md_batch(batch, mut inlines, mut st)
+    }
+
+    let title = if !st.first_h1.is_empty() {
+        move st.first_h1
+    } else if !st.first_heading.is_empty() {
+        move st.first_heading
     } else {
         basename_of(filename)
     }
 
     PeekPreview.MarkdownPreview {
         title,
-        plain_lines,
-        heading_count,
-        word_count,
+        plain_lines: move st.plain_lines,
+        heading_count: st.heading_count,
+        word_count: st.word_count,
     }
 }
 
@@ -463,12 +631,28 @@ priv fn build_code_preview(language: str, bytes: [u8]) -> PeekPreview {
     for idx in 0u64..extracted.lines.len() {
         let line = extracted.lines[idx]
         syntax.lex_line(mut lexer, line, mut raw_spans)
-        let spans: Vec<HighlightedSpan> = Vec.with_capacity<HighlightedSpan>(raw_spans.len())
-        for sp in raw_spans {
-            let chunk = safe_str_slice(line, sp.start, sp.end)
+        let rn = raw_spans.len()
+        let spans: Vec<HighlightedSpan> = Vec.with_capacity<HighlightedSpan>(rn)
+        let si: u64 = 0u64
+        while si < rn {
+            let cur = raw_spans[si]
+            let kind = map_syntax_tone(cur.tone)
+            let run_start = cur.start
+            let run_end = cur.end
+            si += 1u64
+            while si < rn {
+                let nxt = raw_spans[si]
+                if nxt.start == run_end && map_syntax_tone(nxt.tone) == kind {
+                    run_end = nxt.end
+                    si += 1u64
+                } else {
+                    break
+                }
+            }
+            let chunk = safe_str_slice(line, run_start, run_end)
             spans.push(HighlightedSpan {
                 text: chunk,
-                kind: map_syntax_tone(sp.tone),
+                kind,
             })
         }
         lines.push(HighlightedLine {
@@ -492,6 +676,14 @@ priv enum FlacDecodeOutcome {
     Corrupt,
 }
 
+/// Parsed RFC 9639 SEEKTABLE entry (18-byte big-endian record).
+@derive(Copy, Eq)
+priv struct FlacSeekPoint {
+    sample_number: u64
+    stream_offset: u64
+    frame_samples: u16
+}
+
 /// Parsed native FLAC `STREAMINFO` and metadata header offsets (zero file-size limit).
 @derive(Copy, Eq)
 priv struct FlacHeaderMeta {
@@ -504,6 +696,15 @@ priv struct FlacHeaderMeta {
     bits_per_sample: u8
     total_samples: u64
     audio_start: u64
+}
+
+/// Combined single-pass FLAC metadata result (`STREAMINFO` + `VORBIS_COMMENT` + `SEEKTABLE`).
+priv struct FlacParsedMeta {
+    meta: FlacHeaderMeta
+    title: str
+    artist: str
+    album: str
+    seek_points: Vec<FlacSeekPoint>
 }
 
 /// Decoded RFC 9639 FLAC frame header validated with CRC-8.
@@ -523,28 +724,51 @@ priv struct FlacFramePeakSummary {
     peak: f64
 }
 
+/// Minimum estimated frame count required to engage sparse 96-bar sampling on known-length FLACs.
+priv const FLAC_SPARSE_FRAME_THRESHOLD: u64 = 192u64
+
+/// Maximum number of seekpoints retained from a FLAC `SEEKTABLE` block (bounded O(1) memory).
+priv const FLAC_MAX_RETAINED_SEEKPOINTS: u64 = 512u64
+
 /// RFC 9639 §9.1.4 frame-header sample rate table (index 0 inherits STREAMINFO).
 priv const FLAC_HDR_SAMPLE_RATES: [u32; 12] = [
     0u32, 88_200u32, 176_400u32, 192_000u32, 8_000u32, 16_000u32,
     22_050u32, 24_000u32, 32_000u32, 44_100u32, 48_000u32, 96_000u32,
 ]
 
-/// RFC 9639 FLAC frame-header CRC-8 (polynomial `x^8 + x^2 + x + 1` = `0x07`, init 0).
-@overflow(wrap)
+/// 256-entry lookup table for RFC 9639 FLAC frame-header CRC-8 (polynomial `0x07`, MSB-first).
+priv const FLAC_CRC8_LUT: [u8; 256] = [
+    0x00u8, 0x07u8, 0x0Eu8, 0x09u8, 0x1Cu8, 0x1Bu8, 0x12u8, 0x15u8, 0x38u8, 0x3Fu8, 0x36u8, 0x31u8, 0x24u8, 0x23u8, 0x2Au8, 0x2Du8,
+    0x70u8, 0x77u8, 0x7Eu8, 0x79u8, 0x6Cu8, 0x6Bu8, 0x62u8, 0x65u8, 0x48u8, 0x4Fu8, 0x46u8, 0x41u8, 0x54u8, 0x53u8, 0x5Au8, 0x5Du8,
+    0xE0u8, 0xE7u8, 0xEEu8, 0xE9u8, 0xFCu8, 0xFBu8, 0xF2u8, 0xF5u8, 0xD8u8, 0xDFu8, 0xD6u8, 0xD1u8, 0xC4u8, 0xC3u8, 0xCAu8, 0xCDu8,
+    0x90u8, 0x97u8, 0x9Eu8, 0x99u8, 0x8Cu8, 0x8Bu8, 0x82u8, 0x85u8, 0xA8u8, 0xAFu8, 0xA6u8, 0xA1u8, 0xB4u8, 0xB3u8, 0xBAu8, 0xBDu8,
+    0xC7u8, 0xC0u8, 0xC9u8, 0xCEu8, 0xDBu8, 0xDCu8, 0xD5u8, 0xD2u8, 0xFFu8, 0xF8u8, 0xF1u8, 0xF6u8, 0xE3u8, 0xE4u8, 0xEDu8, 0xEAu8,
+    0xB7u8, 0xB0u8, 0xB9u8, 0xBEu8, 0xABu8, 0xACu8, 0xA5u8, 0xA2u8, 0x8Fu8, 0x88u8, 0x81u8, 0x86u8, 0x93u8, 0x94u8, 0x9Du8, 0x9Au8,
+    0x27u8, 0x20u8, 0x29u8, 0x2Eu8, 0x3Bu8, 0x3Cu8, 0x35u8, 0x32u8, 0x1Fu8, 0x18u8, 0x11u8, 0x16u8, 0x03u8, 0x04u8, 0x0Du8, 0x0Au8,
+    0x57u8, 0x50u8, 0x59u8, 0x5Eu8, 0x4Bu8, 0x4Cu8, 0x45u8, 0x42u8, 0x6Fu8, 0x68u8, 0x61u8, 0x66u8, 0x73u8, 0x74u8, 0x7Du8, 0x7Au8,
+    0x89u8, 0x8Eu8, 0x87u8, 0x80u8, 0x95u8, 0x92u8, 0x9Bu8, 0x9Cu8, 0xB1u8, 0xB6u8, 0xBFu8, 0xB8u8, 0xADu8, 0xAAu8, 0xA3u8, 0xA4u8,
+    0xF9u8, 0xFEu8, 0xF7u8, 0xF0u8, 0xE5u8, 0xE2u8, 0xEBu8, 0xECu8, 0xC1u8, 0xC6u8, 0xCFu8, 0xC8u8, 0xDDu8, 0xDAu8, 0xD3u8, 0xD4u8,
+    0x69u8, 0x6Eu8, 0x67u8, 0x60u8, 0x75u8, 0x72u8, 0x7Bu8, 0x7Cu8, 0x51u8, 0x56u8, 0x5Fu8, 0x58u8, 0x4Du8, 0x4Au8, 0x43u8, 0x44u8,
+    0x19u8, 0x1Eu8, 0x17u8, 0x10u8, 0x05u8, 0x02u8, 0x0Bu8, 0x0Cu8, 0x21u8, 0x26u8, 0x2Fu8, 0x28u8, 0x3Du8, 0x3Au8, 0x33u8, 0x34u8,
+    0x4Eu8, 0x49u8, 0x40u8, 0x47u8, 0x52u8, 0x55u8, 0x5Cu8, 0x5Bu8, 0x76u8, 0x71u8, 0x78u8, 0x7Fu8, 0x6Au8, 0x6Du8, 0x64u8, 0x63u8,
+    0x3Eu8, 0x39u8, 0x30u8, 0x37u8, 0x22u8, 0x25u8, 0x2Cu8, 0x2Bu8, 0x06u8, 0x01u8, 0x08u8, 0x0Fu8, 0x1Au8, 0x1Du8, 0x14u8, 0x13u8,
+    0xAEu8, 0xA9u8, 0xA0u8, 0xA7u8, 0xB2u8, 0xB5u8, 0xBCu8, 0xBBu8, 0x96u8, 0x91u8, 0x98u8, 0x9Fu8, 0x8Au8, 0x8Du8, 0x84u8, 0x83u8,
+    0xDEu8, 0xD9u8, 0xD0u8, 0xD7u8, 0xC2u8, 0xC5u8, 0xCCu8, 0xCBu8, 0xE6u8, 0xE1u8, 0xE8u8, 0xEFu8, 0xFAu8, 0xFDu8, 0xF4u8, 0xF3u8,
+]
+
+/// RFC 9639 FLAC frame-header CRC-8 (polynomial `x^8 + x^2 + x + 1` = `0x07`, init 0) via 256-entry LUT.
+@inline
 priv fn flac_crc8(data: [u8]) -> u8 {
     let crc: u8 = 0u8
     for b in data {
-        crc ^= b
-        for _ in 0u64..8u64 {
-            let tap = if crc >= 128u8 { 7u8 } else { 0u8 }
-            crc = (crc << 1u8) ^ tap
-        }
+        crc = FLAC_CRC8_LUT[(crc ^ b).to_u64()]
     }
     crc
 }
 
-/// Parses native FLAC `STREAMINFO` + metadata block boundaries in pure Blood with zero size limit.
-priv fn parse_flac_stream_header_meta(flac_bytes: [u8]) -> Option<FlacHeaderMeta> {
+/// Parses `STREAMINFO`, `SEEKTABLE` (block type 3), and `VORBIS_COMMENT` (block type 4)
+/// in a single RFC 9639 metadata pass (enforcing padding, application, seektable, and comment rules).
+priv fn parse_flac_metadata(flac_bytes: [u8]) -> Option<FlacParsedMeta> {
     if flac_bytes.len() < 42u64 || !std.bytes.starts_with(flac_bytes, b"fLaC") {
         return .None
     }
@@ -574,6 +798,13 @@ priv fn parse_flac_stream_header_meta(flac_bytes: [u8]) -> Option<FlacHeaderMeta
         return .None
     }
 
+    let title = ""
+    let artist = ""
+    let album = ""
+    let seek_points: Vec<FlacSeekPoint> = []
+    let saw_seek = false
+    let saw_comments = false
+
     let pos: u64 = 42u64
     let is_last = (b0_hdr & 0x80u8) != 0u8
     let blocks_seen: u64 = 1u64
@@ -593,18 +824,77 @@ priv fn parse_flac_stream_header_meta(flac_bytes: [u8]) -> Option<FlacHeaderMeta
         if block_len > flac_bytes.len() - pos {
             return .None
         }
+        let block = flac_bytes[pos..pos + block_len]
+        if kind == 1u8 {
+            // PADDING: RFC 9639 requires zero bytes.
+            for b in block {
+                if b != 0u8 { return .None }
+            }
+        } else if kind == 2u8 {
+            if block_len < 4u64 { return .None }
+        } else if kind == 3u8 {
+            if saw_seek || block_len % 18u64 != 0u64 {
+                return .None
+            }
+            saw_seek = true
+            let total_pts = block_len / 18u64
+            let stride = if total_pts > FLAC_MAX_RETAINED_SEEKPOINTS {
+                total_pts / FLAC_MAX_RETAINED_SEEKPOINTS
+            } else {
+                1u64
+            }
+            let cap = std.num.min<u64>(total_pts, FLAC_MAX_RETAINED_SEEKPOINTS)
+            seek_points.reserve(cap)
+            let prev_sample: u64 = 0u64
+            let prev_off: u64 = 0u64
+            let has_prev = false
+            let idx: u64 = 0u64
+            while idx < total_pts {
+                let off = idx * 18u64
+                let sample_number = std.bytes.load_u64_be(block, off)
+                let stream_offset = std.bytes.load_u64_be(block, off + 8u64)
+                let frame_samples = std.bytes.load_u16_be(block, off + 16u64)
+                if sample_number != 0xFFFF_FFFF_FFFF_FFFFu64 && frame_samples > 0u16 {
+                    if !has_prev || (sample_number >= prev_sample && stream_offset >= prev_off) {
+                        seek_points.push(FlacSeekPoint { sample_number, stream_offset, frame_samples })
+                        prev_sample = sample_number
+                        prev_off = stream_offset
+                        has_prev = true
+                    }
+                }
+                idx += stride
+            }
+        } else if kind == 4u8 {
+            if saw_comments {
+                return .None
+            }
+            saw_comments = true
+            let .Some((t, a, al)) = parse_vorbis_comment_block_checked(block) else {
+                return .None
+            }
+            title = move t
+            artist = move a
+            album = move al
+        }
         pos += block_len
     }
-    .Some(FlacHeaderMeta {
-        min_block
-        max_block
-        min_frame
-        max_frame
-        sample_rate
-        channels
-        bits_per_sample
-        total_samples
-        audio_start: pos
+
+    .Some(FlacParsedMeta {
+        meta: FlacHeaderMeta {
+            min_block
+            max_block
+            min_frame
+            max_frame
+            sample_rate
+            channels
+            bits_per_sample
+            total_samples
+            audio_start: pos
+        }
+        title
+        artist
+        album
+        seek_points
     })
 }
 
@@ -734,7 +1024,8 @@ priv fn parse_flac_frame_header(data: [u8], pos: u64, meta: FlacHeaderMeta) -> O
 }
 
 /// Computes the peak normalized magnitude in `[0.0, 1.0]` over `[local_start..local_end)` of one
-/// decoded single-frame interleaved signed little-endian PCM buffer.
+/// decoded single-frame interleaved signed little-endian PCM buffer using integer peak accumulation
+/// (1 `f64` division per bar instead of per sample, with a specialized 16-bit LE fast path).
 priv fn frame_pcm_peak_range(
     pcm_le: [u8],
     channels: u64,
@@ -749,21 +1040,40 @@ priv fn frame_pcm_peak_range(
     }
     let span = local_end - local_start
     let step = if span > 512u64 { span / 512u64 } else { 1u64 }
-    let peak = 0.0
-    let f = local_start
-    while f < local_end {
-        let f_off = f * frame_bytes
-        for c in 0u64..channels {
-            let s_off = f_off + c * sample_bytes
-            let sample = read_signed_pcm_sample(pcm_le, s_off, sample_bytes)
-            let mag = (if sample < 0i64 { -sample } else { sample }).to_f64() / full_scale
-            if mag > peak {
-                peak = mag
+    let max_abs: u64 = 0u64
+    let pcm_len = pcm_le.len()
+
+    if sample_bytes == 2u64 {
+        let f = local_start
+        while f < local_end {
+            let f_off = f * frame_bytes
+            if f_off <= pcm_len && frame_bytes <= pcm_len - f_off {
+                for c in 0u64..channels {
+                    let s = std.bytes.load_i16_le(pcm_le, f_off + c * 2u64).to_i64()
+                    let mag = (if s < 0i64 { -s } else { s }).to_u64()
+                    if mag > max_abs {
+                        max_abs = mag
+                    }
+                }
             }
+            f += step
         }
-        f += step
+    } else {
+        let f = local_start
+        while f < local_end {
+            let f_off = f * frame_bytes
+            for c in 0u64..channels {
+                let s_off = f_off + c * sample_bytes
+                let sample = read_signed_pcm_sample(pcm_le, s_off, sample_bytes)
+                let mag = (if sample < 0i64 { -sample } else { sample }).to_u64()
+                if mag > max_abs {
+                    max_abs = mag
+                }
+            }
+            f += step
+        }
     }
-    std.f64.clamp(peak, 0.0, 1.0)
+    std.f64.clamp(max_abs.to_f64() / full_scale, 0.0, 1.0)
 }
 
 /// Accumulates one decoded FLAC frame's PCM samples directly into the overlapping `bar_count`
@@ -831,12 +1141,476 @@ priv fn normalize_raw_peaks(raw_peaks: [f64]) -> Vec<f32> {
     peaks
 }
 
-/// Streams a native `fLaC` track frame-by-frame using `flac.Decoder.decode_frame_into` with a
-/// single reusable frame PCM buffer (~16-64 KiB) directly into `bar_count` whole-track waveform
-/// buckets, avoiding whole-track PCM allocation/truncation.
+/// Attempts to decode a single FLAC frame starting at `pos` (with already-validated `hdr`) by
+/// locating the next valid sequential frame boundary (or EOF), carrying `next_hdr` on success.
+priv fn decode_flac_frame_at(
+    flac_bytes: [u8],
+    pos: u64,
+    end_limit: u64,
+    hdr: FlacFrameHeader,
+    meta: FlacHeaderMeta,
+    variable_mode: bool,
+    next_expected: u64,
+    mut dec: flac.Decoder,
+    mut frame_pcm: Vec<u8>,
+    frame_bytes: u64,
+) -> Option<(u64, Option<FlacFrameHeader>, u64)> {
+    let n = flac_bytes.len()
+    if pos >= end_limit || end_limit > n {
+        return .None
+    }
+    let remaining = end_limit - pos
+    let min_frame_len = std.num.max<u64>(hdr.header_len.saturating_add(2u64), meta.min_frame)
+    let min_end = if min_frame_len < remaining {
+        pos + min_frame_len
+    } else {
+        end_limit
+    }
+    let max_end = if meta.max_frame > 0u64 && meta.max_frame <= remaining {
+        pos + meta.max_frame
+    } else {
+        end_limit
+    }
+    let scan_limit = if max_end < end_limit { max_end + 1u64 } else { end_limit }
+    let scan = min_end
+
+    while scan < scan_limit {
+        let .Some(rel) = std.bytes.find_byte_opt(flac_bytes[scan..scan_limit], 0xFFu8) else {
+            break
+        }
+        let cand = scan + rel
+        scan = cand + 1u64
+        if cand + 1u64 >= n || (flac_bytes[cand + 1u64] & 0xFEu8) != 0xF8u8 {
+            continue
+        }
+        let .Some(next_hdr) = parse_flac_frame_header(flac_bytes, cand, meta) else {
+            continue
+        }
+        if next_hdr.variable != variable_mode || next_hdr.number != next_expected {
+            continue
+        }
+        let ok_pkt = try {
+            let _ = dec.decode_frame_into(flac_bytes[pos..cand], mut frame_pcm)?
+            true
+        } catch {
+            flac.Error.Truncated
+            | flac.Error.Malformed
+            | flac.Error.ChecksumMismatch
+            | flac.Error.Unsupported
+            | flac.Error.OutputTooLarge
+            | flac.Error.InvalidInput => false
+        }
+        if ok_pkt {
+            let decoded_samples = frame_pcm.len() / frame_bytes
+            if decoded_samples == hdr.block && hdr.block >= meta.min_block {
+                return .Some((cand, .Some(next_hdr), decoded_samples))
+            }
+        }
+    }
+
+    // Final frame reaching `end_limit` (when `end_limit` is EOF or known next boundary).
+    if max_end < end_limit {
+        return .None
+    }
+    let ok_last = try {
+        let _ = dec.decode_frame_into(flac_bytes[pos..end_limit], mut frame_pcm)?
+        true
+    } catch {
+        flac.Error.Truncated
+        | flac.Error.Malformed
+        | flac.Error.ChecksumMismatch
+        | flac.Error.Unsupported
+        | flac.Error.OutputTooLarge
+        | flac.Error.InvalidInput => false
+    }
+    if !ok_last {
+        return .None
+    }
+    let decoded_samples = frame_pcm.len() / frame_bytes
+    if decoded_samples != hdr.block {
+        return .None
+    }
+    if end_limit != n && hdr.block < meta.min_block {
+        return .None
+    }
+    .Some((end_limit, .None, decoded_samples))
+}
+
+/// Computes the exact starting sample index of `hdr`, guarding against fixed-block multiplication overflow.
+@inline
+priv fn flac_frame_start_sample(
+    hdr: FlacFrameHeader,
+    meta: FlacHeaderMeta,
+    sample_numbered: bool,
+) -> Option<u64> {
+    if sample_numbered {
+        return .Some(hdr.number)
+    }
+    if meta.min_block == 0u64 {
+        return .None
+    }
+    if meta.total_samples > 0u64 && hdr.number > meta.total_samples / meta.min_block {
+        return .None
+    }
+    .Some(hdr.number * meta.min_block)
+}
+
+/// Estimates the byte offset for `target_sample` using `SEEKTABLE` interpolation (when present)
+/// or linear byte interpolation across `[audio_start..last_frame_pos)`.
+priv fn estimate_flac_sample_offset(
+    target_sample: u64,
+    meta: FlacHeaderMeta,
+    seek_points: [FlacSeekPoint],
+    last_frame_pos: u64,
+    last_frame_start_sample: u64,
+) -> u64 {
+    let audio_start = meta.audio_start
+    if last_frame_pos <= audio_start || last_frame_start_sample == 0u64 {
+        return audio_start
+    }
+    let audio_span = last_frame_pos - audio_start
+
+    let lo_sample: u64 = 0u64
+    let lo_off: u64 = 0u64
+    let hi_sample: u64 = last_frame_start_sample
+    let hi_off: u64 = audio_span
+
+    if !seek_points.is_empty() {
+        // Binary search the last seekpoint with `sample_number <= target_sample`.
+        let l: u64 = 0u64
+        let r: u64 = seek_points.len()
+        while l < r {
+            let mid = l + (r - l) / 2u64
+            if seek_points[mid].sample_number <= target_sample {
+                l = mid + 1u64
+            } else {
+                r = mid
+            }
+        }
+        if l > 0u64 {
+            let sp = seek_points[l - 1u64]
+            if sp.stream_offset <= audio_span && sp.sample_number <= last_frame_start_sample {
+                lo_sample = sp.sample_number
+                lo_off = sp.stream_offset
+            }
+        }
+        if l < seek_points.len() {
+            let sp = seek_points[l]
+            if sp.stream_offset >= lo_off
+                && sp.stream_offset <= audio_span
+                && sp.sample_number >= lo_sample
+                && sp.sample_number <= last_frame_start_sample
+            {
+                hi_sample = sp.sample_number
+                hi_off = sp.stream_offset
+            }
+        }
+    }
+
+    if hi_sample <= lo_sample || target_sample <= lo_sample {
+        return audio_start + lo_off
+    }
+    if target_sample >= hi_sample {
+        return audio_start + hi_off
+    }
+    let frac = (target_sample - lo_sample).to_f64() / (hi_sample - lo_sample).to_f64()
+    let interp = lo_off + (frac * (hi_off - lo_off).to_f64()).to_u64()
+    let clamped = std.num.min<u64>(interp, audio_span)
+    audio_start + clamped
+}
+
+/// Scans `[win_start..win_end)` for the first valid FLAC frame whose full payload decodes cleanly,
+/// returning its peak normalized magnitude in `[0.0, 1.0]`.
+priv fn sample_one_flac_frame_in_window(
+    flac_bytes: [u8],
+    win_start: u64,
+    win_end: u64,
+    last_frame_pos: u64,
+    meta: FlacHeaderMeta,
+    variable_mode: bool,
+    sample_numbered: bool,
+    mut dec: flac.Decoder,
+    mut frame_pcm: Vec<u8>,
+    ch: u64,
+    sample_bytes: u64,
+    frame_bytes: u64,
+    full_scale: f64,
+) -> Option<f64> {
+    let scan = win_start
+    while scan < win_end {
+        let .Some(rel) = std.bytes.find_byte_opt(flac_bytes[scan..win_end], 0xFFu8) else {
+            return .None
+        }
+        let cand = scan + rel
+        scan = cand + 1u64
+        if cand + 1u64 >= flac_bytes.len() || (flac_bytes[cand + 1u64] & 0xFEu8) != 0xF8u8 {
+            continue
+        }
+        let .Some(hdr) = parse_flac_frame_header(flac_bytes, cand, meta) else {
+            continue
+        }
+        if hdr.variable != variable_mode {
+            continue
+        }
+        let .Some(start_sample) = flac_frame_start_sample(hdr, meta, sample_numbered) else {
+            continue
+        }
+        if start_sample >= meta.total_samples || hdr.block > meta.total_samples - start_sample {
+            continue
+        }
+        let next_expected = if sample_numbered {
+            start_sample + hdr.block
+        } else {
+            hdr.number + 1u64
+        }
+        let end_bound = if cand < last_frame_pos { last_frame_pos } else { flac_bytes.len() }
+        if decode_flac_frame_at(
+            flac_bytes,
+            cand,
+            end_bound,
+            hdr,
+            meta,
+            variable_mode,
+            next_expected,
+            mut dec,
+            mut frame_pcm,
+            frame_bytes,
+        ) is .Some((_, _, decoded_samples)) {
+            let pk = frame_pcm_peak_range(
+                frame_pcm.view_of(),
+                ch,
+                sample_bytes,
+                frame_bytes,
+                full_scale,
+                0u64,
+                decoded_samples,
+            )
+            return .Some(pk)
+        }
+    }
+    .None
+}
+
+/// Fast O(96-frame) waveform sampler for long known-length FLAC tracks (`est_frames > 192`).
+/// Validates Frame 0 AND the final frame reaching EOF (`start + block == total_samples`) so
+/// truncated or corrupt files fail closed to `.Corrupt`, then samples 1 frame per bar via
+/// `SEEKTABLE` / byte interpolation + local CRC-8 sync + full `decode_frame_into` verification.
+priv fn sample_long_flac_waveform_peaks(
+    flac_bytes: [u8],
+    meta: FlacHeaderMeta,
+    seek_points: [FlacSeekPoint],
+    mut dec: flac.Decoder,
+    mut frame_pcm: Vec<u8>,
+    ch: u64,
+    sample_bytes: u64,
+    frame_bytes: u64,
+    full_scale: f64,
+    bar_count: u64,
+) -> (FlacDecodeOutcome, u64, Vec<f32>) {
+    let n = flac_bytes.len()
+    let raw_peaks = Vec.filled<f64>(bar_count, 0.0)
+    let bar_hit = Vec.filled<bool>(bar_count, false)
+
+    // 1. Validate and decode Frame 0 at `meta.audio_start`.
+    let .Some(hdr0) = parse_flac_frame_header(flac_bytes, meta.audio_start, meta) else {
+        return (.Corrupt, 0u64, [])
+    }
+    if hdr0.number != 0u64 || hdr0.block > meta.total_samples {
+        return (.Corrupt, 0u64, [])
+    }
+    let variable_mode = hdr0.variable
+    let sample_numbered = variable_mode || meta.min_block != meta.max_block
+    let next_exp0 = if sample_numbered { hdr0.block } else { 1u64 }
+    let .Some((frame0_end, _, dec0_samples)) = decode_flac_frame_at(
+        flac_bytes,
+        meta.audio_start,
+        n,
+        hdr0,
+        meta,
+        variable_mode,
+        next_exp0,
+        mut dec,
+        mut frame_pcm,
+        frame_bytes,
+    ) else {
+        return (.Corrupt, 0u64, [])
+    }
+    accumulate_frame_into_buckets(
+        mut raw_peaks,
+        frame_pcm.view_of(),
+        0u64,
+        dec0_samples,
+        meta.total_samples,
+        ch,
+        sample_bytes,
+        frame_bytes,
+        full_scale,
+    )
+    let f0_last_bar = std.num.min<u64>(((dec0_samples - 1u64) * bar_count) / meta.total_samples, bar_count - 1u64)
+    for b in 0u64..=f0_last_bar {
+        bar_hit[b] = true
+    }
+
+    // 2. Validate and decode the final frame reaching EOF (`start + block == total_samples`).
+    let max_frame_est = if meta.max_frame > 0u64 {
+        meta.max_frame
+    } else {
+        std.num.max<u64>(meta.max_block.saturating_mul(frame_bytes).saturating_add(4096u64), 65_536u64)
+    }
+    let tail_want = if meta.max_frame > 0u64 {
+        meta.max_frame.saturating_add(16u64)
+    } else {
+        std.num.max<u64>(max_frame_est.saturating_add(16u64), 262_144u64)
+    }
+    let tail_window = std.num.min<u64>(tail_want, n - frame0_end)
+    let tail_start = n - tail_window
+    let last_frame_pos: u64 = 0u64
+    let last_frame_start_sample: u64 = 0u64
+    let last_frame_samples: u64 = 0u64
+    let found_last = false
+
+    let scan = tail_start
+    while scan < n {
+        let .Some(rel) = std.bytes.find_byte_opt(flac_bytes[scan..n], 0xFFu8) else {
+            break
+        }
+        let cand = scan + rel
+        scan = cand + 1u64
+        if cand + 1u64 >= n || (flac_bytes[cand + 1u64] & 0xFEu8) != 0xF8u8 {
+            continue
+        }
+        let .Some(cand_hdr) = parse_flac_frame_header(flac_bytes, cand, meta) else {
+            continue
+        }
+        if cand_hdr.variable != variable_mode {
+            continue
+        }
+        let .Some(cand_start) = flac_frame_start_sample(cand_hdr, meta, sample_numbered) else {
+            continue
+        }
+        if cand_start > meta.total_samples || cand_hdr.block != meta.total_samples - cand_start {
+            continue
+        }
+        let ok_last = try {
+            let _ = dec.decode_frame_into(flac_bytes[cand..n], mut frame_pcm)?
+            true
+        } catch {
+            flac.Error.Truncated
+            | flac.Error.Malformed
+            | flac.Error.ChecksumMismatch
+            | flac.Error.Unsupported
+            | flac.Error.OutputTooLarge
+            | flac.Error.InvalidInput => false
+        }
+        if ok_last && frame_pcm.len() / frame_bytes == cand_hdr.block {
+            last_frame_pos = cand
+            last_frame_start_sample = cand_start
+            last_frame_samples = cand_hdr.block
+            found_last = true
+            break
+        }
+    }
+    if !found_last {
+        return (.Corrupt, dec0_samples, [])
+    }
+
+    accumulate_frame_into_buckets(
+        mut raw_peaks,
+        frame_pcm.view_of(),
+        last_frame_start_sample,
+        last_frame_samples,
+        meta.total_samples,
+        ch,
+        sample_bytes,
+        frame_bytes,
+        full_scale,
+    )
+    let fl_first_bar = std.num.min<u64>((last_frame_start_sample * bar_count) / meta.total_samples, bar_count - 1u64)
+    for b in fl_first_bar..bar_count {
+        bar_hit[b] = true
+    }
+
+    // 3. Sample 1 verified frame per remaining bar (at most 96 frames total!).
+    let search_span = std.num.min<u64>(max_frame_est.saturating_mul(2u64), n - meta.audio_start)
+    for bar in 0u64..bar_count {
+        if bar_hit[bar] {
+            continue
+        }
+        let target_sample = ((bar * 2u64 + 1u64) * meta.total_samples) / (bar_count * 2u64)
+        let est_pos = estimate_flac_sample_offset(
+            target_sample,
+            meta,
+            seek_points,
+            last_frame_pos,
+            last_frame_start_sample,
+        )
+        let fwd_start = std.num.clamp<u64>(est_pos, frame0_end, last_frame_pos)
+        let fwd_end = if search_span < last_frame_pos - fwd_start {
+            fwd_start + search_span
+        } else {
+            last_frame_pos
+        }
+
+        let pk_opt = sample_one_flac_frame_in_window(
+            flac_bytes,
+            fwd_start,
+            fwd_end,
+            last_frame_pos,
+            meta,
+            variable_mode,
+            sample_numbered,
+            mut dec,
+            mut frame_pcm,
+            ch,
+            sample_bytes,
+            frame_bytes,
+            full_scale,
+        )
+        let final_pk = match pk_opt {
+            .Some(pk) => pk
+            .None => {
+                // Local backward fallback for VBR frames straddling `est_pos` near `last_frame_pos`.
+                let bwd_start = if search_span < fwd_start - frame0_end {
+                    fwd_start - search_span
+                } else {
+                    frame0_end
+                }
+                let .Some(pk) = sample_one_flac_frame_in_window(
+                    flac_bytes,
+                    bwd_start,
+                    fwd_start,
+                    last_frame_pos,
+                    meta,
+                    variable_mode,
+                    sample_numbered,
+                    mut dec,
+                    mut frame_pcm,
+                    ch,
+                    sample_bytes,
+                    frame_bytes,
+                    full_scale,
+                ) else {
+                    return (.Corrupt, dec0_samples, [])
+                }
+                pk
+            }
+        }
+        if final_pk > raw_peaks[bar] {
+            raw_peaks[bar] = final_pk
+        }
+    }
+
+    (.Decoded, meta.total_samples, normalize_raw_peaks(raw_peaks.view_of()))
+}
+
+/// Streams a native `fLaC` track using `flac.Decoder.decode_frame_into` with a single reusable
+/// frame PCM buffer (~16-64 KiB) directly into `bar_count` whole-track waveform buckets.
+/// Uses exact sequential streaming for `<= 192` frames or unknown-length streams, and switches
+/// to verified 96-bar sparse sampling for long known-length tracks (`> 192` frames).
 priv fn stream_flac_waveform_peaks(
     flac_bytes: [u8],
     meta: FlacHeaderMeta,
+    seek_points: [FlacSeekPoint],
     max_stream_pcm_bytes: u64,
     bar_count: u64,
 ) -> (FlacDecodeOutcome, u64, Vec<f32>) {
@@ -866,22 +1640,42 @@ priv fn stream_flac_waveform_peaks(
     }
 
     let known_total = meta.total_samples > 0u64
-    let raw_peaks = Vec.filled<f64>(bar_count, 0.0)
-    let unknown_frames: Vec<FlacFramePeakSummary> = []
     let frame_pcm: Vec<u8> = Vec.with_capacity<u8>(std.num.min<u64>(dec.max_frame_bytes(), 262_144u64))
 
+    // For long known-length tracks (> 192 frames), validate first + last frames and sample 1 frame/bar.
+    if known_total && meta.max_block > 0u64 {
+        let est_frames = (meta.total_samples + meta.max_block - 1u64) / meta.max_block
+        if est_frames > FLAC_SPARSE_FRAME_THRESHOLD {
+            return sample_long_flac_waveform_peaks(
+                flac_bytes,
+                meta,
+                seek_points,
+                mut dec,
+                mut frame_pcm,
+                ch,
+                sample_bytes,
+                frame_bytes,
+                full_scale,
+                bar_count,
+            )
+        }
+    }
+
+    let raw_peaks = Vec.filled<f64>(bar_count, 0.0)
+    let unknown_frames: Vec<FlacFramePeakSummary> = []
     let n = flac_bytes.len()
     let pos = meta.audio_start
     let frames_decoded: u64 = 0u64
     let samples_decoded: u64 = 0u64
     let streamed_pcm_bytes: u64 = 0u64
     let variable_mode = false
+    let carried_hdr: Option<FlacFrameHeader> = parse_flac_frame_header(flac_bytes, pos, meta)
 
     while pos < n {
         if known_total && samples_decoded >= meta.total_samples {
             return (.Corrupt, samples_decoded, [])
         }
-        let .Some(hdr) = parse_flac_frame_header(flac_bytes, pos, meta) else {
+        let .Some(hdr) = carried_hdr else {
             return (.Corrupt, samples_decoded, [])
         }
         if frames_decoded == 0u64 {
@@ -907,84 +1701,18 @@ priv fn stream_flac_waveform_peaks(
         } else {
             frames_decoded + 1u64
         }
-        let remaining = n - pos
-        let min_frame_len = std.num.max<u64>(hdr.header_len.saturating_add(2u64), meta.min_frame)
-        let min_end = if min_frame_len < remaining {
-            pos + min_frame_len
-        } else {
-            n
-        }
-        let max_end = if meta.max_frame > 0u64 && meta.max_frame <= remaining {
-            pos + meta.max_frame
-        } else {
-            n
-        }
-        let scan_limit = if max_end < n { max_end + 1u64 } else { n }
-        let scan = min_end
-        let matched_end: Option<u64> = .None
-
-        while scan < scan_limit {
-            let .Some(rel) = std.bytes.find_byte_opt(flac_bytes[scan..scan_limit], 0xFFu8) else {
-                break
-            }
-            let cand = scan + rel
-            scan = cand + 1u64
-            if cand + 1u64 >= n || (flac_bytes[cand + 1u64] & 0xFEu8) != 0xF8u8 {
-                continue
-            }
-            let .Some(next_hdr) = parse_flac_frame_header(flac_bytes, cand, meta) else {
-                continue
-            }
-            if next_hdr.variable != variable_mode || next_hdr.number != next_expected {
-                continue
-            }
-            let ok_pkt = try {
-                let _ = dec.decode_frame_into(flac_bytes[pos..cand], mut frame_pcm)?
-                true
-            } catch {
-                flac.Error.Truncated
-                | flac.Error.Malformed
-                | flac.Error.ChecksumMismatch
-                | flac.Error.Unsupported
-                | flac.Error.OutputTooLarge
-                | flac.Error.InvalidInput => false
-            }
-            if ok_pkt {
-                matched_end = .Some(cand)
-                break
-            }
-        }
-
-        let next_pos = match matched_end {
-            .Some(end_pos) => end_pos
-            .None => {
-                // Final frame reaching EOF (or bounded by max_frame if malformed).
-                if max_end < n {
-                    return (.Corrupt, samples_decoded, [])
-                }
-                let ok_last = try {
-                    let _ = dec.decode_frame_into(flac_bytes[pos..n], mut frame_pcm)?
-                    true
-                } catch {
-                    flac.Error.Truncated
-                    | flac.Error.Malformed
-                    | flac.Error.ChecksumMismatch
-                    | flac.Error.Unsupported
-                    | flac.Error.OutputTooLarge
-                    | flac.Error.InvalidInput => false
-                }
-                if !ok_last {
-                    return (.Corrupt, samples_decoded, [])
-                }
-                n
-            }
-        }
-
-        if next_pos != n && hdr.block < meta.min_block {
-            return (.Corrupt, samples_decoded, [])
-        }
-        let decoded_samples = frame_pcm.len() / frame_bytes
-        if decoded_samples != hdr.block {
+        let .Some((next_pos, next_hdr_opt, decoded_samples)) = decode_flac_frame_at(
+            flac_bytes,
+            pos,
+            n,
+            hdr,
+            meta,
+            variable_mode,
+            next_expected,
+            mut dec,
+            mut frame_pcm,
+            frame_bytes,
+        ) else {
             return (.Corrupt, samples_decoded, [])
         }
 
@@ -1018,6 +1746,7 @@ priv fn stream_flac_waveform_peaks(
         }
 
         pos = next_pos
+        carried_hdr = next_hdr_opt
         samples_decoded += decoded_samples
         streamed_pcm_bytes += this_pcm_bytes
         frames_decoded += 1u64
@@ -1046,36 +1775,32 @@ priv fn stream_flac_waveform_peaks(
     (.Decoded, samples_decoded, normalize_raw_peaks(raw_peaks.view_of()))
 }
 
+priv enum FlacPreviewAttempt {
+    Ready(PeekPreview),
+    CorruptHeader,
+    CorruptAudio,
+}
+
 priv fn build_flac_preview(bytes: [u8]) -> PeekPreview {
     build_flac_preview_with_cap(bytes, PEEK_MAX_FLAC_PCM_BYTES)
 }
 
-priv fn try_decode_flac_preview(flac_bytes: [u8], max_pcm_bytes: u64) -> Option<PeekPreview> {
+priv fn try_decode_flac_preview(flac_bytes: [u8], max_pcm_bytes: u64) -> FlacPreviewAttempt {
     if flac_bytes.len() < 42u64 {
-        return .None
+        return .CorruptHeader
     }
-    let info = try {
-        flac.probe(flac_bytes)?
-    } catch {
-        flac.Error.Truncated
-        | flac.Error.Malformed
-        | flac.Error.ChecksumMismatch
-        | flac.Error.Unsupported
-        | flac.Error.OutputTooLarge
-        | flac.Error.InvalidInput => return .None
+    let .Some(parsed) = parse_flac_metadata(flac_bytes) else {
+        return .CorruptHeader
     }
-    let .Some(meta) = parse_flac_stream_header_meta(flac_bytes) else {
-        return .None
-    }
-
-    let (title, artist, album) = parse_flac_vorbis_tags(flac_bytes)
-    let total_samples = info.samples_per_channel
+    let meta = parsed.meta
+    let total_samples = meta.total_samples
     let waveform_peaks: Vec<f32> = []
     let waveform_available = false
 
     let (outcome, decoded_samples, streamed_peaks) = stream_flac_waveform_peaks(
         flac_bytes,
         meta,
+        parsed.seek_points.view_of(),
         max_pcm_bytes,
         FLAC_WAVEFORM_BARS,
     )
@@ -1088,25 +1813,25 @@ priv fn try_decode_flac_preview(flac_bytes: [u8], max_pcm_bytes: u64) -> Option<
             waveform_available = true
         }
         .ExceedsCap => {}
-        .Corrupt => return .None
+        .Corrupt => return .CorruptAudio
     }
 
-    let sr = info.format.sample_rate.to_u64()
+    let sr = meta.sample_rate.to_u64()
     let duration_ms = if sr > 0u64 {
         (total_samples / sr) * 1000u64 + ((total_samples % sr) * 1000u64) / sr
     } else {
         0u64
     }
 
-    .Some(PeekPreview.FlacPreview {
-        sample_rate: info.format.sample_rate,
-        channels: info.format.channels,
-        bits_per_sample: info.format.bits_per_sample,
+    .Ready(PeekPreview.FlacPreview {
+        sample_rate: meta.sample_rate,
+        channels: meta.channels,
+        bits_per_sample: meta.bits_per_sample,
         total_samples,
         duration_ms,
-        title,
-        artist,
-        album,
+        title: move parsed.title,
+        artist: move parsed.artist,
+        album: move parsed.album,
         waveform_available,
         waveform_peaks,
     })
@@ -1116,14 +1841,16 @@ priv fn build_flac_preview_with_cap(bytes: [u8], max_pcm_bytes: u64) -> PeekPrev
     let raw_flac = strip_leading_id3v2(bytes)
     let without_id3v1 = strip_trailing_id3v1(raw_flac)
     if without_id3v1.len() < raw_flac.len() {
-        if try_decode_flac_preview(without_id3v1, max_pcm_bytes) is .Some(preview) {
-            return preview
+        match try_decode_flac_preview(without_id3v1, max_pcm_bytes) {
+            .Ready(preview) => return preview
+            .CorruptHeader => return build_binary_preview(bytes, "Corrupt FLAC audio")
+            .CorruptAudio => ()
         }
     }
-    if try_decode_flac_preview(raw_flac, max_pcm_bytes) is .Some(preview) {
-        return preview
+    match try_decode_flac_preview(raw_flac, max_pcm_bytes) {
+        .Ready(preview) => preview
+        .CorruptHeader | .CorruptAudio => build_binary_preview(bytes, "Corrupt FLAC audio")
     }
-    build_binary_preview(bytes, "Corrupt FLAC audio")
 }
 
 priv fn build_text_preview(bytes: [u8]) -> PeekPreview {
@@ -1417,12 +2144,34 @@ priv fn is_likely_utf8_text(bytes: [u8], allow_truncated_tail: bool) -> bool {
     if !std.bytes.is_valid_utf8_range(bytes, 0u64, check_len) {
         return false
     }
-    for i in 0u64..check_len {
+    let i: u64 = 0u64
+    if check_len >= 32u64 {
+        let v_sp = std.simd.u8x32.splat(0x20u8)
+        let v_tab = std.simd.u8x32.splat(0x09u8)
+        let v_lf = std.simd.u8x32.splat(0x0Au8)
+        let v_ff = std.simd.u8x32.splat(0x0Cu8)
+        let v_cr = std.simd.u8x32.splat(0x0Du8)
+        while i + 32u64 <= check_len {
+            let v = std.simd.u8x32.load_slice(bytes, i)
+            let c0 = std.simd.boolx32.bitmask(v < v_sp)
+            if c0 != 0u32 {
+                let allowed = std.simd.boolx32.bitmask(v == v_tab)
+                    | std.simd.boolx32.bitmask(v == v_lf)
+                    | std.simd.boolx32.bitmask(v == v_ff)
+                    | std.simd.boolx32.bitmask(v == v_cr)
+                if (c0 & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 {
+                    return false
+                }
+            }
+            i += 32u64
+        }
+    }
+    while i < check_len {
         let b = bytes[i]
-        if b == 0u8 { return false }
         if b < 0x20u8 && b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 && b != 0x0Cu8 {
             return false
         }
+        i += 1u64
     }
     true
 }
@@ -1452,13 +2201,26 @@ priv fn validate_preview_text_bytes(bytes: [u8]) -> Option<[u8]> from { bytes } 
     .Some(stripped)
 }
 
-priv fn decode_preview_text(bytes: [u8]) -> Option<str> {
-    let stripped = validate_preview_text_bytes(bytes)?
-    try {
-        .Some(std.bytes.to_str(stripped)?)
-    } catch {
-        std.Malformed { .. } => .None
+/// Counts `'\n'` bytes in `bytes[start..bytes.len()]` using 32-byte SIMD chunks + scalar tail.
+priv fn count_newlines_simd(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let count: u64 = 0u64
+    let i = start
+    if n > i && n - i >= 32u64 {
+        let v_nl = std.simd.u8x32.splat('\n')
+        while i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(bytes, i)
+            count += std.u32.popcount(std.simd.boolx32.bitmask(v == v_nl)).to_u64()
+            i += 32u64
+        }
     }
+    while i < n {
+        if bytes[i] == '\n' {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
 }
 
 /// Scans newlines in a single pass over UTF-8 `text_bytes`, materializing at most `max_lines`
@@ -1477,6 +2239,13 @@ priv fn extract_preview_lines(
     let any_line_truncated = false
     let pos: u64 = 0u64
     while pos < n {
+        if lines.len() >= max_lines {
+            total += count_newlines_simd(text_bytes, pos)
+            if text_bytes[n - 1u64] != '\n' {
+                total += 1u64
+            }
+            break
+        }
         let line_end = match std.bytes.find_byte_opt(text_bytes[pos..n], '\n') {
             .Some(rel) => pos + rel,
             .None => n,
@@ -1487,21 +2256,19 @@ priv fn extract_preview_lines(
             line_end
         }
         total += 1u64
-        if lines.len() < max_lines {
-            let raw_line = text_bytes[pos..content_end]
-            let take_len = if raw_line.len() > max_line_bytes {
-                any_line_truncated = true
-                std.bytes.utf8_rewind_incomplete(raw_line, max_line_bytes)
-            } else {
-                raw_line.len()
-            }
-            let line_str = try {
-                std.bytes.to_str(raw_line[0u64..take_len])?
-            } catch {
-                std.Malformed { .. } => std.text.from_utf8_lossy(raw_line[0u64..take_len])
-            }
-            lines.push(move line_str)
+        let raw_line = text_bytes[pos..content_end]
+        let take_len = if raw_line.len() > max_line_bytes {
+            any_line_truncated = true
+            std.bytes.utf8_rewind_incomplete(raw_line, max_line_bytes)
+        } else {
+            raw_line.len()
         }
+        let line_str = try {
+            std.bytes.to_str(raw_line[0u64..take_len])?
+        } catch {
+            std.Malformed { .. } => std.text.from_utf8_lossy(raw_line[0u64..take_len])
+        }
+        lines.push(move line_str)
         pos = if line_end < n { line_end + 1u64 } else { n }
     }
     let total_u32 = if total > std.u32.MAX.to_u64() { std.u32.MAX } else { total.to_u32() }
@@ -1731,25 +2498,8 @@ priv fn render_md_cell_text(mut inlines: md.Inlines, cell: [u8]) -> str {
     out.finish()
 }
 
-priv fn count_words(s: str) -> u32 {
+priv fn count_words_chunk(bytes: [u8], mut in_word: bool) -> u32 {
     let words = 0u32
-    let in_word = false
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        let ws = std.bytes.is_space(b)
-        if !ws && !in_word {
-            words += 1u32
-            in_word = true
-        } else if ws {
-            in_word = false
-        }
-    }
-    words
-}
-
-priv fn count_words_bytes(bytes: [u8]) -> u32 {
-    let words = 0u32
-    let in_word = false
     for i in 0u64..bytes.len() {
         let ws = std.bytes.is_space(bytes[i])
         if !ws && !in_word {
@@ -1762,65 +2512,101 @@ priv fn count_words_bytes(bytes: [u8]) -> u32 {
     words
 }
 
-/// Scans native `fLaC` metadata blocks for VORBIS_COMMENT (type 4) and extracts TITLE/ARTIST/ALBUM.
-priv fn parse_flac_vorbis_tags(flac_bytes: [u8]) -> (str, str, str) {
-    let title = ""
-    let artist = ""
-    let album = ""
-    if flac_bytes.len() < 8u64 || !std.bytes.starts_with(flac_bytes, b"fLaC") {
-        return (title, artist, album)
-    }
-    let pos = 4u64
-    let is_last = false
-    let blocks_seen = 0u64
-    while !is_last && pos + 4u64 <= flac_bytes.len() && blocks_seen < 64u64 {
-        blocks_seen += 1u64
-        let hdr = flac_bytes[pos]
-        is_last = (hdr & 0x80u8) != 0u8
-        let kind = hdr & 0x7Fu8
-        let block_len = std.bytes.load_u24_be(flac_bytes, pos + 1u64).to_u64()
-        pos += 4u64
-        if block_len > flac_bytes.len() - pos { break }
-        if kind == 4u8 {
-            let block = flac_bytes[pos..pos + block_len]
-            return parse_vorbis_comment_block(block)
+priv fn count_md_inline_words(mut inlines: md.Inlines, text: [u8]) -> u32 {
+    let words = 0u32
+    let in_word = false
+    inlines.parse(text) { ev =>
+        match ev {
+            .Text { text: chunk }
+            | .Code { text: chunk }
+            | .Autolink { kind: _, text: chunk, safe: _ } => {
+                words += count_words_chunk(chunk, mut in_word)
+            },
+            .Break { kind: _ } => {
+                in_word = false
+            },
+            .Html { .. }
+            | .Open { .. }
+            | .Close { .. }
+            | .Link { .. }
+            | .EndLink
+            | .Image { .. }
+            | .EndImage => (),
         }
-        pos += block_len
     }
-    (title, artist, album)
+    words
 }
 
-priv fn parse_vorbis_comment_block(block: [u8]) -> (str, str, str) {
+priv fn count_md_cell_words(mut inlines: md.Inlines, cell: [u8]) -> u32 {
+    let words = 0u32
+    let in_word = false
+    inlines.parse_cell(cell) { ev =>
+        match ev {
+            .Text { text: chunk }
+            | .Code { text: chunk }
+            | .Autolink { kind: _, text: chunk, safe: _ } => {
+                words += count_words_chunk(chunk, mut in_word)
+            },
+            .Break { kind: _ } => {
+                in_word = false
+            },
+            .Html { .. }
+            | .Open { .. }
+            | .Close { .. }
+            | .Link { .. }
+            | .EndLink
+            | .Image { .. }
+            | .EndImage => (),
+        }
+    }
+    words
+}
+
+priv fn count_words(s: str) -> u32 {
+    let bytes: [u8] = s
+    count_words_bytes(bytes)
+}
+
+priv fn count_words_bytes(bytes: [u8]) -> u32 {
+    let in_word = false
+    count_words_chunk(bytes, mut in_word)
+}
+
+/// Validates RFC 9639 VORBIS_COMMENT block framing and extracts TITLE/ARTIST/ALBUM in one pass.
+priv fn parse_vorbis_comment_block_checked(block: [u8]) -> Option<(str, str, str)> {
     let title = ""
     let artist = ""
     let album = ""
-    if block.len() < 8u64 { return (title, artist, album) }
+    if block.len() < 8u64 { return .None }
     let vendor_len = std.bytes.load_u32_le(block, 0u64).to_u64()
-    if vendor_len > block.len() - 4u64 { return (title, artist, album) }
+    if vendor_len > block.len() - 8u64 { return .None }
     let pos = 4u64 + vendor_len
-    if pos + 4u64 > block.len() { return (title, artist, album) }
-    let comment_count = std.num.min<u64>(std.bytes.load_u32_le(block, pos).to_u64(), 256u64)
+    let comment_count = std.bytes.load_u32_le(block, pos).to_u64()
     pos += 4u64
+    if comment_count > (block.len() - pos) / 4u64 { return .None }
 
-    for _idx in 0u64..comment_count {
-        if pos + 4u64 > block.len() { break }
+    for idx in 0u64..comment_count {
+        if block.len() - pos < 4u64 { return .None }
         let entry_len = std.bytes.load_u32_le(block, pos).to_u64()
         pos += 4u64
-        if entry_len > block.len() - pos { break }
-        let entry = block[pos..pos + entry_len]
-        pos += entry_len
-        if std.bytes.find_byte_opt(entry, '=') is .Some(eq_pos) {
-            let val_slice = entry[eq_pos + 1u64..entry.len()]
-            if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq_pos, "TITLE") && title.is_empty() {
-                title = std.text.from_utf8_lossy(val_slice).trim()
-            } else if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq_pos, "ARTIST") && artist.is_empty() {
-                artist = std.text.from_utf8_lossy(val_slice).trim()
-            } else if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq_pos, "ALBUM") && album.is_empty() {
-                album = std.text.from_utf8_lossy(val_slice).trim()
+        if entry_len > block.len() - pos { return .None }
+        if idx < 256u64 && (title.is_empty() || artist.is_empty() || album.is_empty()) {
+            let entry = block[pos..pos + entry_len]
+            if std.bytes.find_byte_opt(entry, '=') is .Some(eq_pos) {
+                let val_slice = entry[eq_pos + 1u64..entry.len()]
+                if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq_pos, "TITLE") && title.is_empty() {
+                    title = std.text.from_utf8_lossy(val_slice).trim()
+                } else if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq_pos, "ARTIST") && artist.is_empty() {
+                    artist = std.text.from_utf8_lossy(val_slice).trim()
+                } else if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq_pos, "ALBUM") && album.is_empty() {
+                    album = std.text.from_utf8_lossy(val_slice).trim()
+                }
             }
         }
+        pos += entry_len
     }
-    (title, artist, album)
+    if pos != block.len() { return .None }
+    .Some((title, artist, album))
 }
 
 priv fn read_signed_pcm_sample(pcm_le: [u8], off: u64, sample_bytes: u64) -> i64 {

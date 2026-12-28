@@ -203,3 +203,74 @@ test "verify: directional navigation never produces out-of-bounds or self indice
         ok
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_hit_test_single_or_none_noalloc(
+    zones: [Rect],
+    cursor: Point,
+    rad: i32,
+    allow_multi: bool,
+) -> SnapSelection {
+    hit_test(zones, cursor, rad, allow_multi)
+}
+
+test "hit_test defers Vec allocation for 0/1 match and hit_test_mask achieves 0 allocs with full parity" {
+    let wa = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let zones = resolve_zones(preset_four_grid(), wa)
+
+    // 0 matches and 1 match MUST allocate 0 bytes even when allow_multi_zone == true!
+    assert run_hit_test_single_or_none_noalloc(zones, Point { x: -50, y: -50 }, 20, true).is_none()
+    assert run_hit_test_single_or_none_noalloc(zones, Point { x: 300, y: 200 }, 20, true)
+        == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+
+    // hit_test_mask is strictly @budget(max_heap_allocs: 0) even for 2-zone and 4-zone intersections!
+    let m0 = hit_test_mask(zones, Point { x: -50, y: -50 }, 20, true)
+    assert m0.is_empty() && m0.mask == 0u64
+
+    let m1 = hit_test_mask(zones, Point { x: 300, y: 200 }, 20, true)
+    assert m1.count == 1u8 && m1.mask == 1u64 && m1.contains(0u64) && m1.rect == zones[0u64]
+
+    let m2 = hit_test_mask(zones, Point { x: 960, y: 250 }, 20, true)
+    assert m2.count == 2u8 && m2.mask == 0b11u64 && m2.rect == rect_union(zones[0u64], zones[1u64])
+
+    let m4 = hit_test_mask(zones, Point { x: 960, y: 540 }, 20, true)
+    assert m4.count == 4u8 && m4.mask == 0b1111u64 && m4.rect == rect_union(zones[0u64], zones[3u64])
+
+    let ms = hit_test_mask(zones, Point { x: 955, y: 250 }, 20, false)
+    assert ms.count == 1u8 && ms.mask == 1u64 && ms.rect == zones[0u64]
+}
+
+test "verify: hit_test_mask matches hit_test identically on <= 64 zones" {
+    verify.property(seed: 808, trials: 300) { mut t =>
+        let count = t.uint_span(0u64, 12u64)
+        let zones: Vec<Rect> = []
+        for _i in 0u64..count {
+            zones.push(Rect {
+                x: t.int_span(-500, 2000).to_i32()
+                y: t.int_span(-500, 1500).to_i32()
+                w: t.int_span(-2, 800).to_i32()
+                h: t.int_span(-2, 800).to_i32()
+            })
+        }
+        let cursor = Point {
+            x: t.int_span(-800, 2800).to_i32()
+            y: t.int_span(-800, 2300).to_i32()
+        }
+        let rad = t.int_span(-10, 150).to_i32()
+        let multi = t.bool()
+
+        let sel = hit_test(zones, cursor, rad, multi)
+        let hm = hit_test_mask(zones, cursor, rad, multi)
+        match sel {
+            .None => hm.count == 0u8 && hm.mask == 0u64
+            .Single { index, rect } => hm.count == 1u8 && hm.mask == (1u64 << index) && hm.rect == rect
+            .Multi { indices, rect } => {
+                let want_mask: u64 = 0u64
+                for idx in indices {
+                    want_mask = want_mask | (1u64 << idx)
+                }
+                hm.count.to_u64() == indices.len() && hm.mask == want_mask && hm.rect == rect
+            }
+        }
+    }
+}

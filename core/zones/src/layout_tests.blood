@@ -386,3 +386,46 @@ test "verify: resolved canvas and preset zones stay positive and inside work_are
         ok
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_zone_count_and_resolve_into_noalloc(
+    layout: ZoneLayout,
+    wa: Rect,
+    mut out: Vec<Rect>,
+) -> u64 {
+    resolve_zones_into(layout, wa, mut out)
+    zone_count(layout)
+}
+
+test "resolve_zones_into and zone_count achieve 0 heap allocs on standard grids and preserve >=64 IDs" {
+    let wa = Rect { x: 0, y: 0, w: 3840, h: 2160 }
+    let scratch: Vec<Rect> = Vec.with_capacity(16u64)
+    for p in builtin_presets() {
+        let expected = resolve_zones(p, wa)
+        let cnt = run_zone_count_and_resolve_into_noalloc(p, wa, mut scratch)
+        assert cnt == expected.len()
+        assert scratch == expected
+    }
+
+    // Non-contiguous IDs >= 64 fall back to heap sorting and match exact ascending ID order.
+    let high_ids = ZoneLayout {
+        id: "high-ids"
+        name: "High IDs"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 2u32
+            row_pct: [10_000u32]
+            col_pct: [6000u32, 4000u32]
+            cell_child_map: [[100u32, 70u32]]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    assert zone_count(high_ids) == 2u64
+    resolve_zones_into(high_ids, Rect { x: 0, y: 0, w: 1000, h: 500 }, mut scratch)
+    assert scratch == [
+        Rect { x: 600, y: 0, w: 400, h: 500 },
+        Rect { x: 0, y: 0, w: 600, h: 500 },
+    ]
+}

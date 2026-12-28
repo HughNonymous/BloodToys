@@ -435,3 +435,79 @@ test "verify: ColorHistory never exceeds capacity and has no duplicates" {
         true
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_loupe_into_noalloc(
+    bgra: [u8],
+    w: u32,
+    h: u32,
+    cx: i32,
+    cy: i32,
+    dim: u32,
+    scale: u32,
+    mut rgba: Vec<u8>,
+) -> LoupeGridMeta {
+    build_loupe_grid_into(bgra, w, h, cx, cy, dim, scale, mut rgba)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_history_push_noalloc(mut h: ColorHistory, c: Rgb8) {
+    h.push(c)
+}
+
+test "SRGB_U8_TO_LINEAR_F64 LUT matches exact f64 transfer formula across all 256 values" {
+    for i in 0u64..256u64 {
+        let s = i.to_f64() / 255.0
+        let expected = if s <= 0.04045 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+        let got = SRGB_U8_TO_LINEAR_F64[i]
+        assert (got - expected).abs() <= 1e-15
+    }
+    let oled_ref = 0.2126 * SRGB_U8_TO_LINEAR_F64[9u64]
+        + 0.7152 * SRGB_U8_TO_LINEAR_F64[10u64]
+        + 0.0722 * SRGB_U8_TO_LINEAR_F64[13u64]
+    assert (OLED_DARK_LUM - oled_ref).abs() <= 1e-15
+}
+
+test "build_loupe_grid_into and ColorHistory.push achieve 0 heap allocs in steady state" {
+    let w = 20u32
+    let h = 20u32
+    let bgra = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            bgra[off] = (200u32 - y).to_u8()
+            bgra[off + 1u64] = (50u32 + x).to_u8()
+            bgra[off + 2u64] = (10u32 + x * 5u32).to_u8()
+            bgra[off + 3u64] = 255u8
+        }
+    }
+
+    // Verify bit-for-bit parity across multiple scales (scalar tail, exact SIMD multiple, non-multiple).
+    let scales: [u32; 5] = [1u32, 3u32, 4u32, 13u32, 17u32]
+    let reusable: Vec<u8> = []
+    for sc in scales {
+        let ref_grid = build_loupe_grid(bgra.view_of(), w, h, 10i32, 10i32, 15u32, sc)
+        let meta1 = build_loupe_grid_into(bgra.view_of(), w, h, 10i32, 10i32, 15u32, sc, mut reusable)
+        assert meta1.texture_width == ref_grid.texture_width
+        assert meta1.texture_height == ref_grid.texture_height
+        assert meta1.center_color == ref_grid.center_color
+        assert reusable == ref_grid.rgba
+
+        // Second call with pre-sized buffer MUST do 0 heap allocations!
+        let meta2 = run_loupe_into_noalloc(bgra.view_of(), w, h, 10i32, 10i32, 15u32, sc, mut reusable)
+        assert meta2 == meta1
+        assert reusable == ref_grid.rgba
+    }
+
+    // ColorHistory.push at capacity MUST do 0 heap allocations for both deduplication and eviction.
+    let hist = ColorHistory.with_capacity(4u64)
+    hist.push(Rgb8.new(1u8, 2u8, 3u8))
+    hist.push(Rgb8.new(4u8, 5u8, 6u8))
+    hist.push(Rgb8.new(7u8, 8u8, 9u8))
+    hist.push(Rgb8.new(10u8, 11u8, 12u8))
+    run_history_push_noalloc(mut hist, Rgb8.new(1u8, 2u8, 3u8))
+    assert hist.items[0u64] == Rgb8.new(1u8, 2u8, 3u8)
+    run_history_push_noalloc(mut hist, Rgb8.new(99u8, 88u8, 77u8))
+    assert hist.items[0u64] == Rgb8.new(99u8, 88u8, 77u8)
+    assert hist.len() == 4u64
+}

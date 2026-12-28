@@ -74,11 +74,11 @@ pub fn validate_layout(layout: ZoneLayout) fails { EditorError } {
                     fail EditorError.InvalidLayout { message: "cell_child_map column count does not match cols" }
                 }
             }
-            if collect_grid_zone_bounds_checked(
+            if !grid_zone_bounds_valid(
                 rows.to_u64(),
                 cols.to_u64(),
                 cell_child_map.view_of(),
-            ) is .None {
+            ) {
                 fail EditorError.InvalidLayout {
                     message: "every grid zone ID must occupy a complete filled rectangle"
                 }
