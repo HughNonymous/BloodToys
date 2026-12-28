@@ -234,7 +234,7 @@ priv fn parse_state_rule_obj(
         }
     }
     if rules_cursor is .Some(rc) {
-        parse_rules_map(rc, "$field.rules", scope, app, mut overrides)?
+        parse_rules_map(rc, "$field.rules", scope, enabled, app, mut overrides)?
     }
     StateRule { enabled, appearance: app }
 }
@@ -291,6 +291,7 @@ priv fn parse_rules_map(
     c: std.json.Cursor,
     field: str,
     scope: OverrideScope,
+    parent_enabled: bool,
     default_app: TaskbarAppearance,
     mut overrides: Vec<WindowOverrideRule>,
 ) fails { ImportError } {
@@ -313,6 +314,7 @@ priv fn parse_rules_map(
                     f.value,
                     "$field.process_name",
                     scope,
+                    parent_enabled,
                     true,
                     default_app,
                     mut overrides,
@@ -325,6 +327,7 @@ priv fn parse_rules_map(
                     f.value,
                     "$field.window_class",
                     scope,
+                    parent_enabled,
                     false,
                     default_app,
                     mut overrides,
@@ -338,6 +341,7 @@ priv fn parse_override_bucket(
     c: std.json.Cursor,
     field: str,
     scope: OverrideScope,
+    parent_enabled: bool,
     is_process: bool,
     default_app: TaskbarAppearance,
     mut overrides: Vec<WindowOverrideRule>,
@@ -381,7 +385,7 @@ priv fn parse_override_bucket(
         }
         if is_process {
             overrides.push(WindowOverrideRule {
-                enabled: true
+                enabled: parent_enabled
                 scope
                 process_name: key_name
                 window_class: ""
@@ -389,7 +393,7 @@ priv fn parse_override_bucket(
             })
         } else {
             overrides.push(WindowOverrideRule {
-                enabled: true
+                enabled: parent_enabled
                 scope
                 process_name: ""
                 window_class: key_name

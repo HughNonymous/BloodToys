@@ -10,6 +10,13 @@ pub const DEFAULT_SENSITIVITY_RADIUS: i32 = 20
 /// Default spacing in pixels between zones on built-in grid layouts.
 pub const DEFAULT_ZONE_SPACING: i32 = 16
 
+/// Maximum rows or columns accepted by grid layout validation and import.
+pub const MAX_GRID_TRACKS: u32 = 64u32
+
+/// Maximum sum of weights along a single grid axis accepted by validation and import.
+/// Preserved identically by both `split_zone` and `merge_zones`.
+pub const MAX_GRID_TOTAL_WEIGHT: u64 = 10_000_000u64
+
 /// Canvas or Grid zone layout geometry definition (FancyZones parity).
 @derive(Eq, Show)
 pub enum LayoutKind {
@@ -38,7 +45,7 @@ pub struct ZoneLayout {
     pub sensitivity_radius: i32 = DEFAULT_SENSITIVITY_RADIUS
 }
 
-/// Cell bounding box `(min_row..=max_row, min_col..=max_col)` of one grid zone ID.
+/// Cell bounding box `(min_row..=max_row, min_col..=max_col)` and cell count of one grid zone ID.
 @derive(Copy, Eq, Show)
 priv struct GridZoneBounds {
     id: u32
@@ -46,73 +53,96 @@ priv struct GridZoneBounds {
     max_row: u64
     min_col: u64
     max_col: u64
+    cell_count: u64
 }
 
-/// Extracts all distinct zone IDs present in `cell_child_map`, sorted ascending with cell bounds.
-priv fn collect_grid_zone_bounds(
+priv fn compare_grid_zone_bounds(a: GridZoneBounds, b: GridZoneBounds) -> std.Ordering {
+    if a.id < b.id {
+        .Less
+    } else if a.id > b.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Accumulates all distinct zone bounds in a single O(rows * cols) pass, sorted ascending by ID,
+/// and verifies that EVERY zone ID occupies a complete filled rectangle (no checkerboards,
+/// L-shapes, holes, disconnected islands, or jagged rows).
+priv fn collect_grid_zone_bounds_checked(
     rows: u64,
     cols: u64,
-    cell_child_map: Vec<Vec<u32>>,
-) -> Vec<GridZoneBounds> {
-    let ids: Vec<u32> = []
-    let r_lim = std.num.min(rows, cell_child_map.len())
-    for r in 0u64..r_lim {
-        let c_lim = std.num.min(cols, cell_child_map[r].len())
-        for c in 0u64..c_lim {
-            let zid = cell_child_map[r][c]
-            if !ids.contains(zid) {
-                ids.push(zid)
-            }
-        }
+    cell_child_map: [Vec<u32>],
+) -> Option<Vec<GridZoneBounds>> {
+    if rows == 0u64 || cols == 0u64 || cell_child_map.len() != rows {
+        return .None
     }
-    ids.sort()
 
-    let out: Vec<GridZoneBounds> = Vec.with_capacity(ids.len())
-    for zid in ids {
-        let min_r = rows
-        let max_r = 0u64
-        let min_c = cols
-        let max_c = 0u64
-        let found = false
-        for r in 0u64..r_lim {
-            let c_lim = std.num.min(cols, cell_child_map[r].len())
-            for c in 0u64..c_lim {
-                if cell_child_map[r][c] == zid {
-                    if !found {
-                        min_r = r
-                        max_r = r
-                        min_c = c
-                        max_c = c
-                        found = true
-                    } else {
-                        if r < min_r { min_r = r }
-                        if r > max_r { max_r = r }
-                        if c < min_c { min_c = c }
-                        if c > max_c { max_c = c }
-                    }
+    let out: Vec<GridZoneBounds> = []
+    let id_to_idx: Map<u32, u64> = Map.new()
+
+    for r in 0u64..rows {
+        if cell_child_map[r].len() != cols {
+            return .None
+        }
+        for c in 0u64..cols {
+            let zid = cell_child_map[r][c]
+            match id_to_idx.lookup(zid) {
+                .Some(idx) => {
+                    let b = out[idx]
+                    if r < b.min_row { b.min_row = r }
+                    if r > b.max_row { b.max_row = r }
+                    if c < b.min_col { b.min_col = c }
+                    if c > b.max_col { b.max_col = c }
+                    b.cell_count = b.cell_count + 1u64
+                    out[idx] = b
+                }
+                .None => {
+                    let idx = out.len()
+                    id_to_idx.insert(zid, idx)
+                    out.push(GridZoneBounds {
+                        id: zid
+                        min_row: r
+                        max_row: r
+                        min_col: c
+                        max_col: c
+                        cell_count: 1u64
+                    })
                 }
             }
         }
-        if found {
-            out.push(GridZoneBounds {
-                id: zid
-                min_row: min_r
-                max_row: max_r
-                min_col: min_c
-                max_col: max_c
-            })
+    }
+
+    if out.is_empty() {
+        return .None
+    }
+
+    // Because every cell holds exactly one zone ID, each zone occupies a complete filled
+    // rectangle if and only if its cell_count equals its bounding-box area.
+    for i in 0u64..out.len() {
+        let b = out[i]
+        let expected_cells = (b.max_row - b.min_row + 1u64) * (b.max_col - b.min_col + 1u64)
+        if b.cell_count != expected_cells {
+            return .None
         }
     }
-    out
+
+    out.sort_by(compare_grid_zone_bounds)
+    .Some(move out)
 }
 
-/// Computes `(cell_starts, cell_ends)` in work-area coordinates along one grid axis,
-/// gracefully scaling down excessive spacing so every cell stays positive and inside `work_area`.
+/// Computes `(cell_starts, cell_ends)` in work-area coordinates along one grid axis.
+///
+/// - Overflow-safe for arbitrary `u32` weights (even `u32.MAX` across thousands of tracks) and
+///   `i32.MAX` work areas via exact `mul_div_round_u64`.
+/// - Reserves at least 1px per track whenever `wa_len >= count` so skewed ratios like `[1, 9999]`
+///   on `100px` resolve cleanly to `[1, 99]` with zero overlap.
+/// - Gracefully scales down excessive spacing so every cell stays positive and inside `work_area`.
 priv fn compute_grid_axis_tracks(
     wa_start: i64,
     wa_len: i64,
     count: u64,
-    pcts: Vec<u32>,
+    pcts: [u32],
     show_spacing: bool,
     spacing: i32,
 ) -> (Vec<i64>, Vec<i64>) {
@@ -132,51 +162,44 @@ priv fn compute_grid_axis_tracks(
     }
 
     let avail = wa_len - (n_i64 + 1i64) * eff_s
+    let avail_u64 = avail.to_u64()
+    let reserve_min_one = avail >= n_i64
 
-    // Build normalized cumulative weights; fall back to uniform weights if missing or zero-sum.
-    let weights: Vec<i64> = Vec.with_capacity(count)
-    let total_w = 0i64
+    // Accumulate exact u64 weights; fall back to uniform weights if mismatched length or zero-sum.
+    let weights: Vec<u64> = Vec.with_capacity(count)
+    let total_w: u64 = 0u64
     let valid_pcts = pcts.len() == count
     if valid_pcts {
         for i in 0u64..count {
-            let w = pcts[i].to_i64()
+            let w = pcts[i].to_u64()
             weights.push(w)
             total_w = total_w + w
         }
     }
-    if !valid_pcts || total_w <= 0i64 {
+    if !valid_pcts || total_w == 0u64 {
         weights.clear()
-        total_w = n_i64
+        total_w = count
         for _i in 0u64..count {
-            weights.push(1i64)
-        }
-    } else if total_w > 1_000_000_000i64 {
-        // Scale down adversarial huge weights so `next_cum * avail` stays strictly within i64.
-        let scaled_total = 0i64
-        for i in 0u64..count {
-            let sw = weights[i] / 1024i64
-            weights[i] = sw
-            scaled_total = scaled_total + sw
-        }
-        if scaled_total > 0i64 {
-            total_w = scaled_total
-        } else {
-            weights.clear()
-            total_w = n_i64
-            for _i in 0u64..count {
-                weights.push(1i64)
-            }
+            weights.push(1u64)
         }
     }
 
-    let cum = 0i64
-    let prev_pos = 0i64
+    let cum: u64 = 0u64
+    let prev_pos: i64 = 0i64
     for i in 0u64..count {
         let next_cum = cum + weights[i]
         let next_pos = if i + 1u64 == count {
             avail
         } else {
-            round_div_i64(next_cum * avail, total_w)
+            let raw_pos = mul_div_round_u64(next_cum, avail_u64, total_w).to_i64()
+            if reserve_min_one {
+                let remaining_after = (count - 1u64 - i).to_i64()
+                let min_pos = prev_pos + 1i64
+                let max_pos = avail - remaining_after
+                std.num.clamp(raw_pos, min_pos, max_pos)
+            } else {
+                std.num.clamp(raw_pos, prev_pos, avail)
+            }
         }
         let gap_before = (i.to_i64() + 1i64) * eff_s
         starts.push(wa_start + gap_before + prev_pos)
@@ -189,6 +212,9 @@ priv fn compute_grid_axis_tracks(
 
 /// Resolves a `ZoneLayout` (Canvas or Grid, including merged multi-cell grid zones and
 /// outer/inner spacing) into concrete pixel rectangles strictly contained within `work_area`.
+///
+/// Rejects malformed or non-rectangular grid maps (such as checkerboards or L-shapes) by
+/// returning an empty vector instead of overlapping bounding boxes.
 pub fn resolve_zones(layout: ZoneLayout, work_area: Rect) -> Vec<Rect> {
     if work_area.is_empty() {
         return []
@@ -202,19 +228,13 @@ pub fn resolve_zones(layout: ZoneLayout, work_area: Rect) -> Vec<Rect> {
             out
         }
         LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
-            let r_count = std.num.min(rows.to_u64(), cell_child_map.len())
-            let max_row_w = 0u64
-            for r in 0u64..r_count {
-                if cell_child_map[r].len() > max_row_w {
-                    max_row_w = cell_child_map[r].len()
-                }
-            }
-            let c_count = std.num.min(cols.to_u64(), max_row_w)
-            if r_count == 0u64 || c_count == 0u64 {
-                return []
-            }
-            let bounds = collect_grid_zone_bounds(r_count, c_count, cell_child_map)
-            if bounds.is_empty() {
+            let r_count = rows.to_u64()
+            let c_count = cols.to_u64()
+            let .Some(bounds) = collect_grid_zone_bounds_checked(
+                r_count,
+                c_count,
+                cell_child_map.view_of(),
+            ) else {
                 return []
             }
 
@@ -222,7 +242,7 @@ pub fn resolve_zones(layout: ZoneLayout, work_area: Rect) -> Vec<Rect> {
                 work_area.x.to_i64(),
                 work_area.w.to_i64(),
                 c_count,
-                col_pct,
+                col_pct.view_of(),
                 show_spacing,
                 spacing,
             )
@@ -230,7 +250,7 @@ pub fn resolve_zones(layout: ZoneLayout, work_area: Rect) -> Vec<Rect> {
                 work_area.y.to_i64(),
                 work_area.h.to_i64(),
                 r_count,
-                row_pct,
+                row_pct.view_of(),
                 show_spacing,
                 spacing,
             )
@@ -254,12 +274,15 @@ pub fn resolve_zones(layout: ZoneLayout, work_area: Rect) -> Vec<Rect> {
     }
 }
 
-/// Returns the number of distinct zones defined by `layout`.
+/// Returns the number of distinct valid zones defined by `layout` (`0` for invalid grid maps).
 pub fn zone_count(layout: ZoneLayout) -> u64 {
     match layout.kind {
         LayoutKind.Canvas { zones, .. } => zones.len()
         LayoutKind.Grid { rows, cols, cell_child_map, .. } => {
-            collect_grid_zone_bounds(rows.to_u64(), cols.to_u64(), cell_child_map).len()
+            match collect_grid_zone_bounds_checked(rows.to_u64(), cols.to_u64(), cell_child_map.view_of()) {
+                .Some(b) => b.len()
+                .None => 0u64
+            }
         }
     }
 }

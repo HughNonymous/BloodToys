@@ -22,12 +22,15 @@ pub fn AotConfig.default() -> AotConfig {
     AotConfig {}
 }
 
-/// One window currently tracked as pinned by BloodToys.
+/// One window currently tracked as pinned by BloodToys, including PID and generation
+/// so recycled HWNDs are detected before issuing `HWND_NOTOPMOST`.
 @derive(Eq, Show)
 pub struct AotEntry {
     pub hwnd: u64,
     pub was_already_topmost: bool,
     pub process_name: str,
+    pub pid: u32 = 0u32,
+    pub generation: u64 = 0u64,
 }
 
 /// Registry of windows pinned by AlwaysOnTop.
@@ -61,6 +64,32 @@ pub fn AotRegistry.is_pinned(reg: AotRegistry, hwnd: u64) -> bool {
     false
 }
 
+/// Returns `true` when `entry`'s recorded identity matches `(pid, generation)`.
+/// `pid` mismatches are checked whenever both sides are non-zero; `generation` always matches strictly.
+priv fn entry_matches_identity(entry: AotEntry, pid: u32, generation: u64) -> bool {
+    let pid_mismatch = entry.pid != 0u32 && pid != 0u32 && entry.pid != pid
+    let gen_mismatch = entry.generation != generation
+    !pid_mismatch && !gen_mismatch
+}
+
+/// Returns `true` if `hwnd` is tracked and its `(pid, generation)` matches the live window identity.
+pub fn AotRegistry.verify_identity(
+    reg: AotRegistry,
+    hwnd: u64,
+    pid: u32,
+    generation: u64,
+) -> bool {
+    if hwnd == 0u64 {
+        return false
+    }
+    for entry in reg.entries {
+        if entry.hwnd == hwnd {
+            return entry_matches_identity(entry, pid, generation)
+        }
+    }
+    false
+}
+
 /// Returns a cloned copy of the tracked entry for `hwnd`, if present.
 pub fn AotRegistry.get_cloned(reg: AotRegistry, hwnd: u64) -> Option<AotEntry> {
     for entry in reg.entries {
@@ -76,26 +105,55 @@ pub fn AotRegistry.entries_view(reg: AotRegistry) -> [AotEntry] {
     reg.entries.view_of()
 }
 
-/// Removes a closed/destroyed window from the registry without emitting an OS unpin action.
+/// Removes a closed/destroyed window from the registry in-place without emitting an OS unpin action.
 pub fn AotRegistry.remove_closed(mut reg: AotRegistry, hwnd: u64) -> bool {
     let before = reg.entries.len()
-    let kept: Vec<AotEntry> = Vec.with_capacity(before)
-    for entry in reg.entries {
-        if entry.hwnd != hwnd {
-            kept.push(entry.clone())
-        }
-    }
-    reg.entries = move kept
+    reg.entries.retain({ entry => entry.hwnd != hwnd })
     reg.entries.len() < before
 }
 
-/// Action returned by `toggle_pin` for the Win32 shell layer to execute.
+/// Records that the OS successfully pinned `target` (used with two-phase `plan_toggle`).
+pub fn AotRegistry.ack_pinned(mut reg: AotRegistry, target: AotTargetWindow) -> bool {
+    if target.hwnd == 0u64 {
+        return false
+    }
+    let _ = reg.remove_closed(target.hwnd)
+    reg.entries.push(AotEntry {
+        hwnd: target.hwnd,
+        was_already_topmost: target.was_already_topmost,
+        process_name: target.process_name.clone(),
+        pid: target.pid,
+        generation: target.generation,
+    })
+    true
+}
+
+/// Records that the OS successfully unpinned `hwnd` (or confirmed it was destroyed/recycled).
+pub fn AotRegistry.ack_unpinned(mut reg: AotRegistry, hwnd: u64) -> bool {
+    reg.remove_closed(hwnd)
+}
+
+/// Action returned by `toggle_pin` / `plan_toggle` for the Win32 shell layer to execute.
 @derive(Copy, Eq, Show)
 pub enum AotAction {
     Pin { hwnd: u64 },
     Unpin { hwnd: u64, restore_notopmost: bool },
     SuppressedGameMode,
     ExcludedApp,
+    InvalidWindow,
+}
+
+/// Commits an OS-confirmed `AotAction` produced by `plan_toggle` into `reg`.
+pub fn AotRegistry.ack_applied(
+    mut reg: AotRegistry,
+    target: AotTargetWindow,
+    action: AotAction,
+) -> bool {
+    match action {
+        AotAction.Pin { .. } => reg.ack_pinned(target),
+        AotAction.Unpin { hwnd, .. } => reg.ack_unpinned(hwnd),
+        AotAction.SuppressedGameMode | AotAction.ExcludedApp | AotAction.InvalidWindow => false,
+    }
 }
 
 /// Normalizes a Windows process name for case-insensitive comparison, stripping any `.exe` suffix.
@@ -133,23 +191,35 @@ pub struct AotTargetWindow {
     pub was_already_topmost: bool = false,
     pub process_name: str = "",
     pub in_fullscreen_game: bool = false,
+    pub pid: u32 = 0u32,
+    pub generation: u64 = 0u64,
 }
 
-/// Toggles AlwaysOnTop state for `target.hwnd`.
+/// Plans an AlwaysOnTop toggle WITHOUT committing the new pin/unpin state until `ack_pinned` /
+/// `ack_unpinned` / `ack_applied` confirms the Win32 `SetWindowPos` call succeeded.
 ///
-/// Safety invariant: if `target.was_already_topmost` was `true` when pinned, subsequent unpinning
-/// sets `restore_notopmost: false` so BloodToys never strips `WS_EX_TOPMOST` from an
-/// already-topmost system window.
-pub fn toggle_pin(
+/// Safety invariants:
+/// - Rejects `hwnd == 0` with `AotAction.InvalidWindow`.
+/// - Detects recycled HWNDs (`pid` or `generation` mismatch) and evicts the stale record BEFORE
+///   deciding pin vs unpin, so a newly recycled already-topmost window is NEVER wrongly unpinned.
+pub fn plan_toggle(
     mut reg: AotRegistry,
     target: AotTargetWindow,
     cfg: AotConfig,
 ) -> AotAction {
+    if target.hwnd == 0u64 {
+        return AotAction.InvalidWindow
+    }
+
     for i in 0u64..reg.entries.len() {
         if reg.entries[i].hwnd == target.hwnd {
-            let restore_notopmost = !reg.entries[i].was_already_topmost
+            if entry_matches_identity(reg.entries[i], target.pid, target.generation) {
+                let restore_notopmost = !reg.entries[i].was_already_topmost
+                return AotAction.Unpin { hwnd: target.hwnd, restore_notopmost }
+            }
+            // Stale recycled HWND: evict before deciding pin policy for the new window.
             let _ = reg.remove_closed(target.hwnd)
-            return AotAction.Unpin { hwnd: target.hwnd, restore_notopmost }
+            break
         }
     }
 
@@ -160,12 +230,48 @@ pub fn toggle_pin(
         return AotAction.ExcludedApp
     }
 
-    reg.entries.push(AotEntry {
-        hwnd: target.hwnd,
-        was_already_topmost: target.was_already_topmost,
-        process_name: target.process_name.clone(),
-    })
     AotAction.Pin { hwnd: target.hwnd }
+}
+
+/// Toggles AlwaysOnTop state for `target.hwnd`, immediately committing the planned action.
+///
+/// Safety invariants:
+/// - Rejects `hwnd == 0` with `AotAction.InvalidWindow`.
+/// - Evicts stale recycled HWNDs (mismatched `pid` or `generation`) before deciding pin vs unpin.
+/// - If `target.was_already_topmost` was `true` when pinned, subsequent unpinning sets
+///   `restore_notopmost: false` so BloodToys never strips `WS_EX_TOPMOST` from an
+///   already-topmost system window.
+pub fn toggle_pin(
+    mut reg: AotRegistry,
+    target: AotTargetWindow,
+    cfg: AotConfig,
+) -> AotAction {
+    let action = plan_toggle(mut reg, target, cfg)
+    let _ = reg.ack_applied(target, action)
+    action
+}
+
+/// Returns all tracked entries that must be restored to `HWND_NOTOPMOST` during shutdown WITHOUT
+/// clearing `reg` (pair with `ack_unpinned` after Win32 verifies `(hwnd, pid)` and unpins).
+pub fn pending_shutdown_unpin_identities(reg: AotRegistry) -> Vec<AotEntry> {
+    let to_restore: Vec<AotEntry> = []
+    for entry in reg.entries {
+        if !entry.was_already_topmost {
+            to_restore.push(entry.clone())
+        }
+    }
+    to_restore
+}
+
+/// Plans all tracked entries (carrying `hwnd`, `pid`, `generation`) that must be restored to
+/// `HWND_NOTOPMOST` during shutdown and clears `reg`.
+///
+/// Safety invariant: never returns entries whose `was_already_topmost` flag was `true`.
+/// Idempotent: calling twice yields an empty vector on the second call.
+pub fn plan_shutdown_unpin_identities(mut reg: AotRegistry) -> Vec<AotEntry> {
+    let to_restore = pending_shutdown_unpin_identities(reg)
+    reg.entries.clear()
+    to_restore
 }
 
 /// Plans all HWNDs that must be restored to `HWND_NOTOPMOST` during shutdown and clears `reg`.
@@ -173,13 +279,11 @@ pub fn toggle_pin(
 /// Safety invariant: never returns HWNDs whose `was_already_topmost` flag was `true`.
 /// Idempotent: calling twice yields an empty vector on the second call.
 pub fn plan_shutdown_unpin(mut reg: AotRegistry) -> Vec<u64> {
-    let to_restore: Vec<u64> = []
-    for entry in reg.entries {
-        if !entry.was_already_topmost {
-            to_restore.push(entry.hwnd)
-        }
+    let entries = plan_shutdown_unpin_identities(mut reg)
+    let to_restore: Vec<u64> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        to_restore.push(entry.hwnd)
     }
-    reg.entries.clear()
     to_restore
 }
 

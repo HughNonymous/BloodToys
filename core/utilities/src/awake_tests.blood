@@ -1,9 +1,11 @@
 /// Unit tests and `pkg/verify` property proofs for Awake state machine (`awake.blood`).
 namespace bloodtoys.utilities
 
-test "awake mode transitions, display flag, and timer expiry release mask" {
+test "awake mode transitions, ack lifecycle, retry on OS failure, and timer expiry release mask" {
     let st = AwakeState.new(true)
     assert !st.is_active()
+    assert !st.pending_apply
+    assert st.pending_flags() is .None
     assert st.current_flags() == ExecutionFlags {
         continuous: true,
         system_required: false,
@@ -12,52 +14,89 @@ test "awake mode transitions, display flag, and timer expiry release mask" {
     }
 
     // Setting Indefinite emits ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED.
-    let f1 = st.set_mode(AwakeMode.Indefinite, true)
-    assert f1 == .Some(ExecutionFlags {
+    let .Some(f1) = st.set_mode(AwakeMode.Indefinite, true) else { assert false; return }
+    assert f1 == ExecutionFlags {
         continuous: true,
         system_required: true,
         display_required: true,
         raw_win32_mask: 0x8000_0003u32,
-    })
-    // Redundant call produces no redundant OS call.
+    }
+    // Before ack_applied, applied_flags is still release and pending_flags retries!
+    assert st.pending_apply
+    assert st.applied_flags == ExecutionFlags.release()
+    assert st.pending_flags() == .Some(f1)
+
+    // Simulated SetThreadExecutionState failure -> tick retries!
+    ack_failed(mut st)
+    assert st.pending_apply
+    assert st.tick(500u64, 1_000u64) == .Some(f1)
+
+    // OS confirms apply -> redundant set_mode and non-expiring tick emit .None.
+    ack_applied(mut st, f1)
+    assert !st.pending_apply
+    assert st.applied_flags == f1
+    assert st.pending_flags() is .None
     assert st.set_mode(AwakeMode.Indefinite, true) is .None
+    assert st.tick(500u64, 1_500u64) is .None
 
     // Turning keep_screen_on off clears ES_DISPLAY_REQUIRED.
-    let f2 = st.set_mode(AwakeMode.Indefinite, false)
-    assert f2 == .Some(ExecutionFlags {
+    let .Some(f2) = st.set_mode(AwakeMode.Indefinite, false) else { assert false; return }
+    assert f2 == ExecutionFlags {
         continuous: true,
         system_required: true,
         display_required: false,
         raw_win32_mask: 0x8000_0001u32,
-    })
+    }
+    st.ack_applied(f2)
 
     // Timed mode counts down and releases cleanly on expiry.
-    assert st.set_mode(AwakeMode.Timed { remaining_ms: 5_000u64 }, true) == .Some(ExecutionFlags.for_awake(true))
+    let .Some(f3) = st.set_mode(AwakeMode.Timed { remaining_ms: 5_000u64 }, true) else { assert false; return }
+    assert f3 == ExecutionFlags.for_awake(true)
+    st.ack_applied(f3)
     assert st.tick(2_000u64, 10_000u64) is .None
     assert st.remaining_ms(10_000u64) == .Some(3_000u64)
     let expired = st.tick(3_000u64, 13_000u64)
     assert expired == .Some(ExecutionFlags.release())
     assert st.mode == AwakeMode.Off
-    assert st.tick(1_000u64, 14_000u64) is .None
+    // If releasing failed, next tick retries release until acknowledged!
+    st.ack_failed()
+    assert st.tick(1_000u64, 14_000u64) == .Some(ExecutionFlags.release())
+    st.ack_applied(ExecutionFlags.release())
+    assert st.tick(1_000u64, 15_000u64) is .None
 
     // ExpireAt transitions to Off when wall-clock passes deadline.
-    assert st.set_mode_at(AwakeMode.ExpireAt { deadline_epoch_ms: 20_000u64 }, false, 15_000u64)
-        == .Some(ExecutionFlags.for_awake(false))
+    let .Some(f4) = st.set_mode_at(AwakeMode.ExpireAt { deadline_epoch_ms: 20_000u64 }, false, 15_000u64) else {
+        assert false
+        return
+    }
+    assert f4 == ExecutionFlags.for_awake(false)
+    st.ack_applied(f4)
     assert st.tick(1_000u64, 19_999u64) is .None
     assert st.tick(1u64, 20_000u64) == .Some(ExecutionFlags.release())
     assert st.mode == AwakeMode.Off
+    st.ack_applied(ExecutionFlags.release())
 
-    // Shutdown unconditionally yields clean ES_CONTINUOUS-only release mask.
+    // Stale ack for old awake flags after switching Off keeps pending_apply true for release!
+    let .Some(f5) = st.set_mode(AwakeMode.Indefinite, true) else { assert false; return }
+    let _ = st.set_mode(AwakeMode.Off, true)
+    st.ack_applied(f5)
+    assert st.pending_apply
+    assert st.pending_flags() == .Some(ExecutionFlags.release())
+
+    // Shutdown unconditionally yields clean ES_CONTINUOUS-only release mask and stays pending until acked.
     let _ = st.set_mode(AwakeMode.Indefinite, true)
     let rel = st.shutdown()
     assert rel == ExecutionFlags.release()
     assert !rel.system_required && !rel.display_required
     assert rel.raw_win32_mask == 0x8000_0000u32
     assert st.mode == AwakeMode.Off
+    assert st.pending_apply
+    st.ack_applied(rel)
+    assert !st.pending_apply
 }
 
-test "verify property: awake Off and expired states always release sleep locks" {
-    verify.property(verify.TrialOptions { seed: 4404u64, trials: 250u64, name: "awake_release_safety" }) { mut t =>
+test "verify property: awake Off/expired states always release and failed OS calls always retry" {
+    verify.property(verify.TrialOptions { seed: 4404u64, trials: 250u64, name: "awake_release_and_retry_safety" }) { mut t =>
         let st = AwakeState.new(t.bool())
         let now: u64 = 1_000_000u64
         let steps = t.uint_span(1u64, 30u64)
@@ -65,37 +104,38 @@ test "verify property: awake Off and expired states always release sleep locks" 
         for _ in 0u64..steps {
             let op = t.pick(6u64)
             let screen = t.bool()
-            match op {
+            let emitted: Option<ExecutionFlags> = match op {
                 0u64 => {
-                    let _ = st.set_mode(AwakeMode.Off, screen)
+                    let e = st.set_mode(AwakeMode.Off, screen)
                     let f = st.current_flags()
                     if f.system_required || f.display_required || f.raw_win32_mask != 0x8000_0000u32 {
                         return false
                     }
+                    e
                 },
-                1u64 => {
-                    let _ = st.set_mode(AwakeMode.Indefinite, screen)
-                },
+                1u64 => st.set_mode(AwakeMode.Indefinite, screen),
                 2u64 => {
                     let dur = t.uint_span(0u64, 10_000u64)
-                    let _ = st.set_mode(AwakeMode.Timed { remaining_ms: dur }, screen)
+                    let e = st.set_mode(AwakeMode.Timed { remaining_ms: dur }, screen)
                     if dur == 0u64 {
                         let f = st.current_flags()
                         if st.mode != AwakeMode.Off || f.system_required || f.display_required || f.raw_win32_mask != 0x8000_0000u32 {
                             return false
                         }
                     }
+                    e
                 },
                 3u64 => {
                     let delta = t.int_span(-500i64, 10_000i64)
                     let deadline = if delta < 0i64 { now - (-delta).to_u64() } else { now + delta.to_u64() }
-                    let _ = st.set_mode_at(AwakeMode.ExpireAt { deadline_epoch_ms: deadline }, screen, now)
+                    let e = st.set_mode_at(AwakeMode.ExpireAt { deadline_epoch_ms: deadline }, screen, now)
                     if now >= deadline {
                         let f = st.current_flags()
                         if st.mode != AwakeMode.Off || f.system_required || f.display_required || f.raw_win32_mask != 0x8000_0000u32 {
                             return false
                         }
                     }
+                    e
                 },
                 4u64 => {
                     let dt = t.uint_span(0u64, 15_000u64)
@@ -105,12 +145,12 @@ test "verify property: awake Off and expired states always release sleep locks" 
                         AwakeMode.ExpireAt { deadline_epoch_ms } => now >= deadline_epoch_ms,
                         _ => false,
                     }
-                    let emitted = st.tick(dt, now)
+                    let e = st.tick(dt, now)
                     if was_expiring {
                         if st.mode != AwakeMode.Off {
                             return false
                         }
-                        if emitted is .Some(ef) {
+                        if e is .Some(ef) {
                             if ef.system_required || ef.display_required || ef.raw_win32_mask != 0x8000_0000u32 {
                                 return false
                             }
@@ -120,13 +160,34 @@ test "verify property: awake Off and expired states always release sleep locks" 
                             return false
                         }
                     }
+                    e
                 },
                 _ => {
                     let rel = st.shutdown()
                     if st.mode != AwakeMode.Off || rel.system_required || rel.display_required || rel.raw_win32_mask != 0x8000_0000u32 {
                         return false
                     }
+                    .Some(rel)
                 },
+            }
+
+            // Randomly simulate OS SetThreadExecutionState succeeding or failing.
+            if emitted is .Some(ef) {
+                if t.bool() {
+                    st.ack_applied(ef)
+                    if st.applied_flags != ef || st.pending_apply {
+                        return false
+                    }
+                } else {
+                    st.ack_failed()
+                    if !st.pending_apply || st.pending_flags() != .Some(st.desired_flags) {
+                        return false
+                    }
+                    // A 0-elapsed retry tick MUST re-emit desired_flags!
+                    if st.tick(0u64, now) != .Some(st.desired_flags) {
+                        return false
+                    }
+                }
             }
 
             // Global state invariant at every step.
@@ -139,6 +200,10 @@ test "verify property: awake Off and expired states always release sleep locks" 
         }
 
         let final_rel = st.shutdown()
-        !final_rel.system_required && !final_rel.display_required && final_rel.raw_win32_mask == 0x8000_0000u32
+        st.ack_applied(final_rel)
+        !final_rel.system_required
+            && !final_rel.display_required
+            && final_rel.raw_win32_mask == 0x8000_0000u32
+            && !st.pending_apply
     }
 }

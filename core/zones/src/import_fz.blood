@@ -281,10 +281,10 @@ priv fn parse_canvas_info(info: std.json.Cursor, path: str) -> (LayoutKind, i32)
     }
 
     let sensitivity = opt_i32_field(info, path, "sensitivity-radius", DEFAULT_SENSITIVITY_RADIUS)?
-    if sensitivity < 0 {
+    if sensitivity < 0 || sensitivity > MAX_SENSITIVITY_RADIUS {
         fail ImportError.InvalidValue {
             path: "$path.sensitivity-radius"
-            message: "sensitivity-radius must be non-negative"
+            message: "sensitivity-radius must be within 0..=256"
         }
     }
 
@@ -298,10 +298,10 @@ priv fn parse_grid_info(info: std.json.Cursor, path: str) -> (LayoutKind, i32) f
     }
     let rows = require_u32(require_field(info, path, "rows")?, "$path.rows")?
     let cols = require_u32(require_field(info, path, "columns")?, "$path.columns")?
-    if rows == 0u32 || cols == 0u32 {
+    if rows == 0u32 || cols == 0u32 || rows > MAX_GRID_TRACKS || cols > MAX_GRID_TRACKS {
         fail ImportError.InvalidValue {
             path: path.clone()
-            message: "rows and columns must be >= 1"
+            message: "rows and columns must be within 1..=64"
         }
     }
 
@@ -335,6 +335,12 @@ priv fn parse_grid_info(info: std.json.Cursor, path: str) -> (LayoutKind, i32) f
             message: "rows-percentage and columns-percentage sums must be positive"
         }
     }
+    if row_pct_sum > MAX_GRID_TOTAL_WEIGHT || col_pct_sum > MAX_GRID_TOTAL_WEIGHT {
+        fail ImportError.InvalidValue {
+            path: path.clone()
+            message: "grid track weights exceed maximum allowed total"
+        }
+    }
 
     let map_c = require_field(info, path, "cell-child-map")?
     let mk = try { map_c.kind()? } catch { e => fail map_json_err(e) }
@@ -363,20 +369,30 @@ priv fn parse_grid_info(info: std.json.Cursor, path: str) -> (LayoutKind, i32) f
             message: "cell-child-map row count does not match rows"
         }
     }
+    if collect_grid_zone_bounds_checked(
+        rows.to_u64(),
+        cols.to_u64(),
+        cell_child_map.view_of(),
+    ) is .None {
+        fail ImportError.InvalidValue {
+            path: "$path.cell-child-map"
+            message: "every grid zone ID must occupy a complete filled rectangle"
+        }
+    }
 
     let show_spacing = opt_bool_field(info, path, "show-spacing", false)?
     let spacing = opt_i32_field(info, path, "spacing", 0)?
-    if spacing < 0 {
+    if spacing < 0 || spacing > MAX_ZONE_SPACING {
         fail ImportError.InvalidValue {
             path: "$path.spacing"
-            message: "spacing must be non-negative"
+            message: "spacing must be within 0..=512"
         }
     }
     let sensitivity = opt_i32_field(info, path, "sensitivity-radius", DEFAULT_SENSITIVITY_RADIUS)?
-    if sensitivity < 0 {
+    if sensitivity < 0 || sensitivity > MAX_SENSITIVITY_RADIUS {
         fail ImportError.InvalidValue {
             path: "$path.sensitivity-radius"
-            message: "sensitivity-radius must be non-negative"
+            message: "sensitivity-radius must be within 0..=256"
         }
     }
 

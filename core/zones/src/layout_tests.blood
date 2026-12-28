@@ -84,13 +84,150 @@ test "4 grid priority grid columns 3 and focus geometry proportions on 4k" {
     assert c3[1u64].x - c3[0u64].right() == 16
     assert c3[2u64].x - c3[1u64].right() == 16
 
-    // Focus: centered 64%-width hero zone.
+    // Focus: centered 64%-width hero canvas.
     let focus = resolve_zones(preset_focus(), wa_4k)
     assert focus.len() == 1u64
     let f = focus[0u64]
     assert f.center() == wa_4k.center()
-    // 64% of 3840 = 2457.6 -> 2458.
     assert f.w >= 2450 && f.w <= 2464
+}
+
+test "grid reserves 1px minimum per track so [1, 9999] on 100px produces [1, 99] with zero overlap" {
+    let skewed = ZoneLayout {
+        id: "test-skewed"
+        name: "Skewed 1:9999"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 2u32
+            row_pct: [10_000u32]
+            col_pct: [1u32, 9999u32]
+            cell_child_map: [[0u32, 1u32]]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    let wa = Rect { x: 0, y: 0, w: 100, h: 100 }
+    let zones = resolve_zones(skewed, wa)
+    assert zones == [
+        Rect { x: 0, y: 0, w: 1, h: 100 },
+        Rect { x: 1, y: 0, w: 99, h: 100 },
+    ]
+    assert rect_intersection(zones[0u64], zones[1u64]).is_none()
+
+    // Mirror case [9999, 1] on 100px -> [99, 1] with zero overlap.
+    let mirror = ZoneLayout {
+        id: "test-skewed-mirror"
+        name: "Skewed 9999:1"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 2u32
+            row_pct: [10_000u32]
+            col_pct: [9999u32, 1u32]
+            cell_child_map: [[0u32, 1u32]]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    let mz = resolve_zones(mirror, wa)
+    assert mz == [
+        Rect { x: 0, y: 0, w: 99, h: 100 },
+        Rect { x: 99, y: 0, w: 1, h: 100 },
+    ]
+    assert rect_intersection(mz[0u64], mz[1u64]).is_none()
+}
+
+test "grid resolution never overflows on 1026-col u32.MAX weights and i32.MAX work_area" {
+    let col_pct: Vec<u32> = Vec.with_capacity(1026u64)
+    let row_cells: Vec<u32> = Vec.with_capacity(1026u64)
+    for i in 0u64..1026u64 {
+        col_pct.push(4_294_967_295u32)
+        row_cells.push(i.to_u32())
+    }
+    let huge = ZoneLayout {
+        id: "grid-1026-u32max"
+        name: "1026 Cols u32.MAX"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 1026u32
+            row_pct: [4_294_967_295u32]
+            col_pct
+            cell_child_map: [move row_cells]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+
+    // Extreme i32.MAX work area: MUST NOT overflow and every track must stay positive & disjoint!
+    let wa_max = Rect { x: 0, y: 0, w: 2_147_483_647, h: 2_147_483_647 }
+    let z_max = resolve_zones(huge, wa_max)
+    assert z_max.len() == 1026u64
+    assert z_max[0u64].x == 0
+    assert z_max[1025u64].right() == 2_147_483_647
+    for i in 0u64..1026u64 {
+        assert z_max[i].w > 0 && z_max[i].h == 2_147_483_647
+        assert rect_contains_rect(wa_max, z_max[i])
+        if i > 0u64 {
+            assert z_max[i].x == z_max[i - 1u64].right()
+        }
+    }
+
+    // Small 100px work area with 1026 cols also stays trap-free and strictly inside work_area.
+    let wa_small = Rect { x: 0, y: 0, w: 100, h: 100 }
+    let z_small = resolve_zones(huge, wa_small)
+    assert z_small.len() == 1026u64
+    for z in z_small {
+        assert z.w >= 1 && z.h >= 1 && rect_contains_rect(wa_small, z)
+    }
+
+    // Validation rejects > 64 tracks and > MAX_GRID_TOTAL_WEIGHT cleanly.
+    assert (try validate_layout(huge)) is .Err(EditorError.InvalidLayout { .. })
+}
+
+test "non-rectangular grid maps (checkerboard and L-shape) are rejected by validate_layout and resolve_zones" {
+    let checkerboard = ZoneLayout {
+        id: "bad-checkerboard"
+        name: "Checkerboard"
+        kind: LayoutKind.Grid {
+            rows: 2u32
+            cols: 2u32
+            row_pct: [5000u32, 5000u32]
+            col_pct: [5000u32, 5000u32]
+            cell_child_map: [
+                [0u32, 1u32],
+                [1u32, 0u32],
+            ]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    assert (try validate_layout(checkerboard)) is .Err(EditorError.InvalidLayout { .. })
+    assert resolve_zones(checkerboard, Rect { x: 0, y: 0, w: 1000, h: 1000 }).is_empty()
+    assert zone_count(checkerboard) == 0u64
+
+    let l_shape = ZoneLayout {
+        id: "bad-l-shape"
+        name: "L-Shape"
+        kind: LayoutKind.Grid {
+            rows: 2u32
+            cols: 2u32
+            row_pct: [5000u32, 5000u32]
+            col_pct: [5000u32, 5000u32]
+            cell_child_map: [
+                [0u32, 0u32],
+                [0u32, 1u32],
+            ]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    assert (try validate_layout(l_shape)) is .Err(EditorError.InvalidLayout { .. })
+    assert resolve_zones(l_shape, Rect { x: 0, y: 0, w: 1000, h: 1000 }).is_empty()
+    assert zone_count(l_shape) == 0u64
 }
 
 test "grid merged multi-cell zones absorb inner spacing and preserve outer spacing" {
@@ -114,13 +251,10 @@ test "grid merged multi-cell zones absorb inner spacing and preserve outer spaci
     let wa = Rect { x: 0, y: 0, w: 1060, h: 1060 }
     let zones = resolve_zones(merged, wa)
     assert zones.len() == 3u64
-    // Avail = 1060 - 3*20 = 1000. Cols: 600, 400. Rows: 500, 500.
-    // Zone 0 spans both rows: y=20..1040 -> h=1020 (500 + 20 inner gap + 500).
     assert zones[0u64] == Rect { x: 20, y: 20, w: 600, h: 1020 }
     assert zones[1u64] == Rect { x: 640, y: 20, w: 400, h: 500 }
     assert zones[2u64] == Rect { x: 640, y: 540, w: 400, h: 500 }
 
-    // Same layout with show_spacing = false becomes flush.
     let flush = ZoneLayout {
         id: "test-merged-flush"
         name: "Flush"
@@ -144,27 +278,46 @@ test "grid merged multi-cell zones absorb inner spacing and preserve outer spaci
     assert fz[2u64] == Rect { x: 600, y: 500, w: 400, h: 500 }
 }
 
-test "verify: resolved grid zones stay positive and inside work_area under extreme spacing and tiny monitors" {
+test "verify: valid rectangular grids resolve positive, contained, and pairwise non-overlapping even with extreme weights" {
     verify.property(seed: 303, trials: 400) { mut t =>
         let rows = t.uint_span(1u64, 5u64).to_u32()
         let cols = t.uint_span(1u64, 5u64).to_u32()
+        let extreme_weights = t.bool()
         let row_pct: Vec<u32> = []
         for _r in 0u64..rows.to_u64() {
-            row_pct.push(t.uint_span(0u64, 5000u64).to_u32())
+            if extreme_weights && t.bool() {
+                row_pct.push(4_294_967_295u32)
+            } else {
+                row_pct.push(t.uint_span(0u64, 10_000u64).to_u32())
+            }
         }
         let col_pct: Vec<u32> = []
         for _c in 0u64..cols.to_u64() {
-            col_pct.push(t.uint_span(0u64, 5000u64).to_u32())
+            if extreme_weights && t.bool() {
+                col_pct.push(4_294_967_295u32)
+            } else {
+                col_pct.push(t.uint_span(0u64, 10_000u64).to_u32())
+            }
         }
+
+        // Start with every cell as its own distinct rectangular zone ID.
         let cell_map: Vec<Vec<u32>> = []
-        let max_id = (rows * cols).to_u64()
+        let next_id: u32 = 0u32
         for _r in 0u64..rows.to_u64() {
             let row_cells: Vec<u32> = []
             for _c in 0u64..cols.to_u64() {
-                row_cells.push(t.pick(max_id).to_u32())
+                row_cells.push(next_id)
+                next_id = next_id + 1u32
             }
             cell_map.push(move row_cells)
         }
+        // Optionally merge a contiguous rectangular block so multi-cell zones are exercised too.
+        if rows >= 2u32 && t.bool() {
+            let merge_col = t.pick(cols.to_u64())
+            let keep = cell_map[0u64][merge_col]
+            cell_map[1u64][merge_col] = keep
+        }
+
         let show_spacing = t.bool()
         let spacing = t.int_span(-50, 10_000).to_i32()
         let layout = ZoneLayout {
@@ -182,7 +335,6 @@ test "verify: resolved grid zones stay positive and inside work_area under extre
             sensitivity_radius: 20
         }
 
-        // Mix tiny monitors (1..20) and normal/large monitors up to 8K, with negative/positive origins.
         let tiny = t.bool()
         let wa = Rect {
             x: t.int_span(-4000, 4000).to_i32()
@@ -191,13 +343,23 @@ test "verify: resolved grid zones stay positive and inside work_area under extre
             h: if tiny { t.int_span(1, 20).to_i32() } else { t.int_span(21, 4320).to_i32() }
         }
         let resolved = resolve_zones(layout, wa)
-        let ok = !resolved.is_empty()
+        if resolved.is_empty() { return false }
         for z in resolved {
             if z.w <= 0 || z.h <= 0 || !rect_contains_rect(wa, z) {
-                ok = false
+                return false
             }
         }
-        ok
+        // Whenever work_area has at least 1px per row and col, resolved zones MUST be strictly disjoint!
+        if wa.w.to_u64() >= cols.to_u64() && wa.h.to_u64() >= rows.to_u64() {
+            for i in 0u64..resolved.len() {
+                for j in (i + 1u64)..resolved.len() {
+                    if rect_intersection(resolved[i], resolved[j]).is_some() {
+                        return false
+                    }
+                }
+            }
+        }
+        true
     }
 }
 

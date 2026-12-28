@@ -39,13 +39,62 @@ priv fn sat_i32(v: i64) -> i32 {
     std.num.clamp(v, I32_MIN_64, I32_MAX_64).to_i32()
 }
 
-/// Rounds `num / den` half away from zero (`den > 0`).
+/// Overflow-safe rounding of `num / den` half away from zero (`den > 0`).
+/// Uses quotient-remainder decomposition so `num + den / 2` can never overflow `i64`.
 priv fn round_div_i64(num: i64, den: i64) -> i64 {
     if den <= 0i64 { return 0i64 }
-    if num >= 0i64 {
-        (num + den / 2i64) / den
+    let q = num / den
+    let r = num % den
+    let thresh = den - (den / 2i64)
+    if r >= 0i64 {
+        if r >= thresh { q + 1i64 } else { q }
     } else {
-        (num - den / 2i64) / den
+        let abs_r = -r
+        if abs_r >= thresh { q - 1i64 } else { q }
+    }
+}
+
+/// Exact overflow-free `round((a * b) / den)` (half up) for `0 <= a <= den` and `den > 0`.
+/// Uses binary long multiplication modulo `den`, guaranteeing zero `u64`/`i64` overflow even for
+/// arbitrary `u32.MAX` track weights summed across thousands of tracks and `i32.MAX` work areas.
+priv fn mul_div_round_u64(a: u64, b: u64, den: u64) -> u64 {
+    if den == 0u64 || a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a >= den {
+        return b
+    }
+    let shift: u32 = 63u32
+    while shift > 0u32 && ((b >> shift) & 1u64) == 0u64 {
+        shift = shift - 1u32
+    }
+    let q: u64 = 0u64
+    let r: u64 = 0u64
+    loop {
+        q = q + q
+        if r >= den - r {
+            r = r - (den - r)
+            q = q + 1u64
+        } else {
+            r = r + r
+        }
+        if ((b >> shift) & 1u64) != 0u64 {
+            if r >= den - a {
+                r = r - (den - a)
+                q = q + 1u64
+            } else {
+                r = r + a
+            }
+        }
+        if shift == 0u32 {
+            break
+        }
+        shift = shift - 1u32
+    }
+    if r >= den - r {
+        q + 1u64
+    } else {
+        q
     }
 }
 

@@ -169,3 +169,22 @@ test "verify: scale_canvas_rect always produces positive rect strictly inside wo
         scaled.w >= 1 && scaled.h >= 1 && rect_contains_rect(work_area, scaled)
     }
 }
+
+test "overflow-safe round_div_i64 and mul_div_round_u64 handle extreme 64-bit boundaries" {
+    assert round_div_i64(9_223_372_036_854_775_807i64, 9_223_372_036_854_775_807i64) == 1i64
+    assert round_div_i64(9_223_372_036_854_775_807i64, 2i64) == 4_611_686_018_427_387_904i64
+    assert round_div_i64(-9_223_372_036_854_775_807i64, 2i64) == -4_611_686_018_427_387_904i64
+    assert round_div_i64(5i64, 2i64) == 3i64
+    assert round_div_i64(-5i64, 2i64) == -3i64
+    assert round_div_i64(1i64, 3i64) == 0i64
+    assert round_div_i64(2i64, 3i64) == 1i64
+
+    // Exact 1026 * u32.MAX proportional scaling on i32.MAX span.
+    let den = 1026u64 * 4_294_967_295u64
+    let a = 1025u64 * 4_294_967_295u64
+    assert mul_div_round_u64(a, 2_147_483_647u64, den) == 2_145_390_583u64
+    assert mul_div_round_u64(den, 2_147_483_647u64, den) == 2_147_483_647u64
+    assert mul_div_round_u64(1u64, 100u64, 10_000u64) == 0u64
+    assert mul_div_round_u64(5000u64, 100u64, 10_000u64) == 50u64
+    assert mul_div_round_u64(3333u64, 3776u64, 10_000u64) == 1259u64
+}

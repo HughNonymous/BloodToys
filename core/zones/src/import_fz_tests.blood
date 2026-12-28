@@ -179,6 +179,47 @@ test "import rejects malformed json trailing data and invalid schemas" {
         "applied-layouts": [{ "device": {}, "applied-layout": {} }]
     }"#)
     assert bad_applied is .Err(ImportError.MissingField { field: "uuid", .. })
+
+    // Non-rectangular checkerboard cell-child-map [[0, 1], [1, 0]] is rejected cleanly.
+    let bad_checker = try import_custom_layouts_json(r#"{
+        "custom-layouts": [{
+            "uuid": "u", "name": "n", "type": "grid",
+            "info": {
+                "rows": 2, "columns": 2,
+                "rows-percentage": [5000, 5000],
+                "columns-percentage": [5000, 5000],
+                "cell-child-map": [[0, 1], [1, 0]]
+            }
+        }]
+    }"#)
+    assert bad_checker is .Err(ImportError.InvalidValue { .. })
+
+    // Grid tracks exceeding MAX_GRID_TRACKS (64) or extreme u32.MAX weights are rejected cleanly.
+    let bad_tracks = try import_custom_layouts_json(r#"{
+        "custom-layouts": [{
+            "uuid": "u", "name": "n", "type": "grid",
+            "info": {
+                "rows": 65, "columns": 1,
+                "rows-percentage": [10000],
+                "columns-percentage": [10000],
+                "cell-child-map": [[0]]
+            }
+        }]
+    }"#)
+    assert bad_tracks is .Err(ImportError.InvalidValue { .. })
+
+    let bad_weights = try import_custom_layouts_json(r#"{
+        "custom-layouts": [{
+            "uuid": "u", "name": "n", "type": "grid",
+            "info": {
+                "rows": 1, "columns": 2,
+                "rows-percentage": [10000],
+                "columns-percentage": [4294967295, 4294967295],
+                "cell-child-map": [[0, 1]]
+            }
+        }]
+    }"#)
+    assert bad_weights is .Err(ImportError.InvalidValue { .. })
 }
 
 test "import handles windows utf-8 bom and trailing crlf whitespace" {

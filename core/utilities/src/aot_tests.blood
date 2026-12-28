@@ -24,6 +24,103 @@ test "aot pin and unpin normal window restores notopmost" {
     assert reg.is_empty()
 }
 
+test "aot rejects null hwnd and evicts recycled HWNDs before deciding pin or unpin" {
+    let reg = AotRegistry.new()
+    let cfg = AotConfig.default()
+
+    // Null HWND is rejected cleanly and never stored.
+    assert toggle_pin(mut reg, AotTargetWindow { hwnd: 0u64, process_name: "app.exe" }, cfg)
+        == AotAction.InvalidWindow
+    assert reg.is_empty()
+    assert !reg.ack_pinned(AotTargetWindow { hwnd: 0u64 })
+    assert !reg.verify_identity(0u64, 100u32, 1u64)
+
+    // Pin normal window (pid=100, gen=1, was_already_topmost=false).
+    let orig = AotTargetWindow {
+        hwnd: 0x5001u64,
+        was_already_topmost: false,
+        process_name: "notepad.exe",
+        pid: 100u32,
+        generation: 1u64,
+    }
+    assert toggle_pin(mut reg, orig, cfg) == AotAction.Pin { hwnd: 0x5001u64 }
+    assert reg.verify_identity(0x5001u64, 100u32, 1u64)
+    assert !reg.verify_identity(0x5001u64, 200u32, 1u64)
+    assert !reg.verify_identity(0x5001u64, 100u32, 2u64)
+
+    // OS closes pid=100 window and recycles 0x5001 for an ALREADY-TOPMOST system overlay (pid=200)!
+    // Must evict stale record and NEVER emit Unpin { restore_notopmost: true }!
+    let recycled_pid = AotTargetWindow {
+        hwnd: 0x5001u64,
+        was_already_topmost: true,
+        process_name: "overlay.exe",
+        pid: 200u32,
+        generation: 1u64,
+    }
+    let act_recycled = toggle_pin(mut reg, recycled_pid, cfg)
+    assert act_recycled == AotAction.Pin { hwnd: 0x5001u64 }
+    assert reg.verify_identity(0x5001u64, 200u32, 1u64)
+    // Now unpinning the recycled window MUST preserve its was_already_topmost = true!
+    assert toggle_pin(mut reg, recycled_pid, cfg)
+        == AotAction.Unpin { hwnd: 0x5001u64, restore_notopmost: false }
+
+    // Same-PID recycled HWND detected via generation bump: evicted even if new window is excluded!
+    let cfg_excl = AotConfig { excluded_processes: ["explorer.exe"], ..AotConfig.default() }
+    assert toggle_pin(
+        mut reg,
+        AotTargetWindow { hwnd: 0x6001u64, was_already_topmost: false, process_name: "app.exe", pid: 300u32, generation: 1u64 },
+        cfg_excl,
+    ) == AotAction.Pin { hwnd: 0x6001u64 }
+    let recycled_gen = AotTargetWindow {
+        hwnd: 0x6001u64,
+        was_already_topmost: true,
+        process_name: "explorer.exe",
+        pid: 300u32,
+        generation: 2u64,
+    }
+    assert toggle_pin(mut reg, recycled_gen, cfg_excl) == AotAction.ExcludedApp
+    assert !reg.is_pinned(0x6001u64)
+}
+
+test "aot two-phase plan_toggle + ack_applied and shutdown identity records" {
+    let reg = AotRegistry.new()
+    let cfg = AotConfig.default()
+
+    let win = AotTargetWindow {
+        hwnd: 0x7001u64,
+        was_already_topmost: false,
+        process_name: "code.exe",
+        pid: 4242u32,
+        generation: 7u64,
+    }
+    // Planning does NOT mutate reg until Win32 confirms via ack_pinned / ack_applied.
+    let p1 = plan_toggle(mut reg, win, cfg)
+    assert p1 == AotAction.Pin { hwnd: 0x7001u64 }
+    assert !reg.is_pinned(0x7001u64)
+
+    // Simulated OS failure leaves registry clean; retry plans Pin again.
+    assert plan_toggle(mut reg, win, cfg) == AotAction.Pin { hwnd: 0x7001u64 }
+
+    // OS confirms pin.
+    assert reg.ack_applied(win, p1)
+    assert reg.is_pinned(0x7001u64)
+    assert reg.verify_identity(0x7001u64, 4242u32, 7u64)
+
+    // Non-destructive pending shutdown identities carry full (hwnd, pid, generation).
+    let pending = pending_shutdown_unpin_identities(reg)
+    assert pending.len() == 1u64
+    assert pending[0u64].hwnd == 0x7001u64
+    assert pending[0u64].pid == 4242u32
+    assert pending[0u64].generation == 7u64
+    assert reg.len() == 1u64
+
+    // Destructive plan_shutdown_unpin_identities returns identities and clears registry idempotently.
+    let planned = plan_shutdown_unpin_identities(mut reg)
+    assert planned == pending
+    assert reg.is_empty()
+    assert plan_shutdown_unpin_identities(mut reg).is_empty()
+}
+
 test "aot never strips topmost from already-topmost window on unpin or shutdown" {
     let reg = AotRegistry.new()
     let cfg = AotConfig.default()
@@ -141,69 +238,92 @@ test "aot imports PowerToys settings json read-only" {
     assert fallback == AotConfig.default()
 }
 
-test "verify property: aot shutdown never unpins already-topmost windows" {
-    verify.property(verify.TrialOptions { seed: 4101u64, trials: 200u64, name: "aot_topmost_safety" }) { mut t =>
+test "verify property: aot handles null hwnds, recycled PIDs/generations, and never unpins already-topmost windows" {
+    verify.property(verify.TrialOptions { seed: 4101u64, trials: 250u64, name: "aot_topmost_and_recycling_safety" }) { mut t =>
         let reg = AotRegistry.new()
         let cfg = AotConfig { suppress_in_game_mode: false, ..AotConfig.default() }
-        let already_topmost_set: std.Map<u64, bool> = std.Map.new()
-        let promoted_pinned: std.Map<u64, bool> = std.Map.new()
+        // Track live identity per hwnd: (pid, generation, was_already_topmost)
+        let live_tracked: std.Map<u64, (u32, u64, bool)> = std.Map.new()
 
-        let ops = t.uint_span(1u64, 24u64)
+        let ops = t.uint_span(1u64, 28u64)
         for _ in 0u64..ops {
-            let hwnd = t.uint_span(1u64, 10u64)
+            let hwnd = t.uint_span(0u64, 8u64)
+            let pid = t.uint_span(1u64, 4u64).to_u32()
+            let generation = t.uint_span(1u64, 3u64)
             let was_topmost = t.bool()
-            let was_tracked = reg.is_pinned(hwnd)
-            let tracked_already_top = match reg.get_cloned(hwnd) {
-                .Some(e) => e.was_already_topmost,
-                .None => false,
-            }
+
+            let prev = live_tracked.lookup(hwnd)
             let action = toggle_pin(
                 mut reg,
-                AotTargetWindow { hwnd, was_already_topmost: was_topmost, process_name: "app.exe" },
+                AotTargetWindow {
+                    hwnd,
+                    was_already_topmost: was_topmost,
+                    process_name: "app.exe",
+                    pid,
+                    generation,
+                },
                 cfg,
             )
+
+            if hwnd == 0u64 {
+                if action != AotAction.InvalidWindow {
+                    return false
+                }
+                continue
+            }
+
+            let same_identity = match prev {
+                .Some((p_pid, p_gen, _)) => p_pid == pid && p_gen == generation,
+                .None => false,
+            }
+
             match action {
                 AotAction.Pin { hwnd: h } => {
-                    if was_topmost {
-                        already_topmost_set.insert(h, true)
-                    } else {
-                        promoted_pinned.insert(h, true)
-                    }
-                },
-                AotAction.Unpin { hwnd: h, restore_notopmost } => {
-                    if !was_tracked {
+                    // Must NEVER Pin an already-tracked matching identity; ONLY fresh or recycled HWNDs!
+                    if same_identity || h != hwnd {
                         return false
                     }
-                    // Safety invariant: already-topmost windows MUST NOT clear WS_EX_TOPMOST.
+                    live_tracked.insert(h, (pid, generation, was_topmost))
+                },
+                AotAction.Unpin { hwnd: h, restore_notopmost } => {
+                    // Must ONLY unpin a matching live identity — NEVER a recycled HWND!
+                    if !same_identity || h != hwnd {
+                        return false
+                    }
+                    let .Some((_, _, tracked_already_top)) = prev else { return false }
                     if tracked_already_top && restore_notopmost {
                         return false
                     }
                     if !tracked_already_top && !restore_notopmost {
                         return false
                     }
-                    let _ = promoted_pinned.remove(h)
-                    let _ = already_topmost_set.remove(h)
+                    let _ = live_tracked.remove(h)
                 },
                 _ => return false,
             }
         }
 
-        let shutdown_list = plan_shutdown_unpin(mut reg)
-        for h in shutdown_list {
-            if already_topmost_set.contains(h) {
-                return false
-            }
-            if !promoted_pinned.contains(h) {
-                return false
+        let shutdown_entries = plan_shutdown_unpin_identities(mut reg)
+        let expected_count: u64 = 0u64
+        for h in 1u64..=8u64 {
+            if live_tracked.lookup(h) is .Some((_, _, false)) {
+                expected_count = expected_count + 1u64
             }
         }
-        if shutdown_list.len() != promoted_pinned.len() {
+        if shutdown_entries.len() != expected_count {
             return false
+        }
+        for entry in shutdown_entries {
+            let .Some((p_pid, p_gen, was_top)) = live_tracked.lookup(entry.hwnd) else {
+                return false
+            }
+            if was_top || entry.pid != p_pid || entry.generation != p_gen {
+                return false
+            }
         }
         if !reg.is_empty() {
             return false
         }
-        // Idempotent second call.
-        plan_shutdown_unpin(mut reg).is_empty()
+        plan_shutdown_unpin_identities(mut reg).is_empty()
     }
 }

@@ -30,6 +30,75 @@ test "canvas split merge and resize enforce validation and reference bounds" {
     assert bad_spacing is .Err(EditorError.WrongLayoutKind { expected: "grid" })
 }
 
+test "grid split and merge resolve original sorted zone ID before renumbering ([[1, 0]] regression)" {
+    // Non-row-major zone ID ordering `[[1, 0]]`:
+    // In sorted-ID resolution order: index 0 is ID 0 (RIGHT column, 4000), index 1 is ID 1 (LEFT column, 6000).
+    let layout = ZoneLayout {
+        id: "non-row-major-ids"
+        name: "Reversed IDs"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 2u32
+            row_pct: [10_000u32]
+            col_pct: [6000u32, 4000u32]
+            cell_child_map: [[1u32, 0u32]]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    let wa = Rect { x: 0, y: 0, w: 1000, h: 500 }
+    let before = resolve_zones(layout, wa)
+    assert before == [
+        Rect { x: 600, y: 0, w: 400, h: 500 }, // index 0 -> ID 0 (right)
+        Rect { x: 0, y: 0, w: 600, h: 500 },   // index 1 -> ID 1 (left)
+    ]
+
+    // Splitting index 0 MUST split ID 0 (the 4000 right column -> [6000, 2000, 2000]), NOT ID 1!
+    split_zone(mut layout, 0u64, false)?
+    match layout.kind {
+        LayoutKind.Grid { rows, cols, col_pct, .. } => {
+            assert rows == 1u32
+            assert cols == 3u32
+            assert col_pct == [6000u32, 2000u32, 2000u32]
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+    let after = resolve_zones(layout, wa)
+    assert after == [
+        Rect { x: 0, y: 0, w: 600, h: 500 },
+        Rect { x: 600, y: 0, w: 200, h: 500 },
+        Rect { x: 800, y: 0, w: 200, h: 500 },
+    ]
+
+    // Also verify merge_zones resolves sorted-ID indices before renumbering on `[[2, 0, 1]]`:
+    // index 0 -> ID 0 (col 1, 2500), index 1 -> ID 1 (col 2, 2500), index 2 -> ID 2 (col 0, 5000).
+    let merge_layout = ZoneLayout {
+        id: "merge-non-row-major"
+        name: "Merge Reversed IDs"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 3u32
+            row_pct: [10_000u32]
+            col_pct: [5000u32, 2500u32, 2500u32]
+            cell_child_map: [[2u32, 0u32, 1u32]]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    // Merging indices 0 and 1 merges ID 0 (col 1) and ID 1 (col 2) into [5000, 5000]!
+    merge_zones(mut merge_layout, 0u64, 1u64)?
+    match merge_layout.kind {
+        LayoutKind.Grid { rows, cols, col_pct, .. } => {
+            assert rows == 1u32
+            assert cols == 2u32
+            assert col_pct == [5000u32, 5000u32]
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+}
+
 test "grid split merge coalesces redundant tracks and rejects non-rectangular merges" {
     let layout = preset_four_grid()
     let original = layout.clone()
@@ -75,9 +144,10 @@ test "set spacing show_spacing and sensitivity validate bounds" {
     assert (try resize_canvas_zone(mut g, 0u64, Rect { x: 0, y: 0, w: 100, h: 100 })) is .Err(EditorError.WrongLayoutKind { expected: "canvas" })
 }
 
-test "verify: arbitrary editor edit sequences preserve layout validity and zone containment" {
+test "verify: arbitrary editor edit sequences preserve layout validity, containment, and disjoint grid zones" {
     verify.property(seed: 707, trials: 150) { mut t =>
         let layout = if t.bool() { preset_four_grid() } else { preset_big_left_two_small() }
+        let is_grid = layout.kind is LayoutKind.Grid { .. }
         let steps = t.uint_span(1u64, 8u64)
         let ok = true
 
@@ -109,6 +179,15 @@ test "verify: arbitrary editor edit sequences preserve layout validity and zone 
             for z in resolved {
                 if z.w <= 0 || z.h <= 0 || !rect_contains_rect(wa, z) {
                     ok = false
+                }
+            }
+            if is_grid {
+                for i in 0u64..resolved.len() {
+                    for j in (i + 1u64)..resolved.len() {
+                        if rect_intersection(resolved[i], resolved[j]).is_some() {
+                            ok = false
+                        }
+                    }
                 }
             }
         }

@@ -1,5 +1,5 @@
 /// Unified BloodToys TOML configuration, hotkey presets (`Standard` and zero-collision
-/// `SafeTest`), parser/serializer (via `pkg/toml`), and per-subsystem live-reload diffing.
+/// `SafeTest`), validation, parser/serializer (via `pkg/toml`), and live-reload diffing.
 namespace bloodtoys.utilities
 
 /// Win32 `RegisterHotKey` modifier bits.
@@ -9,8 +9,20 @@ pub const MOD_SHIFT: u32 = 0x0004u32
 pub const MOD_WIN: u32 = 0x0008u32
 pub const MOD_NOREPEAT: u32 = 0x4000u32
 
+/// Exact bitmask of valid Win32 `RegisterHotKey` modifier bits (`0x400F`).
+pub const VALID_HOTKEY_MODIFIER_MASK: u32 = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT
+
+/// Effective modifier bits used by Windows to distinguish registered hotkeys (excluding `MOD_NOREPEAT`).
+pub const EFFECTIVE_HOTKEY_MODIFIER_MASK: u32 = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN
+
 /// Zero-collision `--safe-test` modifier mask (`Ctrl+Alt+Shift+NoRepeat = 0x4007`).
 pub const MOD_SAFE_TEST: u32 = 0x4007u32
+
+/// Maximum zone spacing aligned with `bloodtoys.zones.MAX_ZONE_SPACING`.
+pub const MAX_ZONES_SPACING: i32 = 512
+
+/// Maximum zone sensitivity radius aligned with `bloodtoys.zones.MAX_SENSITIVITY_RADIUS`.
+pub const MAX_ZONES_SENSITIVITY_RADIUS: i32 = 256
 
 /// Win32 virtual-key constants used by default hotkey presets.
 pub const VK_BACKSPACE: u32 = 0x08u32
@@ -228,6 +240,105 @@ pub fn diff_configs(old: BloodToysConfig, new: BloodToysConfig) -> ConfigDiff {
     }
 }
 
+/// Named hotkey slot used during semantic validation.
+priv struct NamedHotkey {
+    name: str,
+    modifiers: u32,
+    vk: u32,
+}
+
+/// Returns all 11 global hotkey bindings paired with their TOML slot names.
+priv fn collect_named_hotkeys(hk: HotkeyConfig) -> Vec<NamedHotkey> {
+    [
+        NamedHotkey { name: "launcher", modifiers: hk.launcher.modifiers, vk: hk.launcher.vk },
+        NamedHotkey { name: "color_picker", modifiers: hk.color_picker.modifiers, vk: hk.color_picker.vk },
+        NamedHotkey { name: "always_on_top", modifiers: hk.always_on_top.modifiers, vk: hk.always_on_top.vk },
+        NamedHotkey { name: "zone_editor", modifiers: hk.zone_editor.modifiers, vk: hk.zone_editor.vk },
+        NamedHotkey { name: "snap_left", modifiers: hk.snap_left.modifiers, vk: hk.snap_left.vk },
+        NamedHotkey { name: "snap_right", modifiers: hk.snap_right.modifiers, vk: hk.snap_right.vk },
+        NamedHotkey { name: "snap_next", modifiers: hk.snap_next.modifiers, vk: hk.snap_next.vk },
+        NamedHotkey { name: "snap_prev", modifiers: hk.snap_prev.modifiers, vk: hk.snap_prev.vk },
+        NamedHotkey { name: "awake_toggle", modifiers: hk.awake_toggle.modifiers, vk: hk.awake_toggle.vk },
+        NamedHotkey { name: "hub", modifiers: hk.hub.modifiers, vk: hk.hub.vk },
+        NamedHotkey { name: "emergency_exit", modifiers: hk.emergency_exit.modifiers, vk: hk.emergency_exit.vk },
+    ]
+}
+
+/// Validates a `BloodToysConfig` and returns all semantic errors (empty when valid).
+///
+/// Checks numeric bounds (including zones spacing `0..=512` and sensitivity `0..=256`),
+/// enum values, hex colors, Win32 hotkey modifier bitmasks (`<= 0x400F`), non-zero VK codes,
+/// and duplicate effective `(modifiers & 0x000F, vk)` hotkey collisions across all 11 bindings.
+pub fn validate_config(cfg: BloodToysConfig) -> Vec<str> {
+    let errors: Vec<str> = []
+
+    if parse_hex_rgba(cfg.general.accent_hex, 255u8) is .None {
+        errors.push("general.accent_hex must be a valid #RRGGBB or #RRGGBBAA hex color")
+    }
+
+    let tb_style = ascii_lower_str(cfg.taskbar.default_style)
+    if tb_style != "normal" && tb_style != "opaque" && tb_style != "clear" && tb_style != "blur" && tb_style != "acrylic" {
+        errors.push("taskbar.default_style must be normal, opaque, clear, blur, or acrylic")
+    }
+
+    if cfg.zones.spacing < 0 || cfg.zones.spacing > MAX_ZONES_SPACING {
+        errors.push("zones.spacing must be within 0..=512")
+    }
+    if cfg.zones.sensitivity_radius < 0 || cfg.zones.sensitivity_radius > MAX_ZONES_SENSITIVITY_RADIUS {
+        errors.push("zones.sensitivity_radius must be within 0..=256")
+    }
+    if cfg.aot.frame_thickness_px < 0 || cfg.aot.frame_thickness_px > 200 {
+        errors.push("aot.frame_thickness_px must be within 0..=200")
+    }
+
+    let aw_mode = ascii_lower_str(cfg.awake.default_mode)
+    if aw_mode != "off" && aw_mode != "indefinite" && aw_mode != "timed" {
+        errors.push("awake.default_mode must be off, indefinite, or timed")
+    }
+    if cfg.awake.default_duration_minutes < 1u32 || cfg.awake.default_duration_minutes > 10_080u32 {
+        errors.push("awake.default_duration_minutes must be within 1..=10080")
+    }
+
+    let cp_fmt = ascii_lower_str(cfg.color_picker.default_format)
+    if cp_fmt != "hex" && cp_fmt != "rgb" && cp_fmt != "hsl" && cp_fmt != "oklch" {
+        errors.push("color_picker.default_format must be hex, rgb, hsl, or oklch")
+    }
+    if cfg.color_picker.history_limit < 1u32 || cfg.color_picker.history_limit > 256u32 {
+        errors.push("color_picker.history_limit must be within 1..=256")
+    }
+
+    let slots = collect_named_hotkeys(cfg.hotkeys)
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        if (s.modifiers | VALID_HOTKEY_MODIFIER_MASK) != VALID_HOTKEY_MODIFIER_MASK {
+            errors.push("hotkeys.${s.name}.modifiers contains invalid Win32 bits outside 0x400F")
+        }
+        if s.vk == 0u32 || s.vk > 0xFFu32 {
+            errors.push("hotkeys.${s.name}.vk must be in 1..=255")
+        }
+    }
+
+    for i in 0u64..slots.len() {
+        let a = slots[i]
+        if a.vk == 0u32 || a.vk > 0xFFu32 {
+            continue
+        }
+        let eff_a = a.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK
+        for j in (i + 1u64)..slots.len() {
+            let b = slots[j]
+            if b.vk == 0u32 || b.vk > 0xFFu32 {
+                continue
+            }
+            let eff_b = b.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK
+            if eff_a == eff_b && a.vk == b.vk {
+                errors.push("hotkeys.${a.name} collides with hotkeys.${b.name} (duplicate effective modifiers+vk)")
+            }
+        }
+    }
+
+    errors
+}
+
 /// Parses an integer within `[lo, hi]` from a TOML table if the key exists.
 priv fn read_opt_i32(tbl: toml.Value, key: str, full_key: str, lo: i64, hi: i64) -> Option<i32> fails { ConfigError } {
     let .Some(raw) = tbl.get(key) else { return .None }
@@ -295,6 +406,12 @@ priv fn parse_hotkey_binding(
     let .Some(sub) = hk_tbl.get_table(name) else { return base.clone() }
     let out = base.clone()
     if read_opt_u32(sub, "modifiers", "hotkeys.${name}.modifiers", 0i64, 0xFFFFi64)? is .Some(m) {
+        if (m | VALID_HOTKEY_MODIFIER_MASK) != VALID_HOTKEY_MODIFIER_MASK {
+            fail ConfigError.InvalidValue {
+                key: "hotkeys.${name}.modifiers",
+                detail: "contains invalid Win32 modifier bits outside 0x400F",
+            }
+        }
         out.modifiers = m
     }
     if read_opt_u32(sub, "vk", "hotkeys.${name}.vk", 1i64, 0xFFi64)? is .Some(vk) {
@@ -306,7 +423,7 @@ priv fn parse_hotkey_binding(
     out
 }
 
-/// Parses a TOML configuration document into `BloodToysConfig`.
+/// Parses and validates a TOML configuration document into `BloodToysConfig`.
 ///
 /// Unspecified sections and keys retain safe defaults from `BloodToysConfig.default()`.
 pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
@@ -357,10 +474,10 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
         }
         if read_opt_str(t, "default_style", "taskbar.default_style")? is .Some(v) {
             let low = ascii_lower_str(v)
-            if low != "normal" && low != "clear" && low != "blur" && low != "acrylic" {
+            if low != "normal" && low != "opaque" && low != "clear" && low != "blur" && low != "acrylic" {
                 fail ConfigError.InvalidValue {
                     key: "taskbar.default_style",
-                    detail: "expected normal, clear, blur, or acrylic",
+                    detail: "expected normal, opaque, clear, blur, or acrylic",
                 }
             }
             cfg.taskbar.default_style = move low
@@ -385,10 +502,16 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
         if read_opt_str(t, "active_layout_name", "zones.active_layout_name")? is .Some(v) {
             cfg.zones.active_layout_name = move v
         }
-        if read_opt_i32(t, "spacing", "zones.spacing", 0i64, 256i64)? is .Some(v) {
+        if read_opt_i32(t, "spacing", "zones.spacing", 0i64, MAX_ZONES_SPACING.to_i64())? is .Some(v) {
             cfg.zones.spacing = v
         }
-        if read_opt_i32(t, "sensitivity_radius", "zones.sensitivity_radius", 0i64, 512i64)? is .Some(v) {
+        if read_opt_i32(
+            t,
+            "sensitivity_radius",
+            "zones.sensitivity_radius",
+            0i64,
+            MAX_ZONES_SENSITIVITY_RADIUS.to_i64(),
+        )? is .Some(v) {
             cfg.zones.sensitivity_radius = v
         }
         if read_opt_bool(t, "shift_drag", "zones.shift_drag")? is .Some(v) {
@@ -506,6 +629,14 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
         cfg.hotkeys = move hk
     } else if !cfg.general.safe_test_default {
         cfg.hotkeys = HotkeyConfig.for_preset(HotkeyPreset.Standard)
+    }
+
+    let validation_errors = validate_config(cfg)
+    if !validation_errors.is_empty() {
+        fail ConfigError.InvalidValue {
+            key: "hotkeys",
+            detail: validation_errors[0u64].clone(),
+        }
     }
 
     cfg

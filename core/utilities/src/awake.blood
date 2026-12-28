@@ -1,4 +1,5 @@
-/// Pure Awake keep-alive state machine producing Win32 `SetThreadExecutionState` flag masks.
+/// Pure Awake keep-alive state machine producing Win32 `SetThreadExecutionState` flag masks,
+/// with explicit desired-vs-applied tracking so failed OS calls retry automatically.
 namespace bloodtoys.utilities
 
 /// Win32 `ES_CONTINUOUS` flag (`0x80000000`): persists until the next call clearing flags.
@@ -49,20 +50,31 @@ pub fn ExecutionFlags.for_awake(keep_screen_on: bool) -> ExecutionFlags {
     }
 }
 
-/// Pure Awake state machine tracking active mode, display preference, and last emitted Win32 mask.
+/// Pure Awake state machine separating desired flags from OS-confirmed applied flags.
+///
+/// Call `ack_applied(flags)` once Win32 `SetThreadExecutionState` succeeds, or `ack_failed()`
+/// when it fails so subsequent `tick` or `pending_flags()` calls automatically retry.
 @derive(Copy, Eq, Show)
 pub struct AwakeState {
     pub mode: AwakeMode,
     pub keep_screen_on: bool,
+    pub desired_flags: ExecutionFlags,
+    pub applied_flags: ExecutionFlags,
+    pub pending_apply: bool,
+    /// Mirrors `applied_flags` for backward compatibility with callers inspecting last confirmed flags.
     pub last_applied: ExecutionFlags,
 }
 
 /// Creates a new `AwakeState` initialized to `AwakeMode.Off` with clean release flags.
 pub fn AwakeState.new(keep_screen_on: bool) -> AwakeState {
+    let rel = ExecutionFlags.release()
     AwakeState {
         mode: AwakeMode.Off,
         keep_screen_on,
-        last_applied: ExecutionFlags.release(),
+        desired_flags: rel,
+        applied_flags: rel,
+        pending_apply: false,
+        last_applied: rel,
     }
 }
 
@@ -90,6 +102,39 @@ pub fn AwakeState.current_flags(s: AwakeState) -> ExecutionFlags {
     }
 }
 
+/// Returns `.Some(desired_flags)` when an apply or retry is still needed, or `.None` when the OS
+/// has confirmed `desired_flags`.
+pub fn AwakeState.pending_flags(s: AwakeState) -> Option<ExecutionFlags> {
+    if s.pending_apply || s.desired_flags != s.applied_flags {
+        .Some(s.desired_flags)
+    } else {
+        .None
+    }
+}
+
+/// Confirms that Win32 `SetThreadExecutionState` successfully applied `flags`.
+/// Keeps `pending_apply` true if `desired_flags` already moved ahead of `flags`.
+pub fn AwakeState.ack_applied(mut s: AwakeState, flags: ExecutionFlags) {
+    s.applied_flags = flags
+    s.last_applied = flags
+    s.pending_apply = s.desired_flags != s.applied_flags
+}
+
+/// Records that Win32 `SetThreadExecutionState` failed so the next `tick` or `pending_flags()` retries.
+pub fn AwakeState.ack_failed(mut s: AwakeState) {
+    s.pending_apply = true
+}
+
+/// Free-function alias for `AwakeState.ack_applied`.
+pub fn ack_applied(mut st: AwakeState, flags: ExecutionFlags) {
+    st.ack_applied(flags)
+}
+
+/// Free-function alias for `AwakeState.ack_failed`.
+pub fn ack_failed(mut st: AwakeState) {
+    st.ack_failed()
+}
+
 /// Returns remaining milliseconds for timed/deadline modes, or `.None` for `Off`/`Indefinite`.
 pub fn AwakeState.remaining_ms(s: AwakeState, now_epoch_ms: u64) -> Option<u64> {
     match s.mode {
@@ -106,8 +151,8 @@ pub fn AwakeState.remaining_ms(s: AwakeState, now_epoch_ms: u64) -> Option<u64> 
     }
 }
 
-/// Switches mode and display preference, returning `.Some(flags)` only when the effective Win32
-/// execution-state mask changes.
+/// Switches mode and display preference, returning `.Some(flags)` when desired flags differ from
+/// confirmed applied flags or a prior apply is still pending.
 pub fn AwakeState.set_mode(
     mut s: AwakeState,
     mode: AwakeMode,
@@ -122,8 +167,9 @@ pub fn AwakeState.set_mode(
     s.mode = normalized
     s.keep_screen_on = keep_screen_on
     let next = s.current_flags()
-    if next != s.last_applied {
-        s.last_applied = next
+    s.desired_flags = next
+    if s.pending_apply || next != s.applied_flags {
+        s.pending_apply = true
         .Some(next)
     } else {
         .None
@@ -154,7 +200,7 @@ pub fn AwakeState.set_mode_at(
 /// Advances timers by `elapsed_ms` at timestamp `now_epoch_ms`.
 ///
 /// Automatically transitions expired `Timed` and `ExpireAt` states to `AwakeMode.Off` and returns
-/// `.Some(ExecutionFlags.release())` on the exact transition; returns `.None` when flags are unchanged.
+/// `.Some(desired_flags)` whenever flags changed or an earlier apply was not yet acknowledged.
 pub fn AwakeState.tick(
     mut s: AwakeState,
     elapsed_ms: u64,
@@ -177,8 +223,9 @@ pub fn AwakeState.tick(
         },
     }
     let next = s.current_flags()
-    if next != s.last_applied {
-        s.last_applied = next
+    s.desired_flags = next
+    if s.pending_apply || next != s.applied_flags {
+        s.pending_apply = true
         .Some(next)
     } else {
         .None
@@ -186,10 +233,11 @@ pub fn AwakeState.tick(
 }
 
 /// Forces `AwakeMode.Off` for teardown/shutdown and unconditionally returns the clean
-/// `ES_CONTINUOUS`-only release mask so thread-affine Win32 cleanup always releases sleep locks.
+/// `ES_CONTINUOUS`-only release mask. Marks `pending_apply` until `ack_applied(release)` confirms it.
 pub fn AwakeState.shutdown(mut s: AwakeState) -> ExecutionFlags {
     s.mode = AwakeMode.Off
     let rel = ExecutionFlags.release()
-    s.last_applied = rel
+    s.desired_flags = rel
+    s.pending_apply = true
     rel
 }

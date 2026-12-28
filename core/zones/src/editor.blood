@@ -44,6 +44,9 @@ pub fn validate_layout(layout: ZoneLayout) fails { EditorError } {
             if rows == 0u32 || cols == 0u32 {
                 fail EditorError.InvalidLayout { message: "grid rows and columns must be >= 1" }
             }
+            if rows > MAX_GRID_TRACKS || cols > MAX_GRID_TRACKS {
+                fail EditorError.InvalidLayout { message: "grid rows and columns must be <= 64" }
+            }
             if spacing < 0 || spacing > MAX_ZONE_SPACING {
                 fail EditorError.InvalidSpacing { spacing }
             }
@@ -60,6 +63,9 @@ pub fn validate_layout(layout: ZoneLayout) fails { EditorError } {
             if r_sum == 0u64 || c_sum == 0u64 {
                 fail EditorError.InvalidLayout { message: "grid percentage sums must be positive" }
             }
+            if r_sum > MAX_GRID_TOTAL_WEIGHT || c_sum > MAX_GRID_TOTAL_WEIGHT {
+                fail EditorError.InvalidLayout { message: "grid track weights exceed maximum allowed total" }
+            }
             if cell_child_map.len() != rows.to_u64() {
                 fail EditorError.InvalidLayout { message: "cell_child_map row count does not match rows" }
             }
@@ -68,8 +74,36 @@ pub fn validate_layout(layout: ZoneLayout) fails { EditorError } {
                     fail EditorError.InvalidLayout { message: "cell_child_map column count does not match cols" }
                 }
             }
+            if collect_grid_zone_bounds_checked(
+                rows.to_u64(),
+                cols.to_u64(),
+                cell_child_map.view_of(),
+            ) is .None {
+                fail EditorError.InvalidLayout {
+                    message: "every grid zone ID must occupy a complete filled rectangle"
+                }
+            }
         }
     }
+}
+
+/// Picks a zone ID not currently used by any entry in sorted `bounds`.
+priv fn pick_fresh_zone_id(bounds: [GridZoneBounds]) -> u32 {
+    if bounds.is_empty() {
+        return 0u32
+    }
+    let max_id = bounds[bounds.len() - 1u64].id
+    if max_id.to_u64() < U32_MAX_64 {
+        return max_id + 1u32
+    }
+    let cand: u32 = 0u32
+    for i in 0u64..bounds.len() {
+        if bounds[i].id != cand {
+            return cand
+        }
+        cand = cand + 1u32
+    }
+    cand
 }
 
 /// Renumbers zone IDs densely `0..N` in row-major first-appearance order.
@@ -149,12 +183,13 @@ priv fn compact_grid(
     }
 }
 
-/// Splits zone `idx` in half.
+/// Splits zone `idx` in half (resolving `idx` in the exact sorted-ID order used by `resolve_zones`
+/// BEFORE any cell renumbering).
 ///
 /// - `horizontal == true`: horizontal cut producing top and bottom halves.
 /// - `horizontal == false`: vertical cut producing left and right halves.
 ///
-/// Works on both Canvas and Grid layouts and preserves grid percentage sums (`10000`).
+/// Works on both Canvas and Grid layouts and preserves grid percentage sums.
 pub fn split_zone(mut layout: ZoneLayout, idx: u64, horizontal: bool) fails { EditorError } {
     validate_layout(layout)?
     let next_kind = match layout.kind {
@@ -196,19 +231,27 @@ pub fn split_zone(mut layout: ZoneLayout, idx: u64, horizontal: bool) fails { Ed
             LayoutKind.Canvas { ref_width, ref_height, zones: updated }
         }
         LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
-            let next_map = cell_child_map.clone()
-            renumber_grid_map(mut next_map)
-            let bounds = collect_grid_zone_bounds(rows.to_u64(), cols.to_u64(), next_map)
+            // Resolve `idx` against original sorted zone IDs BEFORE renumbering!
+            let .Some(bounds) = collect_grid_zone_bounds_checked(
+                rows.to_u64(),
+                cols.to_u64(),
+                cell_child_map.view_of(),
+            ) else {
+                fail EditorError.InvalidLayout {
+                    message: "every grid zone ID must occupy a complete filled rectangle"
+                }
+            }
             if idx >= bounds.len() {
                 fail EditorError.ZoneOutOfRange { index: idx, count: bounds.len() }
             }
             let target = bounds[idx]
-            let new_id = bounds.len().to_u32()
+            let new_id = pick_fresh_zone_id(bounds.view_of())
 
             let next_rows = rows
             let next_cols = cols
             let next_row_pct = row_pct.clone()
             let next_col_pct = col_pct.clone()
+            let next_map = cell_child_map.clone()
 
             if horizontal {
                 if target.max_row > target.min_row {
@@ -219,6 +262,9 @@ pub fn split_zone(mut layout: ZoneLayout, idx: u64, horizontal: bool) fails { Ed
                         }
                     }
                 } else {
+                    if next_rows >= MAX_GRID_TRACKS {
+                        fail EditorError.InvalidLayout { message: "grid row count exceeds maximum (64)" }
+                    }
                     let r0 = target.min_row
                     let p = next_row_pct[r0]
                     if p < 2u32 {
@@ -253,6 +299,9 @@ pub fn split_zone(mut layout: ZoneLayout, idx: u64, horizontal: bool) fails { Ed
                         }
                     }
                 } else {
+                    if next_cols >= MAX_GRID_TRACKS {
+                        fail EditorError.InvalidLayout { message: "grid column count exceeds maximum (64)" }
+                    }
                     let c0 = target.min_col
                     let p = next_col_pct[c0]
                     if p < 2u32 {
@@ -298,7 +347,8 @@ pub fn split_zone(mut layout: ZoneLayout, idx: u64, horizontal: bool) fails { Ed
     layout.kind = next_kind
 }
 
-/// Merges two zones `a` and `b`.
+/// Merges two zones `a` and `b` (resolving indices in the exact sorted-ID order used by
+/// `resolve_zones` BEFORE any cell renumbering).
 ///
 /// - On Canvas layouts, replaces the lower-index zone with their bounding union and removes the other.
 /// - On Grid layouts, verifies that `a` and `b` together form an exact rectangle with no intruding
@@ -327,7 +377,15 @@ pub fn merge_zones(mut layout: ZoneLayout, a: u64, b: u64) fails { EditorError }
             LayoutKind.Canvas { ref_width, ref_height, zones: updated }
         }
         LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
-            let bounds = collect_grid_zone_bounds(rows.to_u64(), cols.to_u64(), cell_child_map)
+            let .Some(bounds) = collect_grid_zone_bounds_checked(
+                rows.to_u64(),
+                cols.to_u64(),
+                cell_child_map.view_of(),
+            ) else {
+                fail EditorError.InvalidLayout {
+                    message: "every grid zone ID must occupy a complete filled rectangle"
+                }
+            }
             let n = bounds.len()
             if a >= n { fail EditorError.ZoneOutOfRange { index: a, count: n } }
             if b >= n { fail EditorError.ZoneOutOfRange { index: b, count: n } }

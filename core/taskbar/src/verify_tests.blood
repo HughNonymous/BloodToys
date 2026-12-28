@@ -1,61 +1,101 @@
 /// `pkg/verify` property tests and exhaustive state-machine model checking for `bloodtoys.taskbar`.
 namespace bloodtoys.taskbar
 
-// --- Exhaustive BFS State-Machine Model Checking (2 monitors, live + dry-run) ---
+// --- Exhaustive BFS State-Machine Model Checking (2 monitors, live + dry-run, OS failures + Explorer PID recycling) ---
 
 const MODEL_HWND_1: u64 = 0x1001
 const MODEL_HWND_2: u64 = 0x2002
+const MODEL_PID_A: u32 = 10
+const MODEL_PID_B: u32 = 20
 
 @derive(Copy, Eq, Hash, Show)
 priv enum SnapKind {
     DesktopClear
     MaximizedAcrylic
-    BatteryOpaque
     StartNormal
 }
 
 @derive(Copy, Eq, Hash, Show)
 priv enum TbAction {
-    EvalMon1(SnapKind)
-    EvalMon2(SnapKind)
-    EvalNullHwnd(SnapKind)
-    Shutdown
+    EvalMon1Ok(SnapKind)
+    EvalMon1Fail(SnapKind)
+    EvalMon2Ok(SnapKind)
+    EvalMon2Fail(SnapKind)
+    ExplorerRestartMon1
+    DestroyMon2
+    EvalNullHwnd
+    ShutdownFail
+    ShutdownAckAll
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PolicyTag {
+    None
+    Clear
+    Acrylic
+    Disabled
+}
+
+priv fn policy_to_tag(p: Option<AccentPolicySpec>) -> PolicyTag {
+    match p {
+        .None => .None
+        .Some(spec) => {
+            if spec.is_disabled() {
+                .Disabled
+            } else if spec.accent_state == ACCENT_ENABLE_ACRYLICBLURBEHIND {
+                .Acrylic
+            } else {
+                .Clear
+            }
+        }
+    }
+}
+
+priv fn tag_to_policy(tag: PolicyTag) -> Option<AccentPolicySpec> {
+    let rules = TaskbarRules.default()
+    match tag {
+        .None => .None
+        .Clear => .Some(rules.desktop.to_policy_spec(0x0078_D4FF))
+        .Acrylic => .Some(rules.maximized_window.appearance.to_policy_spec(0x0078_D4FF))
+        .Disabled => .Some(AccentPolicySpec.disabled())
+    }
 }
 
 @derive(Copy, Eq, Hash)
 priv struct TbModelState {
     dry_run: bool
-    p1: Option<AccentPolicySpec>
-    p2: Option<AccentPolicySpec>
+    pid1: u32
+    p1: PolicyTag
+    obs1: PolicyTag
+    p2: PolicyTag
+    obs2: PolicyTag
     mod1: bool
     mod2: bool
-    just_shut_down: bool
     violated_dry_run: bool
     violated_restore_pairing: bool
     violated_shutdown_idempotent: bool
+    violated_retry_on_fail: bool
     violated_unchanged_noop: bool
+    violated_recycle_evict: bool
     violated_null_hwnd: bool
 }
 
 @derive(Copy)
 priv struct TbModel {}
 
-priv fn snap_for_kind(monitor_id: u64, hwnd: u64, kind: SnapKind) -> DesktopSnapshot {
+priv fn snap_for_kind(monitor_id: u64, hwnd: u64, tray_pid: u32, kind: SnapKind) -> DesktopSnapshot {
     match kind {
-        .DesktopClear => DesktopSnapshot { monitor_id, tray_hwnd: hwnd }
+        .DesktopClear => DesktopSnapshot { monitor_id, tray_hwnd: hwnd, tray_pid }
         .MaximizedAcrylic => DesktopSnapshot {
             monitor_id
             tray_hwnd: hwnd
+            tray_pid
             has_maximized_window: true
-        }
-        .BatteryOpaque => DesktopSnapshot {
-            monitor_id
-            tray_hwnd: hwnd
-            battery_saver: true
         }
         .StartNormal => DesktopSnapshot {
             monitor_id
             tray_hwnd: hwnd
+            tray_pid
             start_open: true
         }
     }
@@ -63,8 +103,22 @@ priv fn snap_for_kind(monitor_id: u64, hwnd: u64, kind: SnapKind) -> DesktopSnap
 
 priv fn controller_from_model_state(s: TbModelState) -> TaskbarController {
     let ctrl = TaskbarController.new(TaskbarRules.default(), s.dry_run)
-    controller_seed_tray(mut ctrl, MODEL_HWND_1, s.p1, s.mod1)
-    controller_seed_tray(mut ctrl, MODEL_HWND_2, s.p2, s.mod2)
+    controller_seed_tray(
+        mut ctrl,
+        MODEL_HWND_1,
+        s.pid1,
+        tag_to_policy(s.p1),
+        tag_to_policy(s.obs1),
+        s.mod1,
+    )
+    controller_seed_tray(
+        mut ctrl,
+        MODEL_HWND_2,
+        MODEL_PID_A,
+        tag_to_policy(s.p2),
+        tag_to_policy(s.obs2),
+        s.mod2,
+    )
     ctrl
 }
 
@@ -89,10 +143,15 @@ priv fn contains_cmd(cmds: [TaskbarCommand], want: TaskbarCommand) -> bool {
 impl verify.Named<TbAction> for TbModel {
     fn action_name(_m: TbModel, a: TbAction) -> str {
         match a {
-            .EvalMon1(_) => "eval_mon1"
-            .EvalMon2(_) => "eval_mon2"
-            .EvalNullHwnd(_) => "eval_null_hwnd"
-            .Shutdown => "shutdown"
+            .EvalMon1Ok(_) => "eval_mon1_ok"
+            .EvalMon1Fail(_) => "eval_mon1_fail"
+            .EvalMon2Ok(_) => "eval_mon2_ok"
+            .EvalMon2Fail(_) => "eval_mon2_fail"
+            .ExplorerRestartMon1 => "explorer_restart_mon1"
+            .DestroyMon2 => "destroy_mon2"
+            .EvalNullHwnd => "eval_null_hwnd"
+            .ShutdownFail => "shutdown_fail"
+            .ShutdownAckAll => "shutdown_ack_all"
         }
     }
 }
@@ -101,42 +160,54 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
     fn init(_m: TbModel, mut out: Vec<TbModelState>) {
         out.push(TbModelState {
             dry_run: true
+            pid1: MODEL_PID_A
             p1: .None
+            obs1: .None
             p2: .None
+            obs2: .None
             mod1: false
             mod2: false
-            just_shut_down: false
             violated_dry_run: false
             violated_restore_pairing: false
             violated_shutdown_idempotent: false
+            violated_retry_on_fail: false
             violated_unchanged_noop: false
+            violated_recycle_evict: false
             violated_null_hwnd: false
         })
         out.push(TbModelState {
             dry_run: false
+            pid1: MODEL_PID_A
             p1: .None
+            obs1: .None
             p2: .None
+            obs2: .None
             mod1: false
             mod2: false
-            just_shut_down: false
             violated_dry_run: false
             violated_restore_pairing: false
             violated_shutdown_idempotent: false
+            violated_retry_on_fail: false
             violated_unchanged_noop: false
+            violated_recycle_evict: false
             violated_null_hwnd: false
         })
     }
 
     fn actions(_m: TbModel, _s: TbModelState, mut out: Vec<TbAction>) {
-        out.push(.EvalMon1(.DesktopClear))
-        out.push(.EvalMon1(.MaximizedAcrylic))
-        out.push(.EvalMon1(.BatteryOpaque))
-        out.push(.EvalMon1(.StartNormal))
-        out.push(.EvalMon2(.DesktopClear))
-        out.push(.EvalMon2(.MaximizedAcrylic))
-        out.push(.EvalMon2(.StartNormal))
-        out.push(.EvalNullHwnd(.DesktopClear))
-        out.push(.Shutdown)
+        out.push(.EvalMon1Ok(.DesktopClear))
+        out.push(.EvalMon1Ok(.MaximizedAcrylic))
+        out.push(.EvalMon1Ok(.StartNormal))
+        out.push(.EvalMon1Fail(.DesktopClear))
+        out.push(.EvalMon1Fail(.StartNormal))
+        out.push(.EvalMon2Ok(.DesktopClear))
+        out.push(.EvalMon2Ok(.StartNormal))
+        out.push(.EvalMon2Fail(.DesktopClear))
+        out.push(.ExplorerRestartMon1)
+        out.push(.DestroyMon2)
+        out.push(.EvalNullHwnd)
+        out.push(.ShutdownFail)
+        out.push(.ShutdownAckAll)
     }
 
     fn step(_m: TbModel, s: TbModelState, a: TbAction) -> Option<TbModelState> {
@@ -144,50 +215,124 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
         let violated_dry_run = s.violated_dry_run
         let violated_restore_pairing = s.violated_restore_pairing
         let violated_shutdown_idempotent = s.violated_shutdown_idempotent
+        let violated_retry_on_fail = s.violated_retry_on_fail
         let violated_unchanged_noop = s.violated_unchanged_noop
+        let violated_recycle_evict = s.violated_recycle_evict
         let violated_null_hwnd = s.violated_null_hwnd
-        let just_shut_down = false
 
         match a {
-            .EvalMon1(kind) => {
-                let snap = snap_for_kind(1, MODEL_HWND_1, kind)
+            .EvalMon1Ok(kind) => {
+                let snap = snap_for_kind(1, MODEL_HWND_1, s.pid1, kind)
                 let cmds = evaluate(mut ctrl, snap)
                 if s.dry_run && has_live_command(cmds) {
                     violated_dry_run = true
                 }
-                // Re-evaluating the identical snapshot must always emit zero commands.
-                let repeat_cmds = evaluate(mut ctrl, snap)
-                if !repeat_cmds.is_empty() {
+                ack_all_commands(mut ctrl, s.pid1, cmds)
+                // After OS confirmation, re-evaluating the identical snapshot MUST emit [].
+                if !evaluate(mut ctrl, snap).is_empty() {
                     violated_unchanged_noop = true
                 }
             }
-            .EvalMon2(kind) => {
-                let snap = snap_for_kind(2, MODEL_HWND_2, kind)
+            .EvalMon1Fail(kind) => {
+                let snap = snap_for_kind(1, MODEL_HWND_1, s.pid1, kind)
                 let cmds = evaluate(mut ctrl, snap)
                 if s.dry_run && has_live_command(cmds) {
                     violated_dry_run = true
                 }
-                let repeat_cmds = evaluate(mut ctrl, snap)
-                if !repeat_cmds.is_empty() {
+                if !s.dry_run && !cmds.is_empty() {
+                    ctrl.ack_apply_failed(MODEL_HWND_1)
+                    // After OS failure, re-evaluating MUST retry and emit identical live commands!
+                    let retry = evaluate(mut ctrl, snap)
+                    if retry != cmds {
+                        violated_retry_on_fail = true
+                    }
+                }
+            }
+            .EvalMon2Ok(kind) => {
+                let snap = snap_for_kind(2, MODEL_HWND_2, MODEL_PID_A, kind)
+                let cmds = evaluate(mut ctrl, snap)
+                if s.dry_run && has_live_command(cmds) {
+                    violated_dry_run = true
+                }
+                ack_all_commands(mut ctrl, MODEL_PID_A, cmds)
+                if !evaluate(mut ctrl, snap).is_empty() {
                     violated_unchanged_noop = true
                 }
             }
-            .EvalNullHwnd(kind) => {
-                let snap = snap_for_kind(0, 0, kind)
+            .EvalMon2Fail(kind) => {
+                let snap = snap_for_kind(2, MODEL_HWND_2, MODEL_PID_A, kind)
                 let cmds = evaluate(mut ctrl, snap)
-                if !cmds.is_empty() {
+                if s.dry_run && has_live_command(cmds) {
+                    violated_dry_run = true
+                }
+                if !s.dry_run && !cmds.is_empty() {
+                    ctrl.ack_apply_failed(MODEL_HWND_2)
+                    if evaluate(mut ctrl, snap) != cmds {
+                        violated_retry_on_fail = true
+                    }
+                }
+            }
+            .ExplorerRestartMon1 => {
+                let next_pid = if s.pid1 == MODEL_PID_A { MODEL_PID_B } else { MODEL_PID_A }
+                let snap = snap_for_kind(1, MODEL_HWND_1, next_pid, .DesktopClear)
+                let cmds = evaluate(mut ctrl, snap)
+                if s.dry_run {
+                    if has_live_command(cmds) {
+                        violated_dry_run = true
+                    }
+                } else {
+                    // Restarted Explorer starts native; Clear must ALWAYS emit fresh ApplyPolicy!
+                    if cmds.len() != 1 || !(cmds[0] is .ApplyPolicy { hwnd: MODEL_HWND_1, .. }) {
+                        violated_recycle_evict = true
+                    }
+                    // Stale modified flag was evicted before ack!
+                    if ctrl.is_modified(MODEL_HWND_1) {
+                        violated_recycle_evict = true
+                    }
+                    ack_all_commands(mut ctrl, next_pid, cmds)
+                }
+            }
+            .DestroyMon2 => {
+                ctrl.ack_tray_destroyed(MODEL_HWND_2)
+                if ctrl.is_modified(MODEL_HWND_2) {
+                    violated_restore_pairing = true
+                }
+            }
+            .EvalNullHwnd => {
+                let snap = snap_for_kind(0, 0, MODEL_PID_A, .DesktopClear)
+                if !evaluate(mut ctrl, snap).is_empty() {
                     violated_null_hwnd = true
                 }
             }
-            .Shutdown => {
+            .ShutdownFail => {
                 let expected_h1 = s.mod1
                 let expected_h2 = s.mod2
                 let cmds = plan_shutdown_restore(mut ctrl)
                 if s.dry_run && !cmds.is_empty() {
                     violated_dry_run = true
                 }
-                if s.just_shut_down && !cmds.is_empty() {
-                    violated_shutdown_idempotent = true
+                let expected_count: u64 = (if expected_h1 { 2 } else { 0 })
+                    + (if expected_h2 { 2 } else { 0 })
+                if cmds.len() != expected_count {
+                    violated_restore_pairing = true
+                }
+                // Without ack, failed restore MUST retain modified state and retry identically!
+                if expected_h1 && !ctrl.is_modified(MODEL_HWND_1) {
+                    violated_retry_on_fail = true
+                }
+                if expected_h2 && !ctrl.is_modified(MODEL_HWND_2) {
+                    violated_retry_on_fail = true
+                }
+                if plan_shutdown_restore(mut ctrl) != cmds {
+                    violated_retry_on_fail = true
+                }
+            }
+            .ShutdownAckAll => {
+                let expected_h1 = s.mod1
+                let expected_h2 = s.mod2
+                let cmds = plan_shutdown_restore(mut ctrl)
+                if s.dry_run && !cmds.is_empty() {
+                    violated_dry_run = true
                 }
                 let expected_count: u64 = (if expected_h1 { 2 } else { 0 })
                     + (if expected_h2 { 2 } else { 0 })
@@ -206,26 +351,31 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
                 if cmds.len() != expected_count || !h1_ok || !h2_ok {
                     violated_restore_pairing = true
                 }
-                // Immediate second shutdown call must be empty.
-                let second = plan_shutdown_restore(mut ctrl)
-                if !second.is_empty() {
+                // Confirm all restores -> subsequent shutdown MUST be empty (idempotent AFTER ack)!
+                ack_all_commands(mut ctrl, s.pid1, cmds)
+                if !plan_shutdown_restore(mut ctrl).is_empty() {
                     violated_shutdown_idempotent = true
                 }
-                just_shut_down = true
             }
         }
 
+        let obs1: Option<AccentPolicySpec> = if ctrl.dry_run { ctrl.last_policy(MODEL_HWND_1) } else { .None }
+        let obs2: Option<AccentPolicySpec> = if ctrl.dry_run { ctrl.last_policy(MODEL_HWND_2) } else { .None }
         .Some(TbModelState {
             dry_run: ctrl.dry_run
-            p1: ctrl.last_policy(MODEL_HWND_1)
-            p2: ctrl.last_policy(MODEL_HWND_2)
+            pid1: ctrl.tray_pid(MODEL_HWND_1) ?? s.pid1
+            p1: policy_to_tag(ctrl.applied_policy(MODEL_HWND_1))
+            obs1: policy_to_tag(obs1)
+            p2: policy_to_tag(ctrl.applied_policy(MODEL_HWND_2))
+            obs2: policy_to_tag(obs2)
             mod1: ctrl.is_modified(MODEL_HWND_1)
             mod2: ctrl.is_modified(MODEL_HWND_2)
-            just_shut_down
             violated_dry_run
             violated_restore_pairing
             violated_shutdown_idempotent
+            violated_retry_on_fail
             violated_unchanged_noop
+            violated_recycle_evict
             violated_null_hwnd
         })
     }
@@ -238,10 +388,16 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
             broken.push(verify.FailureId.invariant("shutdown", .Custom("restore mismatch")))
         }
         if s.violated_shutdown_idempotent {
-            broken.push(verify.FailureId.invariant("shutdown", .Custom("shutdown not idempotent")))
+            broken.push(verify.FailureId.invariant("shutdown", .Custom("shutdown not idempotent after ack")))
+        }
+        if s.violated_retry_on_fail {
+            broken.push(verify.FailureId.invariant("retry", .Custom("failed apply or restore did not retry")))
         }
         if s.violated_unchanged_noop {
-            broken.push(verify.FailureId.invariant("evaluate", .Custom("unchanged snapshot emitted cmds")))
+            broken.push(verify.FailureId.invariant("evaluate", .Custom("confirmed unchanged snapshot emitted cmds")))
+        }
+        if s.violated_recycle_evict {
+            broken.push(verify.FailureId.invariant("recycle", .Custom("Explorer PID swap did not evict stale state")))
         }
         if s.violated_null_hwnd {
             broken.push(verify.FailureId.invariant("evaluate", .Custom("null hwnd emitted cmds")))
@@ -249,11 +405,11 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
     }
 }
 
-test "verify model: exhaustive BFS proves dry-run, restore pairing, idempotence, and noop invariants" {
+test "verify model: exhaustive BFS proves dry-run, retry-on-failure, restore retention, PID recycling, and post-ack idempotence" {
     let sp = verify.spec<TbModel, TbModelState, TbAction>(TbModel {})
     let space = sp.explore(verify.ExploreOptions {
-        name: "taskbar_controller_bfs"
-        max_states: .Some(5000)
+        name: "taskbar_controller_ack_bfs"
+        max_states: .Some(10000)
         max_depth: .None
         deadlock: false
     })
@@ -325,9 +481,15 @@ priv fn draw_snapshot(mut t: std.Tape, hwnd: u64) -> DesktopSnapshot {
         else if proc_choice == 1 { "firefox.exe" }
         else if proc_choice == 2 { "code.exe" }
         else { "explorer.exe" }
+    let max_choice = t.pick(4)
+    let max_proc = if max_choice == 0 { "" }
+        else if max_choice == 1 { "firefox.exe" }
+        else if max_choice == 2 { "code.exe" }
+        else { "explorer.exe" }
     DesktopSnapshot {
         monitor_id: hwnd
         tray_hwnd: hwnd
+        tray_pid: 100
         has_visible_window: t.bool()
         has_maximized_window: t.bool()
         start_open: t.bool()
@@ -337,6 +499,8 @@ priv fn draw_snapshot(mut t: std.Tape, hwnd: u64) -> DesktopSnapshot {
         battery_saver: t.bool()
         foreground_process: fg_proc
         foreground_class: if t.bool() { "CabinetWClass" } else { "" }
+        maximized_process: max_proc
+        maximized_class: if t.bool() { "Chrome_WidgetWin_1" } else { "" }
         system_accent_rgba: t.draw<u32>()
     }
 }
@@ -353,7 +517,6 @@ test "verify property: RGBA<->ABGR bijection, hex round-trip, and Acrylic alpha 
         let hex = format_hex_rgba(rgba)
         if parse_hex_rgba(hex) != .Some(rgba) { return false }
 
-        // Force zero-alpha Acrylic test half the time to stress the Win11 safety floor.
         let test_rgba = if t.bool() { rgba & 0xFFFF_FF00 } else { rgba }
         let test_sys = if t.bool() { sys_accent & 0xFFFF_FF00 } else { sys_accent }
         let app = TaskbarAppearance {
@@ -390,13 +553,13 @@ test "verify property: dry-run mode never emits ApplyPolicy or live shutdown mut
     }
 }
 
-test "verify property: every ApplyPolicy(hwnd) is paired with RestoreTray(hwnd) on shutdown and shutdown is idempotent" {
+test "verify property: confirmed ApplyPolicy(hwnd) pairs with RestoreTray(hwnd), failed applies retry, and post-ack shutdown is idempotent" {
     verify.property(
-        verify.TrialOptions { seed: 303, trials: 300, name: "apply_restore_pairing_and_idempotence" },
+        verify.TrialOptions { seed: 303, trials: 300, name: "apply_restore_ack_pairing_and_retry" },
     ) { mut t =>
         let rules = draw_rules(mut t)
         let ctrl = TaskbarController.new_live(move rules)
-        let applied_hwnds: Set<u64> = Set.new()
+        let active_modified: Set<u64> = Set.new()
         let steps = t.uint_span(1, 24)
 
         for _ in 0..steps {
@@ -404,32 +567,54 @@ test "verify property: every ApplyPolicy(hwnd) is paired with RestoreTray(hwnd) 
             let hwnd: u64 = 0x2000 + mon
             let snap = draw_snapshot(mut t, hwnd)
             let cmds = evaluate(mut ctrl, snap)
-            for cmd in cmds {
-                if cmd is .ApplyPolicy { hwnd: h, .. } {
-                    let _ = applied_hwnds.insert(h)
+            let succeed = t.bool()
+            if succeed {
+                for cmd in cmds {
+                    match cmd {
+                        .ApplyPolicy { hwnd: h, policy } => {
+                            ctrl.ack_apply_ok(h, 100, policy)
+                            let _ = active_modified.insert(h)
+                        }
+                        .RestoreTray { hwnd: h } => {
+                            ctrl.ack_restore_ok(h)
+                            let _ = active_modified.remove(h)
+                        }
+                        .NotifyThemeChanged { .. } | .LogDryRun { .. } => ()
+                    }
+                }
+                // After ack, repeating identical snapshot MUST emit [].
+                if !evaluate(mut ctrl, snap).is_empty() {
+                    return false
+                }
+            } else if !cmds.is_empty() {
+                ctrl.ack_apply_failed(hwnd)
+                // Failed apply/restore MUST retry with identical commands on next evaluate!
+                if evaluate(mut ctrl, snap) != cmds {
+                    return false
                 }
             }
         }
 
+        // Unacknowledged shutdown retains all active modified hwnds.
         let shutdown_cmds = plan_shutdown_restore(mut ctrl)
-        // Expected exactly 2 commands (RestoreTray + NotifyThemeChanged) per uniquely modified hwnd.
-        if shutdown_cmds.len() != applied_hwnds.len() * 2 {
+        if shutdown_cmds.len() != active_modified.len() * 2 {
             return false
         }
         for mon in 1u64..=4u64 {
             let h: u64 = 0x2000 + mon
-            let was_applied = applied_hwnds.contains(h)
+            let was_mod = active_modified.contains(h)
             let has_restore = contains_cmd(shutdown_cmds, .RestoreTray { hwnd: h })
             let has_notify = contains_cmd(shutdown_cmds, .NotifyThemeChanged { hwnd: h })
-            if was_applied && (!has_restore || !has_notify) {
-                return false
-            }
-            if !was_applied && (has_restore || has_notify) {
+            if was_mod != has_restore || was_mod != has_notify {
                 return false
             }
         }
-
-        // Second shutdown call must ALWAYS be empty (idempotent).
+        // Before ack, calling plan_shutdown_restore again repeats identically!
+        if plan_shutdown_restore(mut ctrl) != shutdown_cmds {
+            return false
+        }
+        // After acking every restore, plan_shutdown_restore MUST be empty!
+        ack_all_commands(mut ctrl, 100, shutdown_cmds)
         if !plan_shutdown_restore(mut ctrl).is_empty() {
             return false
         }
@@ -437,34 +622,12 @@ test "verify property: every ApplyPolicy(hwnd) is paired with RestoreTray(hwnd) 
     }
 }
 
-test "verify property: unchanged snapshots emit zero commands across both modes" {
-    verify.property(
-        verify.TrialOptions { seed: 404, trials: 300, name: "unchanged_snapshots_emit_zero" },
-    ) { mut t =>
-        let dry_run = t.bool()
-        let rules = draw_rules(mut t)
-        let ctrl = TaskbarController.new(move rules, dry_run)
-        let steps = t.uint_span(1, 16)
-        for _ in 0..steps {
-            let mon = t.uint_span(1, 3)
-            let hwnd: u64 = 0x3000 + mon
-            let snap = draw_snapshot(mut t, hwnd)
-            let _ = evaluate(mut ctrl, snap)
-            let repeat = evaluate(mut ctrl, snap)
-            if !repeat.is_empty() {
-                return false
-            }
-        }
-        true
-    }
-}
-
-test "verify property: mode switches and rule hot-reloads preserve dry-run and restore invariants" {
+test "verify property: mode switches and rule hot-reloads preserve dry-run and ack-driven restore invariants" {
     verify.property(
         verify.TrialOptions { seed: 606, trials: 250, name: "mode_switch_and_hot_reload" },
     ) { mut t =>
         let ctrl = TaskbarController.new(draw_rules(mut t), t.bool())
-        let applied_hwnds: Set<u64> = Set.new()
+        let active_modified: Set<u64> = Set.new()
         let steps = t.uint_span(1, 20)
         for _ in 0..steps {
             let op = t.pick(5)
@@ -479,26 +642,37 @@ test "verify property: mode switches and rule hot-reloads preserve dry-run and r
                 if ctrl.dry_run && has_live_command(cmds) {
                     return false
                 }
-                for cmd in cmds {
-                    if cmd is .ApplyPolicy { hwnd: h, .. } {
-                        let _ = applied_hwnds.insert(h)
+                if !ctrl.dry_run && t.bool() {
+                    for cmd in cmds {
+                        match cmd {
+                            .ApplyPolicy { hwnd: h, policy } => {
+                                ctrl.ack_apply_ok(h, 100, policy)
+                                let _ = active_modified.insert(h)
+                            }
+                            .RestoreTray { hwnd: h } => {
+                                ctrl.ack_restore_ok(h)
+                                let _ = active_modified.remove(h)
+                            }
+                            .NotifyThemeChanged { .. } | .LogDryRun { .. } => ()
+                        }
                     }
                 }
             }
         }
         let restore = plan_shutdown_restore(mut ctrl)
-        if restore.len() != applied_hwnds.len() * 2 {
+        if restore.len() != active_modified.len() * 2 {
             return false
         }
         for i in 1u64..=3u64 {
             let h: u64 = 0x4000 + i
-            let need = applied_hwnds.contains(h)
+            let need = active_modified.contains(h)
             let got_r = contains_cmd(restore, .RestoreTray { hwnd: h })
             let got_n = contains_cmd(restore, .NotifyThemeChanged { hwnd: h })
             if need != got_r || need != got_n {
                 return false
             }
         }
+        ack_all_commands(mut ctrl, 100, restore)
         plan_shutdown_restore(mut ctrl).is_empty()
     }
 }

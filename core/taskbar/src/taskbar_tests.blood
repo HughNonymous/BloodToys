@@ -1,5 +1,16 @@
-/// Unit tests for `bloodtoys.taskbar` appearance, state machine, presets, and TranslucentTB importer.
+/// Unit tests for `bloodtoys.taskbar` appearance, state machine, ack lifecycle, presets, and TranslucentTB importer.
 namespace bloodtoys.taskbar
+
+/// Test helper that commits all emitted live commands for a given `tray_pid` as OS-confirmed.
+priv fn ack_all_commands(mut ctrl: TaskbarController, tray_pid: u32, cmds: [TaskbarCommand]) {
+    for i in 0..cmds.len() {
+        match cmds[i] {
+            .ApplyPolicy { hwnd, policy } => ctrl.ack_apply_ok(hwnd, tray_pid, policy)
+            .RestoreTray { hwnd } => ctrl.ack_restore_ok(hwnd)
+            .NotifyThemeChanged { .. } | .LogDryRun { .. } => ()
+        }
+    }
+}
 
 test "bootstrap compatibility default desktop state is Clear" {
     assert default_desktop_state() == AccentState.Clear
@@ -157,7 +168,7 @@ test "rule precedence follows default order and honors custom priority_order" {
     assert resolve_appearance(custom_rules, snap_max).state == .BatterySaver
 }
 
-test "custom process and window class overrides respect scope, case, paths, and ignore list" {
+test "custom overrides strictly separate maximized window identity from foreground window identity" {
     let rules = TaskbarRules.default()
     rules.overrides.push(WindowOverrideRule {
         enabled: true
@@ -175,6 +186,13 @@ test "custom process and window class overrides respect scope, case, paths, and 
     })
     rules.overrides.push(WindowOverrideRule {
         enabled: true
+        scope: .MaximizedWindow
+        process_name: "code.exe"
+        window_class: ""
+        appearance: TaskbarAppearance.opaque(0x181A_20FF)
+    })
+    rules.overrides.push(WindowOverrideRule {
+        enabled: true
         scope: .AnyWindow
         process_name: "explorer.exe"
         window_class: "CabinetWClass"
@@ -182,7 +200,7 @@ test "custom process and window class overrides respect scope, case, paths, and 
     })
     rules.ignored_processes.push("ignored.exe")
 
-    // Maximized Firefox matches MaximizedWindow override before AnyWindow override.
+    // Maximized Firefox matches MaximizedWindow override via maximized_process/maximized_class.
     let snap_ff_max = DesktopSnapshot {
         monitor_id: 1
         tray_hwnd: 100
@@ -190,11 +208,55 @@ test "custom process and window class overrides respect scope, case, paths, and 
         has_maximized_window: true
         foreground_process: "C:\\Program Files\\Mozilla Firefox\\FIREFOX.EXE"
         foreground_class: "MozillaWindowClass"
+        maximized_process: "C:\\Program Files\\Mozilla Firefox\\FIREFOX.EXE"
+        maximized_class: "MozillaWindowClass"
     }
     let res_ff_max = resolve_appearance(rules, snap_ff_max)
     assert res_ff_max.matched_override
     assert res_ff_max.state == .MaximizedWindow
     assert res_ff_max.appearance.style == .Clear
+
+    // Regression: Code is maximized while floating Firefox is foreground!
+    // MaximizedWindow override MUST match Code (maximized_process), NOT Firefox (foreground_process).
+    let snap_code_max_ff_fg = DesktopSnapshot {
+        monitor_id: 1
+        tray_hwnd: 100
+        has_visible_window: true
+        has_maximized_window: true
+        foreground_process: "firefox.exe"
+        foreground_class: "MozillaWindowClass"
+        maximized_process: "C:\\Apps\\Code.exe"
+        maximized_class: "Chrome_WidgetWin_1"
+    }
+    let res_code_max = resolve_appearance(rules, snap_code_max_ff_fg)
+    assert res_code_max.matched_override
+    assert res_code_max.state == .MaximizedWindow
+    assert res_code_max.appearance.style == .Opaque
+    assert res_code_max.appearance.color_rgba == 0x181A_20FF
+
+    // When maximized_process is empty/other and foreground is Firefox, MaximizedWindow override for Firefox
+    // does NOT fire (only AnyWindow override may fire for foreground Firefox).
+    let rules_max_only = TaskbarRules.default()
+    rules_max_only.overrides.push(WindowOverrideRule {
+        enabled: true
+        scope: .MaximizedWindow
+        process_name: "firefox.exe"
+        window_class: ""
+        appearance: TaskbarAppearance.clear()
+    })
+    let snap_other_max = DesktopSnapshot {
+        monitor_id: 1
+        tray_hwnd: 100
+        has_visible_window: true
+        has_maximized_window: true
+        foreground_process: "firefox.exe"
+        foreground_class: "MozillaWindowClass"
+        maximized_process: "notepad.exe"
+        maximized_class: "Notepad"
+    }
+    let res_other_max = resolve_appearance(rules_max_only, snap_other_max)
+    assert !res_other_max.matched_override
+    assert res_other_max.appearance.style == .Acrylic
 
     // Non-maximized visible Firefox falls back to AnyWindow override.
     let snap_ff_vis = DesktopSnapshot { has_maximized_window: false, ..snap_ff_max }
@@ -223,20 +285,109 @@ test "custom process and window class overrides respect scope, case, paths, and 
     assert !is_window_ignored(rules, "firefox.exe", "MozillaWindowClass")
 }
 
-test "multi-monitor controller tracks independent trays and deduplicates unchanged snapshots" {
+test "failed taskbar apply retries automatically and failed restore retains modified tracking until ack" {
     let ctrl = TaskbarController.new_live(TaskbarRules.default())
-    let mon1 = DesktopSnapshot { monitor_id: 1, tray_hwnd: 0x1001 }
-    let mon2 = DesktopSnapshot { monitor_id: 2, tray_hwnd: 0x2002, has_maximized_window: true }
+    let snap_clear = DesktopSnapshot { monitor_id: 1, tray_hwnd: 0x3333, tray_pid: 500 }
+
+    // 1. Initial apply fails on OS -> NOT marked applied or modified -> next evaluate retries!
+    let c1 = evaluate(mut ctrl, snap_clear)
+    assert c1.len() == 1
+    assert c1[0] is .ApplyPolicy { hwnd: 0x3333, .. }
+    assert !ctrl.is_modified(0x3333)
+    assert ctrl.applied_policy(0x3333) is .None
+    assert ctrl.pending_policy(0x3333).is_some()
+
+    ack_apply_failed(mut ctrl, 0x3333)
+    assert !ctrl.is_modified(0x3333)
+    let c1_retry = evaluate(mut ctrl, snap_clear)
+    assert c1_retry == c1
+
+    // 2. OS apply succeeds -> ack_apply_ok confirms applied_policy and needs_restore!
+    ack_all_commands(mut ctrl, 500, c1_retry)
+    assert ctrl.is_modified(0x3333)
+    assert ctrl.needs_restore(0x3333)
+    assert ctrl.tray_pid(0x3333) == .Some(500)
+    assert ctrl.pending_policy(0x3333) is .None
+    assert evaluate(mut ctrl, snap_clear).is_empty()
+
+    // 3. Transition to Maximized (Acrylic) fails -> applied stays Clear, next evaluate retries Acrylic!
+    let snap_max = DesktopSnapshot { has_maximized_window: true, ..snap_clear }
+    let c2 = evaluate(mut ctrl, snap_max)
+    assert c2.len() == 1
+    assert c2[0] is .ApplyPolicy { hwnd: 0x3333, .. }
+    ctrl.ack_apply_failed(0x3333)
+    assert ctrl.applied_policy(0x3333) == .Some(TaskbarAppearance.clear().to_policy_spec(0x0078_D4FF))
+    assert evaluate(mut ctrl, snap_max) == c2
+    ack_all_commands(mut ctrl, 500, c2)
+    assert evaluate(mut ctrl, snap_max).is_empty()
+
+    // 4. Shutdown restore fails -> plan_shutdown_restore does NOT clear modified until ack_restore_ok!
+    let r1 = plan_shutdown_restore(mut ctrl)
+    assert r1.len() == 2
+    assert r1[0] == TaskbarCommand.RestoreTray { hwnd: 0x3333 }
+    assert r1[1] == TaskbarCommand.NotifyThemeChanged { hwnd: 0x3333 }
+    ctrl.ack_apply_failed(0x3333)
+    assert ctrl.is_modified(0x3333)
+    assert ctrl.modified_count() == 1
+
+    // clear_restored NEVER drops trays whose restore is still unconfirmed!
+    clear_restored(mut ctrl)
+    assert ctrl.is_modified(0x3333)
+
+    // Retrying plan_shutdown_restore emits restore again because prior restore was not acknowledged!
+    let r2 = plan_shutdown_restore(mut ctrl)
+    assert r2 == r1
+
+    // Confirm restore -> now plan_shutdown_restore is strictly idempotent (`[]`)!
+    ack_restore_ok(mut ctrl, 0x3333)
+    assert !ctrl.is_modified(0x3333)
+    assert ctrl.modified_count() == 0
+    assert plan_shutdown_restore(mut ctrl).is_empty()
+    assert plan_shutdown_restore(mut ctrl).is_empty()
+    clear_restored(mut ctrl)
+    assert ctrl.applied_policy(0x3333) is .None
+}
+
+test "explorer restart recycling tray HWND under new PID evicts stale state and reapplies immediately" {
+    let ctrl = TaskbarController.new_live(TaskbarRules.default())
+    let old_tray = DesktopSnapshot { monitor_id: 1, tray_hwnd: 0x8888, tray_pid: 1001 }
+
+    let c1 = evaluate(mut ctrl, old_tray)
+    assert c1.len() == 1
+    ack_all_commands(mut ctrl, 1001, c1)
+    assert evaluate(mut ctrl, old_tray).is_empty()
+    assert ctrl.is_modified(0x8888)
+    assert ctrl.tray_pid(0x8888) == .Some(1001)
+
+    // Explorer crashes and restarts with new PID 2002 reusing the exact same numeric HWND 0x8888!
+    let new_tray = DesktopSnapshot { monitor_id: 1, tray_hwnd: 0x8888, tray_pid: 2002 }
+    let c2 = evaluate(mut ctrl, new_tray)
+    assert c2.len() == 1
+    assert c2[0] is .ApplyPolicy { hwnd: 0x8888, .. }
+    // Prior modified flag was evicted because the old tray window is gone; becomes modified after ack.
+    assert !ctrl.is_modified(0x8888)
+    assert ctrl.tray_pid(0x8888) == .Some(2002)
+
+    ack_all_commands(mut ctrl, 2002, c2)
+    assert ctrl.is_modified(0x8888)
+    assert evaluate(mut ctrl, new_tray).is_empty()
+}
+
+test "multi-monitor controller tracks independent trays and deduplicates confirmed snapshots" {
+    let ctrl = TaskbarController.new_live(TaskbarRules.default())
+    let mon1 = DesktopSnapshot { monitor_id: 1, tray_hwnd: 0x1001, tray_pid: 100 }
+    let mon2 = DesktopSnapshot { monitor_id: 2, tray_hwnd: 0x2002, tray_pid: 100, has_maximized_window: true }
 
     let cmds1 = evaluate_batch(mut ctrl, [mon1.clone(), mon2.clone()])
     assert cmds1.len() == 2
     assert cmds1[0] is .ApplyPolicy { hwnd: 0x1001, .. }
     assert cmds1[1] is .ApplyPolicy { hwnd: 0x2002, .. }
+    ack_all_commands(mut ctrl, 100, cmds1)
     assert ctrl.modified_count() == 2
     assert ctrl.is_modified(0x1001)
     assert ctrl.is_modified(0x2002)
 
-    // Identical batch emits zero commands.
+    // Identical batch after ack emits zero commands.
     let cmds2 = evaluate_batch(mut ctrl, [mon1.clone(), mon2.clone()])
     assert cmds2.is_empty()
 
@@ -245,6 +396,7 @@ test "multi-monitor controller tracks independent trays and deduplicates unchang
     let cmds3 = evaluate_batch(mut ctrl, [mon1_max, mon2])
     assert cmds3.len() == 1
     assert cmds3[0] is .ApplyPolicy { hwnd: 0x1001, .. }
+    ack_all_commands(mut ctrl, 100, cmds3)
 
     // Invalid null tray_hwnd emits zero commands and is never tracked.
     let null_cmds = evaluate(mut ctrl, DesktopSnapshot { monitor_id: 3, tray_hwnd: 0 })
@@ -277,7 +429,7 @@ test "dry-run mode emits ObserveOnly telemetry, never ApplyPolicy, and clean emp
     assert plan_shutdown_restore(mut ctrl).is_empty()
 }
 
-test "live mode leaves unmodified Normal trays untouched and restores modified trays idempotently" {
+test "live mode leaves unmodified Normal trays untouched and restores modified trays idempotently after ack" {
     let ctrl = TaskbarController.new_live(TaskbarRules.default())
 
     // Monitor 1 starts in StartOpened (Normal): unmodified tray stays untouched!
@@ -285,11 +437,12 @@ test "live mode leaves unmodified Normal trays untouched and restores modified t
     assert evaluate(mut ctrl, snap_normal).is_empty()
     assert !ctrl.is_modified(0xA001)
 
-    // Monitor 2 starts on Desktop (Clear): gets ApplyPolicy and tracked as modified.
+    // Monitor 2 starts on Desktop (Clear): gets ApplyPolicy and tracked as modified after ack.
     let snap_clear = DesktopSnapshot { monitor_id: 2, tray_hwnd: 0xB002 }
     let c_apply = evaluate(mut ctrl, snap_clear)
     assert c_apply.len() == 1
     assert c_apply[0] is .ApplyPolicy { hwnd: 0xB002, .. }
+    ack_all_commands(mut ctrl, 100, c_apply)
     assert ctrl.is_modified(0xB002)
 
     // Monitor 2 transitions Clear -> StartOpened (Normal): emits RestoreTray + NotifyThemeChanged.
@@ -297,19 +450,24 @@ test "live mode leaves unmodified Normal trays untouched and restores modified t
     assert c_norm.len() == 2
     assert c_norm[0] == TaskbarCommand.RestoreTray { hwnd: 0xB002 }
     assert c_norm[1] == TaskbarCommand.NotifyThemeChanged { hwnd: 0xB002 }
+    ack_all_commands(mut ctrl, 100, c_norm)
+    assert !ctrl.is_modified(0xB002)
 
     // Transitioning StartOpened (Normal, show_line=true) -> Fullscreen (Normal, show_line=false)
     // stays canonical ACCENT_DISABLED and emits zero redundant restore/theme broadcasts!
-    assert evaluate(mut ctrl, DesktopSnapshot { fullscreen_active: true, ..snap_clear }).is_empty()
+    assert evaluate(mut ctrl, DesktopSnapshot { fullscreen_active: true, ..snap_clear.clone() }).is_empty()
 
-    // Shutdown emits restore ONLY for modified 0xB002 (never 0xA001).
+    // Re-apply Clear on Monitor 2 and verify shutdown restore + ack idempotence.
+    let c_re = evaluate(mut ctrl, snap_clear)
+    ack_all_commands(mut ctrl, 100, c_re)
     let restore1 = plan_shutdown_restore(mut ctrl)
     assert restore1.len() == 2
     assert restore1[0] == TaskbarCommand.RestoreTray { hwnd: 0xB002 }
     assert restore1[1] == TaskbarCommand.NotifyThemeChanged { hwnd: 0xB002 }
+    ack_all_commands(mut ctrl, 100, restore1)
     assert ctrl.modified_count() == 0
 
-    // Repeated shutdown calls are strict no-ops.
+    // Repeated shutdown calls after ack are strict no-ops.
     assert plan_shutdown_restore(mut ctrl).is_empty()
     assert plan_shutdown_restore(mut ctrl).is_empty()
 }
@@ -321,11 +479,12 @@ test "switching dry_run to live applies immediately while switching live to dry_
     assert c1.len() == 1
     assert c1[0] is .LogDryRun { hwnd: 0x7777, .. }
 
-    // Switch to Live: cache resets so same snapshot now emits live ApplyPolicy!
+    // Switch to Live: applied_policy is still None so same snapshot now emits live ApplyPolicy!
     ctrl.set_mode(.Live)
     let c2 = evaluate(mut ctrl, snap)
     assert c2.len() == 1
     assert c2[0] is .ApplyPolicy { hwnd: 0x7777, .. }
+    ack_all_commands(mut ctrl, 100, c2)
     assert ctrl.is_modified(0x7777)
 
     // Switch back to ObserveOnly: future evaluations log dry-run, but shutdown still restores 0x7777!
@@ -338,33 +497,87 @@ test "switching dry_run to live applies immediately while switching live to dry_
     assert restore.len() == 2
     assert restore[0] == TaskbarCommand.RestoreTray { hwnd: 0x7777 }
     assert restore[1] == TaskbarCommand.NotifyThemeChanged { hwnd: 0x7777 }
+    ack_all_commands(mut ctrl, 100, restore)
+    assert plan_shutdown_restore(mut ctrl).is_empty()
 }
 
-test "set_rules dirty-diffs only changed trays, invalidate_cache forces reapply, remove_stale_tray cleans up" {
+test "set_rules dirty-diffs only changed trays, invalidate_cache forces reapply, ack_tray_destroyed cleans up" {
     let ctrl = TaskbarController.new_live(preset_oled_clear())
     let mon1 = DesktopSnapshot { monitor_id: 1, tray_hwnd: 0x1111 }
     let mon2 = DesktopSnapshot { monitor_id: 2, tray_hwnd: 0x2222, battery_saver: true }
-    assert evaluate_batch(mut ctrl, [mon1.clone(), mon2.clone()]).len() == 2
+    let init_cmds = evaluate_batch(mut ctrl, [mon1.clone(), mon2.clone()])
+    assert init_cmds.len() == 2
+    ack_all_commands(mut ctrl, 100, init_cmds)
 
     // Switching to preset_oled_acrylic changes desktop (mon1) but keeps battery_saver (mon2) identical!
     ctrl.set_rules(preset_oled_acrylic())
     let diff = evaluate_batch(mut ctrl, [mon1.clone(), mon2.clone()])
     assert diff.len() == 1
     assert diff[0] is .ApplyPolicy { hwnd: 0x1111, .. }
+    ack_all_commands(mut ctrl, 100, diff)
 
     // invalidate_cache forces re-apply on next evaluate (e.g. after Explorer restart).
     ctrl.invalidate_cache()
     let reapplied = evaluate(mut ctrl, mon1)
     assert reapplied.len() == 1
     assert reapplied[0] is .ApplyPolicy { hwnd: 0x1111, .. }
+    ack_all_commands(mut ctrl, 100, reapplied)
 
-    // Removing stale tray drops it from shutdown restore plan.
-    ctrl.remove_stale_tray(0x2222)
+    // Removing stale/destroyed tray drops it from shutdown restore plan.
+    ctrl.ack_tray_destroyed(0x2222)
     assert !ctrl.is_modified(0x2222)
     assert ctrl.modified_count() == 1
     let restore = plan_shutdown_restore(mut ctrl)
     assert restore.len() == 2
     assert restore[0] == TaskbarCommand.RestoreTray { hwnd: 0x1111 }
+}
+
+test "TranslucentTB settings.json importer gates overrides by parent state enabled flag" {
+    // Even when `rules` appears BEFORE `"enabled": false`, imported overrides MUST be disabled!
+    let disabled_parent_json = """
+    {
+        "desktop_appearance": { "accent": "clear", "color": "#00000000" },
+        "maximized_window_appearance": {
+            "rules": {
+                "process_name": { "firefox.exe": "opaque" },
+                "window_class": { "MozillaWindowClass": "blur" }
+            },
+            "enabled": false,
+            "accent": "acrylic",
+            "color": "#090A0DCC"
+        },
+        "visible_window_appearance": {
+            "enabled": false,
+            "accent": "blur",
+            "rules": {
+                "process_name": { "spotify.exe": "opaque" }
+            }
+        }
+    }
+    """
+    let rules = import_translucent_tb_json(disabled_parent_json)?
+    assert !rules.maximized_window.enabled
+    assert !rules.visible_window.enabled
+    assert rules.overrides.len() == 3
+    for i in 0..rules.overrides.len() {
+        assert !rules.overrides[i].enabled
+    }
+
+    // Maximized Firefox MUST NOT activate the disabled override; falls through to Desktop Clear!
+    let snap = DesktopSnapshot {
+        monitor_id: 1
+        tray_hwnd: 1
+        has_visible_window: true
+        has_maximized_window: true
+        foreground_process: "spotify.exe"
+        foreground_class: "MozillaWindowClass"
+        maximized_process: "firefox.exe"
+        maximized_class: "MozillaWindowClass"
+    }
+    let resolved = resolve_appearance(rules, snap)
+    assert !resolved.matched_override
+    assert resolved.state == .Desktop
+    assert resolved.appearance.style == .Clear
 }
 
 test "TranslucentTB settings.json importer parses full config and ignores unknown fields" {
@@ -527,6 +740,7 @@ test "TranslucentTB importer handles empty, partial, null, and malformed JSON sa
     let bom_str = bom_buf.to_str()?
     let bom_rules = import_translucent_tb_json(bom_str)?
     assert bom_rules.overrides.len() == 1
+    assert bom_rules.overrides[0].enabled
     assert bom_rules.overrides[0].appearance.style == .Blur
     assert bom_rules.overrides[0].appearance.color_rgba == 0x1122_3344
     assert bom_rules.overrides[0].appearance.show_line

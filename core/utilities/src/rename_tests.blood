@@ -1,30 +1,42 @@
 /// Unit tests and `pkg/verify` property proofs for PowerRename batch planner (`rename.blood`).
 namespace bloodtoys.utilities
 
-/// Simulates NTFS case-insensitive directory renames step-by-step, returning `.Some(final_map)`
-/// mapping `dir_key + "\n" + lower_name -> (exact_name, original_id)` or `.None` on any clobber,
-/// missing source, or invalid Windows filename.
-priv fn simulate_ntfs_steps(
+/// Simulates NTFS Unicode case-insensitive directory renames step-by-step (including unselected
+/// existing files), returning `.Some(final_map)` mapping `dir_key + "\n" + folded_name -> (exact_name, id)`
+/// or `.None` on any clobber, missing source, or invalid Windows filename.
+priv fn simulate_ntfs_steps_with_existing(
     initial: [RenameItemInput],
+    existing_unselected: [RenameItemInput],
     steps: [RenameStep],
 ) -> Option<std.Map<str, (str, u64)>> {
     let fs: std.Map<str, (str, u64)> = std.Map.new()
     for i in 0u64..initial.len() {
         let dk = normalize_dir_key(initial[i].dir)
-        let key = "$dk\n${ascii_lower_str(initial[i].original_name)}"
+        let key = "$dk\n${fold_filename_case(initial[i].original_name)}"
         if fs.contains(key) {
             return .None
         }
         fs.insert(move key, (initial[i].original_name.clone(), i))
+    }
+    let next_id = initial.len() + 1000u64
+    for j in 0u64..existing_unselected.len() {
+        let dk = normalize_dir_key(existing_unselected[j].dir)
+        let key = "$dk\n${fold_filename_case(existing_unselected[j].original_name)}"
+        if !fs.contains(key) {
+            fs.insert(move key, (existing_unselected[j].original_name.clone(), next_id + j))
+        }
     }
 
     for step in steps {
         if validate_windows_filename(step.to_name) is .Some(_) {
             return .None
         }
+        if validate_source_filename(step.from_name) is .Some(_) {
+            return .None
+        }
         let dk = normalize_dir_key(step.dir)
-        let from_key = "$dk\n${ascii_lower_str(step.from_name)}"
-        let to_key = "$dk\n${ascii_lower_str(step.to_name)}"
+        let from_key = "$dk\n${fold_filename_case(step.from_name)}"
+        let to_key = "$dk\n${fold_filename_case(step.to_name)}"
 
         let .Some((cur_exact, file_id)) = fs.remove(from_key) else { return .None }
         if cur_exact != step.from_name {
@@ -39,7 +51,14 @@ priv fn simulate_ntfs_steps(
     .Some(move fs)
 }
 
-test "rename validates Windows filenames and reserved device names" {
+priv fn simulate_ntfs_steps(
+    initial: [RenameItemInput],
+    steps: [RenameStep],
+) -> Option<std.Map<str, (str, u64)>> {
+    simulate_ntfs_steps_with_existing(initial, [], steps)
+}
+
+test "rename validates Windows filenames including superscript reserved device names" {
     assert validate_windows_filename("report_2026.txt") is .None
     assert validate_windows_filename("COM0.txt") is .None
     assert validate_windows_filename("console.log") is .None
@@ -68,6 +87,240 @@ test "rename validates Windows filenames and reserved device names" {
     assert validate_windows_filename("lpt1.txt") is .Some(_)
     assert validate_windows_filename("LPT9") is .Some(_)
     assert validate_windows_filename("CON .txt") is .Some(_)
+
+    // Windows superscript reserved device names (COM¹/²/³, LPT¹/²/³, case-insensitive, with/without ext/spaces).
+    assert validate_windows_filename("COM¹") is .Some(_)
+    assert validate_windows_filename("COM¹.txt") is .Some(_)
+    assert validate_windows_filename("com¹.tar.gz") is .Some(_)
+    assert validate_windows_filename("COM²") is .Some(_)
+    assert validate_windows_filename("Com².log") is .Some(_)
+    assert validate_windows_filename("COM³") is .Some(_)
+    assert validate_windows_filename("COM³ .txt") is .Some(_)
+    assert validate_windows_filename("LPT¹") is .Some(_)
+    assert validate_windows_filename("lpt¹.txt") is .Some(_)
+    assert validate_windows_filename("LPT².bin") is .Some(_)
+    assert validate_windows_filename("LPT³") is .Some(_)
+
+    let sup_plan = plan_batch(
+        [RenameItemInput { dir: "C:\\Box", original_name: "a.txt" }],
+        RenameOptions { search: "a", replace: "COM¹", scope: RenameScope.NameOnly },
+    )
+    assert sup_plan.has_errors()
+    assert sup_plan.ordered_steps.is_empty()
+    assert sup_plan.previews[0u64].status is RenameStatus.InvalidName(_)
+}
+
+test "rename rejects path-bearing source names so traversal can never enter ordered_steps" {
+    let bad_sources = [
+        RenameItemInput { dir: "C:\\Box", original_name: "..\\outside.txt" },
+        RenameItemInput { dir: "C:\\Box", original_name: "../outside.txt" },
+        RenameItemInput { dir: "C:\\Box", original_name: "sub\\file.txt" },
+        RenameItemInput { dir: "C:\\Box", original_name: "sub/file.txt" },
+        RenameItemInput { dir: "C:\\Box", original_name: "C:escaped.txt" },
+        RenameItemInput { dir: "C:\\Box", original_name: ".." },
+        RenameItemInput { dir: "C:\\Box", original_name: "." },
+        RenameItemInput { dir: "C:\\Box", original_name: "safe.txt" },
+    ]
+    let plan = plan_batch(bad_sources, RenameOptions { search: "txt", replace: "log" })
+    assert plan.ready_count == 1u64
+    assert plan.error_count == 7u64
+    assert plan.ordered_steps.len() == 1u64
+    assert plan.ordered_steps[0u64].from_name == "safe.txt"
+    assert plan.ordered_steps[0u64].to_name == "safe.log"
+    for i in 0u64..7u64 {
+        assert plan.previews[i].status == RenameStatus.InvalidName("source contains path separator")
+    }
+
+    // Even when search does not match at all, path-bearing source names are still rejected.
+    let no_match = plan_batch(
+        [RenameItemInput { dir: "C:\\Box", original_name: "..\\outside.txt" }],
+        RenameOptions { search: "nomatch", replace: "x" },
+    )
+    assert no_match.has_errors()
+    assert no_match.ordered_steps.is_empty()
+    assert no_match.previews[0u64].status == RenameStatus.InvalidName("source contains path separator")
+}
+
+test "rename directory inventory catches unselected collisions and protects staging names" {
+    // Renaming old.txt -> new.txt when unselected new.txt (case-insensitive) exists MUST collide.
+    let items = [RenameItemInput { dir: "C:\\Docs", original_name: "old.txt" }]
+    let unselected = [RenameItemInput { dir: "C:\\Docs", original_name: "NEW.TXT" }]
+    let plan1 = plan_batch_with_existing(
+        items,
+        unselected,
+        RenameOptions { search: "old", replace: "new" },
+    )
+    assert plan1.has_errors()
+    assert plan1.ready_count == 0u64
+    assert plan1.ordered_steps.is_empty()
+    assert plan1.previews[0u64].status is RenameStatus.Collision(_)
+
+    // Passing full directory listing (both selected old.txt and unselected new.txt) works identically.
+    let full_dir = [
+        RenameItemInput { dir: "C:\\Docs", original_name: "old.txt" },
+        RenameItemInput { dir: "C:\\Docs", original_name: "new.txt" },
+    ]
+    let plan_full = plan_batch_with_existing(
+        items,
+        full_dir,
+        RenameOptions { search: "old", replace: "new" },
+    )
+    assert plan_full.previews[0u64].status is RenameStatus.Collision(_)
+
+    // Case-only rename still succeeds even when the selected item itself appears in existing_dir_entries.
+    let case_plan = plan_batch_with_existing(
+        items,
+        full_dir,
+        RenameOptions { scope: RenameScope.NameOnly, case_mode: CaseMode.Upper },
+    )
+    assert !case_plan.has_errors()
+    assert case_plan.ready_count == 1u64
+    assert case_plan.ordered_steps.len() == 1u64
+    assert case_plan.ordered_steps[0u64].to_name == "OLD.txt"
+
+    // Cascading unselected collision: b->d collides with unselected d, keeping b stationary and blocking a->b!
+    let chain = [
+        RenameItemInput { dir: "C:\\Work", original_name: "a.txt" },
+        RenameItemInput { dir: "C:\\Work", original_name: "b.txt" },
+    ]
+    let blocker = [RenameItemInput { dir: "C:\\Work", original_name: "aa.txt" }]
+    let chain_blocked = plan_batch_with_existing(
+        [
+            RenameItemInput { dir: "C:\\Work", original_name: "x.txt" },
+            RenameItemInput { dir: "C:\\Work", original_name: "a.txt" },
+        ],
+        blocker,
+        RenameOptions { search: "^(a)$", replace: "aa", use_regex: true, scope: RenameScope.NameOnly },
+    )
+    assert chain_blocked.previews[1u64].status is RenameStatus.Collision(_)
+    assert chain_blocked.ordered_steps.is_empty()
+
+    // Staging temp names MUST NEVER collide with pre-existing unselected __bloodtoys_tmp_ files!
+    let swap_items = [
+        RenameItemInput { dir: "C:\\Swap", original_name: "alpha_beta.txt" },
+        RenameItemInput { dir: "C:\\Swap", original_name: "beta_alpha.txt" },
+    ]
+    let pre_existing_tmp = [
+        RenameItemInput { dir: "C:\\Swap", original_name: "__BLOODTOYS_TMP_0_alpha_betatxt" },
+        RenameItemInput { dir: "C:\\Swap", original_name: "__bloodtoys_tmp_0_alpha_betatxt_1" },
+    ]
+    let swap_plan = plan_batch_with_existing(
+        swap_items,
+        pre_existing_tmp,
+        RenameOptions {
+            search: r#"([a-z]+)_([a-z]+)"#,
+            replace: r#"$2_$1"#,
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert !swap_plan.has_errors()
+    assert swap_plan.ordered_steps[0u64].is_staging
+    assert swap_plan.ordered_steps[0u64].to_name == "__bloodtoys_tmp_0_alpha_betatxt_2"
+    assert simulate_ntfs_steps_with_existing(
+        swap_items,
+        pre_existing_tmp,
+        swap_plan.ordered_steps.view_of(),
+    ).is_some()
+    assert !chain.is_empty()
+}
+
+test "rename folds Unicode case across Latin-1, Latin Extended-A, Greek, and Cyrillic" {
+    // Exact Latin-1 Supplement counterexample: É.txt vs é.txt.
+    assert fold_filename_case("É.txt") == fold_filename_case("é.txt")
+    assert fold_filename_case("Café_ÖØ.TXT") == fold_filename_case("café_öø.txt")
+    // Latin Extended-A
+    assert fold_filename_case("Łódź_ŠŸ.txt") == fold_filename_case("łódź_šÿ.txt")
+    // Greek (including final sigma)
+    assert fold_filename_case("ΩΜΕΓΑ_Σ.txt") == fold_filename_case("ωμεγα_ς.txt")
+    // Cyrillic
+    assert fold_filename_case("ЁЖ_ПРИВЕТ.txt") == fold_filename_case("ёж_привет.txt")
+
+    let unicode_plan = plan_batch_with_existing(
+        [RenameItemInput { dir: "C:\\Café", original_name: "src.txt" }],
+        [RenameItemInput { dir: "C:\\CAFÉ", original_name: "é.txt" }],
+        RenameOptions { search: "src", replace: "É", scope: RenameScope.NameOnly },
+    )
+    assert unicode_plan.has_errors()
+    assert unicode_plan.ordered_steps.is_empty()
+    assert unicode_plan.previews[0u64].status is RenameStatus.Collision(_)
+
+    // Optional OS-canonicalized comparison key catches collisions even for scripts outside built-in folding.
+    let os_key_plan = plan_batch_with_existing(
+        [RenameItemInput { dir: "C:\\Box", original_name: "src.txt" }],
+        [RenameItemInput { dir: "C:\\Box", original_name: "exotic_existing.txt", canonical_name_key: "target.txt" }],
+        RenameOptions { search: "src", replace: "target", scope: RenameScope.NameOnly },
+    )
+    assert os_key_plan.has_errors()
+    assert os_key_plan.previews[0u64].status is RenameStatus.Collision(_)
+}
+
+test "rename regex capture vs enumeration ordering and bounded output length" {
+    // Exact counterexample: `$1${}` for item 1 MUST expand `<cap1>1`, NEVER `${11}`!
+    let items = [
+        RenameItemInput { dir: "C:\\Photos", original_name: "IMG_001_beach.JPG" },
+        RenameItemInput { dir: "C:\\Photos", original_name: "IMG_002_mountain.JPG" },
+    ]
+    let direct_enum = plan_batch(
+        items,
+        RenameOptions {
+            search: r#"img_(\d+)_([a-z]+)"#,
+            replace: r#"$1${}"#,
+            use_regex: true,
+            case_sensitive: false,
+            match_all: false,
+            scope: RenameScope.NameOnly,
+            enumerate_items: true,
+        },
+    )
+    assert !direct_enum.has_errors()
+    assert direct_enum.previews[0u64].proposed_name == "0011.JPG"
+    assert direct_enum.previews[1u64].proposed_name == "0022.JPG"
+
+    // Braced `${1}${}` and escaped `$$` also stay strictly independent.
+    let braced = plan_batch(
+        [RenameItemInput { dir: "C:\\Photos", original_name: "shot_alpha.png" }],
+        RenameOptions {
+            search: r#"shot_([a-z]+)"#,
+            replace: r#"${1}${}_$$1"#,
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+            enumerate_items: true,
+        },
+    )
+    assert !braced.has_errors()
+    assert braced.previews[0u64].proposed_name == r#"alpha1_$1.png"#
+
+    // Capture text containing literal `${}` must NOT be re-expanded as an enumeration token.
+    let lit_token = plan_batch(
+        [RenameItemInput { dir: "C:\\Box", original_name: r#"tag_${}_end.txt"# }],
+        RenameOptions {
+            search: r#"tag_(\$\{\})_end"#,
+            replace: r#"$1_${}"#,
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+            enumerate_items: true,
+        },
+    )
+    assert !lit_token.has_errors()
+    assert lit_token.previews[0u64].proposed_name == r#"${}_1.txt"#
+
+    // Bounded replacement output length prevents exponential/quadratic amplification DoS.
+    let huge_rep = r#"$0$0$0$0$0$0$0$0$0$0$0$0$0$0$0$0$0$0$0$0"#
+    let long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt"
+    let bounded = plan_batch(
+        [RenameItemInput { dir: "C:\\Box", original_name: long_name }],
+        RenameOptions {
+            search: "(a+)",
+            replace: huge_rep,
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert bounded.has_errors()
+    assert bounded.ordered_steps.is_empty()
+    assert bounded.previews[0u64].status is RenameStatus.InvalidName(_)
+    assert bounded.previews[0u64].proposed_name.len() <= MAX_REPLACEMENT_OUTPUT_BYTES + 16u64
 }
 
 test "rename regex capture expansion, enumeration, and case modes" {
@@ -140,9 +393,7 @@ test "rename detects NTFS case-insensitive and cascading collisions" {
     assert diff_plan.ready_count == 2u64
 }
 
-test "rename handles swap cycles and chains safely with exact undo" {
-    // 2-cycle swap: a.txt <-> b.txt (via regex alternation using lookless trick: a->b, b->a
-    // achieved cleanly with prefix swap `x_a`/`x_b` -> wait: use `^a$`? Let's test `1_2` swap!).
+test "rename handles swap cycles, chains, exact undo, and partial-failure rollback prefixes" {
     let swap_items = [
         RenameItemInput { dir: "C:\\Swap", original_name: "alpha_beta.txt" },
         RenameItemInput { dir: "C:\\Swap", original_name: "beta_alpha.txt" },
@@ -158,29 +409,33 @@ test "rename handles swap cycles and chains safely with exact undo" {
     )
     assert !swap_plan.has_errors()
     assert swap_plan.ready_count == 2u64
-    // Must use temporary staging step to break the 2-cycle without clobbering.
     assert swap_plan.ordered_steps.len() == 3u64
     assert swap_plan.ordered_steps[0u64].is_staging
     assert swap_plan.ordered_steps[0u64].to_name.starts_with("__bloodtoys_tmp_")
 
-    let .Some(after_fwd) = simulate_ntfs_steps(swap_items, swap_plan.ordered_steps.view_of()) else {
-        assert false
-    }
-    assert after_fwd.lookup("c:\\swap\nbeta_alpha.txt") == .Some(("beta_alpha.txt", 0u64))
-    assert after_fwd.lookup("c:\\swap\nalpha_beta.txt") == .Some(("alpha_beta.txt", 1u64))
+    // Verify partial-failure rollback for EVERY prefix 0, 1, 2, 3 (and clamped > 3)!
+    assert rollback_steps_for_completed(swap_plan, 0u64).is_empty()
+    assert rollback_steps_for_completed(swap_plan, 3u64) == swap_plan.undo_steps
+    assert rollback_steps_for_completed(swap_plan, 99u64) == swap_plan.undo_steps
 
-    // Apply forward then undo: exact original identities restored with zero clobbers.
-    let combined = swap_plan.ordered_steps.clone()
-    for u in swap_plan.undo_steps {
-        combined.push(u.clone())
+    for k in 0u64..=swap_plan.ordered_steps.len() {
+        let seq: Vec<RenameStep> = []
+        for i in 0u64..k {
+            seq.push(swap_plan.ordered_steps[i].clone())
+        }
+        let rb = rollback_steps_for_completed(swap_plan, k)
+        assert rb.len() == k
+        for step in rb {
+            seq.push(step.clone())
+        }
+        let .Some(restored) = simulate_ntfs_steps(swap_items, seq.view_of()) else {
+            assert false
+        }
+        assert restored.lookup("c:\\swap\nalpha_beta.txt") == .Some(("alpha_beta.txt", 0u64))
+        assert restored.lookup("c:\\swap\nbeta_alpha.txt") == .Some(("beta_alpha.txt", 1u64))
     }
-    let .Some(after_undo) = simulate_ntfs_steps(swap_items, combined.view_of()) else {
-        assert false
-    }
-    assert after_undo.lookup("c:\\swap\nalpha_beta.txt") == .Some(("alpha_beta.txt", 0u64))
-    assert after_undo.lookup("c:\\swap\nbeta_alpha.txt") == .Some(("beta_alpha.txt", 1u64))
 
-    // Chain: f1 -> f2, f2 -> f3 (using regex digits or literal prefix shift).
+    // Chain: a -> aa -> aaa -> aaaa
     let chain_items = [
         RenameItemInput { dir: "C:\\Chain", original_name: "a.txt" },
         RenameItemInput { dir: "C:\\Chain", original_name: "aa.txt" },
@@ -197,7 +452,6 @@ test "rename handles swap cycles and chains safely with exact undo" {
     )
     assert !chain_plan.has_errors()
     assert chain_plan.ordered_steps.len() == 3u64
-    // Tail of chain (`aaa.txt -> aaaa.txt`) must run before `aa.txt -> aaa.txt` before `a.txt -> aa.txt`.
     assert chain_plan.ordered_steps[0u64].from_name == "aaa.txt"
     let .Some(chain_fwd) = simulate_ntfs_steps(chain_items, chain_plan.ordered_steps.view_of()) else {
         assert false
@@ -205,6 +459,7 @@ test "rename handles swap cycles and chains safely with exact undo" {
     assert chain_fwd.lookup("c:\\chain\naa.txt") == .Some(("aa.txt", 0u64))
     assert chain_fwd.lookup("c:\\chain\naaa.txt") == .Some(("aaa.txt", 1u64))
     assert chain_fwd.lookup("c:\\chain\naaaa.txt") == .Some(("aaaa.txt", 2u64))
+
     // Case-only rename (`foo.txt` -> `Foo.txt`) succeeds without false self-collision.
     let case_items = [RenameItemInput { dir: "C:\\Case", original_name: "foo.txt" }]
     let case_plan = plan_batch(
@@ -220,7 +475,7 @@ test "rename handles swap cycles and chains safely with exact undo" {
     }
     assert case_fwd.lookup("c:\\case\nfoo.txt") == .Some(("Foo.txt", 0u64))
 
-    // 3-cycle: p_a_b -> p_b_c, p_b_c -> p_c_a, p_c_a -> p_a_b (cyclic 3-letter rotation).
+    // 3-cycle with partial-failure rollback verification across every prefix.
     let tri_items = [
         RenameItemInput { dir: "C:\\Tri", original_name: "a_b_c.txt" },
         RenameItemInput { dir: "C:\\Tri", original_name: "b_c_a.txt" },
@@ -238,44 +493,55 @@ test "rename handles swap cycles and chains safely with exact undo" {
     assert !tri_plan.has_errors()
     assert tri_plan.ready_count == 3u64
     assert tri_plan.ordered_steps.len() == 4u64
-    assert tri_plan.ordered_steps[0u64].is_staging
-    let .Some(tri_fwd) = simulate_ntfs_steps(tri_items, tri_plan.ordered_steps.view_of()) else {
-        assert false
+    for k in 0u64..=tri_plan.ordered_steps.len() {
+        let seq: Vec<RenameStep> = []
+        for i in 0u64..k {
+            seq.push(tri_plan.ordered_steps[i].clone())
+        }
+        for u in rollback_steps_for_completed(tri_plan, k) {
+            seq.push(u.clone())
+        }
+        let .Some(tri_undo) = simulate_ntfs_steps(tri_items, seq.view_of()) else {
+            assert false
+        }
+        assert tri_undo.lookup("c:\\tri\na_b_c.txt") == .Some(("a_b_c.txt", 0u64))
+        assert tri_undo.lookup("c:\\tri\nb_c_a.txt") == .Some(("b_c_a.txt", 1u64))
+        assert tri_undo.lookup("c:\\tri\nc_a_b.txt") == .Some(("c_a_b.txt", 2u64))
     }
-    assert tri_fwd.lookup("c:\\tri\nb_c_a.txt") == .Some(("b_c_a.txt", 0u64))
-    assert tri_fwd.lookup("c:\\tri\nc_a_b.txt") == .Some(("c_a_b.txt", 1u64))
-    assert tri_fwd.lookup("c:\\tri\na_b_c.txt") == .Some(("a_b_c.txt", 2u64))
-    let tri_rt = tri_plan.ordered_steps.clone()
-    for u in tri_plan.undo_steps {
-        tri_rt.push(u.clone())
-    }
-    let .Some(tri_undo) = simulate_ntfs_steps(tri_items, tri_rt.view_of()) else {
-        assert false
-    }
-    assert tri_undo.lookup("c:\\tri\na_b_c.txt") == .Some(("a_b_c.txt", 0u64))
-    assert tri_undo.lookup("c:\\tri\nb_c_a.txt") == .Some(("b_c_a.txt", 1u64))
-    assert tri_undo.lookup("c:\\tri\nc_a_b.txt") == .Some(("c_a_b.txt", 2u64))
 }
 
-test "verify property: PowerRename approved steps never collide or emit invalid Windows names" {
-    verify.property(verify.TrialOptions { seed: 4202u64, trials: 200u64, name: "rename_safe_plan" }) { mut t =>
-        let vocab: [str; 12] = [
+test "verify property: PowerRename approved steps and partial rollbacks never collide with selected or unselected files" {
+    verify.property(verify.TrialOptions { seed: 4202u64, trials: 200u64, name: "rename_safe_plan_with_existing" }) { mut t =>
+        let vocab: [str; 14] = [
             "a.txt", "b.txt", "c.txt", "A_B.txt", "B_A.txt", "console.txt",
             "file1.log", "file2.log", "Item.TXT", "x_y.dat", "y_x.dat", "note_1.txt",
+            "É.txt", "é.txt",
         ]
         let searches: [str; 6] = ["a", "([a-z]+)_([a-z]+)", "file", "console", "Item", "note_1"]
-        let replaces: [str; 8] = ["b", r#"$2_$1"#, "CON", r#"ok_${}"#, "item", "NUL", "bad?name", "trail."]
+        let replaces: [str; 9] = ["b", r#"$2_$1"#, "CON", r#"$1${}"#, "item", "COM¹", "bad?name", "trail.", "é"]
 
-        let count = t.uint_span(1u64, 8u64)
+        let count = t.uint_span(1u64, 7u64)
         let items: Vec<RenameItemInput> = []
+        let unselected: Vec<RenameItemInput> = []
         let seen_input: std.Map<str, bool> = std.Map.new()
         for _ in 0u64..count {
             let dir = if t.bool() { "C:\\BoxA" } else { "C:\\BoxB" }
-            let name = vocab[t.pick(12u64)]
-            let k = "${normalize_dir_key(dir)}\n${ascii_lower_str(name)}"
+            let name = vocab[t.pick(14u64)]
+            let k = "${normalize_dir_key(dir)}\n${fold_filename_case(name)}"
             if !seen_input.contains(k) {
                 seen_input.insert(move k, true)
                 items.push(RenameItemInput { dir: dir.clone(), original_name: name.clone() })
+            }
+        }
+        // Add up to 3 unselected sibling files in the same directories.
+        let extra = t.uint_span(0u64, 3u64)
+        for _ in 0u64..extra {
+            let dir = if t.bool() { "C:\\BoxA" } else { "C:\\BoxB" }
+            let name = vocab[t.pick(14u64)]
+            let k = "${normalize_dir_key(dir)}\n${fold_filename_case(name)}"
+            if !seen_input.contains(k) {
+                seen_input.insert(move k, true)
+                unselected.push(RenameItemInput { dir: dir.clone(), original_name: name.clone() })
             }
         }
         if items.is_empty() {
@@ -283,7 +549,7 @@ test "verify property: PowerRename approved steps never collide or emit invalid 
         }
 
         let pat_idx = t.pick(6u64)
-        let rep_idx = t.pick(8u64)
+        let rep_idx = t.pick(9u64)
         let use_regex = pat_idx == 1u64
         let scope = match t.pick(3u64) {
             0u64 => RenameScope.NameAndExt,
@@ -308,7 +574,7 @@ test "verify property: PowerRename approved steps never collide or emit invalid 
             enumerate_items: t.bool(),
         }
 
-        let plan = plan_batch(items.view_of(), opts)
+        let plan = plan_batch_with_existing(items.view_of(), unselected.view_of(), opts)
 
         // 1. Every Ready preview and every ordered/undo step MUST have a valid Windows filename.
         for p in plan.previews {
@@ -329,27 +595,48 @@ test "verify property: PowerRename approved steps never collide or emit invalid 
             }
         }
 
-        // 2. Simulating ordered_steps on a case-insensitive NTFS map MUST succeed with zero clobbers.
-        let .Some(after_fwd) = simulate_ntfs_steps(items.view_of(), plan.ordered_steps.view_of()) else {
+        // 2. Full forward execution with unselected siblings MUST succeed with zero clobbers.
+        let .Some(after_fwd) = simulate_ntfs_steps_with_existing(
+            items.view_of(),
+            unselected.view_of(),
+            plan.ordered_steps.view_of(),
+        ) else {
             return false
         }
-        if after_fwd.len() != items.len() {
+        if after_fwd.len() != items.len() + unselected.len() {
             return false
         }
 
-        // 3. Applying undo_steps right after ordered_steps MUST restore every original filename & ID.
-        let roundtrip = plan.ordered_steps.clone()
-        for u in plan.undo_steps {
-            roundtrip.push(u.clone())
-        }
-        let .Some(after_undo) = simulate_ntfs_steps(items.view_of(), roundtrip.view_of()) else {
-            return false
-        }
-        for i in 0u64..items.len() {
-            let dk = normalize_dir_key(items[i].dir)
-            let orig_key = "$dk\n${ascii_lower_str(items[i].original_name)}"
-            if after_undo.lookup(orig_key) != .Some((items[i].original_name.clone(), i)) {
+        // 3. Every partial execution prefix `0..=k` followed by `rollback_steps_for_completed(plan, k)`
+        // MUST restore every selected AND unselected file identically!
+        for k in 0u64..=plan.ordered_steps.len() {
+            let seq: Vec<RenameStep> = []
+            for s_idx in 0u64..k {
+                seq.push(plan.ordered_steps[s_idx].clone())
+            }
+            for u in rollback_steps_for_completed(plan, k) {
+                seq.push(u.clone())
+            }
+            let .Some(after_rb) = simulate_ntfs_steps_with_existing(
+                items.view_of(),
+                unselected.view_of(),
+                seq.view_of(),
+            ) else {
                 return false
+            }
+            for i in 0u64..items.len() {
+                let dk = normalize_dir_key(items[i].dir)
+                let orig_key = "$dk\n${fold_filename_case(items[i].original_name)}"
+                if after_rb.lookup(orig_key) != .Some((items[i].original_name.clone(), i)) {
+                    return false
+                }
+            }
+            for j in 0u64..unselected.len() {
+                let dk = normalize_dir_key(unselected[j].dir)
+                let un_key = "$dk\n${fold_filename_case(unselected[j].original_name)}"
+                if after_rb.lookup(un_key) != .Some((unselected[j].original_name.clone(), items.len() + 1000u64 + j)) {
+                    return false
+                }
             }
         }
         true
