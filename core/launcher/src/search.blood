@@ -1,0 +1,380 @@
+/// Command palette query router, `pkg/fuzzy` Smith-Waterman ranker, and frecency scorer.
+namespace bloodtoys.launcher
+
+/// Prefix-routed search scope for a command palette query.
+@derive(Copy, Eq, Show)
+pub enum QueryScope {
+    All,
+    CalculatorOnly,
+    ActionsOnly,
+    WindowsOnly,
+    SteamGamesOnly,
+    FilesOnly,
+}
+
+/// Parsed command palette input with resolved prefix scope and trimmed search term.
+@derive(Eq, Show)
+pub struct ParsedQuery {
+    pub scope: QueryScope,
+    pub term: str,
+    pub raw: str,
+}
+
+/// Ranked command palette match returned to the UI layer for rendering and launch.
+@derive(Eq, Show)
+pub struct SearchHit {
+    pub entry_id: str,
+    pub title: str,
+    pub subtitle: str,
+    pub kind: EntryKind,
+    pub target: LaunchTarget,
+    pub score: i64,
+    pub match_positions: Vec<u64>,
+}
+
+priv const CALC_HIT_SCORE: i64 = 1_000_000i64
+priv const FUZZY_SCORE_MIN: i64 = -100_000i64
+priv const FUZZY_SCORE_MAX: i64 = 100_000i64
+priv const ONE_HOUR_MS: u64 = 3_600_000u64
+priv const ONE_DAY_MS: u64 = 86_400_000u64
+priv const SEVEN_DAYS_MS: u64 = 604_800_000u64
+priv const THIRTY_DAYS_MS: u64 = 2_592_000_000u64
+
+/// Scores `query` against `candidate` using Blood's `pkg/fuzzy` Smith-Waterman matcher.
+pub fn score_candidate(query: str, candidate: str) -> Option<i64> {
+    let m = fuzzy.Matcher.new(.Smart)
+    m.score_only(query, candidate)
+}
+
+/// Parses a raw palette query into a routed `QueryScope` and trimmed `term`.
+/// Prefixes: `=` calculator-only, `>` BloodToys actions, `w:` open windows,
+/// `g:` Steam games, `f:` files/folders, bare query searches everything.
+pub fn parse_query(raw: str) -> ParsedQuery {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n >= 1u64 {
+        let b0 = trimmed.byte(0u64)
+        if b0 == '=' {
+            let tail: view str = trimmed[1u64..n]
+            return ParsedQuery {
+                scope: .CalculatorOnly,
+                term: tail.trim(),
+                raw: raw.clone(),
+            }
+        }
+        if b0 == '>' {
+            let tail: view str = trimmed[1u64..n]
+            return ParsedQuery {
+                scope: .ActionsOnly,
+                term: tail.trim(),
+                raw: raw.clone(),
+            }
+        }
+    }
+    if n >= 2u64 && trimmed.byte(1u64) == ':' {
+        let b0 = std.text.ascii_lower(trimmed.byte(0u64))
+        if b0 == 'w' {
+            let tail: view str = trimmed[2u64..n]
+            return ParsedQuery {
+                scope: .WindowsOnly,
+                term: tail.trim(),
+                raw: raw.clone(),
+            }
+        }
+        if b0 == 'g' {
+            let tail: view str = trimmed[2u64..n]
+            return ParsedQuery {
+                scope: .SteamGamesOnly,
+                term: tail.trim(),
+                raw: raw.clone(),
+            }
+        }
+        if b0 == 'f' {
+            let tail: view str = trimmed[2u64..n]
+            return ParsedQuery {
+                scope: .FilesOnly,
+                term: tail.trim(),
+                raw: raw.clone(),
+            }
+        }
+    }
+    ParsedQuery {
+        scope: .All,
+        term: trimmed,
+        raw: raw.clone(),
+    }
+}
+
+priv fn scope_allows_kind(scope: QueryScope, kind: EntryKind) -> bool {
+    match scope {
+        .All => true,
+        .CalculatorOnly => false,
+        .ActionsOnly => kind == .Action,
+        .WindowsOnly => kind == .Window,
+        .SteamGamesOnly => kind == .SteamGame,
+        .FilesOnly => kind == .FileFolder,
+    }
+}
+
+priv fn clamp_fuzzy_score(score: i64) -> i64 {
+    if score < FUZZY_SCORE_MIN {
+        FUZZY_SCORE_MIN
+    } else if score > FUZZY_SCORE_MAX {
+        FUZZY_SCORE_MAX
+    } else {
+        score
+    }
+}
+
+/// Computes a bounded, monotonic frecency boost from launch count and recency against `now_ms`.
+/// Higher `use_count` and smaller age (`now_ms - last_used_ms`) yield higher boosts.
+pub fn frecency_bonus(use_count: u32, last_used_ms: u64, now_ms: u64) -> i64 {
+    if use_count == 0u32 {
+        return 0i64
+    }
+    let count_f = use_count.to_f64()
+    let freq_raw = std.f64.floor(28.0 * std.f64.ln(1.0 + count_f)).to_i64()
+    let freq_pts: i64 = if freq_raw < 0i64 {
+        0i64
+    } else if freq_raw > 180i64 {
+        180i64
+    } else {
+        freq_raw
+    }
+    if last_used_ms == 0u64 {
+        return freq_pts
+    }
+    let age_ms: u64 = if now_ms >= last_used_ms { now_ms - last_used_ms } else { 0u64 }
+    if age_ms < ONE_HOUR_MS {
+        80i64 + freq_pts * 2i64
+    } else if age_ms < ONE_DAY_MS {
+        55i64 + (freq_pts * 3i64) / 2i64
+    } else if age_ms < SEVEN_DAYS_MS {
+        30i64 + freq_pts
+    } else if age_ms < THIRTY_DAYS_MS {
+        12i64 + (freq_pts * 3i64) / 4i64
+    } else {
+        4i64 + freq_pts / 2i64
+    }
+}
+
+/// Checks whether `title` starts with `term` under Unicode simple case folding.
+priv fn starts_with_fold(title: str, term: str) -> bool {
+    let tlen = title.len()
+    let qlen = term.len()
+    if qlen == 0u64 { return true }
+    let ti: u64 = 0u64
+    let qi: u64 = 0u64
+    while qi < qlen {
+        if ti >= tlen { return false }
+        let dt = std.text.decode_char(title, ti)
+        let dq = std.text.decode_char(term, qi)
+        let ft = std.text.fold_char(std.text.Char(dt.c))
+        let fq = std.text.fold_char(std.text.Char(dq.c))
+        if ft != fq { return false }
+        ti += dt.len
+        qi += dq.len
+    }
+    true
+}
+
+/// Filters raw byte offsets from `pkg/fuzzy` to strictly increasing, in-bounds UTF-8 character
+/// boundaries inside `title` (multi-byte scalars emit only their starting byte offset).
+priv fn filter_title_positions(title: str, raw: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let tlen = title.len()
+    let prev_set = false
+    let prev: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let p = raw[i]
+        if p < tlen && title.is_char_boundary(p) {
+            if !prev_set || p > prev {
+                out.push(p)
+                prev = p
+                prev_set = true
+            }
+        }
+    }
+    out
+}
+
+/// Deterministic total-ordering comparator for search hits:
+/// `(score desc, kind.priority() asc, title asc, entry_id asc)`.
+pub fn compare_hits(a: SearchHit, b: SearchHit) -> Ordering {
+    if a.score > b.score { return Ordering.Less }
+    if a.score < b.score { return Ordering.Greater }
+    let pa = a.kind.priority()
+    let pb = b.kind.priority()
+    if pa < pb { return Ordering.Less }
+    if pa > pb { return Ordering.Greater }
+    let tc = std.text.cmp(a.title, b.title)
+    if !(tc is Ordering.Equal) { return tc }
+    std.text.cmp(a.entry_id, b.entry_id)
+}
+
+priv fn make_calc_hit(move calc: CalcResult) -> SearchHit {
+    SearchHit {
+        entry_id: "calc:result",
+        title: calc.formatted,
+        subtitle: calc.subtitle,
+        kind: .Calculator,
+        target: .CopyText(calc.copy_value),
+        score: CALC_HIT_SCORE,
+        match_positions: [],
+    }
+}
+
+/// Searches `catalog` for `query` at timestamp `now_ms`, returning up to `limit` ranked hits.
+///
+/// - `=` prefix runs the safe calculator exclusively.
+/// - `>`, `w:`, `g:`, `f:` scope results to actions, windows, Steam games, or files/folders.
+/// - Empty bare queries surface top frecency items plus built-in BloodToys quick actions.
+/// - Non-empty queries combine `pkg/fuzzy` Smith-Waterman scores across `title`, `subtitle`,
+///   and `keywords` with exact/prefix title bonuses and frecency decay.
+pub fn search(
+    catalog: LauncherCatalog,
+    query: str,
+    now_ms: u64,
+    limit: u64,
+) -> Vec<SearchHit> {
+    if limit == 0u64 {
+        return []
+    }
+    let parsed = parse_query(query)
+    if parsed.scope is .CalculatorOnly {
+        if eval_calc(parsed.term) is .Some(calc) {
+            return [make_calc_hit(move calc)]
+        }
+        return []
+    }
+
+    let hits: Vec<SearchHit> = []
+
+    // Empty query behavior: show frecency items + quick BloodToys actions (for bare query),
+    // or all matching entries sorted by frecency (for explicit scoped prefixes like `>`, `w:`, `g:`, `f:`).
+    if parsed.term.is_empty() {
+        for entry in catalog.entries_view() {
+            if !scope_allows_kind(parsed.scope, entry.kind) {
+                continue
+            }
+            let fbonus = frecency_bonus(entry.use_count, entry.last_used_ms, now_ms)
+            let include = match parsed.scope {
+                .All => entry.use_count > 0u32 || entry.kind == .Action,
+                _ => true,
+            }
+            if !include {
+                continue
+            }
+            let score: i64 = if parsed.scope is .All {
+                if entry.use_count > 0u32 {
+                    1000i64 + fbonus
+                } else {
+                    500i64
+                }
+            } else {
+                fbonus
+            }
+            hits.push(SearchHit {
+                entry_id: entry.id.clone(),
+                title: entry.title.clone(),
+                subtitle: entry.subtitle.clone(),
+                kind: entry.kind,
+                target: entry.target.clone(),
+                score,
+                match_positions: [],
+            })
+        }
+        hits.sort_by(compare_hits)
+        if hits.len() > limit {
+            hits.truncate(limit)
+        }
+        return hits
+    }
+
+    // Bare non-empty query: auto-trigger calculator if query looks like math/conversion/radix.
+    if parsed.scope is .All {
+        if try_auto_calc(parsed.term) is .Some(calc) {
+            hits.push(make_calc_hit(move calc))
+        }
+    }
+
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let fold = fuzzy.fold_of(.Smart, parsed.term)
+    let raw_positions: Vec<u64> = []
+
+    for entry in catalog.entries_view() {
+        if !scope_allows_kind(parsed.scope, entry.kind) {
+            continue
+        }
+        raw_positions.clear()
+        let title_opt = matcher.match_indices_folded_into(
+            parsed.term,
+            entry.title,
+            fold,
+            mut raw_positions,
+        )
+        let sub_opt = matcher.score_only_folded(parsed.term, entry.subtitle, fold)
+        let kw_opt = matcher.score_only_folded(parsed.term, entry.keywords, fold)
+
+        if title_opt.is_none() && sub_opt.is_none() && kw_opt.is_none() {
+            continue
+        }
+
+        let match_positions: Vec<u64> = []
+        let text_score: i64 = 0i64
+        if title_opt is .Some(ts) {
+            match_positions = filter_title_positions(entry.title, raw_positions.view_of())
+            let weighted = clamp_fuzzy_score(ts) * 3i64
+            let bonus: i64 = 0i64
+            if std.text.eq_fold(entry.title, parsed.term) {
+                bonus += 400i64
+            } else if starts_with_fold(entry.title, parsed.term) {
+                bonus += 180i64
+            } else if match_positions.len() > 0u64 && match_positions[0u64] == 0u64 {
+                bonus += 40i64
+            }
+            let sub_boost: i64 = if sub_opt is .Some(ss) && ss > 0i64 {
+                clamp_fuzzy_score(ss) / 4i64
+            } else {
+                0i64
+            }
+            let kw_boost: i64 = if kw_opt is .Some(ks) && ks > 0i64 {
+                clamp_fuzzy_score(ks) / 4i64
+            } else {
+                0i64
+            }
+            text_score = weighted + bonus + sub_boost + kw_boost
+        } else {
+            let has_best = false
+            let best: i64 = 0i64
+            if sub_opt is .Some(ss) {
+                best = clamp_fuzzy_score(ss)
+                has_best = true
+            }
+            if kw_opt is .Some(ks) {
+                let kw_s = clamp_fuzzy_score(ks) + 20i64
+                if !has_best || kw_s > best {
+                    best = kw_s
+                }
+            }
+            text_score = best
+        }
+
+        let total = text_score + frecency_bonus(entry.use_count, entry.last_used_ms, now_ms)
+        hits.push(SearchHit {
+            entry_id: entry.id.clone(),
+            title: entry.title.clone(),
+            subtitle: entry.subtitle.clone(),
+            kind: entry.kind,
+            target: entry.target.clone(),
+            score: total,
+            match_positions,
+        })
+    }
+
+    hits.sort_by(compare_hits)
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}

@@ -1,0 +1,404 @@
+/// Pure Valve KeyValues (VDF / ACF) parsers for Steam library folders and installed app manifests.
+namespace bloodtoys.launcher
+
+/// Parsed metadata for an installed Steam app from `appmanifest_<appid>.acf`.
+@derive(Eq, Show)
+pub struct SteamGameMeta {
+    pub appid: u64,
+    pub name: str,
+    pub installdir: str,
+    pub size_on_disk: u64,
+    pub is_tool: bool = false,
+}
+
+priv enum KvToken {
+    LBrace,
+    RBrace,
+    Str(str),
+}
+
+priv fn kv_start_pos(text: str) -> u64 {
+    if text.len() >= 3u64
+        && text.byte(0u64) == 0xEFu8
+        && text.byte(1u64) == 0xBBu8
+        && text.byte(2u64) == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+priv fn is_kv_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn kv_skip_ws_and_comments(text: str, mut pos: u64) {
+    let n = text.len()
+    while pos < n {
+        let b = text.byte(pos)
+        if is_kv_space(b) {
+            pos += 1u64
+        } else if b == '/' && pos + 1u64 < n && text.byte(pos + 1u64) == '/' {
+            pos += 2u64
+            while pos < n && text.byte(pos) != '\n' {
+                pos += 1u64
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn kv_read_quoted(text: str, mut pos: u64) -> str {
+    let n = text.len()
+    // Caller already verified `text.byte(pos) == '"'`.
+    pos += 1u64
+    let out = std.bytes.Bytes.new()
+    while pos < n {
+        let b = text.byte(pos)
+        if b == '"' {
+            pos += 1u64
+            break
+        }
+        if b == '\\' && pos + 1u64 < n {
+            pos += 1u64
+            let esc = text.byte(pos)
+            pos += 1u64
+            match esc {
+                '\\' => out.push_byte('\\'),
+                '"' => out.push_byte('"'),
+                'n' => out.push_byte('\n'),
+                't' => out.push_byte('\t'),
+                'r' => out.push_byte('\r'),
+                _ => {
+                    out.push_byte('\\')
+                    out.push_byte(esc)
+                }
+            }
+        } else {
+            out.push_byte(b)
+            pos += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn kv_read_bare(text: str, mut pos: u64) -> str {
+    let n = text.len()
+    let start = pos
+    while pos < n {
+        let b = text.byte(pos)
+        if is_kv_space(b) || b == '{' || b == '}' || b == '"' {
+            break
+        }
+        if b == '/' && pos + 1u64 < n && text.byte(pos + 1u64) == '/' {
+            break
+        }
+        pos += 1u64
+    }
+    let slice: view str = text[start..pos]
+    slice.to_owned()
+}
+
+priv fn kv_next_token(text: str, mut pos: u64) -> Option<KvToken> {
+    kv_skip_ws_and_comments(text, mut pos)
+    if pos >= text.len() {
+        return .None
+    }
+    let b = text.byte(pos)
+    if b == '{' {
+        pos += 1u64
+        return .Some(.LBrace)
+    }
+    if b == '}' {
+        pos += 1u64
+        return .Some(.RBrace)
+    }
+    if b == '"' {
+        return .Some(.Str(kv_read_quoted(text, mut pos)))
+    }
+    .Some(.Str(kv_read_bare(text, mut pos)))
+}
+
+/// Normalizes a Windows Steam path: converts `/` to `\`, collapses redundant internal `\\`
+/// (preserving a leading UNC `\\` prefix), and trims trailing `\` except on drive roots (`C:\`).
+pub fn normalize_steam_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let is_unc = n >= 2u64
+        && (trimmed.byte(0u64) == '\\' || trimmed.byte(0u64) == '/')
+        && (trimmed.byte(1u64) == '\\' || trimmed.byte(1u64) == '/')
+    let i: u64 = 0u64
+    if is_unc {
+        out.push_byte('\\')
+        out.push_byte('\\')
+        i = 2u64
+        while i < n && (trimmed.byte(i) == '\\' || trimmed.byte(i) == '/') {
+            i += 1u64
+        }
+    }
+    let prev_sep = false
+    while i < n {
+        let b = trimmed.byte(i)
+        let cur = if b == '/' { '\\' } else { b }
+        if cur == '\\' {
+            if !prev_sep {
+                out.push_byte('\\')
+                prev_sep = true
+            }
+        } else {
+            out.push_byte(cur)
+            prev_sep = false
+        }
+        i += 1u64
+    }
+    // Trim trailing backslash unless it is a drive root like `C:\` or bare `\` / `\\`.
+    while out.len() > 1u64 && out.view_of()[out.len() - 1u64] == '\\' {
+        let olen = out.len()
+        if olen == 3u64 && out.view_of()[1u64] == ':' {
+            break
+        }
+        if olen == 2u64 && is_unc {
+            break
+        }
+        out.truncate(olen - 1u64)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn looks_like_library_path(s: str) -> bool {
+    s.contains(":\\") || s.contains(":/") || s.starts_with("\\\\") || s.starts_with("/")
+}
+
+priv fn vec_contains_path_ci(paths: [str], candidate: str) -> bool {
+    for existing in paths {
+        if std.text.eq_ignore_ascii_case(existing, candidate) {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts and normalizes all library folder paths from Valve's `libraryfolders.vdf` text.
+/// Handles both modern (`"path"` keys inside numbered blocks) and legacy numeric-key formats,
+/// converting `\\` escapes and `/` separators to `\` and deduplicating case-insensitively.
+pub fn parse_library_folders_vdf(text: str) -> Vec<str> {
+    let pos: u64 = kv_start_pos(text)
+    let paths: Vec<str> = []
+    let depth: u64 = 0u64
+    let pending_key: Option<str> = .None
+    while kv_next_token(text, mut pos) is .Some(tok) {
+        match move tok {
+            .LBrace => {
+                pending_key = .None
+                depth += 1u64
+            }
+            .RBrace => {
+                pending_key = .None
+                if depth > 0u64 {
+                    depth -= 1u64
+                }
+            }
+            .Str(val) => {
+                if pending_key is .Some(key) {
+                    let is_path_key = std.text.eq_ignore_ascii_case(key, "path")
+                    let is_legacy_entry = depth == 1u64
+                        && is_ascii_digits(key)
+                        && looks_like_library_path(val)
+                    if is_path_key || is_legacy_entry {
+                        let norm = normalize_steam_path(val)
+                        if !norm.is_empty() && !vec_contains_path_ci(paths.view_of(), norm) {
+                            paths.push(move norm)
+                        }
+                    }
+                    pending_key = .None
+                } else {
+                    pending_key = .Some(move val)
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Returns `true` when `appid` or `name` identifies a Steam runtime, Proton layer,
+/// redistributable package, or dedicated server tool rather than a launchable game.
+pub fn is_steam_runtime_tool(appid: u64, name: str) -> bool {
+    // Well-known Valve runtime / redistributable / compatibility tool AppIDs.
+    if appid == 228980u64
+        || appid == 1070560u64
+        || appid == 1391110u64
+        || appid == 1628350u64
+        || appid == 1493710u64
+        || appid == 1826330u64
+        || appid == 1161040u64
+    {
+        return true
+    }
+    let lo = std.text.ascii_lower_str(name.trim())
+    if lo == "proton" || lo.starts_with("proton ") {
+        return true
+    }
+    if lo.starts_with("steam linux runtime") {
+        return true
+    }
+    if lo.starts_with("steamworks common redistributables") || lo.contains("redistributable") {
+        return true
+    }
+    if lo.contains("dedicated server") {
+        return true
+    }
+    false
+}
+
+/// Parses a Valve `appmanifest_<appid>.acf` file into `SteamGameMeta`.
+/// Reads top-level `AppState` fields (`appid`, `name`, `installdir`, `SizeOnDisk`) while ignoring
+/// nested sections such as `InstalledDepots` or `UserConfig`. Tags Proton/runtime/redistributable
+/// packages via `SteamGameMeta.is_tool`. Returns `.None` if `appid` or `name` is missing/invalid.
+pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
+    let pos: u64 = kv_start_pos(text)
+    let depth: u64 = 0u64
+    let pending_key: Option<str> = .None
+    let appid: u64 = 0u64
+    let has_appid = false
+    let name: str = ""
+    let installdir: str = ""
+    let size_on_disk: u64 = 0u64
+
+    while kv_next_token(text, mut pos) is .Some(tok) {
+        match move tok {
+            .LBrace => {
+                pending_key = .None
+                depth += 1u64
+            }
+            .RBrace => {
+                pending_key = .None
+                if depth > 0u64 {
+                    depth -= 1u64
+                }
+            }
+            .Str(val) => {
+                if pending_key is .Some(key) {
+                    if depth == 1u64 {
+                        if std.text.eq_ignore_ascii_case(key, "appid") {
+                            let parsed: Option<u64> = try {
+                                .Some(std.num.parse_u64(val.trim())?)
+                            } catch {
+                                std.Malformed { .. } | std.Overflow { .. } => .None
+                            }
+                            if parsed is .Some(id) && id > 0u64 {
+                                appid = id
+                                has_appid = true
+                            }
+                        } else if std.text.eq_ignore_ascii_case(key, "name") {
+                            name = val.trim()
+                        } else if std.text.eq_ignore_ascii_case(key, "installdir") {
+                            installdir = val.trim()
+                        } else if std.text.eq_ignore_ascii_case(key, "sizeondisk")
+                            || std.text.eq_ignore_ascii_case(key, "size_on_disk")
+                        {
+                            let parsed: Option<u64> = try {
+                                .Some(std.num.parse_u64(val.trim())?)
+                            } catch {
+                                std.Malformed { .. } | std.Overflow { .. } => .None
+                            }
+                            if parsed is .Some(sz) {
+                                size_on_disk = sz
+                            }
+                        }
+                    }
+                    pending_key = .None
+                } else {
+                    pending_key = .Some(move val)
+                }
+            }
+        }
+    }
+
+    if !has_appid || name.is_empty() {
+        return .None
+    }
+    let is_tool = is_steam_runtime_tool(appid, name)
+    .Some(SteamGameMeta {
+        appid,
+        name,
+        installdir,
+        size_on_disk,
+        is_tool,
+    })
+}
+
+priv fn format_disk_size(bytes: u64) -> str {
+    if bytes == 0u64 {
+        return ""
+    }
+    let gib: f64 = 1_073_741_824.0
+    let mib: f64 = 1_048_576.0
+    let b = bytes.to_f64()
+    if b >= gib {
+        let out: str = ""
+        out.push_f64_trimmed(b / gib, 1u8)
+        out.push(" GiB")
+        out
+    } else if b >= mib {
+        let out: str = ""
+        out.push_f64_trimmed(b / mib, 1u8)
+        out.push(" MiB")
+        out
+    } else {
+        "${bytes} B"
+    }
+}
+
+/// Converts parsed `SteamGameMeta` into a `LauncherEntry` targeting `LaunchTarget.SteamAppId`.
+pub fn SteamGameMeta.to_launcher_entry(meta: SteamGameMeta) -> LauncherEntry {
+    let size_label = format_disk_size(meta.size_on_disk)
+    let subtitle = if size_label.is_empty() {
+        "Steam Game (AppID ${meta.appid})"
+    } else {
+        "Steam Game • ${size_label}"
+    }
+    let keywords = if meta.installdir.is_empty() {
+        "steam game ${meta.appid}"
+    } else {
+        "steam game ${meta.installdir} ${meta.appid}"
+    }
+    LauncherEntry {
+        id: "steam:${meta.appid}",
+        title: meta.name.clone(),
+        subtitle,
+        keywords,
+        kind: .SteamGame,
+        target: .SteamAppId(meta.appid),
+    }
+}
+
+/// Parses a batch of `appmanifest_*.acf` texts into deduplicated launchable `LauncherEntry`
+/// records, excluding Proton, Steam Linux Runtime, and redistributable tools (`is_tool == true`).
+pub fn steam_entries_from_manifests(manifests: [str]) -> Vec<LauncherEntry> {
+    let seen: Set<u64> = Set.new()
+    let entries: Vec<LauncherEntry> = []
+    for text in manifests {
+        if parse_app_manifest_acf(text) is .Some(meta) {
+            if !meta.is_tool && seen.insert(meta.appid) {
+                entries.push(meta.to_launcher_entry())
+            }
+        }
+    }
+    entries
+}

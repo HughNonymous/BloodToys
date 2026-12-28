@@ -1,8 +1,0 @@
-/// Pure command palette ranking entry point (placeholder bootstrap).
-namespace bloodtoys.launcher
-
-/// Scores `query` against `candidate` using Blood's `pkg/fuzzy` Smith-Waterman matcher.
-pub fn score_candidate(query: str, candidate: str) -> Option<i64> {
-    let m = fuzzy.Matcher.new(.Smart)
-    m.score_only(query, candidate)
-}

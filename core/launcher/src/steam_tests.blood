@@ -1,0 +1,153 @@
+/// Unit tests for pure Valve VDF (`libraryfolders.vdf`) and ACF (`appmanifest_*.acf`) parsers.
+namespace bloodtoys.launcher
+
+test "parse_library_folders_vdf extracts and normalizes modern multi-drive paths" {
+    let vdf = r#"
+    // Steam library folders configuration
+    "libraryfolders"
+    {
+        "0"
+        {
+            "path"      "C:\\Program Files (x86)\\Steam"
+            "label"     ""
+            "apps"
+            {
+                "228980"    "123456"
+            }
+        }
+        "1"
+        {
+            "path"      "D:/Games/SteamLibrary/"
+            "apps"
+            {
+                "1245620"   "65000000000"
+            }
+        }
+        "2"
+        {
+            "Path"      "E:\\\\Steam\\\\"
+        }
+    }
+    "#
+    let paths = parse_library_folders_vdf(vdf)
+    assert paths.len() == 3u64
+    assert paths[0u64] == "C:\\Program Files (x86)\\Steam"
+    assert paths[1u64] == "D:\\Games\\SteamLibrary"
+    assert paths[2u64] == "E:\\Steam"
+}
+
+test "parse_library_folders_vdf deduplicates case-insensitively and handles legacy format" {
+    let vdf = r#"
+    "LibraryFolders"
+    {
+        "TimeNextStatsReport"   "1700000000"
+        "ContentStatsID"        "-12345"
+        "1"     "D:\\SteamLibrary"
+        "2"     "d:/steamlibrary/"
+        "3"     "F:/"
+    }
+    "#
+    let paths = parse_library_folders_vdf(vdf)
+    assert paths.len() == 2u64
+    assert paths[0u64] == "D:\\SteamLibrary"
+    assert paths[1u64] == "F:\\"
+}
+
+test "normalize_steam_path handles forward slashes, drive roots, and UNC paths" {
+    assert normalize_steam_path("c:/program files (x86)/steam/") == "c:\\program files (x86)\\steam"
+    assert normalize_steam_path("D:/") == "D:\\"
+    assert normalize_steam_path("\\\\nas\\games\\steam\\") == "\\\\nas\\games\\steam"
+    assert normalize_steam_path("   ") == ""
+}
+
+test "parse_app_manifest_acf extracts top-level AppState and ignores nested blocks" {
+    let acf = """
+    "AppState"
+    {
+        "appid"         "1245620"
+        "Universe"      "1"
+        "name"          "ELDEN RING"
+        "StateFlags"    "4"
+        "installdir"    "ELDEN RING"
+        "SizeOnDisk"    "69123456789"
+        "UserConfig"
+        {
+            "name"      "ShouldNotOverwrite"
+            "language"  "english"
+        }
+        "InstalledDepots"
+        {
+            "1245621"
+            {
+                "manifest"  "999999"
+                "size"      "123"
+            }
+        }
+    }
+    """
+    let .Some(meta) = parse_app_manifest_acf(acf) else {
+        assert false
+        return
+    }
+    assert meta.appid == 1245620u64
+    assert meta.name == "ELDEN RING"
+    assert meta.installdir == "ELDEN RING"
+    assert meta.size_on_disk == 69_123_456_789u64
+    assert !meta.is_tool
+}
+
+test "parse_app_manifest_acf tags Proton and redistributable tools cleanly" {
+    let redist = """
+    "AppState"
+    {
+        "appid"         "228980"
+        "name"          "Steamworks Common Redistributables"
+        "installdir"    "Steamworks Shared"
+        "SizeOnDisk"    "250000000"
+    }
+    """
+    let proton = """
+    "AppState"
+    {
+        "appid"         "2805730"
+        "name"          "Proton 9.0"
+        "installdir"    "Proton 9.0"
+        "SizeOnDisk"    "1048576000"
+    }
+    """
+    let game = """
+    "AppState"
+    {
+        "appid"         "620"
+        "name"          "Portal 2"
+        "installdir"    "Portal 2"
+        "SizeOnDisk"    "12884901888"
+    }
+    """
+    let .Some(r_meta) = parse_app_manifest_acf(redist) else {
+        assert false
+        return
+    }
+    assert r_meta.is_tool
+    let .Some(p_meta) = parse_app_manifest_acf(proton) else {
+        assert false
+        return
+    }
+    assert p_meta.is_tool
+
+    // `steam_entries_from_manifests` filters tools and deduplicates by AppID.
+    let entries = steam_entries_from_manifests([redist, proton, game.clone(), game])
+    assert entries.len() == 1u64
+    assert entries[0u64].id == "steam:620"
+    assert entries[0u64].title == "Portal 2"
+    assert entries[0u64].kind == .SteamGame
+    assert entries[0u64].target == .SteamAppId(620u64)
+}
+
+test "parse_app_manifest_acf rejects missing appid, zero appid, or missing name" {
+    assert parse_app_manifest_acf("").is_none()
+    assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"0\" \"name\" \"Bad\" }").is_none()
+    assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"abc\" \"name\" \"Bad\" }").is_none()
+    assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"730\" }").is_none()
+    assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"730\" \"name\" \"unterminated").is_some()
+}

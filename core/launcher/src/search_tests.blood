@@ -1,0 +1,315 @@
+/// Unit tests for query routing, `pkg/fuzzy` ranking, frecency boosts, and highlight positions.
+namespace bloodtoys.launcher
+
+priv fn build_sample_catalog() -> LauncherCatalog {
+    let cat = LauncherCatalog.with_defaults()
+    cat.upsert(LauncherEntry {
+        id: "app:terminal",
+        title: "Windows Terminal",
+        subtitle: "Command-line shell host",
+        keywords: "wt powershell cmd console",
+        kind: .App,
+        target: .ExecPath { path: "wt.exe", args: "" },
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:code",
+        title: "Visual Studio Code",
+        subtitle: "Code editor",
+        keywords: "vscode ide editor",
+        kind: .App,
+        target: .ExecPath { path: "code.exe", args: "" },
+    })
+    cat.upsert(LauncherEntry {
+        id: "win:1001",
+        title: "BloodToys — Editor",
+        subtitle: "Open window • Code.exe",
+        keywords: "window editor",
+        kind: .Window,
+        target: .FocusWindow { hwnd: 1001u64 },
+    })
+    cat.upsert(LauncherEntry {
+        id: "steam:1245620",
+        title: "ELDEN RING",
+        subtitle: "Steam Game • 64.0 GiB",
+        keywords: "steam game soulsborne",
+        kind: .SteamGame,
+        target: .SteamAppId(1245620u64),
+    })
+    cat.upsert(LauncherEntry {
+        id: "steam:620",
+        title: "Portal 2",
+        subtitle: "Steam Game • 12.0 GiB",
+        keywords: "steam game valve puzzle",
+        kind: .SteamGame,
+        target: .SteamAppId(620u64),
+    })
+    cat.upsert(LauncherEntry {
+        id: "file:notes",
+        title: "Café Notes.md",
+        subtitle: "Documents\\Notes",
+        keywords: "markdown file doc",
+        kind: .FileFolder,
+        target: .OpenPath("C:\\Docs\\Café Notes.md"),
+    })
+    cat
+}
+
+test "parse_query routes all prefixes accurately" {
+    let q_calc = parse_query("= 3840 / 1.25")
+    assert q_calc.scope == .CalculatorOnly
+    assert q_calc.term == "3840 / 1.25"
+
+    let q_act = parse_query("> color")
+    assert q_act.scope == .ActionsOnly
+    assert q_act.term == "color"
+
+    let q_win = parse_query("w: editor")
+    assert q_win.scope == .WindowsOnly
+    assert q_win.term == "editor"
+
+    let q_game = parse_query("G: elden")
+    assert q_game.scope == .SteamGamesOnly
+    assert q_game.term == "elden"
+
+    let q_file = parse_query("f: café")
+    assert q_file.scope == .FilesOnly
+    assert q_file.term == "café"
+
+    let q_all = parse_query("  fancy  ")
+    assert q_all.scope == .All
+    assert q_all.term == "fancy"
+}
+
+test "prefix filters isolate results to their declared scope" {
+    let cat = build_sample_catalog()
+    let now: u64 = 10_000_000u64
+
+    let calc_hits = search(cat, "= 16 px to pt", now, 10u64)
+    assert calc_hits.len() == 1u64
+    assert calc_hits[0u64].kind == .Calculator
+    assert calc_hits[0u64].title == "12 pt"
+    assert calc_hits[0u64].target == .CopyText("12")
+
+    // Invalid expression after `=` returns zero hits (calculator-only).
+    assert search(cat, "= not math", now, 10u64).is_empty()
+
+    let act_hits = search(cat, "> color", now, 10u64)
+    assert !act_hits.is_empty()
+    for h in act_hits {
+        assert h.kind == .Action
+    }
+    assert act_hits[0u64].entry_id == "action:pick-color"
+
+    let win_hits = search(cat, "w: editor", now, 10u64)
+    assert win_hits.len() == 1u64
+    assert win_hits[0u64].kind == .Window
+    assert win_hits[0u64].target == .FocusWindow { hwnd: 1001u64 }
+
+    let game_hits = search(cat, "g: portal", now, 10u64)
+    assert game_hits.len() == 1u64
+    assert game_hits[0u64].kind == .SteamGame
+    assert game_hits[0u64].target == .SteamAppId(620u64)
+
+    let file_hits = search(cat, "f: notes", now, 10u64)
+    assert file_hits.len() == 1u64
+    assert file_hits[0u64].kind == .FileFolder
+}
+
+test "bare query auto-triggers calculator at top of results" {
+    let cat = build_sample_catalog()
+    let hits = search(cat, "3840 / 1.25", 10_000_000u64, 5u64)
+    assert !hits.is_empty()
+    assert hits[0u64].kind == .Calculator
+    assert hits[0u64].title == "3072"
+    assert hits[0u64].target == .CopyText("3072")
+}
+
+test "fuzzy matching ranks exact and prefix matches above loose matches and records valid positions" {
+    let cat = LauncherCatalog.new()
+    cat.upsert(LauncherEntry {
+        id: "app:exact",
+        title: "Code",
+        subtitle: "Exact title",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("code.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:prefix",
+        title: "Code Runner",
+        subtitle: "Prefix title",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("runner.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:fuzzy",
+        title: "Visual Studio Code",
+        subtitle: "Subsequence match",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("vscode.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:kw",
+        title: "Notepad",
+        subtitle: "Plain text",
+        keywords: "code editor",
+        kind: .App,
+        target: .OpenPath("notepad.exe"),
+    })
+
+    let hits = search(cat, "code", 10_000_000u64, 10u64)
+    assert hits.len() == 4u64
+    assert hits[0u64].entry_id == "app:exact"
+    assert hits[1u64].entry_id == "app:prefix"
+    assert hits[2u64].entry_id == "app:fuzzy"
+    assert hits[3u64].entry_id == "app:kw"
+    assert hits[0u64].match_positions == [0u64, 1u64, 2u64, 3u64]
+    assert hits[3u64].match_positions.is_empty()
+}
+
+test "match_positions stay on valid UTF-8 char boundaries for multi-byte titles" {
+    let cat = build_sample_catalog()
+    let hits = search(cat, "café", 10_000_000u64, 5u64)
+    assert hits.len() == 1u64
+    let hit = hits[0u64]
+    assert hit.entry_id == "file:notes"
+    // "Café Notes.md": 'C'=0, 'a'=1, 'f'=2, 'é'=3..4 (2 bytes); position 4 is NOT a boundary!
+    assert hit.match_positions == [0u64, 1u64, 2u64, 3u64]
+    for pos in hit.match_positions {
+        assert pos < hit.title.len()
+        assert hit.title.is_char_boundary(pos)
+    }
+}
+
+test "frecency boosts frequently and recently used entries with recency decay" {
+    let now: u64 = 10_000_000_000u64
+    let recent = frecency_bonus(5u32, now - 60_000u64, now)
+    let yesterday = frecency_bonus(5u32, now - 10_000_000u64, now)
+    let old = frecency_bonus(5u32, now - 5_000_000_000u64, now)
+    assert recent > yesterday
+    assert yesterday > old
+    assert old > 0i64
+    assert frecency_bonus(0u32, now, now) == 0i64
+
+    let cat = LauncherCatalog.new()
+    cat.upsert(LauncherEntry {
+        id: "app:a",
+        title: "Alpha Tool",
+        subtitle: "Utility",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("a.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:b",
+        title: "Beta Tool",
+        subtitle: "Utility",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("b.exe"),
+    })
+    // Before launches, tie-break puts "Alpha Tool" first.
+    let before = search(cat, "Tool", now, 5u64)
+    assert before[0u64].entry_id == "app:a"
+
+    // Record launches on Beta Tool; frecency promotes Beta Tool to #1.
+    assert cat.record_launch("app:b", now - 1_000u64)
+    assert cat.record_launch("app:b", now - 500u64)
+    let after = search(cat, "Tool", now, 5u64)
+    assert after[0u64].entry_id == "app:b"
+}
+
+test "empty query surfaces top frecency items and built-in BloodToys quick actions" {
+    let cat = build_sample_catalog()
+    let now: u64 = 50_000_000u64
+    assert cat.record_launch("steam:1245620", now - 5_000u64)
+    assert cat.record_launch("steam:1245620", now - 1_000u64)
+
+    let hits = search(cat, "", now, 6u64)
+    assert hits.len() == 6u64
+    // Recently launched Steam game surfaces at #1, followed by built-in quick actions.
+    assert hits[0u64].entry_id == "steam:1245620"
+    assert hits[1u64].kind == .Action
+
+    // Unused non-action items are excluded from bare empty query.
+    let all_empty = search(cat, "", now, 50u64)
+    for h in all_empty {
+        assert h.entry_id != "steam:620"
+        assert h.entry_id != "file:notes"
+    }
+}
+
+test "scoped empty prefixes list all matching entries ordered by frecency and tie-break" {
+    let cat = build_sample_catalog()
+    let now: u64 = 50_000_000u64
+    assert cat.record_launch("steam:620", now - 2_000u64)
+
+    let games = search(cat, "g:", now, 10u64)
+    assert games.len() == 2u64
+    assert games[0u64].entry_id == "steam:620"
+    assert games[1u64].entry_id == "steam:1245620"
+
+    let wins = search(cat, "w:", now, 10u64)
+    assert wins.len() == 1u64
+    assert wins[0u64].entry_id == "win:1001"
+}
+
+test "deterministic tie-breaking orders by score desc, kind priority asc, title asc, id asc" {
+    let cat = LauncherCatalog.new()
+    // Same exact title "Sync" across distinct kinds and IDs -> identical text score.
+    cat.upsert(LauncherEntry {
+        id: "web:1",
+        title: "Sync",
+        subtitle: "",
+        keywords: "",
+        kind: .WebUrl,
+        target: .OpenPath("https://example.com"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:b",
+        title: "Sync",
+        subtitle: "",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("b.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:a",
+        title: "Sync",
+        subtitle: "",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("a.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "win:1",
+        title: "Sync",
+        subtitle: "",
+        keywords: "",
+        kind: .Window,
+        target: .FocusWindow { hwnd: 1u64 },
+    })
+    cat.upsert(LauncherEntry {
+        id: "act:1",
+        title: "Sync",
+        subtitle: "",
+        keywords: "",
+        kind: .Action,
+        target: .BloodAction(.ReloadConfig),
+    })
+
+    let hits = search(cat, "Sync", 1_000_000u64, 10u64)
+    assert hits.len() == 5u64
+    assert hits[0u64].entry_id == "act:1"
+    assert hits[1u64].entry_id == "win:1"
+    assert hits[2u64].entry_id == "app:a"
+    assert hits[3u64].entry_id == "app:b"
+    assert hits[4u64].entry_id == "web:1"
+}
+
+test "score_candidate preserves smoke API compatibility" {
+    assert score_candidate("fz", "FancyZones Editor").is_some()
+    assert score_candidate("zzz", "FancyZones Editor").is_none()
+}

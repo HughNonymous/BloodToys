@@ -1,9 +1,0 @@
-/// Smoke tests for `bloodtoys.launcher`.
-namespace bloodtoys.launcher
-
-test "launcher fuzzy scores matching command" {
-    let hit = score_candidate("fz", "FancyZones Editor")
-    assert hit.is_some()
-    let miss = score_candidate("zzz", "FancyZones Editor")
-    assert miss.is_none()
-}

@@ -1,0 +1,183 @@
+/// Unit tests for safe calculator expression evaluator, programmer radixes, and unit conversions.
+namespace bloodtoys.launcher
+
+test "calc arithmetic precedence, associativity, unary signs, and parens" {
+    let .Some(r1) = eval_calc("3840 / 1.25") else { assert false; return }
+    assert r1.formatted == "3072"
+    assert r1.copy_value == "3072"
+
+    let .Some(r2) = eval_calc("(1920*1080)/60") else { assert false; return }
+    assert r2.formatted == "34560"
+
+    let .Some(r3) = eval_calc("2 + 3 * 4") else { assert false; return }
+    assert r3.formatted == "14"
+
+    let .Some(r4) = eval_calc("2 ^ 3 ^ 2") else { assert false; return }
+    assert r4.formatted == "512"
+
+    let .Some(r5) = eval_calc("-2 ^ 2") else { assert false; return }
+    assert r5.formatted == "-4"
+
+    let .Some(r6) = eval_calc("(-2) ^ 2") else { assert false; return }
+    assert r6.formatted == "4"
+
+    let .Some(r7) = eval_calc("2 ^ -3") else { assert false; return }
+    assert r7.formatted == "0.125"
+
+    let .Some(r8) = eval_calc("10 % 3") else { assert false; return }
+    assert r8.formatted == "1"
+
+    let .Some(r9) = eval_calc("10 % -3") else { assert false; return }
+    assert r9.formatted == "1"
+
+    let .Some(r10) = eval_calc("0.1 + 0.2") else { assert false; return }
+    assert r10.formatted == "0.3"
+}
+
+test "calc constants and math functions" {
+    let .Some(r_pi) = eval_calc("round(pi * 100) / 100") else { assert false; return }
+    assert r_pi.formatted == "3.14"
+
+    let .Some(r_e) = eval_calc("ln(e)") else { assert false; return }
+    assert r_e.formatted == "1"
+
+    let .Some(r_sqrt) = eval_calc("sqrt(144)") else { assert false; return }
+    assert r_sqrt.formatted == "12"
+
+    let .Some(r_abs) = eval_calc("abs(-42.5)") else { assert false; return }
+    assert r_abs.formatted == "42.5"
+
+    let .Some(r_sin) = eval_calc("sin(0) + cos(0) + tan(0)") else { assert false; return }
+    assert r_sin.formatted == "1"
+
+    let .Some(r_log10) = eval_calc("log10(1000)") else { assert false; return }
+    assert r_log10.formatted == "3"
+
+    let .Some(r_fcr) = eval_calc("floor(3.9) + ceil(3.1) + round(3.5)") else { assert false; return }
+    assert r_fcr.formatted == "11"
+
+    let .Some(r_mm) = eval_calc("min(10, 3, 7) + max(-5, 20, 4)") else { assert false; return }
+    assert r_mm.formatted == "23"
+}
+
+test "calc programmer radixes and hex/bin conversions" {
+    let .Some(r_hex) = eval_calc("0xFF") else { assert false; return }
+    assert r_hex.formatted == "255"
+    assert r_hex.subtitle.contains("0xFF")
+    assert r_hex.subtitle.contains("0b11111111")
+
+    let .Some(r_bin) = eval_calc("0b1010") else { assert false; return }
+    assert r_bin.formatted == "10"
+    assert r_bin.subtitle.contains("0xA")
+
+    let .Some(r_to_hex) = eval_calc("255 to hex") else { assert false; return }
+    assert r_to_hex.formatted == "0xFF"
+    assert r_to_hex.copy_value == "0xFF"
+
+    let .Some(r_to_bin) = eval_calc("0xA to bin") else { assert false; return }
+    assert r_to_bin.formatted == "0b1010"
+    assert r_to_bin.copy_value == "0b1010"
+
+    let .Some(r_neg_hex) = eval_calc("-255 to hex") else { assert false; return }
+    assert r_neg_hex.formatted == "-0xFF"
+
+    let .Some(r_zero_bin) = eval_calc("0 to bin") else { assert false; return }
+    assert r_zero_bin.formatted == "0b0"
+}
+
+test "calc percentages and unit conversions" {
+    let .Some(r_pct) = try_auto_calc("125%") else { assert false; return }
+    assert r_pct.formatted == "1.25"
+
+    let .Some(r_dpi) = try_auto_calc("3840 / 125%") else { assert false; return }
+    assert r_dpi.formatted == "3072"
+
+    let .Some(r_pct_sub) = eval_calc("125% - 1") else { assert false; return }
+    assert r_pct_sub.formatted == "0.25"
+
+    let .Some(r_px_pt) = try_auto_calc("16 px to pt") else { assert false; return }
+    assert r_px_pt.formatted == "12 pt"
+    assert r_px_pt.copy_value == "12"
+
+    let .Some(r_pt_px) = try_auto_calc("12pt to px") else { assert false; return }
+    assert r_pt_px.formatted == "16 px"
+    assert r_pt_px.copy_value == "16"
+
+    let .Some(r_c_f) = try_auto_calc("100 C to F") else { assert false; return }
+    assert r_c_f.formatted == "212 °F"
+    assert r_c_f.copy_value == "212"
+
+    let .Some(r_c_f_deg) = try_auto_calc("0°C to °F") else { assert false; return }
+    assert r_c_f_deg.formatted == "32 °F"
+
+    let .Some(r_f_c) = try_auto_calc("32 F to C") else { assert false; return }
+    assert r_f_c.formatted == "0 °C"
+    assert r_f_c.copy_value == "0"
+
+    let .Some(r_gb_mib) = try_auto_calc("1 GB to MiB") else { assert false; return }
+    assert r_gb_mib.formatted == "953.6743164063 MiB"
+
+    let .Some(r_mb_gb) = try_auto_calc("1000 MB to GB") else { assert false; return }
+    assert r_mb_gb.formatted == "1 GB"
+    assert r_mb_gb.copy_value == "1"
+
+    let .Some(r_in_cm) = try_auto_calc("10 in to cm") else { assert false; return }
+    assert r_in_cm.formatted == "25.4 cm"
+    assert r_in_cm.copy_value == "25.4"
+
+    let .Some(r_cm_in) = try_auto_calc("25.4 cm to in") else { assert false; return }
+    assert r_cm_in.formatted == "10 in"
+    assert r_cm_in.copy_value == "10"
+}
+
+test "auto-calc triggers on math/radix/units and ignores plain search terms" {
+    assert try_auto_calc("3840 / 1.25").is_some()
+    assert try_auto_calc("(1920*1080)/60").is_some()
+    assert try_auto_calc("0xFF").is_some()
+    assert try_auto_calc("sqrt(81)").is_some()
+
+    // Plain words, bare constants, or bare game numbers must not hijack search.
+    assert try_auto_calc("e").is_none()
+    assert try_auto_calc("pi").is_none()
+    assert try_auto_calc("2077").is_none()
+    assert try_auto_calc("notepad").is_none()
+
+    // Explicit `eval_calc` (after `=` prefix) evaluates bare constants and numbers.
+    assert eval_calc("pi").is_some()
+    assert eval_calc("e").is_some()
+    assert eval_calc("42").is_some()
+}
+
+test "calc never traps on div-by-zero, overflow, NaN, domain errors, or deep parens" {
+    assert eval_calc("").is_none()
+    assert eval_calc("   ").is_none()
+    assert eval_calc("1 / 0").is_none()
+    assert eval_calc("1 % 0").is_none()
+    assert eval_calc("0 ^ -1").is_none()
+    assert eval_calc("(-2) ^ 0.5").is_none()
+    assert eval_calc("sqrt(-1)").is_none()
+    assert eval_calc("ln(0)").is_none()
+    assert eval_calc("ln(-10)").is_none()
+    assert eval_calc("log10(-1)").is_none()
+    assert eval_calc("1e308 * 10").is_none()
+    assert eval_calc("10 ^ 1000").is_none()
+    assert eval_calc("1e308 % 1e-308").is_none()
+    assert eval_calc("0xFFFFFFFFFFFFFFFFFFFF").is_none()
+    assert eval_calc("1.5 to hex").is_none()
+    assert eval_calc("100 C to cm").is_none()
+    assert eval_calc("2 + (3 * 4").is_none()
+    assert eval_calc("2 + 3)").is_none()
+    assert eval_calc("()").is_none()
+    assert eval_calc("sqrt()").is_none()
+    assert eval_calc("min(5)").is_none()
+
+    // Deeply nested parentheses well past MAX_CALC_DEPTH must cleanly return None.
+    let open = std.text.repeat("(", 120u64)
+    let close = std.text.repeat(")", 120u64)
+    let deep = "${open}1${close}"
+    assert eval_calc(deep).is_none()
+
+    // Long unary chain well past MAX_CALC_DEPTH must cleanly return None.
+    let minus_chain = "${std.text.repeat("-", 120u64)}1"
+    assert eval_calc(minus_chain).is_none()
+}

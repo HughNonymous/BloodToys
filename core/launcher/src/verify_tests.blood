@@ -1,0 +1,251 @@
+/// `pkg/verify` property proofs for `bloodtoys.launcher` safety, ranking order, and UTF-8 bounds.
+namespace bloodtoys.launcher
+
+priv fn random_entry_kind(mut t: std.Tape) -> EntryKind {
+    match t.pick(7u64) {
+        0u64 => .App,
+        1u64 => .Window,
+        2u64 => .SteamGame,
+        3u64 => .FileFolder,
+        4u64 => .Action,
+        5u64 => .Calculator,
+        _ => .WebUrl,
+    }
+}
+
+priv fn make_utf8_catalog_entry(
+    move id: str,
+    move title: str,
+    move subtitle: str,
+    move keywords: str,
+    kind: EntryKind,
+    uses: u32,
+    last_ms: u64,
+) -> LauncherEntry {
+    LauncherEntry {
+        id,
+        title,
+        subtitle,
+        keywords,
+        kind,
+        target: .OpenPath("example"),
+        use_count: uses,
+        last_used_ms: last_ms,
+    }
+}
+
+test "verify: calculator never traps on arbitrary ASCII and UTF-8 inputs" {
+    verify.property(
+        verify.TrialOptions { name: "calc_never_traps_ascii", seed: 101u64, trials: 300u64 },
+    ) { mut t =>
+        let s = t.ascii(96u64)
+        let r1 = eval_calc(s)
+        let r2 = try_auto_calc(s)
+        let ok1 = if r1 is .Some(v) { !v.formatted.is_empty() && !v.copy_value.is_empty() } else { true }
+        let ok2 = if r2 is .Some(v) { !v.formatted.is_empty() && !v.copy_value.is_empty() } else { true }
+        ok1 && ok2
+    }
+
+    verify.property(
+        verify.TrialOptions { name: "calc_never_traps_utf8", seed: 202u64, trials: 300u64 },
+    ) { mut t =>
+        let s = t.utf8(96u64)
+        let r1 = eval_calc(s)
+        let r2 = try_auto_calc(s)
+        let ok1 = if r1 is .Some(v) { !v.formatted.is_empty() } else { true }
+        let ok2 = if r2 is .Some(v) { !v.formatted.is_empty() } else { true }
+        ok1 && ok2
+    }
+
+    // Structured adversarial expression generator (operators, parens, functions, conversions).
+    let tokens: [str; 18] = [
+        "0", "1", "3.14", "1e308", "0xFF", "0b1010", "+", "-", "*", "/", "%", "^",
+        "(", ")", "sqrt(", "to hex", "C to F", "GB to MiB",
+    ]
+    verify.property(
+        verify.TrialOptions { name: "calc_never_traps_expr_tokens", seed: 303u64, trials: 300u64 },
+    ) { mut t =>
+        let count = t.uint_span(1u64, 24u64)
+        let expr: str = ""
+        for _ in 0u64..count {
+            let idx = t.pick(tokens.len())
+            if !expr.is_empty() && t.bool() {
+                expr.push(" ")
+            }
+            expr.push(tokens[idx])
+        }
+        let r = eval_calc(expr)
+        if r is .Some(v) { !v.formatted.is_empty() && !v.copy_value.is_empty() } else { true }
+    }
+}
+
+test "verify: search obeys limit, deterministic total order, and UTF-8 match_position bounds" {
+    let prefix_choices: [str; 7] = ["", "=", "> ", "w: ", "g: ", "f: ", "  "]
+    let sample_titles: [str; 10] = [
+        "FancyZones Editor",
+        "Café Notes.md",
+        "日本語ドキュメント",
+        "Kelvin Converter",
+        "ELDEN RING",
+        "Color Picker",
+        "Windows Terminal",
+        "Portal 2",
+        "Straße Map",
+        "αβγ Math Tool",
+    ]
+    verify.property(
+        verify.TrialOptions { name: "search_invariants", seed: 404u64, trials: 250u64 },
+    ) { mut t =>
+        let cat = LauncherCatalog.new()
+        let n_entries = t.uint_span(0u64, 14u64)
+        for i in 0u64..n_entries {
+            let title = if t.bool() {
+                sample_titles[t.pick(sample_titles.len())].clone()
+            } else {
+                t.utf8(32u64)
+            }
+            let subtitle = t.utf8(24u64)
+            let keywords = t.utf8(24u64)
+            let kind = random_entry_kind(mut t)
+            let uses = t.uint_span(0u64, 50u64).to_u32()
+            let last_ms = t.uint_span(0u64, 10_000_000_000u64)
+            let id = "item:${i}"
+            cat.upsert(make_utf8_catalog_entry(
+                move id,
+                move title,
+                move subtitle,
+                move keywords,
+                kind,
+                uses,
+                last_ms,
+            ))
+        }
+
+        let pfx = prefix_choices[t.pick(prefix_choices.len())]
+        let body = if t.bool() { t.utf8(16u64) } else { t.ascii(16u64) }
+        let query = "${pfx}${body}"
+        let now_ms = t.uint_span(0u64, 10_000_000_000u64)
+        let limit = t.uint_span(0u64, 20u64)
+
+        let hits = search(cat, query, now_ms, limit)
+
+        // (b.1) At most `limit` results.
+        if hits.len() > limit { return false }
+
+        // (b.2) Sorted strictly non-increasing by `(score desc, kind_priority asc, title asc, id asc)`.
+        if hits.len() >= 2u64 {
+            for i in 0u64..(hits.len() - 1u64) {
+                let cmp = compare_hits(hits[i], hits[i + 1u64])
+                if cmp is Ordering.Greater { return false }
+            }
+        }
+
+        // (c) Every match_position is strictly increasing, in-bounds, and a valid UTF-8 boundary in `title`.
+        for hit in hits {
+            let tlen = hit.title.len()
+            let prev_set = false
+            let prev: u64 = 0u64
+            for pos in hit.match_positions {
+                if pos >= tlen { return false }
+                if !hit.title.is_char_boundary(pos) { return false }
+                if prev_set && pos <= prev { return false }
+                prev = pos
+                prev_set = true
+            }
+        }
+        true
+    }
+}
+
+test "verify: Steam VDF and ACF parsers never trap on arbitrary UTF-8 strings" {
+    verify.property(
+        verify.TrialOptions { name: "steam_parsers_never_trap", seed: 505u64, trials: 250u64 },
+    ) { mut t =>
+        let raw = t.utf8(160u64)
+        let folders = parse_library_folders_vdf(raw)
+        for p in folders {
+            if p.is_empty() { return false }
+        }
+        if parse_app_manifest_acf(raw) is .Some(meta) {
+            if meta.appid == 0u64 || meta.name.is_empty() { return false }
+        }
+        true
+    }
+}
+
+test "verify: catalog upsert, remove_by_prefix, replace_kind, and frecency maintain invariants" {
+    let prefixes: [str; 3] = ["app:", "win:", "steam:"]
+    verify.property(
+        verify.TrialOptions { name: "catalog_invariants", seed: 606u64, trials: 150u64 },
+    ) { mut t =>
+        let cat = LauncherCatalog.new()
+        let steps = t.uint_span(1u64, 24u64)
+        for _ in 0u64..steps {
+            match t.pick(5u64) {
+                0u64 => {
+                    let pfx = prefixes[t.pick(prefixes.len())]
+                    let slot = t.pick(6u64)
+                    let id = "${pfx}${slot}"
+                    let kind = random_entry_kind(mut t)
+                    cat.upsert(make_utf8_catalog_entry(
+                        move id,
+                        "Title ${slot}",
+                        "Sub",
+                        "kw",
+                        kind,
+                        0u32,
+                        0u64,
+                    ))
+                }
+                1u64 => {
+                    let pfx = prefixes[t.pick(prefixes.len())]
+                    let slot = t.pick(6u64)
+                    let id = "${pfx}${slot}"
+                    let existed = cat.contains(id)
+                    let removed = cat.remove_by_id(id)
+                    if existed != removed { return false }
+                }
+                2u64 => {
+                    let pfx = prefixes[t.pick(prefixes.len())]
+                    let before = cat.len()
+                    let removed = cat.remove_by_prefix(pfx)
+                    if before - removed != cat.len() { return false }
+                    for e in cat.entries_view() {
+                        if e.id.starts_with(pfx) { return false }
+                    }
+                }
+                3u64 => {
+                    let kind = random_entry_kind(mut t)
+                    let other_before = cat.len() - cat.count_kind(kind)
+                    let fresh_n = t.uint_span(0u64, 4u64)
+                    let fresh: Vec<LauncherEntry> = []
+                    for j in 0u64..fresh_n {
+                        let id = "repl:${kind}:${j}"
+                        fresh.push(make_utf8_catalog_entry(
+                            move id,
+                            "Fresh ${j}",
+                            "Replaced",
+                            "",
+                            kind,
+                            0u32,
+                            0u64,
+                        ))
+                    }
+                    cat.replace_kind(kind, move fresh)
+                    if cat.count_kind(kind) != fresh_n { return false }
+                    if cat.len() - cat.count_kind(kind) != other_before { return false }
+                }
+                _ => {
+                    let pfx = prefixes[t.pick(prefixes.len())]
+                    let slot = t.pick(6u64)
+                    let id = "${pfx}${slot}"
+                    let existed = cat.contains(id)
+                    let ts = t.uint_span(1u64, 1_000_000u64)
+                    let ok = cat.record_launch(id, ts)
+                    if existed != ok { return false }
+                }
+            }
+        }
+        cat.len() == cat.entries_view().len()
+    }
+}

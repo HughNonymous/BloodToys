@@ -1,0 +1,186 @@
+/// Unit tests for `LauncherCatalog`, `EntryKind`, `ActionId`, and frecency tracking.
+namespace bloodtoys.launcher
+
+test "with_defaults includes all built-in BloodToys actions" {
+    let cat = LauncherCatalog.with_defaults()
+    assert !cat.is_empty()
+    assert cat.len() == default_actions().len()
+    assert cat.count_kind(.Action) == cat.len()
+    assert cat.contains("action:open-settings")
+    assert cat.contains("action:pick-color")
+    assert cat.contains("action:toggle-always-on-top")
+    assert cat.contains("action:open-zone-editor")
+    assert cat.contains("action:toggle-awake")
+    assert cat.contains("action:open-power-rename")
+    assert cat.contains("action:open-image-resizer")
+    assert cat.contains("action:open-peek")
+    assert cat.contains("action:reload-config")
+    assert cat.contains("action:taskbar-clear")
+    assert cat.contains("action:taskbar-acrylic")
+    assert cat.contains("action:taskbar-blur")
+    assert cat.contains("action:taskbar-normal")
+    assert cat.contains("action:safe-exit")
+}
+
+test "catalog upsert replaces existing id and updates fields" {
+    let cat = LauncherCatalog.new()
+    assert cat.is_empty()
+
+    cat.upsert(LauncherEntry {
+        id: "app:notepad",
+        title: "Notepad",
+        subtitle: "Text Editor",
+        keywords: "txt editor",
+        kind: .App,
+        target: .ExecPath { path: "C:\\Windows\\notepad.exe", args: "" },
+    })
+    assert cat.len() == 1u64
+    assert cat.contains("app:notepad")
+
+    cat.upsert(LauncherEntry {
+        id: "app:notepad",
+        title: "Notepad (Updated)",
+        subtitle: "System Text Editor",
+        keywords: "txt notes",
+        kind: .App,
+        target: .ExecPath { path: "C:\\Windows\\notepad.exe", args: "--new" },
+    })
+    assert cat.len() == 1u64
+    let .Some(item) = cat.get_cloned("app:notepad") else {
+        assert false
+        return
+    }
+    assert item.title == "Notepad (Updated)"
+    assert item.target == .ExecPath { path: "C:\\Windows\\notepad.exe", args: "--new" }
+}
+
+test "catalog remove_by_id and remove_by_prefix remove only matching entries" {
+    let cat = LauncherCatalog.new()
+    cat.upsert(LauncherEntry {
+        id: "win:101",
+        title: "Terminal",
+        subtitle: "Windows Terminal",
+        keywords: "shell",
+        kind: .Window,
+        target: .FocusWindow { hwnd: 101u64 },
+    })
+    cat.upsert(LauncherEntry {
+        id: "win:202",
+        title: "Browser",
+        subtitle: "Web Browser",
+        keywords: "web",
+        kind: .Window,
+        target: .FocusWindow { hwnd: 202u64 },
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:calc",
+        title: "Calculator",
+        subtitle: "Windows Calculator",
+        keywords: "math",
+        kind: .App,
+        target: .ExecPath { path: "calc.exe", args: "" },
+    })
+
+    assert cat.remove_by_id("win:101")
+    assert !cat.remove_by_id("win:101")
+    assert cat.len() == 2u64
+
+    let removed = cat.remove_by_prefix("win:")
+    assert removed == 1u64
+    assert cat.len() == 1u64
+    assert cat.contains("app:calc")
+    assert !cat.contains("win:202")
+}
+
+test "catalog replace_kind swaps only target kind and preserves frecency" {
+    let cat = LauncherCatalog.with_defaults()
+    let base_actions = cat.len()
+
+    cat.upsert(LauncherEntry {
+        id: "steam:1245620",
+        title: "Elden Ring",
+        subtitle: "Steam Game",
+        keywords: "steam game",
+        kind: .SteamGame,
+        target: .SteamAppId(1245620u64),
+    })
+    cat.upsert(LauncherEntry {
+        id: "steam:730",
+        title: "Counter-Strike 2",
+        subtitle: "Steam Game",
+        keywords: "steam fps",
+        kind: .SteamGame,
+        target: .SteamAppId(730u64),
+    })
+    assert cat.record_launch("steam:1245620", 1_000_000u64)
+    assert cat.record_launch("steam:1245620", 2_000_000u64)
+    assert !cat.record_launch("steam:missing", 2_000_000u64)
+
+    // Replace SteamGame entries: keep Elden Ring (with zeroed incoming stats), drop CS2, add Portal 2.
+    cat.replace_kind(
+        .SteamGame,
+        [
+            LauncherEntry {
+                id: "steam:1245620",
+                title: "ELDEN RING",
+                subtitle: "Steam Game • 60.0 GiB",
+                keywords: "steam game",
+                kind: .SteamGame,
+                target: .SteamAppId(1245620u64),
+            },
+            LauncherEntry {
+                id: "steam:620",
+                title: "Portal 2",
+                subtitle: "Steam Game • 12.0 GiB",
+                keywords: "steam puzzle",
+                kind: .SteamGame,
+                target: .SteamAppId(620u64),
+            },
+        ],
+    )
+
+    assert cat.count_kind(.Action) == base_actions
+    assert cat.count_kind(.SteamGame) == 2u64
+    assert !cat.contains("steam:730")
+    assert cat.contains("steam:620")
+
+    let .Some(er) = cat.get_cloned("steam:1245620") else {
+        assert false
+        return
+    }
+    assert er.title == "ELDEN RING"
+    assert er.use_count == 2u32
+    assert er.last_used_ms == 2_000_000u64
+}
+
+test "record_launch saturates use_count without overflow trap" {
+    let cat = LauncherCatalog.new()
+    cat.upsert(LauncherEntry {
+        id: "app:hot",
+        title: "Hot App",
+        subtitle: "Frequently launched",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("C:\\Apps\\hot.exe"),
+        use_count: std.u32.MAX,
+        last_used_ms: 500u64,
+    })
+    assert cat.record_launch("app:hot", 900u64)
+    let .Some(item) = cat.get_cloned("app:hot") else {
+        assert false
+        return
+    }
+    assert item.use_count == std.u32.MAX
+    assert item.last_used_ms == 900u64
+}
+
+test "entry kind priority and labels are distinct and ordered" {
+    assert EntryKind.Calculator.priority() < EntryKind.Action.priority()
+    assert EntryKind.Action.priority() < EntryKind.Window.priority()
+    assert EntryKind.Window.priority() < EntryKind.App.priority()
+    assert EntryKind.App.priority() < EntryKind.SteamGame.priority()
+    assert EntryKind.SteamGame.priority() < EntryKind.FileFolder.priority()
+    assert EntryKind.FileFolder.priority() < EntryKind.WebUrl.priority()
+    assert EntryKind.SteamGame.label() == "Steam"
+    assert EntryKind.Calculator.label() == "Calc"
+}

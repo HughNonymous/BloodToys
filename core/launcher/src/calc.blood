@@ -1,0 +1,893 @@
+/// Pure, trap-free recursive-descent calculator, programmer radix converter, and unit converter.
+namespace bloodtoys.launcher
+
+/// Evaluated calculator result ready for command palette display and clipboard copy.
+@derive(Eq, Show)
+pub struct CalcResult {
+    pub formatted: str,
+    pub copy_value: str,
+    pub subtitle: str,
+}
+
+/// Maximum recursive descent depth (prevents stack overflow on deeply nested inputs).
+priv const MAX_CALC_DEPTH: u64 = 64u64
+
+/// Maximum accepted calculator query length in bytes.
+priv const MAX_CALC_INPUT: u64 = 1024u64
+
+/// Largest integer represented with 1-unit exactness in IEEE 754 `f64` (`2^53 - 1`).
+priv const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_991.0
+
+/// Evaluates an explicit calculator expression (used after `=` prefix).
+/// Accepts bare numbers, constants (`pi`, `e`), math expressions, programmer radixes, and unit
+/// conversions. Never traps on any input; returns `.None` on syntax/domain/overflow errors.
+pub fn eval_calc(input: str) -> Option<CalcResult> {
+    eval_calc_inner(input, true)
+}
+
+/// Evaluates a bare query without `=` prefix only when it looks like a calculation, function call,
+/// programmer radix literal, percentage, or unit/radix conversion.
+/// Avoids false positives on plain words (`"e"`) or plain integers (`"2077"`).
+pub fn try_auto_calc(input: str) -> Option<CalcResult> {
+    eval_calc_inner(input, false)
+}
+
+@derive(Copy, Eq)
+priv enum RadixTarget {
+    Hex,
+    Bin,
+    Dec,
+}
+
+@derive(Copy, Eq)
+priv enum UnitKind {
+    // Typography / CSS pixels (96 DPI: 1 in = 96 px = 72 pt, so 1 px = 0.75 pt exact)
+    Px,
+    Pt,
+    // Temperature
+    Celsius,
+    Fahrenheit,
+    Kelvin,
+    // Data size (SI decimal & IEC binary)
+    Byte,
+    KB,
+    MB,
+    GB,
+    TB,
+    KiB,
+    MiB,
+    GiB,
+    TiB,
+    // Length (exact relative to mm: 1 in = 25.4 mm)
+    Mm,
+    Cm,
+    Meter,
+    Inch,
+    Foot,
+}
+
+@derive(Copy, Eq)
+priv enum UnitFamily {
+    Typo,
+    Temp,
+    Data,
+    Length,
+}
+
+priv fn unit_family(u: UnitKind) -> UnitFamily {
+    match u {
+        .Px | .Pt => .Typo,
+        .Celsius | .Fahrenheit | .Kelvin => .Temp,
+        .Byte | .KB | .MB | .GB | .TB | .KiB | .MiB | .GiB | .TiB => .Data,
+        .Mm | .Cm | .Meter | .Inch | .Foot => .Length,
+    }
+}
+
+priv fn unit_display(u: UnitKind) -> str {
+    match u {
+        .Px => "px",
+        .Pt => "pt",
+        .Celsius => "°C",
+        .Fahrenheit => "°F",
+        .Kelvin => "K",
+        .Byte => "B",
+        .KB => "KB",
+        .MB => "MB",
+        .GB => "GB",
+        .TB => "TB",
+        .KiB => "KiB",
+        .MiB => "MiB",
+        .GiB => "GiB",
+        .TiB => "TiB",
+        .Mm => "mm",
+        .Cm => "cm",
+        .Meter => "m",
+        .Inch => "in",
+        .Foot => "ft",
+    }
+}
+
+priv fn strip_degree_prefix(tok: str) -> str {
+    let trimmed = tok.trim()
+    (try trimmed.strip_prefix("°")).ok() ?? trimmed
+}
+
+priv fn parse_unit(tok: str) -> Option<UnitKind> {
+    let lo = std.text.ascii_lower_str(strip_degree_prefix(tok))
+    match lo {
+        "px" => .Some(.Px),
+        "pt" => .Some(.Pt),
+        "c" | "degc" | "celsius" => .Some(.Celsius),
+        "f" | "degf" | "fahrenheit" => .Some(.Fahrenheit),
+        "k" | "kelvin" => .Some(.Kelvin),
+        "b" | "bytes" => .Some(.Byte),
+        "kb" => .Some(.KB),
+        "mb" => .Some(.MB),
+        "gb" => .Some(.GB),
+        "tb" => .Some(.TB),
+        "kib" => .Some(.KiB),
+        "mib" => .Some(.MiB),
+        "gib" => .Some(.GiB),
+        "tib" => .Some(.TiB),
+        "mm" => .Some(.Mm),
+        "cm" => .Some(.Cm),
+        "m" => .Some(.Meter),
+        "in" | "inch" | "inches" => .Some(.Inch),
+        "ft" | "foot" | "feet" => .Some(.Foot),
+        _ => .None,
+    }
+}
+
+priv fn parse_radix_target(tok: str) -> Option<RadixTarget> {
+    let lo = std.text.ascii_lower_str(tok)
+    match lo {
+        "hex" | "hexadecimal" => .Some(.Hex),
+        "bin" | "binary" => .Some(.Bin),
+        "dec" | "decimal" => .Some(.Dec),
+        _ => .None,
+    }
+}
+
+priv fn data_unit_bytes(u: UnitKind) -> f64 {
+    match u {
+        .Byte => 1.0,
+        .KB => 1_000.0,
+        .MB => 1_000_000.0,
+        .GB => 1_000_000_000.0,
+        .TB => 1_000_000_000_000.0,
+        .KiB => 1_024.0,
+        .MiB => 1_048_576.0,
+        .GiB => 1_073_741_824.0,
+        .TiB => 1_099_511_627_776.0,
+        _ => 1.0,
+    }
+}
+
+priv fn length_unit_mm(u: UnitKind) -> f64 {
+    match u {
+        .Mm => 1.0,
+        .Cm => 10.0,
+        .Meter => 1_000.0,
+        .Inch => 25.4,
+        .Foot => 304.8,
+        _ => 1.0,
+    }
+}
+
+priv fn convert_unit(val: f64, from: UnitKind, to: UnitKind) -> Option<f64> {
+    if unit_family(from) != unit_family(to) {
+        return .None
+    }
+    if from == to {
+        return normalize_finite(val)
+    }
+    let out: f64 = match unit_family(from) {
+        .Typo => {
+            // 1 px = 0.75 pt (dyadic, exact in IEEE 754)
+            let in_pt = if from == .Px { val * 0.75 } else { val }
+            if to == .Px { in_pt / 0.75 } else { in_pt }
+        }
+        .Temp => {
+            let c = match from {
+                .Celsius => val,
+                .Fahrenheit => (val - 32.0) * 5.0 / 9.0,
+                .Kelvin => val - 273.15,
+                _ => val,
+            }
+            match to {
+                .Celsius => c,
+                .Fahrenheit => c * 9.0 / 5.0 + 32.0,
+                .Kelvin => c + 273.15,
+                _ => c,
+            }
+        }
+        .Data => (val * data_unit_bytes(from)) / data_unit_bytes(to),
+        .Length => (val * length_unit_mm(from)) / length_unit_mm(to),
+    }
+    normalize_finite(out)
+}
+
+priv fn normalize_finite(v: f64) -> Option<f64> {
+    if !v.is_finite() {
+        return .None
+    }
+    .Some(if v == 0.0 { 0.0 } else { v })
+}
+
+priv fn format_f64_clean(v: f64) -> str {
+    let x = if v == 0.0 { 0.0 } else { v }
+    let ax = std.f64.abs(x)
+    let out: str = ""
+    if ax >= 1_000_000_000_000_000.0 || (ax > 0.0 && ax < 0.000_001) {
+        out.push_f64_shortest_compact(x)
+    } else {
+        out.push_f64_trimmed(x, 10u8)
+    }
+    if out == "-0" { "0" } else { out }
+}
+
+priv fn format_hex_u64_compact(v: u64) -> str {
+    if v == 0u64 {
+        return "0x0"
+    }
+    let digits = std.bytes.Bytes.new()
+    let rem = v
+    while rem > 0u64 {
+        let nib = (rem & 0xFu64).to_u8()
+        let ch: u8 = if nib < 10u8 { '0' + nib } else { 'A' + (nib - 10u8) }
+        digits.push_byte(ch)
+        rem >>= 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len() + 2u64)
+    out.push_str("0x")
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits.view_of()[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_bin_u64_compact(v: u64) -> str {
+    if v == 0u64 {
+        return "0b0"
+    }
+    let digits = std.bytes.Bytes.new()
+    let rem = v
+    while rem > 0u64 {
+        digits.push_byte(if (rem & 1u64) == 0u64 { '0' } else { '1' })
+        rem >>= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len() + 2u64)
+    out.push_str("0b")
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits.view_of()[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn extract_exact_int_mag(v: f64) -> Option<(bool, u64)> {
+    if !v.is_finite() { return .None }
+    let neg = v < 0.0
+    let mag = std.f64.abs(v)
+    if mag > MAX_EXACT_F64_INT { return .None }
+    let rounded = std.f64.round(mag)
+    if std.f64.abs(mag - rounded) > 0.000_000_001 {
+        return .None
+    }
+    let u = rounded.to_u64()
+    .Some((neg && u > 0u64, u))
+}
+
+priv fn format_radix_value(v: f64, target: RadixTarget) -> Option<str> {
+    match target {
+        .Dec => .Some(format_f64_clean(v)),
+        .Hex => {
+            let (neg, mag) = extract_exact_int_mag(v)?
+            let body = format_hex_u64_compact(mag)
+            .Some(if neg { "-${body}" } else { body })
+        }
+        .Bin => {
+            let (neg, mag) = extract_exact_int_mag(v)?
+            let body = format_bin_u64_compact(mag)
+            .Some(if neg { "-${body}" } else { body })
+        }
+    }
+}
+
+priv struct CalcParser {
+    priv src: str,
+    priv pos: u64,
+    priv saw_operator: bool,
+    priv saw_call: bool,
+    priv saw_radix: bool,
+    priv saw_paren: bool,
+    priv saw_percent: bool,
+}
+
+priv fn calc_parser_new(src: str) -> CalcParser {
+    CalcParser {
+        src: src.clone(),
+        pos: 0u64,
+        saw_operator: false,
+        saw_call: false,
+        saw_radix: false,
+        saw_paren: false,
+        saw_percent: false,
+    }
+}
+
+priv fn cp_skip_ws(mut p: CalcParser) {
+    let n = p.src.len()
+    while p.pos < n && std.text.is_ascii_space(p.src.byte(p.pos)) {
+        p.pos += 1u64
+    }
+}
+
+priv fn cp_peek(p: CalcParser) -> Option<u8> {
+    if p.pos < p.src.len() {
+        .Some(p.src.byte(p.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_expr(mut p: CalcParser, depth: u64) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH { return .None }
+    parse_add(mut p, depth + 1u64)
+}
+
+priv fn parse_add(mut p: CalcParser, depth: u64) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH { return .None }
+    let lhs = parse_mul(mut p, depth + 1u64)?
+    loop {
+        cp_skip_ws(mut p)
+        let .Some(b) = cp_peek(p) else { break }
+        if b == '+' {
+            p.pos += 1u64
+            p.saw_operator = true
+            let rhs = parse_mul(mut p, depth + 1u64)?
+            lhs = normalize_finite(lhs + rhs)?
+        } else if b == '-' {
+            p.pos += 1u64
+            p.saw_operator = true
+            let rhs = parse_mul(mut p, depth + 1u64)?
+            lhs = normalize_finite(lhs - rhs)?
+        } else {
+            break
+        }
+    }
+    .Some(lhs)
+}
+
+priv fn parse_mul(mut p: CalcParser, depth: u64) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH { return .None }
+    let lhs = parse_unary(mut p, depth + 1u64)?
+    loop {
+        cp_skip_ws(mut p)
+        let .Some(b) = cp_peek(p) else { break }
+        if b == '*' {
+            p.pos += 1u64
+            p.saw_operator = true
+            let rhs = parse_unary(mut p, depth + 1u64)?
+            lhs = normalize_finite(lhs * rhs)?
+        } else if b == '/' {
+            p.pos += 1u64
+            p.saw_operator = true
+            let rhs = parse_unary(mut p, depth + 1u64)?
+            if rhs == 0.0 { return .None }
+            lhs = normalize_finite(lhs / rhs)?
+        } else if b == '%' {
+            p.pos += 1u64
+            p.saw_operator = true
+            let rhs = parse_unary(mut p, depth + 1u64)?
+            if rhs == 0.0 { return .None }
+            let q = std.f64.trunc(lhs / rhs)
+            if !q.is_finite() { return .None }
+            lhs = normalize_finite(lhs - q * rhs)?
+        } else {
+            break
+        }
+    }
+    .Some(lhs)
+}
+
+priv fn parse_unary(mut p: CalcParser, depth: u64) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH { return .None }
+    cp_skip_ws(mut p)
+    let .Some(b) = cp_peek(p) else { return .None }
+    if b == '-' {
+        p.pos += 1u64
+        p.saw_operator = true
+        let v = parse_unary(mut p, depth + 1u64)?
+        return normalize_finite(-v)
+    }
+    if b == '+' {
+        p.pos += 1u64
+        p.saw_operator = true
+        return parse_unary(mut p, depth + 1u64)
+    }
+    parse_pow(mut p, depth + 1u64)
+}
+
+priv fn parse_pow(mut p: CalcParser, depth: u64) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH { return .None }
+    let base = parse_postfix(mut p, depth + 1u64)?
+    cp_skip_ws(mut p)
+    if cp_peek(p) == .Some('^') {
+        p.pos += 1u64
+        p.saw_operator = true
+        let exp = parse_unary(mut p, depth + 1u64)?
+        if base == 0.0 && exp < 0.0 { return .None }
+        if base < 0.0 && std.f64.trunc(exp) != exp { return .None }
+        let r = std.f64.pow(base, exp)
+        return normalize_finite(r)
+    }
+    .Some(base)
+}
+
+priv fn next_starts_modulo_rhs(p: CalcParser, had_leading_space: bool) -> bool {
+    let i = p.pos
+    let n = p.src.len()
+    while i < n && std.text.is_ascii_space(p.src.byte(i)) {
+        i += 1u64
+    }
+    if i >= n { return false }
+    let b = p.src.byte(i)
+    if std.text.is_ascii_digit(b) || b == '.' || b == '(' || std.text.is_ascii_alpha(b) || b == '_' {
+        return true
+    }
+    // Treat `10 % -3` (space before `%` and unary sign directly on operand) as modulo,
+    // while keeping `125% - 1` and `125%-1` as postfix percentage minus `1`.
+    if had_leading_space && (b == '-' || b == '+') && i + 1u64 < n {
+        let nb = p.src.byte(i + 1u64)
+        return std.text.is_ascii_digit(nb) || nb == '.' || nb == '(' || std.text.is_ascii_alpha(nb)
+    }
+    false
+}
+
+priv fn parse_postfix(mut p: CalcParser, depth: u64) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH { return .None }
+    let val = parse_primary(mut p, depth + 1u64)?
+    loop {
+        let before_ws = p.pos
+        cp_skip_ws(mut p)
+        let had_space = p.pos > before_ws
+        if cp_peek(p) == .Some('%') {
+            // Distinguish postfix percent (`125%`, `3840 / 125%`, `125% - 1`) from binary modulo
+            // (`10 % 3`, `10 % -3`): if an operand follows `%`, leave `%` for `parse_mul`.
+            let saved = p.pos
+            p.pos += 1u64
+            if next_starts_modulo_rhs(p, had_space) {
+                p.pos = saved
+                break
+            }
+            p.saw_percent = true
+            val = normalize_finite(val * 0.01)?
+        } else {
+            break
+        }
+    }
+    .Some(val)
+}
+
+priv fn parse_radix_literal(mut p: CalcParser, radix: u8) -> Option<f64> {
+    let n = p.src.len()
+    let buf = std.bytes.Bytes.new()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == '_' {
+            p.pos += 1u64
+        } else if radix == 16u8 && std.text.is_ascii_hexdigit(b) {
+            buf.push_byte(b)
+            p.pos += 1u64
+        } else if radix == 2u8 && (b == '0' || b == '1') {
+            buf.push_byte(b)
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if buf.is_empty() { return .None }
+    let s = std.text.from_utf8_lossy(buf.view_of())
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64_radix(s, radix)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    let u = parsed?
+    p.saw_radix = true
+    normalize_finite(u.to_f64())
+}
+
+priv fn parse_number(mut p: CalcParser) -> Option<f64> {
+    let n = p.src.len()
+    if p.pos + 2u64 <= n && p.src.byte(p.pos) == '0' {
+        let next = p.src.byte(p.pos + 1u64)
+        if next == 'x' || next == 'X' {
+            p.pos += 2u64
+            return parse_radix_literal(mut p, 16u8)
+        }
+        if next == 'b' || next == 'B' {
+            p.pos += 2u64
+            return parse_radix_literal(mut p, 2u8)
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    let saw_digit = false
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if std.text.is_ascii_digit(b) {
+            buf.push_byte(b)
+            saw_digit = true
+            p.pos += 1u64
+        } else if b == '_' && saw_digit {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if p.pos < n && p.src.byte(p.pos) == '.' {
+        buf.push_byte('.')
+        p.pos += 1u64
+        while p.pos < n {
+            let b = p.src.byte(p.pos)
+            if std.text.is_ascii_digit(b) {
+                buf.push_byte(b)
+                saw_digit = true
+                p.pos += 1u64
+            } else if b == '_' {
+                p.pos += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if !saw_digit { return .None }
+    if p.pos < n && (p.src.byte(p.pos) == 'e' || p.src.byte(p.pos) == 'E') {
+        let saved = p.pos
+        let exp_start = buf.len()
+        buf.push_byte('e')
+        p.pos += 1u64
+        if p.pos < n && (p.src.byte(p.pos) == '+' || p.src.byte(p.pos) == '-') {
+            buf.push_byte(p.src.byte(p.pos))
+            p.pos += 1u64
+        }
+        let exp_digits = false
+        while p.pos < n && std.text.is_ascii_digit(p.src.byte(p.pos)) {
+            buf.push_byte(p.src.byte(p.pos))
+            exp_digits = true
+            p.pos += 1u64
+        }
+        if !exp_digits {
+            p.pos = saved
+            buf.truncate(exp_start)
+        }
+    }
+    let s = std.text.from_utf8_lossy(buf.view_of())
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    normalize_finite(parsed?)
+}
+
+priv fn parse_ident(mut p: CalcParser) -> str {
+    let start = p.pos
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if std.text.is_ascii_alnum(b) || b == '_' {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    let slice: view str = p.src[start..p.pos]
+    slice.to_owned()
+}
+
+priv fn eval_func(name: str, args: [f64]) -> Option<f64> {
+    let lo = std.text.ascii_lower_str(name)
+    if args.len() == 1u64 {
+        let x = args[0u64]
+        let res: Option<f64> = match lo {
+            "sqrt" => if x < 0.0 { .None } else { .Some(std.f64.sqrt(x)) },
+            "abs" => .Some(std.f64.abs(x)),
+            "sin" => .Some(std.f64.sin(x)),
+            "cos" => .Some(std.f64.cos(x)),
+            "tan" => .Some(std.f64.tan(x)),
+            "ln" => if x <= 0.0 { .None } else { .Some(std.f64.ln(x)) },
+            "log10" => if x <= 0.0 { .None } else { .Some(std.f64.log10(x)) },
+            "floor" => .Some(std.f64.floor(x)),
+            "ceil" => .Some(std.f64.ceil(x)),
+            "round" => .Some(std.f64.round(x)),
+            _ => .None,
+        }
+        return normalize_finite(res?)
+    }
+    if args.len() >= 2u64 {
+        if lo == "min" {
+            let best = args[0u64]
+            for i in 1u64..args.len() {
+                if args[i] < best { best = args[i] }
+            }
+            return normalize_finite(best)
+        }
+        if lo == "max" {
+            let best = args[0u64]
+            for i in 1u64..args.len() {
+                if args[i] > best { best = args[i] }
+            }
+            return normalize_finite(best)
+        }
+    }
+    .None
+}
+
+priv fn parse_primary(mut p: CalcParser, depth: u64) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH { return .None }
+    cp_skip_ws(mut p)
+    let .Some(b) = cp_peek(p) else { return .None }
+    if b == '(' {
+        p.pos += 1u64
+        p.saw_paren = true
+        let inner = parse_expr(mut p, depth + 1u64)?
+        cp_skip_ws(mut p)
+        if cp_peek(p) != .Some(')') { return .None }
+        p.pos += 1u64
+        return .Some(inner)
+    }
+    if std.text.is_ascii_digit(b) || b == '.' {
+        return parse_number(mut p)
+    }
+    if std.text.is_ascii_alpha(b) || b == '_' {
+        let ident = parse_ident(mut p)
+        cp_skip_ws(mut p)
+        if cp_peek(p) == .Some('(') {
+            p.pos += 1u64
+            p.saw_call = true
+            let args: Vec<f64> = []
+            cp_skip_ws(mut p)
+            if cp_peek(p) == .Some(')') {
+                return .None
+            }
+            loop {
+                let arg = parse_expr(mut p, depth + 1u64)?
+                args.push(arg)
+                cp_skip_ws(mut p)
+                if cp_peek(p) == .Some(',') {
+                    p.pos += 1u64
+                    if args.len() >= 16u64 { return .None }
+                } else {
+                    break
+                }
+            }
+            if cp_peek(p) != .Some(')') { return .None }
+            p.pos += 1u64
+            return eval_func(ident, args.view_of())
+        }
+        let lo = std.text.ascii_lower_str(ident)
+        return match lo {
+            "pi" => .Some(std.f64.PI),
+            "e" => .Some(std.f64.E),
+            "tau" => .Some(std.f64.TAU),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+priv struct SplitConversion {
+    priv lhs: str,
+    priv rhs: str,
+}
+
+priv fn find_conversion_split(s: str) -> Option<SplitConversion> {
+    let n = s.len()
+    // 1. Prefer explicit `->` separator (rightmost outside parens).
+    let depth: u64 = 0u64
+    let arrow_pos: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '(' {
+            depth += 1u64
+        } else if b == ')' && depth > 0u64 {
+            depth -= 1u64
+        } else if depth == 0u64 && b == '-' && i + 1u64 < n && s.byte(i + 1u64) == '>' {
+            arrow_pos = .Some(i)
+        }
+        i += 1u64
+    }
+    if arrow_pos is .Some(at) {
+        let lhs_v: view str = s[0u64..at]
+        let rhs_v: view str = s[at + 2u64..n]
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+        if !lhs.is_empty() && !rhs.is_empty() {
+            return .Some(SplitConversion { lhs, rhs })
+        }
+    }
+
+    // 2. Scan top-level keyword ` to ` (case-insensitive, rightmost).
+    depth = 0u64
+    let to_pos: Option<u64> = .None
+    i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '(' {
+            depth += 1u64
+        } else if b == ')' && depth > 0u64 {
+            depth -= 1u64
+        } else if depth == 0u64
+            && i > 0u64
+            && i + 3u64 < n
+            && std.text.is_ascii_space(s.byte(i - 1u64))
+            && (b == 't' || b == 'T')
+            && (s.byte(i + 1u64) == 'o' || s.byte(i + 1u64) == 'O')
+            && std.text.is_ascii_space(s.byte(i + 2u64))
+        {
+            to_pos = .Some(i)
+        }
+        i += 1u64
+    }
+    if to_pos is .Some(at) {
+        let lhs_v: view str = s[0u64..at]
+        let rhs_v: view str = s[at + 2u64..n]
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+        if !lhs.is_empty() && !rhs.is_empty() {
+            return .Some(SplitConversion { lhs, rhs })
+        }
+    }
+
+    // 3. Fallback: top-level keyword ` in ` (case-insensitive, rightmost).
+    depth = 0u64
+    let in_pos: Option<u64> = .None
+    i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '(' {
+            depth += 1u64
+        } else if b == ')' && depth > 0u64 {
+            depth -= 1u64
+        } else if depth == 0u64
+            && i > 0u64
+            && i + 3u64 < n
+            && std.text.is_ascii_space(s.byte(i - 1u64))
+            && (b == 'i' || b == 'I')
+            && (s.byte(i + 1u64) == 'n' || s.byte(i + 1u64) == 'N')
+            && std.text.is_ascii_space(s.byte(i + 2u64))
+        {
+            in_pos = .Some(i)
+        }
+        i += 1u64
+    }
+    if in_pos is .Some(at) {
+        let lhs_v: view str = s[0u64..at]
+        let rhs_v: view str = s[at + 2u64..n]
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+        if !lhs.is_empty() && !rhs.is_empty() {
+            return .Some(SplitConversion { lhs, rhs })
+        }
+    }
+    .None
+}
+
+priv struct SplitSourceUnit {
+    priv expr: str,
+    priv unit: UnitKind,
+}
+
+/// Splits a trailing unit token off `lhs` (supports both `"100 C"` and `"100C"`).
+priv fn split_trailing_unit(lhs: str) -> Option<SplitSourceUnit> {
+    let trimmed = lhs.trim()
+    let n = trimmed.len()
+    if n == 0u64 { return .None }
+    let start = n
+    while start > 0u64 && std.text.is_ascii_alpha(trimmed.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    if start == n || start == 0u64 { return .None }
+    let unit_v: view str = trimmed[start..n]
+    let expr_v: view str = trimmed[0u64..start]
+    let unit = parse_unit(unit_v.to_owned())?
+    let expr_trimmed = expr_v.trim()
+    let expr = (try expr_trimmed.strip_suffix("°")).ok() ?? expr_trimmed
+    let expr_clean = expr.trim()
+    if expr_clean.is_empty() { return .None }
+    .Some(SplitSourceUnit { expr: expr_clean, unit })
+}
+
+priv fn eval_expr_full(expr: str) -> Option<(f64, CalcParser)> {
+    let p = calc_parser_new(expr)
+    let val = parse_expr(mut p, 0u64)?
+    cp_skip_ws(mut p)
+    if p.pos != p.src.len() {
+        return .None
+    }
+    .Some((val, p))
+}
+
+priv fn try_eval_conversion(trimmed: str) -> Option<CalcResult> {
+    let split = find_conversion_split(trimmed)?
+    if parse_radix_target(split.rhs) is .Some(radix_target) {
+        let (val, _p) = eval_expr_full(split.lhs)?
+        let formatted = format_radix_value(val, radix_target)?
+        let target_label = match radix_target {
+            .Hex => "hexadecimal",
+            .Bin => "binary",
+            .Dec => "decimal",
+        }
+        let val_dec = format_f64_clean(val)
+        return .Some(CalcResult {
+            formatted: formatted.clone(),
+            copy_value: formatted,
+            subtitle: "${val_dec} in ${target_label}",
+        })
+    }
+    if parse_unit(split.rhs) is .Some(to_unit) {
+        let src = split_trailing_unit(split.lhs)?
+        let (val, _p) = eval_expr_full(src.expr)?
+        let converted = convert_unit(val, src.unit, to_unit)?
+        let num_str = format_f64_clean(converted)
+        let in_str = format_f64_clean(val)
+        let from_lbl = unit_display(src.unit)
+        let to_lbl = unit_display(to_unit)
+        let formatted = "${num_str} ${to_lbl}"
+        return .Some(CalcResult {
+            formatted: formatted.clone(),
+            copy_value: num_str,
+            subtitle: "${in_str} ${from_lbl} = ${formatted}",
+        })
+    }
+    .None
+}
+
+priv fn eval_calc_inner(input: str, explicit: bool) -> Option<CalcResult> {
+    let trimmed = input.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_CALC_INPUT {
+        return .None
+    }
+    // Try conversion queries first (`100 C to F`, `16 px to pt`, `1 GB to MiB`, `255 to hex`).
+    if try_eval_conversion(trimmed) is .Some(conv) {
+        return .Some(conv)
+    }
+    let (val, p) = eval_expr_full(trimmed)?
+    if !explicit {
+        let looks_like_calc = p.saw_operator
+            || p.saw_call
+            || p.saw_radix
+            || p.saw_paren
+            || p.saw_percent
+        if !looks_like_calc {
+            return .None
+        }
+    }
+    let formatted = format_f64_clean(val)
+    let subtitle = if p.saw_radix {
+        if extract_exact_int_mag(val) is .Some((neg, mag)) {
+            let hx = format_hex_u64_compact(mag)
+            let bn = format_bin_u64_compact(mag)
+            if neg {
+                "${trimmed} = ${formatted} • -${hx} • -${bn}"
+            } else {
+                "${trimmed} = ${formatted} • ${hx} • ${bn}"
+            }
+        } else {
+            "${trimmed} = ${formatted}"
+        }
+    } else {
+        "${trimmed} = ${formatted}"
+    }
+    .Some(CalcResult {
+        formatted: formatted.clone(),
+        copy_value: formatted,
+        subtitle,
+    })
+}

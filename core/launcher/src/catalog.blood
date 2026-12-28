@@ -1,0 +1,337 @@
+/// Command palette catalog, entry kinds, launch targets, built-in actions, and frecency store.
+namespace bloodtoys.launcher
+
+/// Category of an indexed launcher entry.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum EntryKind {
+    App,
+    Window,
+    SteamGame,
+    FileFolder,
+    Action,
+    Calculator,
+    WebUrl,
+}
+
+/// Tie-breaking priority for `EntryKind` (lower values rank higher on equal scores).
+pub fn EntryKind.priority(k: EntryKind) -> u8 {
+    match k {
+        .Calculator => 0u8,
+        .Action => 1u8,
+        .Window => 2u8,
+        .App => 3u8,
+        .SteamGame => 4u8,
+        .FileFolder => 5u8,
+        .WebUrl => 6u8,
+    }
+}
+
+/// Short display badge label for UI rendering.
+pub fn EntryKind.label(k: EntryKind) -> str {
+    match k {
+        .App => "App",
+        .Window => "Window",
+        .SteamGame => "Steam",
+        .FileFolder => "File",
+        .Action => "Action",
+        .Calculator => "Calc",
+        .WebUrl => "Web",
+    }
+}
+
+/// Built-in BloodToys commands executable directly from the command palette.
+@derive(Eq, Ord, Hash, Show)
+pub enum ActionId {
+    OpenSettings,
+    PickColor,
+    ToggleAlwaysOnTop,
+    OpenZoneEditor,
+    ToggleAwake,
+    OpenPowerRename,
+    OpenImageResizer,
+    OpenPeek,
+    ReloadConfig,
+    TaskbarPreset(str),
+    SafeExit,
+}
+
+/// Action to execute when a launcher entry is invoked by the host desktop layer.
+@derive(Eq, Show)
+pub enum LaunchTarget {
+    ExecPath { path: str, args: str },
+    FocusWindow { hwnd: u64 },
+    SteamAppId(u64),
+    OpenPath(str),
+    BloodAction(ActionId),
+    CopyText(str),
+}
+
+/// Single searchable item stored in the command palette catalog.
+@derive(Eq, Show)
+pub struct LauncherEntry {
+    pub id: str,
+    pub title: str,
+    pub subtitle: str,
+    pub keywords: str,
+    pub kind: EntryKind,
+    pub target: LaunchTarget,
+    pub use_count: u32 = 0u32,
+    pub last_used_ms: u64 = 0u64,
+}
+
+/// Indexed, pure in-memory store of launcher entries with frecency tracking.
+pub struct LauncherCatalog {
+    priv entries: Map<str, LauncherEntry>,
+}
+
+/// Saved usage statistics preserved across full-kind refreshes when incoming stats are zero.
+@derive(Copy)
+priv struct FrecencyRecord {
+    priv use_count: u32,
+    priv last_used_ms: u64,
+}
+
+/// Returns the default built-in BloodToys commands for the command palette.
+pub fn default_actions() -> Vec<LauncherEntry> {
+    [
+        LauncherEntry {
+            id: "action:open-settings",
+            title: "Open BloodToys Settings",
+            subtitle: "Configure modules, hotkeys, and preferences",
+            keywords: "settings preferences config hub dashboard control",
+            kind: .Action,
+            target: .BloodAction(.OpenSettings),
+        },
+        LauncherEntry {
+            id: "action:pick-color",
+            title: "Color Picker",
+            subtitle: "Sample any pixel on screen with magnifier loupe",
+            keywords: "color picker eyedropper hex rgb hsl oklch loupe",
+            kind: .Action,
+            target: .BloodAction(.PickColor),
+        },
+        LauncherEntry {
+            id: "action:toggle-always-on-top",
+            title: "Toggle Always On Top",
+            subtitle: "Pin or unpin the active window above others",
+            keywords: "pin topmost always on top aot float window",
+            kind: .Action,
+            target: .BloodAction(.ToggleAlwaysOnTop),
+        },
+        LauncherEntry {
+            id: "action:open-zone-editor",
+            title: "FancyZones Layout Editor",
+            subtitle: "Create and edit custom window tiling zones",
+            keywords: "fancyzones zones layout editor snap tiling grid",
+            kind: .Action,
+            target: .BloodAction(.OpenZoneEditor),
+        },
+        LauncherEntry {
+            id: "action:toggle-awake",
+            title: "Toggle Awake",
+            subtitle: "Keep display and system awake without sleep",
+            keywords: "awake caffeine keep awake prevent sleep screen",
+            kind: .Action,
+            target: .BloodAction(.ToggleAwake),
+        },
+        LauncherEntry {
+            id: "action:open-power-rename",
+            title: "PowerRename",
+            subtitle: "Batch rename files with search and regular expressions",
+            keywords: "powerrename batch rename regex files bulk",
+            kind: .Action,
+            target: .BloodAction(.OpenPowerRename),
+        },
+        LauncherEntry {
+            id: "action:open-image-resizer",
+            title: "Image Resizer",
+            subtitle: "Resize images quickly in batch",
+            keywords: "image resizer resize scale photo png jpg",
+            kind: .Action,
+            target: .BloodAction(.OpenImageResizer),
+        },
+        LauncherEntry {
+            id: "action:open-peek",
+            title: "Peek File Preview",
+            subtitle: "Preview images, SVG, Markdown, and source code",
+            keywords: "peek quick look preview file viewer",
+            kind: .Action,
+            target: .BloodAction(.OpenPeek),
+        },
+        LauncherEntry {
+            id: "action:reload-config",
+            title: "Reload Configuration",
+            subtitle: "Re-read BloodToys TOML config and layouts",
+            keywords: "reload config toml refresh settings",
+            kind: .Action,
+            target: .BloodAction(.ReloadConfig),
+        },
+        LauncherEntry {
+            id: "action:taskbar-clear",
+            title: "Taskbar: Clear",
+            subtitle: "Switch taskbar appearance to transparent clear",
+            keywords: "taskbar translucent transparent clear ttb",
+            kind: .Action,
+            target: .BloodAction(.TaskbarPreset("clear")),
+        },
+        LauncherEntry {
+            id: "action:taskbar-acrylic",
+            title: "Taskbar: Acrylic",
+            subtitle: "Switch taskbar appearance to Windows 11 acrylic",
+            keywords: "taskbar acrylic blur frosted ttb",
+            kind: .Action,
+            target: .BloodAction(.TaskbarPreset("acrylic")),
+        },
+        LauncherEntry {
+            id: "action:taskbar-blur",
+            title: "Taskbar: Blur",
+            subtitle: "Switch taskbar appearance to glass blur",
+            keywords: "taskbar blur glass ttb",
+            kind: .Action,
+            target: .BloodAction(.TaskbarPreset("blur")),
+        },
+        LauncherEntry {
+            id: "action:taskbar-normal",
+            title: "Taskbar: Default",
+            subtitle: "Restore default Windows taskbar appearance",
+            keywords: "taskbar normal default restore reset ttb",
+            kind: .Action,
+            target: .BloodAction(.TaskbarPreset("normal")),
+        },
+        LauncherEntry {
+            id: "action:safe-exit",
+            title: "Safe Exit BloodToys",
+            subtitle: "Restore taskbar, unpin windows, and exit cleanly",
+            keywords: "exit quit shutdown stop restore close",
+            kind: .Action,
+            target: .BloodAction(.SafeExit),
+        },
+    ]
+}
+
+/// Creates an empty catalog.
+pub fn LauncherCatalog.new() -> LauncherCatalog {
+    LauncherCatalog { entries: Map.new() }
+}
+
+/// Creates a catalog preloaded with default built-in BloodToys actions.
+pub fn LauncherCatalog.with_defaults() -> LauncherCatalog {
+    let cat = LauncherCatalog.new()
+    for action in move default_actions() {
+        cat.upsert(move action)
+    }
+    cat
+}
+
+/// Returns the number of entries currently in the catalog.
+pub fn LauncherCatalog.len(cat: LauncherCatalog) -> u64 {
+    cat.entries.len()
+}
+
+/// Returns `true` when the catalog holds no entries.
+pub fn LauncherCatalog.is_empty(cat: LauncherCatalog) -> bool {
+    cat.entries.is_empty()
+}
+
+/// Returns `true` if an entry with `id` exists in the catalog.
+pub fn LauncherCatalog.contains(cat: LauncherCatalog, id: str) -> bool {
+    cat.entries.contains_str(id)
+}
+
+/// Borrows the entry with `id` if present.
+pub fn LauncherCatalog.get_view(cat: LauncherCatalog, id: str) -> Option<view LauncherEntry> {
+    cat.entries.get_view_str(id)
+}
+
+/// Returns an owned clone of the entry with `id` if present.
+pub fn LauncherCatalog.get_cloned(cat: LauncherCatalog, id: str) -> Option<LauncherEntry> {
+    cat.entries.get_cloned_str(id)
+}
+
+/// Borrows the dense slice of all entries in the catalog.
+pub fn LauncherCatalog.entries_view(cat: LauncherCatalog) -> [LauncherEntry] {
+    cat.entries.values_view()
+}
+
+/// Counts entries matching `kind`.
+pub fn LauncherCatalog.count_kind(cat: LauncherCatalog, kind: EntryKind) -> u64 {
+    let count: u64 = 0u64
+    for entry in cat.entries.values_view() {
+        if entry.kind == kind {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Inserts a new entry or replaces an existing entry with the same `id`.
+pub fn LauncherCatalog.upsert(mut cat: LauncherCatalog, move entry: LauncherEntry) {
+    let key = entry.id.clone()
+    cat.entries.insert(move key, move entry)
+}
+
+/// Removes the entry with `id`, returning `true` if it existed.
+pub fn LauncherCatalog.remove_by_id(mut cat: LauncherCatalog, id: str) -> bool {
+    cat.entries.remove(id).is_some()
+}
+
+/// Removes all entries whose `id` starts with `prefix`, returning how many were removed.
+pub fn LauncherCatalog.remove_by_prefix(mut cat: LauncherCatalog, prefix: str) -> u64 {
+    let before = cat.entries.len()
+    cat.entries.retain { k, _ => !k.starts_with(prefix) }
+    before - cat.entries.len()
+}
+
+/// Replaces all entries of `kind` with `entries`, preserving prior frecency stats for matching
+/// `id`s when the incoming entry has zeroed usage (`use_count == 0` and `last_used_ms == 0`).
+pub fn LauncherCatalog.replace_kind(
+    mut cat: LauncherCatalog,
+    kind: EntryKind,
+    move entries: Vec<LauncherEntry>,
+) {
+    let prior: Map<str, FrecencyRecord> = Map.new()
+    for existing in cat.entries.values_view() {
+        if existing.kind == kind && (existing.use_count > 0u32 || existing.last_used_ms > 0u64) {
+            prior.insert(
+                existing.id.clone(),
+                FrecencyRecord {
+                    use_count: existing.use_count,
+                    last_used_ms: existing.last_used_ms,
+                },
+            )
+        }
+    }
+    cat.entries.retain { _, v => v.kind != kind }
+    for entry in move entries {
+        let next = if entry.use_count == 0u32 && entry.last_used_ms == 0u64 {
+            if prior.get_view_str(entry.id) is .Some(rec) {
+                LauncherEntry {
+                    use_count: rec.use_count,
+                    last_used_ms: rec.last_used_ms,
+                    ..entry
+                }
+            } else {
+                entry
+            }
+        } else {
+            entry
+        }
+        cat.upsert(move next)
+    }
+}
+
+/// Records an invocation of `id` at `now_ms`, saturating `use_count` and updating `last_used_ms`.
+/// Returns `true` if `id` was found in the catalog.
+pub fn LauncherCatalog.record_launch(mut cat: LauncherCatalog, id: str, now_ms: u64) -> bool {
+    cat.entries.modify(id) { mut entry =>
+        if entry.use_count < std.u32.MAX {
+            entry.use_count += 1u32
+        }
+        entry.last_used_ms = now_ms
+    }
+}
+
+/// Removes all entries from the catalog.
+pub fn LauncherCatalog.clear(mut cat: LauncherCatalog) {
+    cat.entries.clear()
+}
