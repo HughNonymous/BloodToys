@@ -182,12 +182,12 @@ fn odd_px(th: Theme, pt: f32) -> f32 {
 fn split_glyph<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, columns: bool, w: f32, h: f32, size: f32, ink: ui.Color) {
     let pane_w = odd_px(th, size * 0.86) * th.hair
     let pane_h = odd_px(th, size * 0.78) * th.hair
-    let lead_st = v.style(ui.Style { pad: ui.Insets { left: th.snap((w - pane_w) * 0.5), top: th.snap((h - pane_h) * 0.5), right: 0.0, bottom: 0.0 } })
+    let lead_pad = ui.Insets { left: th.snap((w - pane_w) * 0.5), top: th.snap((h - pane_h) * 0.5), right: 0.0, bottom: 0.0 }
     let pane_st = v.style(ui.Style { border_w: th.hair, border: .Some(ink), radius: 2.4 })
     let rule_st = v.style(ui.Style { bg: .Some(ink), corners: .Sharp })
     let cut_w = (pane_w - th.hair) * 0.5
     let cut_h = (pane_h - th.hair) * 0.5
-    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: lead_st }) { mut v =>
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: lead_pad }) { mut v =>
         v.decorative()
         v.stack("pane", ui.Box { w: .Fixed { pt: pane_w }, h: .Fixed { pt: pane_h }, style: pane_st }) { mut v =>
             if columns {
@@ -234,22 +234,22 @@ fn game_glyph<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, size: f32, ink: ui.
     let body_st = v.style(ui.Style { border_w: std.num.max<f32>(px, th.snap(size * 0.07)), border: .Some(ink), corners: .Capsule })
     let line_st = v.style(ui.Style { bg: .Some(ink), corners: .Sharp })
     let dot_st = v.style(ui.Style { bg: .Some(ink), corners: .Circle })
-    let across_st = v.style(ui.Style { pad: ui.Insets { left: pad_x, top: mid, right: 0.0, bottom: 0.0 } })
-    let down_st = v.style(ui.Style { pad: ui.Insets { left: pad_x + (arm - px) * 0.5, top: mid - (arm - px) * 0.5, right: 0.0, bottom: 0.0 } })
-    let low_st = v.style(ui.Style { pad: ui.Insets { left: far_x - dot, top: mid, right: 0.0, bottom: 0.0 } })
-    let high_st = v.style(ui.Style { pad: ui.Insets { left: far_x + px, top: mid - dot, right: 0.0, bottom: 0.0 } })
+    let across_pad = ui.Insets { left: pad_x, top: mid, right: 0.0, bottom: 0.0 }
+    let down_pad = ui.Insets { left: pad_x + (arm - px) * 0.5, top: mid - (arm - px) * 0.5, right: 0.0, bottom: 0.0 }
+    let low_pad = ui.Insets { left: far_x - dot, top: mid, right: 0.0, bottom: 0.0 }
+    let high_pad = ui.Insets { left: far_x + px, top: mid - dot, right: 0.0, bottom: 0.0 }
     v.stack(key, ui.Box { w: .Fixed { pt: body_w }, h: .Fixed { pt: body_h }, style: body_st }) { mut v =>
         v.decorative()
-        v.col("across", ui.Box { w: .Fill, h: .Fill, style: across_st }) { mut v =>
+        v.col("across", ui.Box { w: .Fill, h: .Fill, pad: across_pad }) { mut v =>
             v.rect("m", ui.Box { w: .Fixed { pt: arm }, h: .Fixed { pt: px }, style: line_st })
         }
-        v.col("down", ui.Box { w: .Fill, h: .Fill, style: down_st }) { mut v =>
+        v.col("down", ui.Box { w: .Fill, h: .Fill, pad: down_pad }) { mut v =>
             v.rect("m", ui.Box { w: .Fixed { pt: px }, h: .Fixed { pt: arm }, style: line_st })
         }
-        v.col("low", ui.Box { w: .Fill, h: .Fill, style: low_st }) { mut v =>
+        v.col("low", ui.Box { w: .Fill, h: .Fill, pad: low_pad }) { mut v =>
             v.rect("m", ui.Box { w: .Fixed { pt: dot }, h: .Fixed { pt: dot }, style: dot_st })
         }
-        v.col("high", ui.Box { w: .Fill, h: .Fill, style: high_st }) { mut v =>
+        v.col("high", ui.Box { w: .Fill, h: .Fill, pad: high_pad }) { mut v =>
             v.rect("m", ui.Box { w: .Fixed { pt: dot }, h: .Fixed { pt: dot }, style: dot_st })
         }
     }
@@ -285,12 +285,22 @@ pub fn text_hug<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, li
 /// one width, so the time never shifts as it counts, while the colons keep their own narrow width.
 /// It is read as one text, from `<key>/name`.
 pub fn clock_text<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, text: str, font: ui.Font, line_h: f32, ink: ui.Color) {
-    let digit_font = ui.Font { align: .Center, ..font }
-    let widest: f32 = 0.0
-    for d in ["0", "2", "4", "6", "8"] { widest = std.num.max<f32>(widest, v.measure_text(d, font)) }
-    let cell = std.f32.ceil(widest / th.hair) * th.hair
-    let digit_st = line_style(mut v, digit_font, ink)
-    let mark_st = line_style(mut v, font, ink)
+    let has_digit = false
+    let has_mark = false
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' { has_digit = true } else { has_mark = true }
+    }
+    let cell: f32 = 0.0
+    let digit_st = ui.StyleId.none()
+    if has_digit {
+        let digit_font = ui.Font { align: .Center, ..font }
+        let widest: f32 = 0.0
+        for d in ["0", "2", "4", "6", "8"] { widest = std.num.max<f32>(widest, v.measure_text(d, font)) }
+        cell = std.f32.ceil(widest / th.hair) * th.hair
+        digit_st = line_style(mut v, digit_font, ink)
+    }
+    let mark_st = if has_mark { line_style(mut v, font, ink) } else { ui.StyleId.none() }
     let spoken_st = v.style(ui.Style { font: font_spoken_only() })
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: line_h } }) { mut v =>
         v.text_box("name", text, .Fill, .Fill, spoken_st)
@@ -338,11 +348,16 @@ pub fn divider_v<Msg>(mut v: ui.View<Msg>, th: Theme, key: str) {
 
 /// Light along the top edge of a raised surface, fading out before the corners.
 fn top_sheen<Msg>(mut v: ui.View<Msg>, th: Theme, base: ui.Color, radius: f32) {
-    let lit = over_surface(base, th.pal.sheen_top.with_alpha(1.0), th.pal.sheen_top.a)
-    let row_st = v.style(ui.Style { pad: ui.Insets.xy(radius, 0.0) })
+    let lit = if th.pal.sheen_top == OLED_DARK.sheen_top && base == OLED_DARK.border_subtle {
+        SHEEN_BORDER_SUBTLE_DARK
+    } else if th.pal.sheen_top == OLED_DARK.sheen_top && base == OLED_DARK.border_default {
+        SHEEN_BORDER_DEFAULT_DARK
+    } else {
+        over_surface(base, th.pal.sheen_top.with_alpha(1.0), th.pal.sheen_top.a)
+    }
     let left_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: lit.with_alpha(0.0), to: lit }) })
     let right_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: lit, to: lit.with_alpha(0.0) }) })
-    v.row("sheen", ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: row_st }) { mut v =>
+    v.row("sheen", ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, pad: ui.Insets.xy(radius, 0.0) }) { mut v =>
         v.decorative()
         v.rect("l", ui.Box { w: .Fill, h: .Fill, style: left_st })
         v.rect("r", ui.Box { w: .Fill, h: .Fill, style: right_st })
@@ -358,26 +373,25 @@ pub struct CardSpec {
     pub h: ui.Sizing = ui.Sizing.Hug
 }
 
-/// Card surface and padded body styles, for components that build a card in place.
-fn card_styles<Msg>(mut v: ui.View<Msg>, th: Theme, pad: f32) -> (ui.StyleId, ui.StyleId) {
-    let surface = v.style(ui.Style {
+/// Card surface style, for components that build a card in place.
+fn card_surface_style<Msg>(mut v: ui.View<Msg>, th: Theme) -> ui.StyleId {
+    v.style(ui.Style {
         bg: .Some(th.pal.bg_surface)
         border_w: th.hair
         border: .Some(th.pal.border_subtle)
         radius: RADIUS_LG
     })
-    (surface, v.style(ui.Style { pad: ui.Insets.all(pad) }))
 }
 
 /// Raised card: one tonal step, a one-pixel edge and a lit top edge.
 /// Content lives under `<key>/body`.
 @inline
 pub fn card<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, spec: CardSpec, body: |mut ui.View<Msg>| -> ()) {
-    let (st, body_st) = card_styles(mut v, th, spec.pad)
+    let st = card_surface_style(mut v, th)
     let body_h: ui.Sizing = if spec.h is ui.Sizing.Hug { .Hug } else { .Fill }
     v.stack(key, ui.Box { w: .Fill, h: spec.h, style: st }) { mut v =>
         top_sheen(mut v, th, th.pal.border_subtle, RADIUS_LG)
-        v.col("body", ui.Box { w: .Fill, h: body_h, gap: spec.gap, style: body_st }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: body_h, gap: spec.gap, pad: ui.Insets.all(spec.pad) }) { mut v =>
             body(mut v)
         }
     }
@@ -394,8 +408,7 @@ pub fn group_card<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, body: |mut ui.V
 
 /// Rule between rows of a `group_card`, inset to the rows' text.
 pub fn group_divider<Msg>(mut v: ui.View<Msg>, th: Theme, key: str) {
-    let st = v.style(ui.Style { pad: ui.Insets { left: SP_16, top: 0.0, right: 0.0, bottom: 0.0 } })
-    v.col(key, ui.Box { w: .Fill, h: .Hug, style: st }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: SP_16, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.decorative()
         divider_h(mut v, th, "line")
     }
@@ -429,12 +442,11 @@ pub fn overlay_panel<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, spec: Overla
         shadow_dy: 12.0
         shadow_alpha: 0.45
     })
-    let body_st = v.style(ui.Style { pad: ui.Insets.all(spec.pad) })
     let body_w: ui.Sizing = if spec.w is ui.Sizing.Hug { .Hug } else { .Fill }
     let body_h: ui.Sizing = if spec.h is ui.Sizing.Hug { .Hug } else { .Fill }
     v.stack(key, ui.Box { w: spec.w, h: spec.h, style: st }) { mut v =>
         top_sheen(mut v, th, p.border_default, RADIUS_XL)
-        v.col("body", ui.Box { w: body_w, h: body_h, gap: spec.gap, style: body_st }) { mut v =>
+        v.col("body", ui.Box { w: body_w, h: body_h, gap: spec.gap, pad: ui.Insets.all(spec.pad) }) { mut v =>
             body(mut v)
         }
     }
@@ -443,8 +455,7 @@ pub fn overlay_panel<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, spec: Overla
 /// Vertically scrolling region that takes the space its parent has left.
 @inline
 pub fn scroll_view<Msg>(mut v: ui.View<Msg>, key: str, pad: ui.Insets, gap: f32, body: |mut ui.View<Msg>| -> ()) {
-    let st = v.style(ui.Style { pad })
-    v.scroll(key, ui.Box { w: .Fill, h: .Fill, gap, style: st }) { mut v =>
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill, gap, pad }) { mut v =>
         body(mut v)
     }
 }
@@ -582,9 +593,9 @@ fn search_field_sized<Msg>(
         pad: ui.Insets { left: size.lead, top: 0.0, right: SP_8, bottom: 0.0 }
     })
     let scoped = scope.label.len() > 0u64
-    let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: if scoped { SP_12 } else { (size.h - CONTROL_32) * 0.5 }, bottom: 0.0 } })
+    let line_pad = ui.Insets { left: 0.0, top: 0.0, right: if scoped { SP_12 } else { (size.h - CONTROL_32) * 0.5 }, bottom: 0.0 }
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: size.h }, style: shell_st }) { mut v =>
-        v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, style: line_st }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: line_pad }) { mut v =>
             v.field("input", label, value, ui.FieldSpec { w: .Fill, h: .Fill, style: input_st }, send)
             if value.len() > 0u64 {
                 icon_button(mut v, th, "clear", IconButton { name: "Clear search", icon: .Close, size: CONTROL_32, glyph: ICON_12 }, move on_clear)
@@ -659,8 +670,8 @@ pub fn text_input<Msg>(
         v.stack("box", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_36 }, style: shell_st }) { mut v =>
             v.field("input", input.label, value, ui.FieldSpec { h: .Fill, style: input_st }, send)
             if has_prefix {
-                let pre_st = v.style(ui.Style { pad: ui.Insets { left: SP_12, top: 0.0, right: 0.0, bottom: 0.0 } })
-                v.row("prefix", ui.Box { w: .Hug, h: .Fill, align: .Center, style: pre_st }) { mut v =>
+                let pre_pad = ui.Insets { left: SP_12, top: 0.0, right: 0.0, bottom: 0.0 }
+                v.row("prefix", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: pre_pad }) { mut v =>
                     v.decorative()
                     text_hug(mut v, "txt", input.prefix, font, LINE_BODY, p.text_muted)
                 }
@@ -738,11 +749,11 @@ pub fn checkbox_row<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, c
         focus_for: action_id
     })
     let side = th.snap(18.0)
-    let lead_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: th.snap((CONTROL_32 - side) * 0.5), right: 0.0, bottom: 0.0 } })
+    let lead_pad = ui.Insets { left: 0.0, top: th.snap((CONTROL_32 - side) * 0.5), right: 0.0, bottom: 0.0 }
     v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_32 } }) { mut v =>
         v.button_box("action", label, .Hug, .Fill, action_st, move on_toggle)
         v.describe_switch(checked)
-        v.col("lead", ui.Box { w: .Fixed { pt: side }, h: .Fill, style: lead_st }) { mut v =>
+        v.col("lead", ui.Box { w: .Fixed { pt: side }, h: .Fill, pad: lead_pad }) { mut v =>
             v.decorative()
             v.stack("mark", ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: mark_st }) { mut v =>
                 if checked {
@@ -821,7 +832,7 @@ pub fn list_row<Msg>(
         hover_ink: p.text_primary
     }
     let action_st = spoken_button_style(mut v)
-    let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 } })
+    let line_pad = ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 }
     let rail_st = v.style(ui.Style {
         bg: .Some(if row.selected { p.accent_crimson } else { ui.Color.clear() })
         corners: .Capsule
@@ -830,7 +841,7 @@ pub fn list_row<Msg>(
         control_face(mut v, th, face, RADIUS_SM, action_id)
         v.button_box("action", title, .Fill, .Fill, action_st, move on_pick)
         v.describe(if row.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, detail)
-        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: SP_12, align: .Center, style: line_st }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: SP_12, align: .Center, pad: line_pad }) { mut v =>
             v.decorative()
             v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 16.0 }, style: rail_st })
             if row.icon is .Some(icon) {
@@ -847,15 +858,20 @@ pub fn list_row<Msg>(
                 for m in matches {
                     if clamp_span(title, m, at) is .Some(hit) {
                         if hit.start > at {
-                            title_run(mut v, part, title[at..hit.start], base_st)
+                            let seg: view str = title[at..hit.start]
+                            title_run(mut v, part, seg, base_st)
                             part += 1u64
                         }
-                        title_run(mut v, part, title[hit.start..hit.end], hit_st)
+                        let seg: view str = title[hit.start..hit.end]
+                        title_run(mut v, part, seg, hit_st)
                         part += 1u64
                         at = hit.end
                     }
                 }
-                if at < n { title_run(mut v, part, title[at..n], base_st) }
+                if at < n {
+                    let seg: view str = title[at..n]
+                    title_run(mut v, part, seg, base_st)
+                }
             }
             text_line(mut v, "detail", detail, if row.mono_detail { font_mono(TYPE_CAPTION) } else { font_caption() }, LINE_CAPTION, p.text_muted)
             if row.meta.len() > 0u64 {
@@ -905,13 +921,76 @@ pub struct CodeSpan {
 pub fn code_ink(p: OledPalette, ink: CodeInk) -> ui.Color {
     match ink {
         CodeInk.Plain => p.text_primary
-        CodeInk.Keyword => from_hex(HEX_CODE_KEYWORD)
-        CodeInk.TypeName => from_hex(HEX_CODE_TYPE)
-        CodeInk.Text => from_hex(HEX_CODE_TEXT)
-        CodeInk.Number => from_hex(HEX_CODE_NUMBER)
-        CodeInk.Constant => from_hex(HEX_CODE_CONSTANT)
-        CodeInk.Comment => from_hex(HEX_CODE_COMMENT)
+        CodeInk.Keyword => CODE_COLOR_KEYWORD
+        CodeInk.TypeName => CODE_COLOR_TYPE
+        CodeInk.Text => CODE_COLOR_TEXT
+        CodeInk.Number => CODE_COLOR_NUMBER
+        CodeInk.Constant => CODE_COLOR_CONSTANT
+        CodeInk.Comment => CODE_COLOR_COMMENT
         CodeInk.Name => p.text_secondary
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn code_ink_index(ink: CodeInk) -> u64 {
+    match ink {
+        CodeInk.Plain => 0u64
+        CodeInk.Keyword => 1u64
+        CodeInk.TypeName => 2u64
+        CodeInk.Text => 3u64
+        CodeInk.Number => 4u64
+        CodeInk.Constant => 5u64
+        CodeInk.Comment => 6u64
+        CodeInk.Name => 7u64
+    }
+}
+
+/// Loop-hoisted styles and cell metric for `code_line_row_fast`.
+@derive(Copy, Eq)
+pub struct CodeLineStyles {
+    pub num_st: ui.StyleId
+    pub ink_st: [ui.StyleId; 8]
+    pub cell: f32
+}
+
+/// Interns the shared line-number and syntax styles once before a code listing loop.
+/// Pass a positive pre-measured `cell` (`v.measure_text("0", font_mono(TYPE_BODY))`) to avoid
+/// measuring it again, or `0.0` to measure it here.
+pub fn code_line_styles<Msg>(mut v: ui.View<Msg>, th: Theme, cell: f32) -> CodeLineStyles {
+    let p = th.pal
+    let font = font_mono(TYPE_BODY)
+    let num_st = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        font: ui.Font.aligned(TYPE_CAPTION, FACE_TABULAR_MONO, .Right)
+        text_trim: .Cap
+    })
+    let ink_st: [ui.StyleId; 8] = [
+        line_style(mut v, font, code_ink(p, .Plain)),
+        line_style(mut v, font, code_ink(p, .Keyword)),
+        line_style(mut v, font, code_ink(p, .TypeName)),
+        line_style(mut v, font, code_ink(p, .Text)),
+        line_style(mut v, font, code_ink(p, .Number)),
+        line_style(mut v, font, code_ink(p, .Constant)),
+        line_style(mut v, font, code_ink(p, .Comment)),
+        line_style(mut v, font, code_ink(p, .Name)),
+    ]
+    let measured = if cell > 0.0 { cell } else { v.measure_text("0", font) }
+    CodeLineStyles { num_st, ink_st, cell: measured }
+}
+
+/// `code_line_row` using loop-hoisted `CodeLineStyles`.
+pub fn code_line_row_fast<Msg>(mut v: ui.View<Msg>, styles: CodeLineStyles, key: str, number: u64, gutter_w: f32, indent: u64, spans: [CodeSpan]) {
+    let lead = SP_16 + indent.to_f32() * styles.cell
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: LINE_BODY }, align: .Center }) { mut v =>
+        v.text_box("num", "$number", .Fixed { pt: gutter_w }, .Fixed { pt: LINE_BODY }, styles.num_st)
+        v.decorative()
+        v.spacer("lead", .Fixed { pt: lead }, .Fixed { pt: 1.0 })
+        for i in 0u64..spans.len() {
+            let st = styles.ink_st[code_ink_index(spans[i].ink)]
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                v.text_box("t", spans[i].text, .Hug, .Fixed { pt: LINE_BODY }, st)
+            }
+        }
     }
 }
 
@@ -952,6 +1031,32 @@ pub fn tone_icon(tone: Tone) -> UiIcon {
         Tone.Emerald => .Check
         Tone.Amber => .Warning
         Tone.Crimson | Tone.Rose => .Error
+    }
+}
+
+/// Loop-hoisted styles for `status_pill_fast`.
+@derive(Copy, Eq)
+pub struct PillStyle {
+    pub box_st: ui.StyleId
+    pub text_st: ui.StyleId
+}
+
+/// Interns the container and text styles for one `status_pill` tone.
+pub fn status_pill_style<Msg>(mut v: ui.View<Msg>, th: Theme, tone: Tone) -> PillStyle {
+    let tc = tone_colors(th.pal, tone)
+    let box_st = v.style(ui.Style {
+        bg: .Some(tc.fill)
+        corners: .Capsule
+        pad: ui.Insets.xy(SP_8, 0.0)
+    })
+    let text_st = line_style(mut v, ui.Font.sized(TYPE_CAPTION, FACE_MEDIUM), tc.ink)
+    PillStyle { box_st, text_st }
+}
+
+/// `status_pill` using loop-hoisted `PillStyle`.
+pub fn status_pill_fast<Msg>(mut v: ui.View<Msg>, key: str, label: str, st: PillStyle) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: st.box_st }) { mut v =>
+        v.text_box("txt", label, .Hug, .Fixed { pt: LINE_CAPTION }, st.text_st)
     }
 }
 
@@ -1064,8 +1169,7 @@ pub fn empty_state<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, empty: EmptySt
     let p = th.pal
     let title_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.aligned(TYPE_SUBTITLE, FACE_SEMIBOLD, .Center), text_trim: .Cap })
     let body_st = v.style(ui.Style { color: .Some(p.text_secondary), font: ui.Font.aligned(TYPE_BODY, FACE_REGULAR, .Center) })
-    let st = v.style(ui.Style { pad: ui.Insets.all(SP_24) })
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SP_12, align: .Center, justify: .Center, style: st }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SP_12, align: .Center, justify: .Center, pad: ui.Insets.all(SP_24) }) { mut v =>
         icon_tile(mut v, "tile", empty.icon, CONTROL_48, p.bg_elevated, p.text_secondary)
         v.col("copy", ui.Box { w: .Fill, h: .Hug, max_w: 360.0, gap: SP_4 }) { mut v =>
             v.text_box("title", empty.title, .Fill, .Fixed { pt: LINE_SUBTITLE }, title_st)
@@ -1170,10 +1274,16 @@ pub fn swatch_label<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, color: ui.Col
     }
 }
 
-/// Picked color in the history strip: swatch plus code. The control is `<key>/action`.
-pub fn swatch_chip<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, w: ui.Sizing, color: ui.Color, code: str, selected: bool, move on_pick: Msg) {
+/// Loop-hoisted styles for `swatch_chip_fast`.
+@derive(Eq)
+pub struct SwatchChipStyles {
+    pub face: ButtonStyle
+    pub action_st: ui.StyleId
+}
+
+/// Interns the shared button face and label style once before a history strip loop.
+pub fn swatch_chip_styles<Msg>(mut v: ui.View<Msg>, th: Theme) -> SwatchChipStyles {
     let p = th.pal
-    let action_id = v.scope_id().child(key).child("action")
     let face = button_style(p, .Secondary, false)
     let action_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
@@ -1182,17 +1292,29 @@ pub fn swatch_chip<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, w: ui.Sizing, 
         text_trim: .Cap
         pad: ui.Insets { left: 32.0, top: 0.0, right: SP_8, bottom: 0.0 }
     })
-    let lead_st = v.style(ui.Style { pad: ui.Insets.all(SP_8) })
+    SwatchChipStyles { face, action_st }
+}
+
+/// `swatch_chip` using loop-hoisted `SwatchChipStyles`.
+pub fn swatch_chip_fast<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, w: ui.Sizing, color: ui.Color, code: str, selected: bool, styles: SwatchChipStyles, move on_pick: Msg) {
+    let p = th.pal
+    let action_id = v.scope_id().child(key).child("action")
     v.stack(key, ui.Box { w, h: .Fixed { pt: CONTROL_32 } }) { mut v =>
-        control_face(mut v, th, face, RADIUS_MD, action_id)
+        control_face(mut v, th, styles.face, RADIUS_MD, action_id)
         if selected { color_ring(mut v, th, "ring", p.bg_active, p.border_strong) }
-        v.button_box("action", code, w, .Fill, action_st, move on_pick)
+        v.button_box("action", code, w, .Fill, styles.action_st, move on_pick)
         v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-        v.col("lead", ui.Box { w: .Hug, h: .Fill, style: lead_st }) { mut v =>
+        v.col("lead", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.all(SP_8) }) { mut v =>
             v.decorative()
             swatch_mark(mut v, th, "chip", color)
         }
     }
+}
+
+/// Picked color in the history strip: swatch plus code. The control is `<key>/action`.
+pub fn swatch_chip<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, w: ui.Sizing, color: ui.Color, code: str, selected: bool, move on_pick: Msg) {
+    let styles = swatch_chip_styles(mut v, th)
+    swatch_chip_fast(mut v, th, key, w, color, code, selected, styles, move on_pick)
 }
 
 /// One color format or measurement with a copy button. The button is `<key>/copy/action`.
@@ -1240,10 +1362,9 @@ pub fn ContrastLevel.label(level: ContrastLevel) -> str {
     }
 }
 
-/// Contrast ratio of `fg` on `bg` with its WCAG result.
-pub fn contrast_badge<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, fg: ui.Color, bg: ui.Color) {
+/// Contrast badge from a precomputed WCAG 2.1 `ratio`.
+pub fn contrast_badge_ratio<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, ratio: f64) {
     let p = th.pal
-    let ratio = contrast_ratio(fg, bg)
     let level = contrast_level(ratio)
     let tone = match level {
         ContrastLevel.Fail => Tone.Rose
@@ -1257,4 +1378,9 @@ pub fn contrast_badge<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, fg: ui.Colo
         text_hug(mut v, "ratio", txt, font_tabular(TYPE_BODY), LINE_BODY, p.text_primary)
         status_pill(mut v, th, "level", level.label(), tone)
     }
+}
+
+/// Contrast ratio of `fg` on `bg` with its WCAG result.
+pub fn contrast_badge<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, fg: ui.Color, bg: ui.Color) {
+    contrast_badge_ratio(mut v, th, key, contrast_ratio(fg, bg))
 }

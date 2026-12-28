@@ -33,6 +33,13 @@ const GLOW_REACH: f32 = 20.0
 /// Reach of the light inside a lit zone.
 const GLOW_INSET: f32 = 14.0
 
+priv const SNAP_FILL_TOP: ui.Color = ui.Color { r: 0.012286488, g: 0.061246052, b: 0.08865558, a: 0.82 }
+priv const SNAP_FILL_BOTTOM: ui.Color = ui.Color { r: 0.0065120906, g: 0.024157632, b: 0.034339808, a: 0.82 }
+priv const SNAP_BADGE_BORDER: ui.Color = ui.Color { r: 0.026241222, g: 0.1682694, b: 0.25015828, a: 1.0 }
+priv const ZONE_EDITOR_ACTIVE_BG: ui.Color = ui.Color { r: 0.007499032, g: 0.02842604, b: 0.0409152, a: 1.0 }
+priv const BACKDROP_TOP: ui.Color = ui.Color { r: 0.009134059, g: 0.014443844, b: 0.02842604, a: 1.0 }
+priv const BACKDROP_BOTTOM: ui.Color = ui.Color { r: 0.002428216, g: 0.00303527, b: 0.0047769533, a: 1.0 }
+
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
@@ -69,15 +76,9 @@ priv fn grow_within(r: ui.Rect, by: f32, limit: ui.Rect) -> ui.Rect {
     ui.Rect.new(x0, y0, x1 - x0, y1 - y0)
 }
 
-/// Style of a full-size layer that places its one child at `r`'s origin inside a `stack`.
-priv fn layer_at<Msg>(mut v: ui.View<Msg>, r: ui.Rect) -> ui.StyleId {
-    v.style(ui.Style { pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } })
-}
-
 /// Decorative rectangle at `r` inside a `stack`.
 priv fn rect_at<Msg>(mut v: ui.View<Msg>, key: str, r: ui.Rect, style: ui.StyleId) {
-    let layer = layer_at(mut v, r)
-    v.col(key, ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.decorative()
         v.rect("mark", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style })
     }
@@ -97,27 +98,28 @@ priv fn ice_glow<Msg>(mut v: ui.View<Msg>, th: bloodtoys.ui_kit.Theme, key: str,
             let at = ui.Rect.new(r.x - by, r.y - by, r.w + by * 2.0, r.h + by * 2.0)
             if !(at.w > th.hair * 2.0) || !(at.h > th.hair * 2.0) { break }
             let near = 1.0 - (i.to_f32() + 0.5) / rings.to_f32()
-            let layer = layer_at(mut v, at)
             let ring = v.style(ui.Style {
                 border_w: th.hair
                 border: .Some(th.pal.accent_ice.with_alpha(peak * near * near * near))
                 radius: ui.nonneg_f32(radius + by)
             })
-            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.rect("ring", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style: ring })
             }
         }
     }
 }
 
-/// How far light may spread from `lit` before it reaches the screen edge or one of `others`.
+/// How far light may spread from `lit` before it reaches the screen edge or an unselected zone.
 @budget(max_heap_allocs: 0)
-priv fn glow_room(lit: ui.Rect, others: [ui.Rect], screen: ui.Rect) -> f32 {
+priv fn glow_room(lit: ui.Rect, spots: [ui.Rect], selection: bloodtoys.zones.SnapSelection, screen: ui.Rect) -> f32 {
     let room = std.num.min<f32>(GLOW_REACH, std.num.min<f32>(
         std.num.min<f32>(lit.x - screen.x, screen.right() - lit.right()),
         std.num.min<f32>(lit.y - screen.y, screen.bottom() - lit.bottom()),
     ))
-    for o in others {
+    for i in 0u64..spots.len() {
+        if selection.contains_index(i) { continue }
+        let o = spots[i]
         let across = std.num.max<f32>(o.x - lit.right(), lit.x - o.right())
         let down = std.num.max<f32>(o.y - lit.bottom(), lit.y - o.bottom())
         room = std.num.min<f32>(room, std.num.max<f32>(across, down))
@@ -129,7 +131,7 @@ priv fn glow_room(lit: ui.Rect, others: [ui.Rect], screen: ui.Rect) -> f32 {
 priv fn desktop_backdrop<Msg>(mut v: ui.View<Msg>, th: bloodtoys.ui_kit.Theme) {
     let p = th.pal
     let wall = v.style(ui.Style {
-        gradient: .Some(ui.Gradient { from: bloodtoys.ui_kit.from_hex(0x18202Fu32), to: bloodtoys.ui_kit.from_hex(0x080A0Fu32), vertical: true })
+        gradient: .Some(ui.Gradient { from: BACKDROP_TOP, to: BACKDROP_BOTTOM, vertical: true })
     })
     let dawn = v.style(ui.Style {
         gradient: .Some(ui.Gradient { from: p.accent_ice.with_alpha(0.0), to: p.accent_ice.with_alpha(0.035) })
@@ -262,6 +264,32 @@ priv fn selection_label(selection: bloodtoys.zones.SnapSelection) -> (str, str) 
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn stamp_zones_rect(acc: u64, r: bloodtoys.zones.Rect) -> u64 {
+    let h = ui.stamp_mix(acc, r.x.to_u64())
+    let h = ui.stamp_mix(h, r.y.to_u64())
+    let h = ui.stamp_mix(h, r.w.to_u64())
+    ui.stamp_mix(h, r.h.to_u64())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stamp_ui_rect(acc: u64, r: ui.Rect) -> u64 {
+    stamp_f32(stamp_f32(stamp_f32(stamp_f32(acc, r.x), r.y), r.w), r.h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stamp_snap_selection(acc: u64, sel: bloodtoys.zones.SnapSelection) -> u64 {
+    match sel {
+        bloodtoys.zones.SnapSelection.None => ui.stamp_mix(acc, 0u64)
+        bloodtoys.zones.SnapSelection.Single { index, rect } => stamp_zones_rect(ui.stamp_mix(ui.stamp_mix(acc, 1u64), index), rect)
+        bloodtoys.zones.SnapSelection.Multi { indices, rect } => {
+            let h = stamp_zones_rect(ui.stamp_mix(ui.stamp_mix(acc, 2u64), indices.len()), rect)
+            for ix in indices { h = ui.stamp_mix(h, ix) }
+            h
+        }
+    }
+}
+
 /// Draws the overlay: quiet glass zones, the lit target and a status pill at the bottom of the screen.
 priv fn draw_zones_overlay(s: ZonesOverlayState, mut v: ui.View<ZonesOverlayMsg>) {
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
@@ -282,11 +310,10 @@ priv fn draw_zones_overlay(s: ZonesOverlayState, mut v: ui.View<ZonesOverlayMsg>
             for i in 0u64..s.zones.len() {
                 if s.selection.contains_index(i) { continue }
                 let r = spots[i]
-                let layer = layer_at(mut v, r)
                 // Large enough to read across the room.
                 let side = std.num.min<f32>(r.w, r.h)
                 let digit = std.f32.round(std.f32.clamp(side * 0.14, bloodtoys.ui_kit.TYPE_SUBTITLE, 64.0))
-                v.col_ix(i, ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+                v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
                     v.row("zone", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, align: .Center, justify: .Center, style: idle }) { mut v =>
                         if side >= 24.0 {
                             bloodtoys.ui_kit.text_hug(mut v, "n", "${i + 1u64}", ui.Font.sized(digit, bloodtoys.ui_kit.FACE_SEMIBOLD), std.f32.ceil(digit * 0.35) * 4.0, p.text_secondary)
@@ -296,9 +323,18 @@ priv fn draw_zones_overlay(s: ZonesOverlayState, mut v: ui.View<ZonesOverlayMsg>
             }
         }
         if s.selection.target_rect() is .Some(target) {
-            draw_snap_target(s, th, screen, map_rect(th, s.work_area, screen, target), spots, mut v)
+            let t_stamp = stamp_f32(stamp_ui_rect(stamp_snap_selection(stamp_zones_rect(0u64, s.work_area), s.selection), screen), th.hair)
+            for sp in spots { t_stamp = stamp_ui_rect(t_stamp, sp) }
+            if v.begin_memo("target", t_stamp) is .Some(g) {
+                draw_snap_target(s, th, screen, map_rect(th, s.work_area, screen, target), spots, mut v)
+                v.end_memo(move g)
+            }
         }
-        draw_overlay_hud(s, th, mut v)
+        let hud_stamp = stamp_ui_rect(ui.stamp_mix(stamp_zones_rect(stamp_str(0u64, s.layout_name), s.work_area), s.scale_milli.to_u64()), screen)
+        if v.begin_memo("hud", hud_stamp) is .Some(g) {
+            draw_overlay_hud(s, th, mut v)
+            v.end_memo(move g)
+        }
     }
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
 }
@@ -308,21 +344,15 @@ priv fn draw_snap_target(s: ZonesOverlayState, th: bloodtoys.ui_kit.Theme, scree
     let p = th.pal
     let radius = bloodtoys.ui_kit.RADIUS_MD
     let edge_w = th.snap(2.0)
-    let others = [spots[i] for i in 0u64..spots.len() if !s.selection.contains_index(i)]
+    let is_dark = p.bg_void == bloodtoys.ui_kit.OLED_DARK.bg_void && p.accent_ice == bloodtoys.ui_kit.OLED_DARK.accent_ice
     let fill = v.style(ui.Style {
         gradient: .Some(ui.Gradient {
-            from: bloodtoys.ui_kit.over_surface(p.bg_void, p.accent_ice, 0.32).with_alpha(0.82)
-            to: bloodtoys.ui_kit.over_surface(p.bg_void, p.accent_ice, 0.18).with_alpha(0.82)
+            from: if is_dark { SNAP_FILL_TOP } else { bloodtoys.ui_kit.over_surface(p.bg_void, p.accent_ice, 0.32).with_alpha(0.82) }
+            to: if is_dark { SNAP_FILL_BOTTOM } else { bloodtoys.ui_kit.over_surface(p.bg_void, p.accent_ice, 0.18).with_alpha(0.82) }
             vertical: true
         })
         border_w: edge_w
         border: .Some(p.accent_ice)
-        radius
-    })
-    let member = v.style(ui.Style {
-        bg: .Some(p.accent_ice.with_alpha(0.06))
-        border_w: th.hair
-        border: .Some(p.accent_ice.with_alpha(0.45))
         radius
     })
     let (who, size) = selection_label(s.selection)
@@ -343,30 +373,34 @@ priv fn draw_snap_target(s: ZonesOverlayState, th: bloodtoys.ui_kit.Theme, scree
     let badge_st = v.style(ui.Style {
         bg: .Some(p.bg_glass)
         border_w: th.hair
-        border: .Some(bloodtoys.ui_kit.over_surface(p.bg_void, p.accent_ice, 0.55))
+        border: .Some(if is_dark { SNAP_BADGE_BORDER } else { bloodtoys.ui_kit.over_surface(p.bg_void, p.accent_ice, 0.55) })
         corners: .Capsule
         shadow_blur: 24.0
         shadow_dy: 8.0
         shadow_alpha: 0.40
     })
-    let badge_layer = layer_at(mut v, at)
     v.stack("target", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        ice_glow(mut v, th, "glow", target, radius, edge_w, glow_room(target, others, screen), true)
+        ice_glow(mut v, th, "glow", target, radius, edge_w, glow_room(target, spots, s.selection, screen), true)
         rect_at(mut v, "fill", target, fill)
         ice_glow(mut v, th, "inner", target, radius, edge_w, GLOW_INSET, false)
         if s.selection is bloodtoys.zones.SnapSelection.Multi { indices, .. } {
+            let member = v.style(ui.Style {
+                bg: .Some(p.accent_ice.with_alpha(0.06))
+                border_w: th.hair
+                border: .Some(p.accent_ice.with_alpha(0.45))
+                radius
+            })
             v.stack("members", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.decorative()
                 for ix in indices {
-                    let r = map_rect(th, s.work_area, screen, s.zones[ix])
-                    let layer = layer_at(mut v, r)
-                    v.col_ix(ix, ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+                    let r = if ix < spots.len() { spots[ix] } else { map_rect(th, s.work_area, screen, s.zones[ix]) }
+                    v.col_ix(ix, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
                         v.rect("zone", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: member })
                     }
                 }
             }
         }
-        v.col("badge", ui.Box { w: .Fill, h: .Fill, style: badge_layer }) { mut v =>
+        v.col("badge", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
             v.row("pill", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, gap, align: .Center, justify: .Center, style: badge_st }) { mut v =>
                 v.describe_live_polite()
                 bloodtoys.ui_kit.text_hug(mut v, "who", who, strong, bloodtoys.ui_kit.LINE_SUBTITLE, p.text_primary)
@@ -382,8 +416,7 @@ priv fn draw_snap_target(s: ZonesOverlayState, th: bloodtoys.ui_kit.Theme, scree
 priv fn draw_overlay_hud(s: ZonesOverlayState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZonesOverlayMsg>) {
     let p = th.pal
     let gap = bloodtoys.ui_kit.SP_12
-    let foot = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: bloodtoys.ui_kit.SP_32 } })
-    v.col("hud", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: foot }) { mut v =>
+    v.col("hud", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: bloodtoys.ui_kit.SP_32 } }) { mut v =>
         bloodtoys.ui_kit.overlay_panel(mut v, th, "pill", bloodtoys.ui_kit.OverlayPanel { w: .Hug, pad: gap, solid: true }) { mut v =>
             v.row("line", ui.Box { w: .Hug, h: .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, gap, align: .Center }) { mut v =>
                 bloodtoys.ui_kit.ui_icon(mut v, "icon", .Zones, bloodtoys.ui_kit.ICON_16, p.accent_ice)
@@ -606,30 +639,59 @@ priv fn draw_editor_header(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn stamp_zone_layout(acc: u64, layout: bloodtoys.zones.ZoneLayout) -> u64 {
+    let h = ui.stamp_mix(stamp_str(stamp_str(acc, layout.id), layout.name), layout.sensitivity_radius.to_u64())
+    match layout.kind {
+        bloodtoys.zones.LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            let h = ui.stamp_mix(ui.stamp_mix(ui.stamp_mix(ui.stamp_mix(h, 1u64), ref_width.to_u64()), ref_height.to_u64()), zones.len())
+            for z in zones { h = stamp_zones_rect(h, z) }
+            h
+        }
+        bloodtoys.zones.LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
+            let h = ui.stamp_mix(ui.stamp_mix(ui.stamp_mix(h, 2u64), rows.to_u64()), cols.to_u64())
+            let h = ui.stamp_mix(ui.stamp_mix(h, if show_spacing { 1u64 } else { 0u64 }), spacing.to_u64())
+            for p in row_pct { h = ui.stamp_mix(h, p.to_u64()) }
+            for p in col_pct { h = ui.stamp_mix(h, p.to_u64()) }
+            for row in cell_child_map {
+                h = ui.stamp_mix(h, row.len())
+                for c in row { h = ui.stamp_mix(h, c.to_u64()) }
+            }
+            h
+        }
+    }
+}
+
 priv fn draw_layout_gallery(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
     let p = th.pal
-    let head_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) })
-    let group_st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_4, top: bloodtoys.ui_kit.SP_12, right: 0.0, bottom: bloodtoys.ui_kit.SP_4 } })
+    let head_pad = ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0)
+    let group_pad = ui.Insets { left: bloodtoys.ui_kit.SP_4, top: bloodtoys.ui_kit.SP_12, right: 0.0, bottom: bloodtoys.ui_kit.SP_4 }
+    let gallery_lit: u64 = if !s.edited { s.active_zone + 1u64 } else { 0u64 }
+    let g_stamp = ui.stamp_mix(ui.stamp_mix(ui.stamp_mix(stamp_f32(s.layouts.len(), th.hair), s.picked), gallery_lit), s.first_imported)
+    for layout in s.layouts { g_stamp = stamp_zone_layout(g_stamp, layout) }
     v.col("gallery", ui.Box { w: .Fixed { pt: EDITOR_GALLERY_W }, h: .Fill }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_48 }, align: .Center, style: head_st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_48 }, align: .Center, pad: head_pad }) { mut v =>
             bloodtoys.ui_kit.text_line(mut v, "title", "Layouts", bloodtoys.ui_kit.font_body_strong(), bloodtoys.ui_kit.LINE_BODY, p.text_primary)
             v.describe_heading()
         }
         let inset = ui.Insets { left: bloodtoys.ui_kit.SP_12, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: bloodtoys.ui_kit.SP_12 }
         bloodtoys.ui_kit.scroll_view(mut v, "list", inset, bloodtoys.ui_kit.SP_8) { mut v =>
-            for i in 0u64..s.layouts.len() {
-                if i == s.first_imported {
-                    v.row("imported", ui.Box { w: .Fill, h: .Hug, style: group_st }) { mut v =>
-                        bloodtoys.ui_kit.text_line(mut v, "title", "Imported", bloodtoys.ui_kit.font_caption_strong(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
-                        v.describe_heading()
+            if v.begin_memo("gallery_items", g_stamp) is .Some(g) {
+                for i in 0u64..s.layouts.len() {
+                    if i == s.first_imported {
+                        v.row("imported", ui.Box { w: .Fill, h: .Hug, pad: group_pad }) { mut v =>
+                            bloodtoys.ui_kit.text_line(mut v, "title", "Imported", bloodtoys.ui_kit.font_caption_strong(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
+                            v.describe_heading()
+                        }
+                    }
+                    v.stack_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        let picked = i == s.picked
+                        // An edited draft no longer matches its miniature, so no zone is lit there.
+                        let lit: Option<u64> = if picked && !s.edited { .Some(s.active_zone) } else { .None }
+                        draw_layout_card(s.layouts[i], i, picked, lit, th, mut v)
                     }
                 }
-                v.stack_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                    let picked = i == s.picked
-                    // An edited draft no longer matches its miniature, so no zone is lit there.
-                    let lit: Option<u64> = if picked && !s.edited { .Some(s.active_zone) } else { .None }
-                    draw_layout_card(s.layouts[i], i, picked, lit, th, mut v)
-                }
+                v.end_memo(move g)
             }
         }
     }
@@ -642,7 +704,8 @@ priv const EDITOR_THUMB_W: f32 = 80.0
 /// One gallery entry. Every card is one height, so a name too long for its line loses its middle.
 priv fn draw_layout_card(layout: bloodtoys.zones.ZoneLayout, ix: u64, picked: bool, lit: Option<u64>, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
     let p = th.pal
-    let count = zones_label(bloodtoys.zones.zone_count(layout))
+    let thumbs = thumbnail_rects(layout)
+    let count = zones_label(thumbs.len())
     let paint = TilePaint {
         bg: if picked { p.bg_elevated } else { p.bg_surface }
         hover_bg: if picked { p.bg_elevated } else { p.bg_hover }
@@ -653,13 +716,13 @@ priv fn draw_layout_card(layout: bloodtoys.zones.ZoneLayout, ix: u64, picked: bo
         radius: bloodtoys.ui_kit.RADIUS_MD
     }
     press_tile(mut v, paint, TileName { name: layout.name.clone(), detail: count.clone(), selected: picked }, .PickLayout { ix })
-    let line_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_12, bloodtoys.ui_kit.SP_8) })
-    v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: EDITOR_CARD_H }, gap: bloodtoys.ui_kit.SP_12, align: .Center, style: line_st }) { mut v =>
+    v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: EDITOR_CARD_H }, gap: bloodtoys.ui_kit.SP_12, align: .Center, pad: ui.Insets.xy(bloodtoys.ui_kit.SP_12, bloodtoys.ui_kit.SP_8) }) { mut v =>
         v.decorative()
-        bloodtoys.ui_kit.mini_zone_preview(mut v, th, "preview", bloodtoys.ui_kit.ZonePreview { w: EDITOR_THUMB_W, h: th.snap(45.0), active: lit }, thumbnail_rects(layout))
+        bloodtoys.ui_kit.mini_zone_preview(mut v, th, "preview", bloodtoys.ui_kit.ZonePreview { w: EDITOR_THUMB_W, h: th.snap(45.0), active: lit }, thumbs)
         v.col("copy", ui.Box { w: .Fill, h: .Hug }) { mut v =>
             let font = if picked { bloodtoys.ui_kit.font_body_strong() } else { bloodtoys.ui_kit.font_body() }
-            bloodtoys.ui_kit.text_line(mut v, "name", peek_fit_name(mut v, layout.name, font, EDITOR_NAME_W), font, bloodtoys.ui_kit.LINE_BODY, p.text_primary)
+            let name_st = v.style(ui.Style { color: .Some(p.text_primary), font, text_trim: .Cap })
+            peek_draw_fit_text(mut v, "name", layout.name, font, EDITOR_NAME_W, .Fill, bloodtoys.ui_kit.LINE_BODY, name_st)
             bloodtoys.ui_kit.text_line(mut v, "count", count, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, if picked { p.text_secondary } else { p.text_muted })
         }
     }
@@ -668,7 +731,6 @@ priv fn draw_layout_card(layout: bloodtoys.zones.ZoneLayout, ix: u64, picked: bo
 priv fn draw_zone_workspace(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
     let zones = bloodtoys.zones.resolve_zones(s.draft, s.work_area)
     let (side, edge, gap) = (bloodtoys.ui_kit.SP_20, bloodtoys.ui_kit.SP_16, bloodtoys.ui_kit.SP_12)
-    let st = v.style(ui.Style { pad: ui.Insets.xy(side, edge) })
     // The monitor takes what the fixed rows leave.
     let window = v.vp()
     let narrow = window.w < EDITOR_NARROW_BELOW
@@ -677,7 +739,7 @@ priv fn draw_zone_workspace(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut 
         h: window.h - bloodtoys.ui_kit.TOOL_HEADER_H - th.hair - EDITOR_STRIP_H - edit_bar_h(narrow) - edge * 2.0 - gap * 2.0
             - bloodtoys.ui_kit.tool_status_h(mut v, th, window.w, s.status_note)
     }
-    v.col("workspace", ui.Box { w: .Fill, h: .Fill, gap, style: st }) { mut v =>
+    v.col("workspace", ui.Box { w: .Fill, h: .Fill, gap, pad: ui.Insets.xy(side, edge) }) { mut v =>
         v.row("strip", ui.Box { w: .Fill, h: .Fixed { pt: EDITOR_STRIP_H }, align: .Center }) { mut v =>
             if s.error.len() > 0u64 {
                 bloodtoys.ui_kit.banner(mut v, th, "refused", bloodtoys.ui_kit.Banner { title: "That change didn't work", body: s.error.clone(), tone: .Rose }) { mut v =>
@@ -711,19 +773,19 @@ priv fn draw_draft_heading(s: ZoneEditorState, count: u64, th: bloodtoys.ui_kit.
     if s.edited { bloodtoys.ui_kit.status_pill(mut v, th, "edited", "Edited", .Neutral) }
 }
 
-/// `zones` with wider gaps for a monitor drawn at `px_per_pt` pixels to a point. True to scale, 16
-/// pixels of spacing would be a hairline. Labels keep the real sizes.
-priv fn drawn_zones(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], px_per_pt: f32) -> Vec<bloodtoys.zones.Rect> {
-    let plain = [z for z in zones]
-    let .Some((px, shown)) = grid_spacing(s.draft) else { return plain }
-    if !shown || px <= 0 || !std.f32.is_finite(px_per_pt) { return plain }
-    let wide = s.draft.clone()
+/// `zones` with wider gaps for a monitor drawn at `px_per_pt` pixels to a point, or `.None` when
+/// `zones` should be drawn unchanged. True to scale, 16 pixels of spacing would be a hairline.
+priv fn drawn_zones(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], px_per_pt: f32) -> Option<Vec<bloodtoys.zones.Rect>> {
+    let .Some((px, shown)) = grid_spacing(s.draft) else { return .None }
+    if !shown || px <= 0 || !std.f32.is_finite(px_per_pt) { return .None }
     let boosted = std.num.min<i32>(bloodtoys.zones.MAX_ZONE_SPACING, px + std.f32.round(EDITOR_GAP_BOOST * px_per_pt).to_i32())
-    if (try bloodtoys.zones.set_spacing(mut wide, boosted)) is .Err(_) { return plain }
+    if boosted == px { return .None }
+    let wide = s.draft.clone()
+    if (try bloodtoys.zones.set_spacing(mut wide, boosted)) is .Err(_) { return .None }
     let out = bloodtoys.zones.resolve_zones(wide, s.work_area)
-    if out.len() != zones.len() { return plain }
-    for z in out { if z.is_empty() { return plain } }
-    out
+    if out.len() != zones.len() { return .None }
+    for z in out { if z.is_empty() { return .None } }
+    .Some(move out)
 }
 
 /// The monitor to scale, with each zone as a button.
@@ -743,15 +805,32 @@ priv fn draw_monitor(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], fit: ui.
         shadow_alpha: 0.35
     })
     let tag_font = bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION)
-    let drawn = drawn_zones(s, zones, s.monitor.w.to_f32() / glass.w)
+    match drawn_zones(s, zones, s.monitor.w.to_f32() / glass.w) {
+        .Some(list) => draw_monitor_zones(s, th, zones, list.view_of(), w, h, glass, frame_st, tag_font, mut v)
+        .None => draw_monitor_zones(s, th, zones, zones, w, h, glass, frame_st, tag_font, mut v)
+    }
+}
+
+priv fn draw_monitor_zones(
+    s: ZoneEditorState,
+    th: bloodtoys.ui_kit.Theme,
+    zones: [bloodtoys.zones.Rect],
+    drawn: [bloodtoys.zones.Rect],
+    w: f32,
+    h: f32,
+    glass: ui.Rect,
+    frame_st: ui.StyleId,
+    tag_font: ui.Font,
+    mut v: ui.View<ZoneEditorMsg>,
+) {
+    let p = th.pal
     v.stack("monitor", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: frame_st }) { mut v =>
         for i in 0u64..zones.len() {
             let r = map_rect(th, s.monitor, glass, drawn[i])
             let active = i == s.active_zone
             let size = px_label(zones[i].w, zones[i].h)
-            let layer = layer_at(mut v, r)
             let tag_w = v.measure_text(size, tag_font)
-            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.stack("zone", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }) { mut v =>
                     press_tile(mut v, zone_paint(p, th, active), TileName { name: "Zone ${i + 1u64}", detail: size.clone(), selected: active }, .PickZone { ix: i })
                     v.col("tag", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -776,7 +855,11 @@ priv fn draw_monitor(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], fit: ui.
 @budget(max_heap_allocs: 0)
 priv fn zone_paint(p: bloodtoys.ui_kit.OledPalette, th: bloodtoys.ui_kit.Theme, active: bool) -> TilePaint {
     if active {
-        let lit = bloodtoys.ui_kit.over_surface(p.bg_void, p.accent_ice, 0.20)
+        let lit = if p.bg_void == bloodtoys.ui_kit.OLED_DARK.bg_void && p.accent_ice == bloodtoys.ui_kit.OLED_DARK.accent_ice {
+            ZONE_EDITOR_ACTIVE_BG
+        } else {
+            bloodtoys.ui_kit.over_surface(p.bg_void, p.accent_ice, 0.20)
+        }
         return TilePaint { bg: lit, hover_bg: lit, pressed_bg: lit, border: p.accent_ice, hover_border: p.accent_ice, border_w: th.snap(2.0), radius: bloodtoys.ui_kit.RADIUS_SM }
     }
     TilePaint { bg: p.bg_surface, hover_bg: p.bg_hover, pressed_bg: p.bg_active, border: p.border_default, hover_border: p.border_strong, border_w: th.hair, radius: bloodtoys.ui_kit.RADIUS_SM }

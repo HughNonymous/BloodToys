@@ -60,11 +60,10 @@ priv fn draw_aot_frame(s: AotFrameState, mut v: ui.View<AotFrameMsg>) {
         return
     }
     let margin = AOT_SHOWCASE_MARGIN
-    let desk_st = v.style(ui.Style { pad: ui.Insets.all(margin) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         desktop_backdrop(mut v, th)
         draw_window_below(th, ui.Rect.new(margin * 3.0, margin * 0.5, size.w - margin * 3.5, size.h - margin), mut v)
-        v.col("desk", ui.Box { w: .Fill, h: .Fill, style: desk_st }) { mut v =>
+        v.col("desk", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(margin) }) { mut v =>
             aot_perimeter(s, th, size.h - margin * 2.0, mut v)
         }
     }
@@ -98,13 +97,12 @@ priv fn aot_perimeter(s: AotFrameState, th: bloodtoys.ui_kit.Theme, outer_h: f32
 /// One-pixel line `inset` points inside the frame's outer edge and `reach` points out from the
 /// window's corner.
 priv fn aot_edge(s: AotFrameState, th: bloodtoys.ui_kit.Theme, key: str, inset: f32, reach: f32, ink: ui.Color, mut v: ui.View<AotFrameMsg>) {
-    let place = v.style(ui.Style { pad: ui.Insets.all(inset) })
     let line = if s.round_corners {
         v.style(ui.Style { border_w: th.hair, border: .Some(ink), radius: bloodtoys.ui_kit.concentric_radius(bloodtoys.ui_kit.RADIUS_MD, reach) })
     } else {
         v.style(ui.Style { border_w: th.hair, border: .Some(ink), corners: .Sharp })
     }
-    v.col(key, ui.Box { w: .Fill, h: .Fill, style: place }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(inset) }) { mut v =>
         v.rect("line", ui.Box { w: .Fill, h: .Fill, style: line })
     }
 }
@@ -119,7 +117,6 @@ priv fn draw_framed_area(s: AotFrameState, th: bloodtoys.ui_kit.Theme, h: f32, m
 /// Dim outline of another app's window under the pinned one.
 priv fn draw_window_below(th: bloodtoys.ui_kit.Theme, r: ui.Rect, mut v: ui.View<AotFrameMsg>) {
     let p = th.pal
-    let place = layer_at(mut v, r)
     let window_st = v.style(ui.Style {
         bg: .Some(p.bg_base)
         border_w: th.hair
@@ -129,7 +126,7 @@ priv fn draw_window_below(th: bloodtoys.ui_kit.Theme, r: ui.Rect, mut v: ui.View
         shadow_dy: 8.0
         shadow_alpha: 0.40
     })
-    v.col("below", ui.Box { w: .Fill, h: .Fill, style: place }) { mut v =>
+    v.col("below", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.decorative()
         v.rect("window", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: window_st })
     }
@@ -141,7 +138,6 @@ priv fn draw_sample_window(s: AotFrameState, th: bloodtoys.ui_kit.Theme, mut v: 
     let window_st = v.style(ui.Style { bg: .Some(p.bg_base), radius: bloodtoys.ui_kit.RADIUS_MD, clip_children: true })
     let bar_st = v.style(ui.Style { bg: .Some(p.bg_surface), corners: .Sharp, pad: ui.Insets { left: bloodtoys.ui_kit.SP_16, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 } })
     let files_st = v.style(ui.Style { bg: .Some(p.bg_void), corners: .Sharp, pad: ui.Insets.xy(bloodtoys.ui_kit.SP_8, bloodtoys.ui_kit.SP_12) })
-    let page_st = v.style(ui.Style { pad: ui.Insets.all(bloodtoys.ui_kit.SP_16) })
     v.col("app", ui.Box { w: .Fill, h: .Fill, style: window_st }) { mut v =>
         v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_40 }, gap: bloodtoys.ui_kit.SP_12, align: .Center, style: bar_st }) { mut v =>
             bloodtoys.ui_kit.ui_icon(mut v, "icon", .Code, bloodtoys.ui_kit.ICON_16, p.text_secondary)
@@ -156,7 +152,7 @@ priv fn draw_sample_window(s: AotFrameState, th: bloodtoys.ui_kit.Theme, mut v: 
                 draw_sample_files(th, mut v)
             }
             bloodtoys.ui_kit.divider_v(mut v, th, "rule")
-            v.col("page", ui.Box { w: .Fill, h: .Fill, style: page_st }) { mut v =>
+            v.col("page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(bloodtoys.ui_kit.SP_16) }) { mut v =>
                 draw_sample_code(th, mut v)
             }
         }
@@ -182,45 +178,46 @@ priv fn draw_sample_files(th: bloodtoys.ui_kit.Theme, mut v: ui.View<AotFrameMsg
 
 priv fn draw_sample_code(th: bloodtoys.ui_kit.Theme, mut v: ui.View<AotFrameMsg>) {
     let gutter: f32 = 24.0
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l1", 12u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "/// Zone under the pointer, if any.", ink: .Comment }])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l2", 13u64, gutter, 0u64, [
+    let st = bloodtoys.ui_kit.code_line_styles(mut v, th, 0.0)
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l1", 12u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "/// Zone under the pointer, if any.", ink: .Comment }])
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l2", 13u64, gutter, 0u64, [
         bloodtoys.ui_kit.CodeSpan { text: "pub fn ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "zone_at" }, bloodtoys.ui_kit.CodeSpan { text: "(zones: [" },
         bloodtoys.ui_kit.CodeSpan { text: "Rect", ink: .TypeName }, bloodtoys.ui_kit.CodeSpan { text: "], at: " }, bloodtoys.ui_kit.CodeSpan { text: "Point", ink: .TypeName },
         bloodtoys.ui_kit.CodeSpan { text: ") -> " }, bloodtoys.ui_kit.CodeSpan { text: "Option", ink: .TypeName }, bloodtoys.ui_kit.CodeSpan { text: "<" },
         bloodtoys.ui_kit.CodeSpan { text: "u64", ink: .TypeName }, bloodtoys.ui_kit.CodeSpan { text: "> {" },
     ])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l3", 14u64, gutter, 4u64, [
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l3", 14u64, gutter, 4u64, [
         bloodtoys.ui_kit.CodeSpan { text: "for ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "i " }, bloodtoys.ui_kit.CodeSpan { text: "in ", ink: .Keyword },
         bloodtoys.ui_kit.CodeSpan { text: "0u64", ink: .Number }, bloodtoys.ui_kit.CodeSpan { text: "..zones.len() {" },
     ])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l4", 15u64, gutter, 8u64, [
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l4", 15u64, gutter, 8u64, [
         bloodtoys.ui_kit.CodeSpan { text: "if ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "rect_contains(zones[i], at) { " },
         bloodtoys.ui_kit.CodeSpan { text: "return ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: ".Some", ink: .Constant }, bloodtoys.ui_kit.CodeSpan { text: "(i) }" },
     ])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l5", 16u64, gutter, 4u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l6", 17u64, gutter, 4u64, [bloodtoys.ui_kit.CodeSpan { text: ".None", ink: .Constant }])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l7", 18u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l8", 19u64, gutter, 0u64, [])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l9", 20u64, gutter, 0u64, [
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l5", 16u64, gutter, 4u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l6", 17u64, gutter, 4u64, [bloodtoys.ui_kit.CodeSpan { text: ".None", ink: .Constant }])
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l7", 18u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l8", 19u64, gutter, 0u64, [])
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l9", 20u64, gutter, 0u64, [
         bloodtoys.ui_kit.CodeSpan { text: "test ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "\"the pointer finds its zone\"", ink: .Text }, bloodtoys.ui_kit.CodeSpan { text: " {" },
     ])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l10", 21u64, gutter, 4u64, [
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l10", 21u64, gutter, 4u64, [
         bloodtoys.ui_kit.CodeSpan { text: "assert ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "zone_at(zones, " }, bloodtoys.ui_kit.CodeSpan { text: "Point", ink: .TypeName },
         bloodtoys.ui_kit.CodeSpan { text: " { x: " }, bloodtoys.ui_kit.CodeSpan { text: "850", ink: .Number },
         bloodtoys.ui_kit.CodeSpan { text: ", y: " }, bloodtoys.ui_kit.CodeSpan { text: "853", ink: .Number }, bloodtoys.ui_kit.CodeSpan { text: " }) == " },
         bloodtoys.ui_kit.CodeSpan { text: ".Some", ink: .Constant }, bloodtoys.ui_kit.CodeSpan { text: "(" },
         bloodtoys.ui_kit.CodeSpan { text: "0", ink: .Number }, bloodtoys.ui_kit.CodeSpan { text: ")" },
     ])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l11", 22u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l12", 23u64, gutter, 0u64, [])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l13", 24u64, gutter, 0u64, [
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l11", 22u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l12", 23u64, gutter, 0u64, [])
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l13", 24u64, gutter, 0u64, [
         bloodtoys.ui_kit.CodeSpan { text: "test ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "\"the gap between zones is nobody's\"", ink: .Text }, bloodtoys.ui_kit.CodeSpan { text: " {" },
     ])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l14", 25u64, gutter, 4u64, [
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l14", 25u64, gutter, 4u64, [
         bloodtoys.ui_kit.CodeSpan { text: "assert ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "zone_at(zones, " }, bloodtoys.ui_kit.CodeSpan { text: "Point", ink: .TypeName },
         bloodtoys.ui_kit.CodeSpan { text: " { x: " }, bloodtoys.ui_kit.CodeSpan { text: "1700", ink: .Number },
         bloodtoys.ui_kit.CodeSpan { text: ", y: " }, bloodtoys.ui_kit.CodeSpan { text: "853", ink: .Number }, bloodtoys.ui_kit.CodeSpan { text: " }) " },
         bloodtoys.ui_kit.CodeSpan { text: "is ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: ".None", ink: .Constant },
     ])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l15", 26u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
+    bloodtoys.ui_kit.code_line_row_fast(mut v, st, "l15", 26u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
 }

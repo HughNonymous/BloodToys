@@ -92,8 +92,53 @@ pub fn split_shortcut_keys(shortcut: str) -> Vec<str> {
     out
 }
 
-/// Turns a virtual-key name into what is printed on the key: `Oem3` is `~`.
-pub fn format_key_label(token: str) -> str {
+/// Borrowed ASCII-whitespace trim used by zero-allocation shortcut scanning.
+@budget(max_heap_allocs: 0)
+priv fn trim_ascii_bounds(s: str, start: u64, end: u64) -> (u64, u64) {
+    let a = start
+    let b = end
+    while a < b && is_ascii_space(s.byte(a)) { a += 1u64 }
+    while b > a && is_ascii_space(s.byte(b - 1u64)) { b -= 1u64 }
+    (a, b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Zero-allocation check for whether a shortcut chord yields at least one keycap token.
+@budget(max_heap_allocs: 0)
+priv fn shortcut_has_token(shortcut: str) -> bool {
+    let (lo, hi) = trim_ascii_bounds(shortcut, 0u64, shortcut.len())
+    if lo >= hi { return false }
+    if hi - lo == 1u64 && shortcut.byte(lo) == '+' { return true }
+    let start = lo
+    let i = lo
+    while i < hi {
+        if shortcut.byte(i) == '+' {
+            if i > start {
+                let (a, b) = trim_ascii_bounds(shortcut, start, i)
+                if a < b { return true }
+                start = i + 1u64
+            } else if i + 1u64 == hi {
+                return true
+            } else {
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    if start < hi {
+        let (a, b) = trim_ascii_bounds(shortcut, start, hi)
+        if a < b { return true }
+    }
+    false
+}
+
+/// Turns a virtual-key name into what is printed on the key without allocating: `Oem3` is `~`.
+@budget(max_heap_allocs: 0)
+pub fn format_key_label_view(token: str) -> view str from { token } {
     match token {
         "Oem1" => ";"
         "Oem2" => "/"
@@ -115,17 +160,53 @@ pub fn format_key_label(token: str) -> str {
         "PageUp" | "Prior" => "PgUp"
         "PageDown" | "Next" => "PgDn"
         "Back" => "Backspace"
-        _ => token.clone()
+        _ => token
     }
+}
+
+/// Turns a virtual-key name into what is printed on the key: `Oem3` is `~`.
+pub fn format_key_label(token: str) -> str {
+    format_key_label_view(token).to_owned()
 }
 
 /// Formats a chord as plain text, such as `Alt Space`.
 pub fn format_shortcut(shortcut: str) -> str {
+    let (lo, hi) = trim_ascii_bounds(shortcut, 0u64, shortcut.len())
+    if lo >= hi { return "" }
+    if hi - lo == 1u64 && shortcut.byte(lo) == '+' { return "+" }
     let out = ""
-    let keys = split_shortcut_keys(shortcut)
-    for i in 0u64..keys.len() {
-        if i > 0u64 { out.push(" ") }
-        out.push(format_key_label(keys[i]))
+    let count: u64 = 0u64
+    let start = lo
+    let i = lo
+    while i < hi {
+        if shortcut.byte(i) == '+' {
+            if i > start {
+                let (a, b) = trim_ascii_bounds(shortcut, start, i)
+                if a < b {
+                    if count > 0u64 { out.push(" ") }
+                    let tok: view str = shortcut[a..b]
+                    out.push(format_key_label_view(tok))
+                    count += 1u64
+                }
+                start = i + 1u64
+            } else if i + 1u64 == hi {
+                if count > 0u64 { out.push(" ") }
+                out.push("+")
+                count += 1u64
+                start = hi
+            } else {
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    if start < hi {
+        let (a, b) = trim_ascii_bounds(shortcut, start, hi)
+        if a < b {
+            if count > 0u64 { out.push(" ") }
+            let tok: view str = shortcut[a..b]
+            out.push(format_key_label_view(tok))
+        }
     }
     out
 }
@@ -169,14 +250,26 @@ pub fn button_style(p: OledPalette, variant: ButtonVariant, disabled: bool) -> B
         }
     }
     match variant {
-        ButtonVariant.Primary => ButtonStyle {
-            bg: p.accent_crimson
-            hover_bg: p.accent_crimson_hover
-            pressed_bg: p.accent_crimson_pressed
-            border: over_surface(p.accent_crimson, p.text_on_accent, 0.14)
-            hover_border: over_surface(p.accent_crimson_hover, p.text_on_accent, 0.20)
-            ink: p.text_on_accent
-            hover_ink: p.text_on_accent
+        ButtonVariant.Primary => {
+            let border = if p.accent_crimson == OLED_DARK.accent_crimson && p.text_on_accent == OLED_DARK.text_on_accent {
+                BTN_PRIMARY_BORDER_DARK
+            } else {
+                over_surface(p.accent_crimson, p.text_on_accent, 0.14)
+            }
+            let hover_border = if p.accent_crimson_hover == OLED_DARK.accent_crimson_hover && p.text_on_accent == OLED_DARK.text_on_accent {
+                BTN_PRIMARY_HOVER_BORDER_DARK
+            } else {
+                over_surface(p.accent_crimson_hover, p.text_on_accent, 0.20)
+            }
+            ButtonStyle {
+                bg: p.accent_crimson
+                hover_bg: p.accent_crimson_hover
+                pressed_bg: p.accent_crimson_pressed
+                border
+                hover_border
+                ink: p.text_on_accent
+                hover_ink: p.text_on_accent
+            }
         }
         ButtonVariant.Secondary => ButtonStyle {
             bg: p.bg_elevated
@@ -196,14 +289,17 @@ pub fn button_style(p: OledPalette, variant: ButtonVariant, disabled: bool) -> B
             ink: p.text_secondary
             hover_ink: p.text_primary
         }
-        ButtonVariant.Danger => ButtonStyle {
-            bg: p.bg_elevated
-            hover_bg: over_surface(p.bg_elevated, p.signal_rose, 0.16)
-            pressed_bg: over_surface(p.bg_elevated, p.signal_rose, 0.26)
-            border: p.border_default
-            hover_border: over_surface(p.bg_elevated, p.signal_rose, 0.50)
-            ink: p.signal_rose
-            hover_ink: p.signal_rose
+        ButtonVariant.Danger => {
+            let is_dark = p.bg_elevated == OLED_DARK.bg_elevated && p.signal_rose == OLED_DARK.signal_rose
+            ButtonStyle {
+                bg: p.bg_elevated
+                hover_bg: if is_dark { BTN_DANGER_HOVER_BG_DARK } else { over_surface(p.bg_elevated, p.signal_rose, 0.16) }
+                pressed_bg: if is_dark { BTN_DANGER_PRESSED_BG_DARK } else { over_surface(p.bg_elevated, p.signal_rose, 0.26) }
+                border: p.border_default
+                hover_border: if is_dark { BTN_DANGER_HOVER_BORDER_DARK } else { over_surface(p.bg_elevated, p.signal_rose, 0.50) }
+                ink: p.signal_rose
+                hover_ink: p.signal_rose
+            }
         }
     }
 }
@@ -367,8 +463,16 @@ pub fn toggle_switch<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, 
 pub fn toggle_switch_toned<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, on: bool, tone: Tone, move on_toggle: Msg) {
     let p = th.pal
     let (track_on, track_on_hover) = match tone {
-        Tone.Ice => (over_surface(p.bg_surface, p.accent_ice, 0.55), over_surface(p.bg_surface, p.accent_ice, 0.66))
-        Tone.Amber => (over_surface(p.bg_surface, p.signal_amber, 0.62), over_surface(p.bg_surface, p.signal_amber, 0.72))
+        Tone.Ice => if p.bg_surface == OLED_DARK.bg_surface && p.accent_ice == OLED_DARK.accent_ice {
+            (SWITCH_ICE_ON_DARK, SWITCH_ICE_ON_HOVER_DARK)
+        } else {
+            (over_surface(p.bg_surface, p.accent_ice, 0.55), over_surface(p.bg_surface, p.accent_ice, 0.66))
+        }
+        Tone.Amber => if p.bg_surface == OLED_DARK.bg_surface && p.signal_amber == OLED_DARK.signal_amber {
+            (SWITCH_AMBER_ON_DARK, SWITCH_AMBER_ON_HOVER_DARK)
+        } else {
+            (over_surface(p.bg_surface, p.signal_amber, 0.62), over_surface(p.bg_surface, p.signal_amber, 0.72))
+        }
         Tone.Neutral | Tone.Emerald | Tone.Crimson | Tone.Rose => (p.signal_on, p.signal_on_hover)
     }
     let action_id = v.scope_id().child(key).child("action")
@@ -394,9 +498,7 @@ pub fn toggle_switch_toned<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label:
     let thumb: f32 = 16.0
     let inset = (SWITCH_H - thumb) * 0.5
     let far = SWITCH_W - thumb - inset
-    let rail_st = v.style(ui.Style {
-        pad: ui.Insets { left: if on { far } else { inset }, top: inset, right: if on { inset } else { far }, bottom: inset }
-    })
+    let rail_pad = ui.Insets { left: if on { far } else { inset }, top: inset, right: if on { inset } else { far }, bottom: inset }
     let thumb_st = v.style(ui.Style {
         corners: .Circle
         bg: .Some(if on { p.text_on_accent } else { p.text_secondary })
@@ -412,7 +514,7 @@ pub fn toggle_switch_toned<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label:
         v.decorative()
         v.rect("on", ui.Box { w: .Fill, h: .Fill, style: on_st })
         v.decorative()
-        v.col("rail", ui.Box { w: .Fill, h: .Fill, style: rail_st }) { mut v =>
+        v.col("rail", ui.Box { w: .Fill, h: .Fill, pad: rail_pad }) { mut v =>
             v.decorative()
             v.rect("thumb", ui.Box { w: .Fixed { pt: thumb }, h: .Fixed { pt: thumb }, style: thumb_st })
         }
@@ -434,7 +536,7 @@ pub fn segmented_bar<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, labels: [str
         border: .Some(p.border_default)
         radius: RADIUS_MD
     })
-    let lane_st = v.style(ui.Style { pad: ui.Insets.all(SP_4 * 0.5) })
+    let lane_pad = ui.Insets.all(SP_4 * 0.5)
     let choice_st = v.style(ui.Style {
         bg: .Some(p.bg_active)
         border_w: th.hair
@@ -443,7 +545,7 @@ pub fn segmented_bar<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, labels: [str
         transition: .Curve(SPRING_SMOOTH)
     })
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_32 }, style: track_st }) { mut v =>
-        v.row("rail", ui.Box { w: .Fill, h: .Fill, style: lane_st }) { mut v =>
+        v.row("rail", ui.Box { w: .Fill, h: .Fill, pad: lane_pad }) { mut v =>
             v.decorative()
             for i in 0u64..labels.len() {
                 if i == selected {
@@ -453,7 +555,7 @@ pub fn segmented_bar<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, labels: [str
                 }
             }
         }
-        v.row("items", ui.Box { w: .Fill, h: .Fill, style: lane_st }) { mut v =>
+        v.row("items", ui.Box { w: .Fill, h: .Fill, pad: lane_pad }) { mut v =>
             for i in 0u64..labels.len() {
                 let picked = i == selected
                 let id = v.scope_id().child(labels[i])
@@ -480,11 +582,18 @@ pub fn segmented_bar<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, labels: [str
 // Keycaps
 // ---------------------------------------------------------------------------
 
+/// One keycap drawn with pre-interned `st` and `ink_st`.
+priv fn keycap_styled<Msg>(mut v: ui.View<Msg>, key: str, label: str, font: ui.Font, st: ui.StyleId, ink_st: ui.StyleId) {
+    let w = std.num.max<f32>(20.0, std.f32.ceil((v.measure_bytes(label, font) + 12.0) * 0.25) * 4.0)
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 }, align: .Center, style: st }) { mut v =>
+        v.text_box("k", label, .Fill, .Fixed { pt: LINE_CAPTION }, ink_st)
+    }
+}
+
 /// One key. Its width is fixed from the measured label, so a tight row never clips it.
 pub fn keycap<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str) {
     let p = th.pal
     let font = ui.Font.aligned(TYPE_CAPTION, FACE_MEDIUM, .Center)
-    let w = std.num.max<f32>(20.0, std.f32.ceil((v.measure_text(label, font) + 12.0) * 0.25) * 4.0)
     let st = v.style(ui.Style {
         bg: .Some(p.bg_elevated)
         border_w: th.hair
@@ -492,19 +601,65 @@ pub fn keycap<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str) {
         radius: RADIUS_XS
     })
     let ink_st = line_style(mut v, font, p.text_secondary)
-    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 }, align: .Center, style: st }) { mut v =>
-        v.text_box("k", label, .Fill, .Fixed { pt: LINE_CAPTION }, ink_st)
-    }
+    keycap_styled(mut v, key, label, font, st, ink_st)
 }
 
 /// Chord as a run of keycaps: `"Win+Shift+Oem3"` draws `Win`, `Shift`, `~`.
 pub fn keycap_combo<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, shortcut: str) {
-    let keys = split_shortcut_keys(shortcut)
-    if keys.len() == 0u64 { return }
+    if !shortcut_has_token(shortcut) { return }
+    let p = th.pal
+    let font = ui.Font.aligned(TYPE_CAPTION, FACE_MEDIUM, .Center)
+    let st = v.style(ui.Style {
+        bg: .Some(p.bg_elevated)
+        border_w: th.hair
+        border: .Some(p.border_default)
+        radius: RADIUS_XS
+    })
+    let ink_st = line_style(mut v, font, p.text_secondary)
+    let (lo, hi) = trim_ascii_bounds(shortcut, 0u64, shortcut.len())
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: SP_4, align: .Center }) { mut v =>
-        for i in 0u64..keys.len() {
-            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
-                keycap(mut v, th, "cap", format_key_label(keys[i]))
+        if hi - lo == 1u64 && shortcut.byte(lo) == '+' {
+            v.row_ix(0u64, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                keycap_styled(mut v, "cap", "+", font, st, ink_st)
+            }
+            return
+        }
+        let ix: u64 = 0u64
+        let start = lo
+        let i = lo
+        while i < hi {
+            if shortcut.byte(i) == '+' {
+                if i > start {
+                    let (a, b) = trim_ascii_bounds(shortcut, start, i)
+                    if a < b {
+                        let tok: view str = shortcut[a..b]
+                        let lbl: view str = format_key_label_view(tok)
+                        v.row_ix(ix, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                            keycap_styled(mut v, "cap", lbl, font, st, ink_st)
+                        }
+                        ix += 1u64
+                    }
+                    start = i + 1u64
+                } else if i + 1u64 == hi {
+                    v.row_ix(ix, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                        keycap_styled(mut v, "cap", "+", font, st, ink_st)
+                    }
+                    ix += 1u64
+                    start = hi
+                } else {
+                    start = i + 1u64
+                }
+            }
+            i += 1u64
+        }
+        if start < hi {
+            let (a, b) = trim_ascii_bounds(shortcut, start, hi)
+            if a < b {
+                let tok: view str = shortcut[a..b]
+                let lbl: view str = format_key_label_view(tok)
+                v.row_ix(ix, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                    keycap_styled(mut v, "cap", lbl, font, st, ink_st)
+                }
             }
         }
     }
@@ -598,10 +753,6 @@ pub fn nav_rail_item<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, item: NavRai
         text_trim: .Cap
         pad: ui.Insets { left: icon_slot, top: 0.0, right: if item.enabled is .Some(_) { 28.0 } else { SP_8 }, bottom: 0.0 }
     })
-    let bar_st = v.style(ui.Style { bg: .Some(p.accent_crimson), corners: .Capsule, transition: .Curve(SPRING_SMOOTH) })
-    let dot_st = v.style(ui.Style { bg: .Some(p.signal_on_hover), corners: .Circle })
-    let trail_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 } })
-    let lead_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, (CONTROL_36 - 16.0) * 0.5) })
     let spoken = match item.enabled {
         .Some(on) => if on { "On" } else { "Off" }
         .None => ""
@@ -612,14 +763,16 @@ pub fn nav_rail_item<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, item: NavRai
         v.describe(if item.active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, spoken)
         overlay_icon(mut v, th, "icon", item.icon, icon_slot, CONTROL_36, ICON_16, rest_ink, p.text_primary)
         if item.active {
-            v.col("lead", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fill, style: lead_st }) { mut v =>
+            let bar_st = v.style(ui.Style { bg: .Some(p.accent_crimson), corners: .Capsule, transition: .Curve(SPRING_SMOOTH) })
+            v.col("lead", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fill, pad: ui.Insets.xy(0.0, (CONTROL_36 - 16.0) * 0.5) }) { mut v =>
                 v.decorative()
                 v.rect("bar", ui.Box { w: .Fill, h: .Fill, style: bar_st })
                 v.shared("bloodtoys.nav.indicator")
             }
         }
         if !item.compact && item.enabled is .Some(on) && on {
-            v.row("trail", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, style: trail_st }) { mut v =>
+            let dot_st = v.style(ui.Style { bg: .Some(p.signal_on_hover), corners: .Circle })
+            v.row("trail", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 } }) { mut v =>
                 v.decorative()
                 v.rect("dot", ui.Box { w: .Fixed { pt: th.snap(6.0) }, h: .Fixed { pt: th.snap(6.0) }, style: dot_st })
             }
@@ -635,8 +788,7 @@ pub fn nav_rail_item<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, item: NavRai
 @inline
 pub fn setting_row<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, desc: str, control: |mut ui.View<Msg>| -> ()) {
     let p = th.pal
-    let st = v.style(ui.Style { pad: ui.Insets.xy(SP_16, SP_12) })
-    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 60.0, gap: SP_24, align: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 60.0, gap: SP_24, align: .Center, pad: ui.Insets.xy(SP_16, SP_12) }) { mut v =>
         v.col("copy", ui.Box { w: .Fill, h: .Hug }) { mut v =>
             text_line(mut v, "label", label, font_body(), LINE_BODY, p.text_primary)
             if desc.len() > 0u64 {
@@ -664,16 +816,16 @@ pub struct ModuleCard {
 /// Controls are `<key>/body/head/toggle/action` and `<key>/body/foot/open/action`.
 pub fn module_toggle_card<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, module: ModuleCard, move on_toggle: Msg, move on_open: Msg) {
     let p = th.pal
-    let (card_st, _) = card_styles(mut v, th, SP_16)
+    let card_st = card_surface_style(mut v, th)
     // Tight enough that two rows of cards show whole in a window as tall as the hub opens.
     // The ghost button carries its own padding, so it sits closer to the edge than the rest and its
     // chevron still lines up under the switch.
-    let body_st = v.style(ui.Style { pad: ui.Insets { left: SP_16, top: SP_12, right: SP_4, bottom: SP_8 } })
-    let inset_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 } })
+    let body_pad = ui.Insets { left: SP_16, top: SP_12, right: SP_4, bottom: SP_8 }
+    let inset_pad = ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 }
     v.stack(key, ui.Box { w: .Fill, h: .Fill, style: card_st }) { mut v =>
         top_sheen(mut v, th, p.border_subtle, RADIUS_LG)
-        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: SP_8, style: body_st }) { mut v =>
-            v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_32 }, gap: SP_12, align: .Center, style: inset_st }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: SP_8, pad: body_pad }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_32 }, gap: SP_12, align: .Center, pad: inset_pad }) { mut v =>
                 icon_tile(mut v, "tile", module.icon, CONTROL_32,
                     if module.enabled { p.bg_active } else { p.bg_elevated },
                     if module.enabled { p.text_primary } else { p.text_muted })
@@ -682,7 +834,7 @@ pub fn module_toggle_card<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, module:
                 toggle_switch(mut v, th, "toggle", module.title, module.enabled, move on_toggle)
             }
             // Fills the card's spare height, so shortcuts line up along the bottom of a row.
-            v.col("about", ui.Box { w: .Fill, h: .Fill, min_h: LINE_BODY * 2.0, style: inset_st }) { mut v =>
+            v.col("about", ui.Box { w: .Fill, h: .Fill, min_h: LINE_BODY * 2.0, pad: inset_pad }) { mut v =>
                 text_block(mut v, "summary", module.summary, font_body(), LINE_BODY * 2.0, p.text_secondary)
             }
             v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_28 }, gap: SP_8, align: .Center }) { mut v =>
@@ -736,16 +888,21 @@ pub fn mini_zone_preview<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, view: Zo
         border: .Some(p.border_default)
         radius: RADIUS_XS
     })
-    let active_st = v.style(ui.Style {
-        gradient: .Some(ui.Gradient {
-            from: over_surface(p.bg_void, p.accent_ice, 0.34)
-            to: over_surface(p.bg_void, p.accent_ice, 0.12)
-            vertical: true
+    let active_st = if view.active is .Some(_) {
+        let is_dark = p.bg_void == OLED_DARK.bg_void && p.accent_ice == OLED_DARK.accent_ice
+        v.style(ui.Style {
+            gradient: .Some(ui.Gradient {
+                from: if is_dark { ZONE_ACTIVE_TOP_DARK } else { over_surface(p.bg_void, p.accent_ice, 0.34) }
+                to: if is_dark { ZONE_ACTIVE_BOTTOM_DARK } else { over_surface(p.bg_void, p.accent_ice, 0.12) }
+                vertical: true
+            })
+            border_w: th.hair * 2.0
+            border: .Some(p.accent_ice)
+            radius: RADIUS_XS
         })
-        border_w: th.hair * 2.0
-        border: .Some(p.accent_ice)
-        radius: RADIUS_XS
-    })
+    } else {
+        ui.StyleId.none()
+    }
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: bed_st }) { mut v =>
         v.decorative()
         for i in 0u64..rects.len() {
@@ -756,8 +913,7 @@ pub fn mini_zone_preview<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, view: Zo
             let x1 = th.snap((r.x + r.w) * field_w) - gap
             let y1 = th.snap((r.y + r.h) * field_h) - gap
             let is_active = view.active is .Some(ix) && ix == i
-            let at_st = v.style(ui.Style { pad: ui.Insets { left: pad + x0, top: pad + y0, right: 0.0, bottom: 0.0 } })
-            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, style: at_st }) { mut v =>
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: pad + x0, top: pad + y0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.row("zone", ui.Box {
                     w: .Fixed { pt: std.num.max<f32>(th.hair * 2.0, x1 - x0) }
                     h: .Fixed { pt: std.num.max<f32>(th.hair * 2.0, y1 - y0) }

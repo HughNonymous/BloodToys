@@ -348,6 +348,63 @@ pub const HEX_CODE_NUMBER: u32 = 0xF59E0Bu32
 pub const HEX_CODE_CONSTANT: u32 = 0xC4B5FDu32
 pub const HEX_CODE_COMMENT: u32 = 0x7E8A9Eu32
 
+/// Precomputed linear-space syntax inks matching `HEX_CODE_*`.
+pub const CODE_COLOR_KEYWORD: ui.Color = ui.Color { r: 1.0, g: 0.107023105, b: 0.14412847, a: 1.0 }
+pub const CODE_COLOR_TYPE: ui.Color = ui.Color { r: 0.07227185, g: 0.58407843, b: 0.8713671, a: 1.0 }
+pub const CODE_COLOR_TEXT: ui.Color = ui.Color { r: 0.034339808, g: 0.65140563, b: 0.31854677, a: 1.0 }
+pub const CODE_COLOR_NUMBER: ui.Color = ui.Color { r: 0.91309863, g: 0.34191442, b: 0.0033465358, a: 1.0 }
+pub const CODE_COLOR_CONSTANT: ui.Color = ui.Color { r: 0.55201143, g: 0.462077, b: 0.9822506, a: 1.0 }
+pub const CODE_COLOR_COMMENT: ui.Color = ui.Color { r: 0.20863687, g: 0.2541521, b: 0.34191442, a: 1.0 }
+
+/// Precomputed `tone_colors(OLED_DARK, ...)` entries in `Tone` declaration order.
+pub const TONE_COLORS_DARK: [ToneColors; 6] = [
+    ToneColors {
+        fill: ui.Color { r: 0.015208514, g: 0.019382361, b: 0.029556835, a: 1.0 }
+        border: ui.Color { r: 0.038204372, g: 0.046665087, b: 0.06847817, a: 1.0 }
+        ink: ui.Color { r: 0.43415365, g: 0.48514995, b: 0.59061885, a: 1.0 }
+    },
+    ToneColors {
+        fill: ui.Color { r: 0.022173885, g: 0.009134059, b: 0.015996294, a: 1.0 }
+        border: ui.Color { r: 0.07227185, g: 0.010960094, b: 0.020288562, a: 1.0 }
+        ink: ui.Color { r: 1.0, g: 0.14702727, b: 0.18782078, a: 1.0 }
+    },
+    ToneColors {
+        fill: ui.Color { r: 0.009721218, g: 0.024157632, b: 0.039546236, a: 1.0 }
+        border: ui.Color { r: 0.016807375, g: 0.07227185, b: 0.11193243, a: 1.0 }
+        ink: ui.Color { r: 0.07227185, g: 0.58407843, b: 0.8713671, a: 1.0 }
+    },
+    ToneColors {
+        fill: ui.Color { r: 0.008023193, g: 0.026241222, b: 0.027320892, a: 1.0 }
+        border: ui.Color { r: 0.011612245, g: 0.07818742, b: 0.05780543, a: 1.0 }
+        ink: ui.Color { r: 0.034339808, g: 0.65140563, b: 0.31854677, a: 1.0 }
+    },
+    ToneColors {
+        fill: ui.Color { r: 0.026241222, g: 0.019382361, b: 0.012286488, a: 1.0 }
+        border: ui.Color { r: 0.093058966, g: 0.049706567, b: 0.009721218, a: 1.0 }
+        ink: ui.Color { r: 0.9646863, g: 0.52099556, b: 0.017641954, a: 1.0 }
+    },
+    ToneColors {
+        fill: ui.Color { r: 0.027320892, g: 0.015208514, b: 0.024157632, a: 1.0 }
+        border: ui.Color { r: 0.09758735, g: 0.030713445, b: 0.048171826, a: 1.0 }
+        ink: ui.Color { r: 0.9646863, g: 0.1651322, b: 0.23455058, a: 1.0 }
+    },
+]
+
+/// Precomputed `over_surface` tints for `OLED_DARK` surfaces and controls.
+pub const SHEEN_BORDER_SUBTLE_DARK: ui.Color = ui.Color { r: 0.04231141, g: 0.051269457, b: 0.07421357, a: 1.0 }
+pub const SHEEN_BORDER_DEFAULT_DARK: ui.Color = ui.Color { r: 0.063010015, g: 0.07818742, b: 0.11953843, a: 1.0 }
+pub const BTN_PRIMARY_BORDER_DARK: ui.Color = ui.Color { r: 0.7011019, g: 0.05780543, b: 0.08865558, a: 1.0 }
+pub const BTN_PRIMARY_HOVER_BORDER_DARK: ui.Color = ui.Color { r: 0.7835378, g: 0.104616486, b: 0.14126329, a: 1.0 }
+pub const BTN_DANGER_HOVER_BG_DARK: ui.Color = ui.Color { r: 0.048171826, g: 0.026241222, b: 0.04373503, a: 1.0 }
+pub const BTN_DANGER_PRESSED_BG_DARK: ui.Color = ui.Color { r: 0.09084171, g: 0.035601314, b: 0.05780543, a: 1.0 }
+pub const BTN_DANGER_HOVER_BORDER_DARK: ui.Color = ui.Color { r: 0.25818285, g: 0.06662594, b: 0.099898726, a: 1.0 }
+pub const SWITCH_ICE_ON_DARK: ui.Color = ui.Color { r: 0.031896032, g: 0.18782078, b: 0.28744084, a: 1.0 }
+pub const SWITCH_ICE_ON_HOVER_DARK: ui.Color = ui.Color { r: 0.039546236, g: 0.26225066, b: 0.39675522, a: 1.0 }
+pub const SWITCH_AMBER_ON_DARK: ui.Color = ui.Color { r: 0.34670407, g: 0.14412847, b: 0.0065120906, a: 1.0 }
+pub const SWITCH_AMBER_ON_HOVER_DARK: ui.Color = ui.Color { r: 0.462077, g: 0.18782078, b: 0.0056053917, a: 1.0 }
+pub const ZONE_ACTIVE_TOP_DARK: ui.Color = ui.Color { r: 0.0129830325, g: 0.06847817, b: 0.099898726, a: 1.0 }
+pub const ZONE_ACTIVE_BOTTOM_DARK: ui.Color = ui.Color { r: 0.0047769533, g: 0.013702083, b: 0.019382361, a: 1.0 }
+
 /// Opacity of `bg_glass` when the OS backdrop is off.
 pub const GLASS_FALLBACK_ALPHA: f32 = 0.96
 /// Opacity of `sheen_top`.
@@ -400,13 +457,16 @@ pub fn OledPalette.default() -> OledPalette {
 /// hue instead of washing out in linear blending.
 @budget(max_heap_allocs: 0)
 pub fn tone_colors(p: OledPalette, tone: Tone) -> ToneColors {
-    let (hue, ink) = match tone {
-        Tone.Neutral => (p.text_muted, p.text_secondary)
-        Tone.Crimson => (p.accent_crimson, p.accent_crimson_ink)
-        Tone.Ice => (p.accent_ice, p.accent_ice)
-        Tone.Emerald => (p.signal_emerald, p.signal_emerald)
-        Tone.Amber => (p.signal_amber, p.signal_amber_ink)
-        Tone.Rose => (p.signal_rose, p.signal_rose)
+    let (ix, hue, ink, dark_hue, dark_ink) = match tone {
+        Tone.Neutral => (0u64, p.text_muted, p.text_secondary, OLED_DARK.text_muted, OLED_DARK.text_secondary)
+        Tone.Crimson => (1u64, p.accent_crimson, p.accent_crimson_ink, OLED_DARK.accent_crimson, OLED_DARK.accent_crimson_ink)
+        Tone.Ice => (2u64, p.accent_ice, p.accent_ice, OLED_DARK.accent_ice, OLED_DARK.accent_ice)
+        Tone.Emerald => (3u64, p.signal_emerald, p.signal_emerald, OLED_DARK.signal_emerald, OLED_DARK.signal_emerald)
+        Tone.Amber => (4u64, p.signal_amber, p.signal_amber_ink, OLED_DARK.signal_amber, OLED_DARK.signal_amber_ink)
+        Tone.Rose => (5u64, p.signal_rose, p.signal_rose, OLED_DARK.signal_rose, OLED_DARK.signal_rose)
+    }
+    if p.bg_surface == OLED_DARK.bg_surface && hue == dark_hue && ink == dark_ink {
+        return TONE_COLORS_DARK[ix]
     }
     ToneColors {
         fill: over_surface(p.bg_surface, hue, 0.12)

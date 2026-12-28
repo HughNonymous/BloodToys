@@ -16,6 +16,13 @@ const HISTORY_PER_ROW: u64 = 5u64
 
 priv const PRECISION_ICE: bloodtoys.color_peek.Rgb8 = bloodtoys.color_peek.Rgb8 { r: 76u8, g: 201u8, b: 240u8 }
 
+priv const LOUPE_GRID_LINE: ui.Color = ui.Color { r: 0.2158605, g: 0.2158605, b: 0.2158605, a: 0.18 }
+priv const LOUPE_RIM_BORDER: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.30 }
+priv const LOUPE_RETICLE_SHADE: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.85 }
+priv const COLOR_PURE_WHITE: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+priv const COLOR_PURE_BLACK: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+priv const COLOR_OLED_DARK_BG: ui.Color = ui.Color { r: 0.0027317428, g: 0.00303527, b: 0.004024717, a: 1.0 }
+
 // ---------------------------------------------------------------------------
 // Color helpers
 // ---------------------------------------------------------------------------
@@ -35,9 +42,7 @@ priv fn hex_digits(c: bloodtoys.color_peek.Rgb8) -> str {
 @budget(max_heap_allocs: 0)
 priv fn ink_on(c: bloodtoys.color_peek.Rgb8) -> ui.Color {
     let ground = paint_of(c)
-    let white = bloodtoys.ui_kit.rgb(255u8, 255u8, 255u8)
-    let black = bloodtoys.ui_kit.rgb(0u8, 0u8, 0u8)
-    if bloodtoys.ui_kit.contrast_ratio(white, ground) >= bloodtoys.ui_kit.contrast_ratio(black, ground) { white } else { black }
+    if bloodtoys.ui_kit.contrast_ratio(COLOR_PURE_WHITE, ground) >= bloodtoys.ui_kit.contrast_ratio(COLOR_PURE_BLACK, ground) { COLOR_PURE_WHITE } else { COLOR_PURE_BLACK }
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +124,8 @@ priv fn coordinate_label(x: i32, y: i32) -> str {
 priv fn draw_color_loupe(s: ColorLoupeState, mut v: ui.View<ColorLoupeMsg>) {
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
     let p = th.pal
-    let root_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, bloodtoys.ui_kit.SP_12) })
+    let hex = "#${hex_digits(s.color)}"
+    let root_pad = ui.Insets.xy(bloodtoys.ui_kit.SP_16, bloodtoys.ui_kit.SP_12)
     let card_st = v.style(ui.Style {
         bg: .Some(p.bg_glass)
         border_w: th.hair
@@ -129,17 +135,17 @@ priv fn draw_color_loupe(s: ColorLoupeState, mut v: ui.View<ColorLoupeMsg>) {
         shadow_dy: 4.0
         shadow_alpha: 0.40
     })
-    let line_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_12, 0.0) })
+    let line_pad = ui.Insets.xy(bloodtoys.ui_kit.SP_12, 0.0)
     let where_st = v.style(ui.Style {
         color: .Some(p.text_muted)
         font: ui.Font.aligned(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_TABULAR_MONO, .Right)
         text_trim: .Cap
     })
-    v.col("loupe", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_8, style: root_st }) { mut v =>
-        draw_lens(s, th, mut v)
+    v.col("loupe", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_8, pad: root_pad }) { mut v =>
+        draw_lens(s, hex, th, mut v)
         v.col("readout", ui.Box { w: .Fixed { pt: LENS_SIDE }, h: .Hug, style: card_st }) { mut v =>
-            v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_8, align: .Center, style: line_st }) { mut v =>
-                bloodtoys.ui_kit.swatch_label(mut v, th, "color", paint_of(s.color), "#${hex_digits(s.color)}")
+            v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_8, align: .Center, pad: line_pad }) { mut v =>
+                bloodtoys.ui_kit.swatch_label(mut v, th, "color", paint_of(s.color), hex)
                 v.text_box("at", coordinate_label(s.x, s.y), .Fill, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, where_st)
             }
             bloodtoys.ui_kit.divider_h(mut v, th, "rule")
@@ -158,7 +164,27 @@ priv fn lens_line(th: bloodtoys.ui_kit.Theme, i: u64) -> f32 {
     th.snap(i.to_f32() * LENS_SIDE / LENS_CELLS.to_f32())
 }
 
-priv fn draw_lens(s: ColorLoupeState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorLoupeMsg>) {
+/// Static grid and centre reticle, memoized by `scale_milli` across 125 Hz pointer ticks.
+priv fn draw_lens_grid_and_reticle(mut v: ui.View<ColorLoupeMsg>, scale_milli: u32) {
+    let th = bloodtoys.ui_kit.Theme.dark(scale_milli.to_u64())
+    // Mid grey shows on dark and light pixels alike.
+    let line_st = v.style(ui.Style { bg: .Some(LOUPE_GRID_LINE), corners: .Sharp })
+    v.stack("grid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        for i in 1u64..LENS_CELLS {
+            let at = lens_line(th, i)
+            v.col_at("x", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.rect("line", ui.Box { w: .Fixed { pt: th.hair }, h: .Fill, style: line_st })
+            }
+            v.col_at("y", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: at, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: line_st })
+            }
+        }
+    }
+    draw_reticle(th, mut v)
+}
+
+priv fn draw_lens(s: ColorLoupeState, hex: str, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorLoupeMsg>) {
     let p = th.pal
     let bed_st = v.style(ui.Style {
         bg: .Some(p.bg_void)
@@ -168,35 +194,20 @@ priv fn draw_lens(s: ColorLoupeState, th: bloodtoys.ui_kit.Theme, mut v: ui.View
         shadow_dy: 4.0
         shadow_alpha: 0.45
     })
-    // Mid grey shows on dark and light pixels alike.
-    let line_st = v.style(ui.Style { bg: .Some(bloodtoys.ui_kit.rgba(128u8, 128u8, 128u8, 0.18)), corners: .Sharp })
     let rim_st = v.style(ui.Style {
         border_w: th.hair
-        border: .Some(bloodtoys.ui_kit.rgba(255u8, 255u8, 255u8, 0.30))
+        border: .Some(LOUPE_RIM_BORDER)
         radius: bloodtoys.ui_kit.RADIUS_LG
     })
     v.stack("lens", ui.Box { w: .Fixed { pt: LENS_SIDE }, h: .Fixed { pt: LENS_SIDE }, style: bed_st }) { mut v =>
-        v.describe_image("Magnified pixels, centre #${hex_digits(s.color)}")
+        v.describe_image("Magnified pixels, centre $hex")
         if s.external_slot is .Some(slot) {
             v.image("live", ui.Size { w: LENS_SIDE, h: LENS_SIDE }, ui.ImageId.external(slot))
             v.decorative()
         } else {
             draw_lens_cells(s.cells, th, mut v)
         }
-        v.stack("grid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.decorative()
-            for i in 1u64..LENS_CELLS {
-                let at = lens_line(th, i)
-                let (down, across) = (layer_at(mut v, ui.Rect.new(at, 0.0, 0.0, 0.0)), layer_at(mut v, ui.Rect.new(0.0, at, 0.0, 0.0)))
-                v.col_at("x", i, ui.Box { w: .Fill, h: .Fill, style: down }) { mut v =>
-                    v.rect("line", ui.Box { w: .Fixed { pt: th.hair }, h: .Fill, style: line_st })
-                }
-                v.col_at("y", i, ui.Box { w: .Fill, h: .Fill, style: across }) { mut v =>
-                    v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: line_st })
-                }
-            }
-        }
-        draw_reticle(th, mut v)
+        v.memo("grid_reticle", s.scale_milli, draw_lens_grid_and_reticle)
         v.rect("rim", ui.Box { w: .Fill, h: .Fill, style: rim_st })
         v.decorative()
     }
@@ -216,9 +227,8 @@ priv fn draw_lens_cells(cells: [bloodtoys.color_peek.Rgb8], th: bloodtoys.ui_kit
                 let end = x + 1u64
                 while end < LENS_CELLS && y * LENS_CELLS + end < cells.len() && cells[y * LENS_CELLS + end] == c { end += 1u64 }
                 let (left, right) = (lens_line(th, x), lens_line(th, end))
-                let layer = layer_at(mut v, ui.Rect.new(left, top, 0.0, 0.0))
                 let fill = v.style(ui.Style { bg: .Some(paint_of(c)), corners: .Sharp })
-                v.col_ix(at, ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+                v.col_ix(at, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
                     v.rect("px", ui.Box { w: .Fixed { pt: right - left }, h: .Fixed { pt: bottom - top }, style: fill })
                 }
                 x = end
@@ -236,9 +246,8 @@ priv fn draw_reticle(th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorLoupeMsg>) 
     let lens = ui.Rect.new(0.0, 0.0, LENS_SIDE, LENS_SIDE)
     let white_w = th.snap(2.0)
     let radius: f32 = 2.0
-    let shade = bloodtoys.ui_kit.rgba(0u8, 0u8, 0u8, 0.85)
-    let outer = v.style(ui.Style { border_w: white_w + th.hair * 2.0, border: .Some(shade), radius: radius + white_w + th.hair * 2.0 })
-    let ring = v.style(ui.Style { border_w: white_w, border: .Some(bloodtoys.ui_kit.rgb(255u8, 255u8, 255u8)), radius: radius + white_w + th.hair })
+    let outer = v.style(ui.Style { border_w: white_w + th.hair * 2.0, border: .Some(LOUPE_RETICLE_SHADE), radius: radius + white_w + th.hair * 2.0 })
+    let ring = v.style(ui.Style { border_w: white_w, border: .Some(COLOR_PURE_WHITE), radius: radius + white_w + th.hair })
     v.stack("reticle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.decorative()
         rect_at(mut v, "outer", grow_within(cell, white_w + th.hair * 2.0, lens), outer)
@@ -364,11 +373,11 @@ priv fn apply_color_inspector(mut s: ColorInspectorState, msg: ColorInspectorMsg
 priv fn draw_color_inspector_view(s: ColorInspectorState, mut v: ui.View<ColorInspectorMsg>) {
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
     let side = bloodtoys.ui_kit.SP_16
-    let hero_st = v.style(ui.Style { pad: ui.Insets { left: side, top: bloodtoys.ui_kit.SP_12, right: side, bottom: 0.0 } })
+    let hero_pad = ui.Insets { left: side, top: bloodtoys.ui_kit.SP_12, right: side, bottom: 0.0 }
     bloodtoys.ui_kit.overlay_panel(mut v, th, "inspector", bloodtoys.ui_kit.OverlayPanel { h: .Fill, pad: 0.0, gap: 0.0, acrylic: s.acrylic }) { mut v =>
         draw_inspector_header(th, mut v)
         bloodtoys.ui_kit.divider_h(mut v, th, "rule")
-        v.col("top", ui.Box { w: .Fill, h: .Hug, style: hero_st }) { mut v =>
+        v.col("top", ui.Box { w: .Fill, h: .Hug, pad: hero_pad }) { mut v =>
             draw_hero_swatch(s, th, mut v)
         }
         let pad = ui.Insets { left: side, top: bloodtoys.ui_kit.SP_12, right: side, bottom: side }
@@ -384,8 +393,8 @@ priv fn draw_color_inspector_view(s: ColorInspectorState, mut v: ui.View<ColorIn
 
 priv fn draw_inspector_header(th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
     let p = th.pal
-    let st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_16, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 } })
-    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: bloodtoys.ui_kit.SP_8, align: .Center, style: st }) { mut v =>
+    let pad = ui.Insets { left: bloodtoys.ui_kit.SP_16, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 }
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: bloodtoys.ui_kit.SP_8, align: .Center, pad }) { mut v =>
         bloodtoys.ui_kit.text_hug(mut v, "title", "Color Picker", bloodtoys.ui_kit.font_subtitle(), bloodtoys.ui_kit.LINE_SUBTITLE, p.text_primary)
         v.describe_heading()
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
@@ -401,7 +410,7 @@ priv fn draw_hero_swatch(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut
     let st = v.style(ui.Style {
         bg: .Some(ground)
         border_w: th.hair
-        border: .Some(bloodtoys.ui_kit.over_surface(ground, bloodtoys.ui_kit.rgb(255u8, 255u8, 255u8), 0.22))
+        border: .Some(bloodtoys.ui_kit.over_surface(ground, COLOR_PURE_WHITE, 0.22))
         radius: bloodtoys.ui_kit.RADIUS_MD
         pad: ui.Insets.xy(bloodtoys.ui_kit.SP_20, 0.0)
     })
@@ -444,6 +453,7 @@ priv fn draw_shades(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: u
 priv fn draw_history(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
     let total = s.history.len()
     let shown = if s.history_open { total } else { std.num.min<u64>(total, HISTORY_PER_ROW) }
+    let chip_st = bloodtoys.ui_kit.swatch_chip_styles(mut v, th)
     v.col("history", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
         v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_24 }, align: .Center }) { mut v =>
             group_title(mut v, th, "Recent")
@@ -464,7 +474,7 @@ priv fn draw_history(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: 
                     }
                     let c = s.history.items[i]
                     v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        bloodtoys.ui_kit.swatch_chip(mut v, th, "chip", .Fill, paint_of(c), "#${hex_digits(c)}", c == s.readout.rgb, .Select { color: c })
+                        bloodtoys.ui_kit.swatch_chip_fast(mut v, th, "chip", .Fill, paint_of(c), "#${hex_digits(c)}", c == s.readout.rgb, chip_st, .Select { color: c })
                     }
                 }
             }
@@ -474,12 +484,12 @@ priv fn draw_history(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: 
 
 /// Every notation with its copy button. The row that was just copied says so in place.
 priv fn draw_readouts(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
-    let row_st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_8, top: 0.0, right: 0.0, bottom: 0.0 } })
+    let row_pad = ui.Insets { left: bloodtoys.ui_kit.SP_8, top: 0.0, right: 0.0, bottom: 0.0 }
     bloodtoys.ui_kit.card(mut v, th, "values", bloodtoys.ui_kit.CardSpec { pad: bloodtoys.ui_kit.SP_4, gap: 0.0 }) { mut v =>
         for i in 0u64..COLOR_FIELDS.len() {
             let field = COLOR_FIELDS[i]
             let label = color_field_label(field)
-            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, style: row_st }) { mut v =>
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, pad: row_pad }) { mut v =>
                 bloodtoys.ui_kit.readout_copy_row(mut v, th, "row", label, color_field_value(field, s.readout), s.copied_label == label, .Copy { field })
             }
         }
@@ -488,26 +498,27 @@ priv fn draw_readouts(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v:
 
 /// The color as text on the two grounds that matter: an OLED window and a white page.
 priv fn draw_contrast(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
+    let ink = paint_of(s.readout.rgb)
     bloodtoys.ui_kit.card(mut v, th, "contrast", bloodtoys.ui_kit.CardSpec { pad: bloodtoys.ui_kit.SP_12, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
         group_title(mut v, th, "WCAG 2.1 contrast")
         v.row("pair", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
-            draw_contrast_half("dark", "On OLED dark", s.readout.rgb, bloodtoys.color_peek.OLED_DARK, th, mut v)
-            draw_contrast_half("white", "On pure white", s.readout.rgb, bloodtoys.color_peek.PURE_WHITE, th, mut v)
+            draw_contrast_half("dark", "On OLED dark", ink, COLOR_OLED_DARK_BG, s.readout.wcag_on_oled_dark.ratio, th, mut v)
+            draw_contrast_half("white", "On pure white", ink, COLOR_PURE_WHITE, s.readout.wcag_on_white.ratio, th, mut v)
         }
     }
 }
 
-priv fn draw_contrast_half(key: str, label: str, c: bloodtoys.color_peek.Rgb8, ground: bloodtoys.color_peek.Rgb8, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
+priv fn draw_contrast_half(key: str, label: str, ink: ui.Color, ground: ui.Color, ratio: f64, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
     let p = th.pal
-    let tile_st = v.style(ui.Style { bg: .Some(paint_of(ground)), border_w: th.hair, border: .Some(p.border_strong), radius: bloodtoys.ui_kit.RADIUS_SM })
+    let tile_st = v.style(ui.Style { bg: .Some(ground), border_w: th.hair, border: .Some(p.border_strong), radius: bloodtoys.ui_kit.RADIUS_SM })
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
         v.row("sample", ui.Box { w: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, align: .Center, justify: .Center, style: tile_st }) { mut v =>
             v.decorative()
-            bloodtoys.ui_kit.text_hug(mut v, "aa", "Aa", bloodtoys.ui_kit.font_body_strong(), bloodtoys.ui_kit.LINE_BODY, paint_of(c))
+            bloodtoys.ui_kit.text_hug(mut v, "aa", "Aa", bloodtoys.ui_kit.font_body_strong(), bloodtoys.ui_kit.LINE_BODY, ink)
         }
         v.col("copy", ui.Box { w: .Fill, h: .Hug }) { mut v =>
             bloodtoys.ui_kit.text_line(mut v, "ground", label, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
-            bloodtoys.ui_kit.contrast_badge(mut v, th, "result", paint_of(c), paint_of(ground))
+            bloodtoys.ui_kit.contrast_badge_ratio(mut v, th, "result", ratio)
         }
     }
 }

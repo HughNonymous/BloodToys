@@ -58,6 +58,12 @@ pub struct PaletteViewState {
     pub scale_milli: u32
     /// Set to `false` when Windows transparency effects are off, so the panel fills itself in.
     pub acrylic: bool = true
+    /// Precomputed `group_answer(calc_preview.formatted)` cached by `from_catalog`.
+    pub calc_answer: str = ""
+    /// Precomputed `calc_caption(calc_preview)` cached by `from_catalog`.
+    pub calc_caption_text: str = ""
+    /// `calc_preview.subtitle` that `calc_caption_text` was computed for.
+    pub calc_caption_src: str = ""
 }
 
 /// Name of the scope a query's prefix picks.
@@ -81,6 +87,10 @@ pub fn PaletteViewState.from_catalog(catalog: bloodtoys.launcher.LauncherCatalog
         .CalculatorOnly => bloodtoys.launcher.eval_calc(parsed.term)
         .ActionsOnly | .WindowsOnly | .SteamGamesOnly | .FilesOnly => .None
     }
+    let (calc_answer, calc_caption_text, calc_caption_src) = match calc_preview {
+        .Some(calc) => (group_answer(calc.formatted), calc_caption(calc), calc.subtitle.clone())
+        .None => ("", "", "")
+    }
     PaletteViewState {
         query: query.clone()
         hits: bloodtoys.launcher.search(catalog, query, now_ms, PALETTE_MAX_HITS)
@@ -89,6 +99,9 @@ pub fn PaletteViewState.from_catalog(catalog: bloodtoys.launcher.LauncherCatalog
         scope_label: palette_scope_label(parsed.scope)
         total_indexed: catalog.len()
         scale_milli: 1250u32
+        calc_answer
+        calc_caption_text
+        calc_caption_src
     }
 }
 
@@ -183,11 +196,17 @@ fn answer_only(s: PaletteViewState) -> bool {
     s.calc_preview is .Some(_) && PalettePage.of(s).rows.is_empty()
 }
 
-/// Height the palette needs: short for a lone answer, the full window for everything else.
-pub fn palette_panel_h(s: PaletteViewState) -> f32 {
-    if !answer_only(s) { return PALETTE_PANEL_H }
+/// Height for `alone` (`answer_only`).
+@budget(max_heap_allocs: 0)
+priv fn palette_panel_h_for(alone: bool) -> f32 {
+    if !alone { return PALETTE_PANEL_H }
     let pad = bloodtoys.ui_kit.SP_8
     pad * 2.0 + bloodtoys.ui_kit.CONTROL_48 + pad + CALC_HERO_H + pad + bloodtoys.ui_kit.CONTROL_28
+}
+
+/// Height the palette needs: short for a lone answer, the full window for everything else.
+pub fn palette_panel_h(s: PaletteViewState) -> f32 {
+    palette_panel_h_for(answer_only(s))
 }
 
 // ---------------------------------------------------------------------------
@@ -226,7 +245,8 @@ fn group_answer(text: str) -> str {
     if from == 1u64 { out.push("-") }
     for i in from..end {
         if i > from && (end - i) % 3u64 == 0u64 { out.push(",") }
-        out.push(text[i..(i + 1u64)])
+        let digit: view str = text[i..(i + 1u64)]
+        out.push(digit)
     }
     out.push(tail)
     out
@@ -263,8 +283,8 @@ fn match_spans(title: str, positions: [u64]) -> Vec<bloodtoys.ui_kit.MatchSpan> 
 /// Bytes of `text` that fit in `max_w` with an ellipsis after them, or all of it when it fits.
 priv fn fitted_len(mut v: ui.View<PaletteMsg>, text: str, font: ui.Font, max_w: f32) -> u64 {
     let n = text.len()
-    if v.measure_text(text, font) <= max_w { return n }
-    let room = max_w - v.measure_text("…", font)
+    if v.measure_bytes(text, font) <= max_w { return n }
+    let room = max_w - v.measure_bytes("…", font)
     let starts: Vec<u64> = []
     let at: u64 = 0u64
     while at < n {
@@ -275,7 +295,8 @@ priv fn fitted_len(mut v: ui.View<PaletteMsg>, text: str, font: ui.Font, max_w: 
     let hi = starts.len()
     while lo + 1u64 < hi {
         let mid = (lo + hi) / 2u64
-        if v.measure_text(text[0u64..starts[mid]], font) <= room { lo = mid } else { hi = mid }
+        let prefix: view str = text[0u64..starts[mid]]
+        if v.measure_bytes(prefix, font) <= room { lo = mid } else { hi = mid }
     }
     starts[lo]
 }
@@ -327,6 +348,35 @@ priv fn kind_tag(kind: bloodtoys.launcher.EntryKind, folder: bool) -> str {
     }
 }
 
+/// Loop-hoisted styles shared by all visible palette result rows.
+@derive(Copy, Eq)
+priv struct PaletteRowStyles {
+    strong: ui.Font
+    spoken: ui.StyleId
+    title_base: ui.StyleId
+    title_hit: ui.StyleId
+    detail: ui.StyleId
+    kind: ui.StyleId
+    rail_on: ui.StyleId
+    rail_off: ui.StyleId
+}
+
+priv fn palette_row_styles(mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme) -> PaletteRowStyles {
+    let p = th.pal
+    let strong = bloodtoys.ui_kit.font_body_strong()
+    let caption = bloodtoys.ui_kit.font_caption()
+    PaletteRowStyles {
+        strong
+        spoken: spoken_style(mut v)
+        title_base: v.style(ui.Style { color: .Some(p.text_primary), font: bloodtoys.ui_kit.font_body(), text_trim: .Cap })
+        title_hit: v.style(ui.Style { color: .Some(p.accent_ice), font: strong, text_trim: .Cap })
+        detail: v.style(ui.Style { color: .Some(p.text_muted), font: caption, text_trim: .Cap })
+        kind: v.style(ui.Style { color: .Some(p.text_secondary), font: caption, text_trim: .Cap })
+        rail_on: v.style(ui.Style { bg: .Some(p.accent_crimson), corners: .Capsule })
+        rail_off: v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Capsule })
+    }
+}
+
 priv fn title_part(mut v: ui.View<PaletteMsg>, ix: u64, part: str, st: ui.StyleId) {
     v.row_ix(ix, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
         v.text_box("t", part, .Hug, .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, st)
@@ -334,11 +384,8 @@ priv fn title_part(mut v: ui.View<PaletteMsg>, ix: u64, part: str, st: ui.StyleI
 }
 
 /// Title with its matched letters in Ice. One that is too long ends in an ellipsis.
-priv fn result_title(mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, title: str, positions: [u64], max_w: f32) {
-    let strong = bloodtoys.ui_kit.font_body_strong()
-    let base_st = v.style(ui.Style { color: .Some(th.pal.text_primary), font: bloodtoys.ui_kit.font_body(), text_trim: .Cap })
-    let hit_st = v.style(ui.Style { color: .Some(th.pal.accent_ice), font: strong, text_trim: .Cap })
-    let keep = fitted_len(mut v, title, strong, max_w)
+priv fn result_title(mut v: ui.View<PaletteMsg>, styles: PaletteRowStyles, title: str, positions: [u64], max_w: f32) {
+    let keep = fitted_len(mut v, title, styles.strong, max_w)
     let spans = match_spans(title, positions)
     v.row("title", ui.Box { w: .Hug, h: .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, align: .Center }) { mut v =>
         let at: u64 = 0u64
@@ -347,25 +394,28 @@ priv fn result_title(mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, tit
             let end = std.num.min<u64>(m.end, keep)
             if m.start >= end { break }
             if m.start > at {
-                title_part(mut v, part, title[at..m.start], base_st)
+                let seg: view str = title[at..m.start]
+                title_part(mut v, part, seg, styles.title_base)
                 part += 1u64
             }
-            title_part(mut v, part, title[m.start..end], hit_st)
+            let seg: view str = title[m.start..end]
+            title_part(mut v, part, seg, styles.title_hit)
             part += 1u64
             at = end
         }
         if at < keep {
-            title_part(mut v, part, title[at..keep], base_st)
+            let seg: view str = title[at..keep]
+            title_part(mut v, part, seg, styles.title_base)
             part += 1u64
         }
-        if keep < title.len() { title_part(mut v, part, "…", base_st) }
+        if keep < title.len() { title_part(mut v, part, "…", styles.title_base) }
     }
 }
 
 /// One result, shaped like the kit's `list_row` with room for an icon tile and the `Enter` key.
 /// The selected row is a raised surface with the navigation rail's Crimson marker.
 /// `Enter` on a focused row runs that row, not the selected one. The control is `<key>/action`.
-priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, hit: bloodtoys.launcher.SearchHit, ix: u64, selected: bool, title_w: f32) {
+priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, styles: PaletteRowStyles, hit: bloodtoys.launcher.SearchHit, ix: u64, selected: bool, title_w: f32) {
     let p = th.pal
     let action_id = v.scope_id().child(key).child("action")
     let folder = hit_is_folder(hit)
@@ -380,34 +430,41 @@ priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Th
         inherit_hover: true
         focus_for: action_id
     })
-    let rail_st = v.style(ui.Style { bg: .Some(if selected { p.accent_crimson } else { ui.Color.clear() }), corners: .Capsule })
-    let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 } })
-    let spoken = spoken_style(mut v)
+    let line_pad = ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 }
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: RESULT_ROW_H } }) { mut v =>
         v.rect("face", ui.Box { w: .Fill, h: .Fill, style: face_st })
         v.decorative()
-        v.button_box("action", hit.title, .Fill, .Fill, spoken, .ExecuteIndex(ix))
+        v.button_box("action", hit.title, .Fill, .Fill, styles.spoken, .ExecuteIndex(ix))
         v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "$tag, ${hit.subtitle}")
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ExecuteIndex(ix))
-        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_12, align: .Center, style: line_st }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_12, align: .Center, pad: line_pad }) { mut v =>
             v.decorative()
-            v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 16.0 }, style: rail_st })
+            v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 16.0 }, style: if selected { styles.rail_on } else { styles.rail_off } })
             bloodtoys.ui_kit.kind_icon_tile(mut v, th, "tile", kind_icon(hit.kind, folder), bloodtoys.ui_kit.CONTROL_28,
                 if selected { p.bg_active } else { p.bg_elevated }, if selected { p.text_primary } else { p.text_secondary })
-            result_title(mut v, th, hit.title, hit.match_positions, title_w)
-            bloodtoys.ui_kit.text_line(mut v, "detail", hit.subtitle, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
+            result_title(mut v, styles, hit.title, hit.match_positions, title_w)
+            v.text_box("detail", hit.subtitle, .Fill, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, styles.detail)
             if selected { bloodtoys.ui_kit.keycap(mut v, th, "enter", "Enter") }
-            bloodtoys.ui_kit.text_hug(mut v, "kind", tag, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
+            v.text_box("kind", tag, .Hug, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, styles.kind)
         }
     }
 }
 
 /// The answer in large figures under what was asked. Proportional ones: nothing lines up with them,
 /// and a comma keeps close to its digits. The control is `<key>/action`.
-priv fn calc_card(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, calc: bloodtoys.launcher.CalcResult, ix: u64, selected: bool, alone: bool) {
+priv fn calc_card(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, s: PaletteViewState, calc: bloodtoys.launcher.CalcResult, ix: u64, selected: bool, alone: bool) {
+    if s.calc_caption_src == calc.subtitle && s.calc_caption_text.len() > 0u64 && s.calc_answer.len() > 0u64 {
+        calc_card_draw(mut v, key, th, s.calc_answer, s.calc_caption_text, calc.subtitle, ix, selected, alone)
+    } else {
+        let answer = group_answer(calc.formatted)
+        let caption_text = calc_caption(calc)
+        calc_card_draw(mut v, key, th, answer, caption_text, calc.subtitle, ix, selected, alone)
+    }
+}
+
+priv fn calc_card_draw(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, answer: str, caption_text: str, subtitle: str, ix: u64, selected: bool, alone: bool) {
     let p = th.pal
     let action_id = v.scope_id().child(key).child("action")
-    let answer = group_answer(calc.formatted)
     let size: f32 = if alone { 36.0 } else { bloodtoys.ui_kit.TYPE_DISPLAY }
     let line: f32 = if alone { 44.0 } else { bloodtoys.ui_kit.LINE_DISPLAY }
     // The same raised surface and Crimson marker as a selected result.
@@ -422,19 +479,19 @@ priv fn calc_card(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.The
         focus_for: action_id
     })
     let rail_st = v.style(ui.Style { bg: .Some(if selected { p.accent_crimson } else { ui.Color.clear() }), corners: .Capsule })
-    let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_20, bottom: 0.0 } })
+    let line_pad = ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_20, bottom: 0.0 }
     let spoken = spoken_style(mut v)
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: if alone { CALC_HERO_H } else { CALC_CARD_H } } }) { mut v =>
         v.rect("face", ui.Box { w: .Fill, h: .Fill, style: face_st })
         v.decorative()
         v.button_box("action", answer, .Fill, .Fill, spoken, .ExecuteIndex(ix))
-        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Copy, ${calc.subtitle}")
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Copy, $subtitle")
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ExecuteIndex(ix))
-        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_16, align: .Center, style: line_st }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_16, align: .Center, pad: line_pad }) { mut v =>
             v.decorative()
             v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 40.0 }, style: rail_st })
             v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
-                bloodtoys.ui_kit.text_line(mut v, "formula", calc_caption(calc), bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_secondary)
+                bloodtoys.ui_kit.text_line(mut v, "formula", caption_text, bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_secondary)
                 bloodtoys.ui_kit.text_line(mut v, "answer", answer, ui.Font.sized(size, bloodtoys.ui_kit.FACE_BOLD), line, p.text_primary)
             }
             v.row("hint", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
@@ -493,11 +550,12 @@ priv fn draw_results(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th: bloodt
     }
     // Fixed parts of a row take about 210 pt with `Enter` showing; the title may use most of the rest.
     let title_w = std.num.max<f32>(120.0, (v.vp().w - 210.0) * 0.72)
+    let styles = palette_row_styles(mut v, th)
     bloodtoys.ui_kit.scroll_view(mut v, "results", ui.Insets.all(0.0), 2.0) { mut v =>
         for row in page.first..page.end {
             let ix = page.rows[row]
             v.col_ix(ix, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                result_row(mut v, "row", th, s.hits[ix], ix, ix == s.selected, title_w)
+                result_row(mut v, "row", th, styles, s.hits[ix], ix, ix == s.selected, title_w)
             }
         }
     }
@@ -508,19 +566,7 @@ priv fn draw_results(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th: bloodt
 // ---------------------------------------------------------------------------
 
 /// Quick prefix. Pressing the active one searches everything again. The control is `<key>`.
-priv fn prefix_chip(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, label: str, prefix: str, active: bool) {
-    let p = th.pal
-    let st = v.style(ui.Style {
-        bg: .Some(if active { p.bg_active } else { ui.Color.clear() })
-        hover_bg: .Some(p.bg_hover)
-        pressed_bg: .Some(p.bg_active)
-        color: .Some(if active { p.text_primary } else { p.text_secondary })
-        hover_color: .Some(p.text_primary)
-        font: ui.Font.aligned(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_MEDIUM, .Center)
-        text_trim: .Cap
-        pad: ui.Insets.xy(bloodtoys.ui_kit.SP_8, 0.0)
-        radius: bloodtoys.ui_kit.RADIUS_SM
-    })
+priv fn prefix_chip(mut v: ui.View<PaletteMsg>, key: str, label: str, prefix: str, active: bool, st: ui.StyleId) {
     let next = if active { "" } else { prefix.clone() }
     v.button_box(key, label, .Hug, .Fixed { pt: bloodtoys.ui_kit.CONTROL_28 }, st, .SetPrefix(next.clone()))
     v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
@@ -544,18 +590,45 @@ priv fn draw_pager(mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, page:
 }
 
 priv fn draw_palette_footer(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, page: PalettePage) {
-    let scope = bloodtoys.launcher.parse_query(s.query).scope
-    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_8, bottom: 0.0 } })
-    v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_28 }, gap: bloodtoys.ui_kit.SP_4, align: .Center, style: st }) { mut v =>
-        prefix_chip(mut v, "calc", th, "= Calc", "= ", scope is .CalculatorOnly)
-        prefix_chip(mut v, "windows", th, "w: Windows", "w: ", scope is .WindowsOnly)
-        prefix_chip(mut v, "steam", th, "g: Steam", "g: ", scope is .SteamGamesOnly)
-        prefix_chip(mut v, "files", th, "f: Files", "f: ", scope is .FilesOnly)
-        prefix_chip(mut v, "commands", th, "> Commands", "> ", scope is .ActionsOnly)
+    let p = th.pal
+    let font = ui.Font.aligned(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_MEDIUM, .Center)
+    let chip_idle = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.bg_hover)
+        pressed_bg: .Some(p.bg_active)
+        color: .Some(p.text_secondary)
+        hover_color: .Some(p.text_primary)
+        font
+        text_trim: .Cap
+        pad: ui.Insets.xy(bloodtoys.ui_kit.SP_8, 0.0)
+        radius: bloodtoys.ui_kit.RADIUS_SM
+    })
+    let chip_active = v.style(ui.Style {
+        bg: .Some(p.bg_active)
+        hover_bg: .Some(p.bg_hover)
+        pressed_bg: .Some(p.bg_active)
+        color: .Some(p.text_primary)
+        hover_color: .Some(p.text_primary)
+        font
+        text_trim: .Cap
+        pad: ui.Insets.xy(bloodtoys.ui_kit.SP_8, 0.0)
+        radius: bloodtoys.ui_kit.RADIUS_SM
+    })
+    let is_calc = s.scope_label == "Calc"
+    let is_win = s.scope_label == "Windows"
+    let is_steam = s.scope_label == "Steam"
+    let is_files = s.scope_label == "Files"
+    let is_cmd = s.scope_label == "Commands"
+    v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_28 }, gap: bloodtoys.ui_kit.SP_4, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_8, bottom: 0.0 } }) { mut v =>
+        prefix_chip(mut v, "calc", "= Calc", "= ", is_calc, if is_calc { chip_active } else { chip_idle })
+        prefix_chip(mut v, "windows", "w: Windows", "w: ", is_win, if is_win { chip_active } else { chip_idle })
+        prefix_chip(mut v, "steam", "g: Steam", "g: ", is_steam, if is_steam { chip_active } else { chip_idle })
+        prefix_chip(mut v, "files", "f: Files", "f: ", is_files, if is_files { chip_active } else { chip_idle })
+        prefix_chip(mut v, "commands", "> Commands", "> ", is_cmd, if is_cmd { chip_active } else { chip_idle })
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if page.rows.len() > page.size { draw_pager(mut v, th, page) }
         v.spacer("space", .Fixed { pt: bloodtoys.ui_kit.SP_8 }, .Fixed { pt: 1.0 })
-        bloodtoys.ui_kit.text_hug(mut v, "indexed", "${group_digits(s.total_indexed)} indexed", bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), bloodtoys.ui_kit.LINE_CAPTION, th.pal.text_muted)
+        bloodtoys.ui_kit.text_hug(mut v, "indexed", "${group_digits(s.total_indexed)} indexed", bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
     }
 }
 
@@ -569,14 +642,14 @@ pub fn draw_palette_view(s: PaletteViewState, mut v: ui.View<PaletteMsg>) {
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
     let page = PalettePage.of(s)
     let card = calc_hit_index(s)
-    let alone = answer_only(s)
-    let spare = v.vp().h - palette_panel_h(s)
+    let alone = s.calc_preview is .Some(_) && page.rows.is_empty()
+    let spare = v.vp().h - palette_panel_h_for(alone)
     bloodtoys.ui_kit.overlay_panel(mut v, th, "palette", bloodtoys.ui_kit.OverlayPanel { h: .Fill, gap: bloodtoys.ui_kit.SP_8, acrylic: s.acrylic }) { mut v =>
         v.row("search", ui.Box { w: .Fill, h: .Hug }) { mut v =>
             bloodtoys.ui_kit.query_field(mut v, th, "field", "Search apps, windows, games and files", s.query, bloodtoys.ui_kit.SearchScope { label: s.scope_label.clone(), tone: if s.scope_label == "All" { .Neutral } else { .Ice } }, .ClearQuery, { move text => PaletteMsg.QueryChanged(move text) })
         }
         if s.calc_preview is .Some(calc) {
-            calc_card(mut v, "answer", th, calc, card ?? 0u64, s.hits.is_empty() || card == .Some(s.selected), alone)
+            calc_card(mut v, "answer", th, s, calc, card ?? 0u64, s.hits.is_empty() || card == .Some(s.selected), alone)
         }
         if !alone {
             draw_results(s, mut v, th, page)

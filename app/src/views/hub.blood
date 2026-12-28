@@ -18,6 +18,7 @@ pub const ZONE_SENSITIVITY_STEP: i32 = 5
 
 /// Version shown in the footer.
 pub const APP_VERSION: str = "0.1.0"
+priv const APP_VERSION_LABEL: str = "v0.1.0"
 
 /// Thickest Always on Top frame the configuration accepts. The overlay draws any thickness up to
 /// this one flush with the window, at every scale.
@@ -371,7 +372,8 @@ fn group_digits(n: u64) -> str {
     let out = ""
     for i in 0u64..len {
         if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(",") }
-        out.push(raw[i..(i + 1u64)])
+        let digit: view str = raw[i..(i + 1u64)]
+        out.push(digit)
     }
     out
 }
@@ -402,6 +404,20 @@ fn modules_on_sentence(modules: bloodtoys.utilities.ModulesConfig) -> str {
     if on == HUB_MODULES.len() { "All nine modules are on." } else { "${number_word(on)} of nine modules $verb on." }
 }
 
+/// Whether `text` has at most `max_chars` characters, without allocating.
+@budget(max_heap_allocs: 0)
+priv fn fits_chars(text: str, max_chars: u64) -> bool {
+    let n = text.len()
+    let at: u64 = 0u64
+    let chars: u64 = 0u64
+    while at < n {
+        chars += 1u64
+        if chars > max_chars { return false }
+        at += std.text.decode_char(text, at).len
+    }
+    true
+}
+
 /// First `max_chars` characters of `text`, ending in an ellipsis when that cuts it.
 fn elide(text: str, max_chars: u64) -> str {
     let n = text.len()
@@ -414,7 +430,8 @@ fn elide(text: str, max_chars: u64) -> str {
         chars += 1u64
     }
     if chars <= max_chars { return text.clone() }
-    "${text[0u64..keep]}…"
+    let prefix: view str = text[0u64..keep]
+    "${prefix}…"
 }
 
 /// How a rule paints the taskbar, such as `Acrylic, 80% tint`.
@@ -550,19 +567,24 @@ priv const QUICK_LABEL_CHARS: u64 = 15u64
 /// Up to `max` layouts for the quick switcher, in preset order. The active one is always among
 /// them; the rest are the first whose names fit. Labels are unique, as `segmented_bar` needs.
 fn quick_layouts(s: HubViewState, max: u64) -> Vec<QuickLayout> {
-    let out: Vec<QuickLayout> = []
+    let out: Vec<QuickLayout> = Vec.with_capacity(max)
     let active_waiting = s.active_layout_idx < s.zone_presets.len()
     for ix in 0u64..s.zone_presets.len() {
         let active = ix == s.active_layout_idx
         let room = if active_waiting && !active { max - 1u64 } else { max }
-        let name = s.zone_presets[ix].name.clone()
-        let label = elide(name, QUICK_LABEL_CHARS)
-        let taken = for q in out { if q.label == label { break true } } else { false }
+        if !active && out.len() >= room {
+            if !active_waiting { break }
+            continue
+        }
+        let name = s.zone_presets[ix].name
         if active {
             active_waiting = false
-            out.push(QuickLayout { ix, label: if taken { "$label ${ix + 1u64}" } else { label } })
-        } else if out.len() < room && !taken && label == name {
-            out.push(QuickLayout { ix, label })
+            let label = elide(name, QUICK_LABEL_CHARS)
+            let taken = for q in out { if q.label == label { break true } } else { false }
+            out.push(QuickLayout { ix, label: if taken { "$label ${ix + 1u64}" } else { move label } })
+        } else if fits_chars(name, QUICK_LABEL_CHARS) {
+            let taken = for q in out { if q.label == name { break true } } else { false }
+            if !taken { out.push(QuickLayout { ix, label: name.clone() }) }
         }
     }
     out
@@ -633,8 +655,7 @@ priv fn titled_group(mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, key: st
 /// Read-only row: what it is on the left, its value on the right.
 priv fn fact_row(mut v: ui.View<HubMsg>, key: str, th: bloodtoys.ui_kit.Theme, label: str, value: str) {
     let p = th.pal
-    let st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_24, align: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_24, align: .Center, pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) }) { mut v =>
         bloodtoys.ui_kit.text_line(mut v, "label", label, bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_primary)
         bloodtoys.ui_kit.text_hug(mut v, "value", value, bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_secondary)
     }
@@ -643,8 +664,7 @@ priv fn fact_row(mut v: ui.View<HubMsg>, key: str, th: bloodtoys.ui_kit.Theme, l
 /// Read-only row whose value is a chord.
 priv fn chord_row(mut v: ui.View<HubMsg>, key: str, th: bloodtoys.ui_kit.Theme, label: str, chord: str) {
     let p = th.pal
-    let st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_24, align: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_24, align: .Center, pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) }) { mut v =>
         bloodtoys.ui_kit.text_line(mut v, "label", label, bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_primary)
         bloodtoys.ui_kit.keycap_combo(mut v, th, "keys", chord)
     }
@@ -668,8 +688,7 @@ priv fn button_row(mut v: ui.View<HubMsg>, key: str, th: bloodtoys.ui_kit.Theme,
 @inline
 priv fn segmented_row(mut v: ui.View<HubMsg>, key: str, th: bloodtoys.ui_kit.Theme, label: str, desc: str, labels: [str], selected: u64, on_select: |u64| -> HubMsg) {
     let p = th.pal
-    let st = v.style(ui.Style { pad: ui.Insets.all(bloodtoys.ui_kit.SP_16) })
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12, style: st }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12, pad: ui.Insets.all(bloodtoys.ui_kit.SP_16) }) { mut v =>
         v.col("copy", ui.Box { w: .Fill, h: .Hug }) { mut v =>
             bloodtoys.ui_kit.text_line(mut v, "label", label, bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_primary)
             bloodtoys.ui_kit.text_block(mut v, "desc", desc, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
@@ -687,30 +706,53 @@ priv fn table_head(mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, state: st
     let p = th.pal
     let font = bloodtoys.ui_kit.font_caption()
     let line = bloodtoys.ui_kit.LINE_CAPTION
-    let st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) })
-    v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, style: st }) { mut v =>
+    v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) }) { mut v =>
         v.spacer("rank", .Fixed { pt: TABLE_RANK_W }, .Fixed { pt: 1.0 })
         v.row("state", ui.Box { w: .Fixed { pt: TABLE_STATE_W }, h: .Hug }) { mut v => bloodtoys.ui_kit.text_line(mut v, "t", state, font, line, p.text_muted) }
         bloodtoys.ui_kit.text_line(mut v, "look", look, font, line, p.text_muted)
     }
 }
 
-/// One line of a `state_table`. It has no fill, edge or hover of its own, because there is nothing
-/// to press.
-priv fn table_row(mut v: ui.View<HubMsg>, key: str, th: bloodtoys.ui_kit.Theme, rank: u64, state: str, look: str) {
+/// Loop-hoisted styles for `draw_taskbar_rule_rows`.
+@derive(Copy, Eq)
+priv struct StateTableStyles {
+    divider: ui.StyleId
+    rank: ui.StyleId
+    state: ui.StyleId
+    look_set: ui.StyleId
+    look_unset: ui.StyleId
+}
+
+/// Draws the rows of a `state_table` using loop-hoisted styles.
+priv fn draw_taskbar_rule_rows(rows: [TaskbarRuleDisplay], mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
     let p = th.pal
     let line = bloodtoys.ui_kit.LINE_CAPTION
-    let set = look != "Not set"
-    let st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) })
-    bloodtoys.ui_kit.divider_h(mut v, th, "rule_$key")
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: st }) { mut v =>
-        v.row("rank", ui.Box { w: .Fixed { pt: TABLE_RANK_W }, h: .Hug }) { mut v =>
-            bloodtoys.ui_kit.text_line(mut v, "t", "$rank", bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), line, p.text_muted)
+    let cap = bloodtoys.ui_kit.font_caption()
+    let st = StateTableStyles {
+        divider: v.style(ui.Style { bg: .Some(p.border_subtle), corners: .Sharp })
+        rank: v.style(ui.Style { color: .Some(p.text_muted), font: bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), text_trim: .Cap })
+        state: v.style(ui.Style { color: .Some(p.text_secondary), font: cap, text_trim: .Cap })
+        look_set: v.style(ui.Style { color: .Some(p.text_primary), font: cap, text_trim: .Cap })
+        look_unset: v.style(ui.Style { color: .Some(p.text_muted), font: cap, text_trim: .Cap })
+    }
+    let row_pad = ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0)
+    for i in 0u64..rows.len() {
+        let rank = i + 1u64
+        let set = rows[i].look != "Not set"
+        v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.col("rule_row", ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: st.divider }) { mut v =>
+                v.decorative()
+            }
+            v.row("row", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, pad: row_pad }) { mut v =>
+                v.row("rank", ui.Box { w: .Fixed { pt: TABLE_RANK_W }, h: .Hug }) { mut v =>
+                    v.text_box("t", "$rank", .Fill, .Fixed { pt: line }, st.rank)
+                }
+                v.row("state", ui.Box { w: .Fixed { pt: TABLE_STATE_W }, h: .Hug }) { mut v =>
+                    v.text_box("t", rows[i].label, .Fill, .Fixed { pt: line }, st.state)
+                }
+                v.text_box("look", rows[i].look, .Fill, .Fixed { pt: line }, if set { st.look_set } else { st.look_unset })
+            }
         }
-        v.row("state", ui.Box { w: .Fixed { pt: TABLE_STATE_W }, h: .Hug }) { mut v =>
-            bloodtoys.ui_kit.text_line(mut v, "t", state, bloodtoys.ui_kit.font_caption(), line, p.text_secondary)
-        }
-        bloodtoys.ui_kit.text_line(mut v, "look", look, bloodtoys.ui_kit.font_caption(), line, if set { p.text_primary } else { p.text_muted })
     }
 }
 
@@ -764,7 +806,7 @@ priv fn draw_layout_actions(mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) 
 priv fn draw_overview_zones(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, fit: HubFit) {
     let p = th.pal
     let quick = quick_layouts(s, fit.quick_layouts)
-    let labels: Vec<str> = []
+    let labels: Vec<str> = Vec.with_capacity(quick.len())
     let picked = quick.len()
     for i in 0u64..quick.len() {
         labels.push(quick[i].label.clone())
@@ -845,7 +887,6 @@ priv fn draw_overview(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_
 // ---------------------------------------------------------------------------
 
 priv fn draw_taskbar_rules(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
-    let rows = if s.taskbar_rule_rows.is_empty() { taskbar_rule_displays(picked_taskbar_rules(s)) } else { s.taskbar_rule_rows.clone() }
     let well = v.style(ui.Style {
         bg: .Some(th.pal.bg_well)
         border_w: th.hair
@@ -856,10 +897,11 @@ priv fn draw_taskbar_rules(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoy
         bloodtoys.ui_kit.subsection_header(mut v, th, "head", "Window states", "The first one that applies wins.")
         v.col("table", ui.Box { w: .Fill, h: .Hug, style: well }) { mut v =>
             table_head(mut v, th, "State", "Look")
-            for i in 0u64..rows.len() {
-                v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                    table_row(mut v, "row", th, i + 1u64, rows[i].label, rows[i].look)
-                }
+            if s.taskbar_rule_rows.is_empty() {
+                let derived = taskbar_rule_displays(picked_taskbar_rules(s))
+                draw_taskbar_rule_rows(derived, mut v, th)
+            } else {
+                draw_taskbar_rule_rows(s.taskbar_rule_rows, mut v, th)
             }
         }
     }
@@ -882,8 +924,8 @@ priv fn draw_preview_icons(mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
     let ice = v.style(ui.Style { bg: .Some(p.accent_ice), radius: 1.0 })
     let lit = v.style(ui.Style { bg: .Some(p.text_primary.with_alpha(0.16)), radius: 3.0 })
     let ink = v.style(ui.Style { bg: .Some(p.text_primary.with_alpha(0.85)), corners: .Capsule })
-    let run = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 1.0 } })
-    let tray_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_8, bottom: 0.0 } })
+    let run_pad = ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 1.0 }
+    let tray_pad = ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_8, bottom: 0.0 }
     v.row("apps", ui.Box { w: .Fill, h: .Fill, gap: th.snap(3.0), align: .Center, justify: .Center }) { mut v =>
         v.col("start", ui.Box { w: .Fixed { pt: slot }, h: .Fixed { pt: slot }, gap: th.snap(1.0), align: .Center, justify: .Center }) { mut v =>
             for i in 0u64..2u64 {
@@ -900,14 +942,14 @@ priv fn draw_preview_icons(mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
                     v.rect("app", ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: app })
                 }
                 if i == 1u64 {
-                    v.col("run", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: run }) { mut v =>
+                    v.col("run", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: run_pad }) { mut v =>
                         v.rect("bar", ui.Box { w: .Fixed { pt: th.snap(8.0) }, h: .Fixed { pt: th.hair * 2.0 }, style: ink })
                     }
                 }
             }
         }
     }
-    v.row("tray", ui.Box { w: .Fill, h: .Fill, gap: th.snap(5.0), align: .Center, justify: .End, style: tray_st }) { mut v =>
+    v.row("tray", ui.Box { w: .Fill, h: .Fill, gap: th.snap(5.0), align: .Center, justify: .End, pad: tray_pad }) { mut v =>
         for i in 0u64..2u64 {
             v.col_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v =>
                 v.rect("dot", ui.Box { w: .Fixed { pt: th.snap(5.0) }, h: .Fixed { pt: th.snap(5.0) }, style: ink })
@@ -946,12 +988,12 @@ priv fn draw_taskbar_preview(look: bloodtoys.taskbar.TaskbarAppearance, width: f
     let disc = th.snap(56.0)
     let sun = v.style(ui.Style { bg: .Some(bloodtoys.ui_kit.from_hex(0xE8B98Au32)), corners: .Circle })
     // Low enough to dip behind the taskbar.
-    let sun_at = v.style(ui.Style { pad: ui.Insets { left: th.snap(w * 0.70), top: h - bar * 0.5 - disc, right: 0.0, bottom: 0.0 } })
+    let sun_pad = ui.Insets { left: th.snap(w * 0.70), top: h - bar * 0.5 - disc, right: 0.0, bottom: 0.0 }
     let bar_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from, to, vertical: true }), corners: .Sharp })
     let edge_st = v.style(ui.Style { bg: .Some(p.text_primary.with_alpha(0.22)), corners: .Sharp })
     v.stack("preview", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: screen }) { mut v =>
         v.describe_image("Taskbar preview, ${appearance_label(look)}")
-        v.col("sun", ui.Box { w: .Fill, h: .Fill, style: sun_at }) { mut v =>
+        v.col("sun", ui.Box { w: .Fill, h: .Fill, pad: sun_pad }) { mut v =>
             v.decorative()
             v.rect("disc", ui.Box { w: .Fixed { pt: disc }, h: .Fixed { pt: disc }, style: sun })
         }
@@ -1046,18 +1088,18 @@ priv fn draw_taskbar(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_k
 priv fn layout_tile(mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, key: str, layout: bloodtoys.zones.ZoneLayout, picked: bool, msg: HubMsg) {
     let p = th.pal
     let action_id = v.scope_id().child(key).child("action")
-    let zones = count_of(bloodtoys.zones.zone_count(layout), "zone")
-    let line_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_12, 0.0) })
+    let rects = preview_rects(layout)
+    let zones = count_of(rects.len(), "zone")
     let spoken = spoken_style(mut v)
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 80.0 } }) { mut v =>
         pick_face(mut v, th, picked, bloodtoys.ui_kit.RADIUS_LG, action_id)
         v.button_box("action", layout.name, .Fill, .Fill, spoken, msg)
         v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, zones)
-        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_12, align: .Center, style: line_st }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_12, align: .Center, pad: ui.Insets.xy(bloodtoys.ui_kit.SP_12, 0.0) }) { mut v =>
             v.decorative()
             bloodtoys.ui_kit.mini_zone_preview(mut v, th, "preview", bloodtoys.ui_kit.ZonePreview {
                 w: 80.0, h: 45.0
-            }, preview_rects(layout))
+            }, rects)
             v.col("copy", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                 bloodtoys.ui_kit.text_line(mut v, "name", layout.name, bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_primary)
                 bloodtoys.ui_kit.text_line(mut v, "zones", zones, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
@@ -1089,8 +1131,7 @@ priv fn draw_zone_breakdown(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodto
         radius: bloodtoys.ui_kit.RADIUS_XS
     })
     let right = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.aligned(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_TABULAR_MONO, .Right), text_trim: .Cap })
-    let rule_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, bloodtoys.ui_kit.SP_4) })
-    v.row("rule", ui.Box { w: .Hug, h: .Fill, style: rule_st }) { mut v => bloodtoys.ui_kit.divider_v(mut v, th, "line") }
+    v.row("rule", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(0.0, bloodtoys.ui_kit.SP_4) }) { mut v => bloodtoys.ui_kit.divider_v(mut v, th, "line") }
     v.col("breakdown", ui.Box { w: .Fixed { pt: 236.0 }, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
         v.col("head", ui.Box { w: .Fill, h: .Hug }) { mut v =>
             bloodtoys.ui_kit.text_line(mut v, "title", "Zone sizes in pixels", bloodtoys.ui_kit.font_caption(), line, p.text_secondary)
@@ -1445,8 +1486,8 @@ priv fn nav_item(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.T
 }
 
 priv fn draw_nav_rail(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, fit: HubFit) {
-    let st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_8, top: bloodtoys.ui_kit.SP_4, right: bloodtoys.ui_kit.SP_8, bottom: bloodtoys.ui_kit.SP_8 } })
-    v.col("nav", ui.Box { w: .Fixed { pt: fit.nav_w }, h: .Fill, gap: 2.0, style: st }) { mut v =>
+    let nav_pad = ui.Insets { left: bloodtoys.ui_kit.SP_8, top: bloodtoys.ui_kit.SP_4, right: bloodtoys.ui_kit.SP_8, bottom: bloodtoys.ui_kit.SP_8 }
+    v.col("nav", ui.Box { w: .Fixed { pt: fit.nav_w }, h: .Fill, gap: 2.0, pad: nav_pad }) { mut v =>
         nav_item(s, mut v, th, .Overview, fit.compact)
         for section in HUB_MODULES { nav_item(s, mut v, th, section, fit.compact) }
         v.spacer("push", .Fill, .Fill)
@@ -1502,8 +1543,7 @@ priv fn draw_titlebar(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_
         }, .OpenPalette)
         if s.taskbar_live_mode {
             // Repeats the titlebar's own row, so the badge lands exactly where safe test's does.
-            let st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_16, top: 0.0, right: 0.0, bottom: 0.0 } })
-            v.row("mode", ui.Box { w: .Hug, h: .Fill, gap: bloodtoys.ui_kit.SP_8, align: .Center, style: st }) { mut v =>
+            v.row("mode", ui.Box { w: .Hug, h: .Fill, gap: bloodtoys.ui_kit.SP_8, align: .Center, pad: ui.Insets { left: bloodtoys.ui_kit.SP_16, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.spacer("mark", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 })
                 bloodtoys.ui_kit.text_hug(mut v, "name", name, bloodtoys.ui_kit.font_body_strong(), bloodtoys.ui_kit.LINE_BODY, ui.Color.clear())
                 v.decorative()
@@ -1546,7 +1586,7 @@ pub fn draw_hub_view(s: HubViewState, mut v: ui.View<HubMsg>) {
                 bloodtoys.ui_kit.bottom_fade(mut v, "fold", th.pal.bg_base)
             }
         }
-        bloodtoys.ui_kit.bottom_hotkey_bar(mut v, th, "footer", footer_hints(s), "v$APP_VERSION")
+        bloodtoys.ui_kit.bottom_hotkey_bar(mut v, th, "footer", footer_hints(s), APP_VERSION_LABEL)
     }
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
 }

@@ -15,6 +15,15 @@ pub const HOTKEY_BAR_HEIGHT: f32 = 32.0
 // Brand mark
 // ---------------------------------------------------------------------------
 
+priv const BRAND_TILE_FROM: ui.Color = ui.Color { r: 0.046665087, g: 0.004391442, b: 0.011612245, a: 1.0 }
+priv const BRAND_TILE_TO: ui.Color = ui.Color { r: 0.00699541, g: 0.0021246888, b: 0.004391442, a: 1.0 }
+priv const BRAND_TILE_BORDER: ui.Color = ui.Color { r: 0.11193243, g: 0.011612245, b: 0.026241222, a: 1.0 }
+priv const BRAND_MAIN_FROM: ui.Color = ui.Color { r: 1.0, g: 0.19461784, b: 0.12477182, a: 1.0 }
+priv const BRAND_MAIN_TO: ui.Color = ui.Color { r: 0.58407843, g: 0.0051815165, b: 0.027320892, a: 1.0 }
+priv const BRAND_DIM: ui.Color = ui.Color { r: 0.19461784, g: 0.023153367, b: 0.04373503, a: 1.0 }
+priv const BRAND_MID: ui.Color = ui.Color { r: 0.45641103, g: 0.039546236, b: 0.06847817, a: 1.0 }
+priv const BRAND_BAR: ui.Color = ui.Color { r: 1.0, g: 0.58407843, b: 0.5149177, a: 1.0 }
+
 /// The BloodToys mark: a main window, two side zones and the taskbar, in Crimson glass on an
 /// obsidian tile. Every edge lands on a whole pixel, so it stays sharp at titlebar size.
 pub fn brand_mark<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, size: f32) {
@@ -31,23 +40,22 @@ pub fn brand_mark<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, size: f32) {
     let cell_r = std.num.max<f32>(1.0, s * 0.07)
 
     let tile_st = v.style(ui.Style {
-        gradient: .Some(ui.Gradient { from: from_hex(0x3D0E1Cu32), to: from_hex(0x14070Eu32), vertical: true })
+        gradient: .Some(ui.Gradient { from: BRAND_TILE_FROM, to: BRAND_TILE_TO, vertical: true })
         border_w: th.hair
-        border: .Some(from_hex(0x5E1C2Du32))
+        border: .Some(BRAND_TILE_BORDER)
         radius: s * 0.24
     })
-    let grid_st = v.style(ui.Style { pad: ui.Insets.all(pad) })
     let main_st = v.style(ui.Style {
-        gradient: .Some(ui.Gradient { from: from_hex(0xFF7A63u32), to: from_hex(0xC9102Eu32), vertical: true })
+        gradient: .Some(ui.Gradient { from: BRAND_MAIN_FROM, to: BRAND_MAIN_TO, vertical: true })
         radius: cell_r
     })
-    let dim_st = v.style(ui.Style { bg: .Some(from_hex(0x7A2A3Bu32)), radius: cell_r })
-    let mid_st = v.style(ui.Style { bg: .Some(from_hex(0xB4384Au32)), radius: cell_r })
-    let bar_st = v.style(ui.Style { bg: .Some(from_hex(0xFFC9BEu32)), radius: cell_r })
+    let dim_st = v.style(ui.Style { bg: .Some(BRAND_DIM), radius: cell_r })
+    let mid_st = v.style(ui.Style { bg: .Some(BRAND_MID), radius: cell_r })
+    let bar_st = v.style(ui.Style { bg: .Some(BRAND_BAR), radius: cell_r })
 
     v.stack(key, ui.Box { w: .Fixed { pt: s }, h: .Fixed { pt: s }, style: tile_st }) { mut v =>
         v.decorative()
-        v.col("grid", ui.Box { w: .Fill, h: .Fill, gap, style: grid_st }) { mut v =>
+        v.col("grid", ui.Box { w: .Fill, h: .Fill, gap, pad: ui.Insets.all(pad) }) { mut v =>
             v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: top_h }, gap }) { mut v =>
                 v.rect("main", ui.Box { w: .Fixed { pt: left_w }, h: .Fill, style: main_st })
                 v.col("side", ui.Box { w: .Fixed { pt: right_w }, h: .Fill, gap }) { mut v =>
@@ -89,8 +97,7 @@ pub fn titlebar_search_id(titlebar: ui.Id) -> ui.Id {
 /// trigger is drag area.
 pub fn titlebar_chrome<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, chrome: TitlebarChrome, move on_search: Msg) {
     let p = th.pal
-    let bar_st = v.style(ui.Style { pad: ui.Insets { left: SP_16, top: 0.0, right: 0.0, bottom: 0.0 } })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TITLEBAR_HEIGHT }, gap: SP_8, align: .Center, style: bar_st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TITLEBAR_HEIGHT }, gap: SP_8, align: .Center, pad: ui.Insets { left: SP_16, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         brand_mark(mut v, th, "brand", 22.0)
         text_hug(mut v, "title", chrome.app_title, font_body_strong(), LINE_BODY, p.text_primary)
         if !chrome.live_mode { status_pill(mut v, th, "mode", "Safe test", .Amber) }
@@ -124,13 +131,12 @@ fn search_trigger<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, width: f32, sho
         text_trim: .Cap
         pad: ui.Insets { left: 28.0, top: 0.0, right: SP_8, bottom: 0.0 }
     })
-    let chord_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: SP_8, bottom: 0.0 } })
     v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: CONTROL_24 } }) { mut v =>
         control_face(mut v, th, face, RADIUS_SM, action_id)
         v.button_box("action", "Search", .Fill, .Fill, action_st, move on_search)
         overlay_icon(mut v, th, "icon", .Search, 28.0, CONTROL_24, ICON_12, p.text_muted, p.text_primary)
         if shortcut.len() > 0u64 {
-            v.row("chord", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: chord_st }) { mut v =>
+            v.row("chord", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: SP_8, bottom: 0.0 } }) { mut v =>
                 v.decorative()
                 text_hug(mut v, "txt", format_shortcut(shortcut), font_caption(), LINE_CAPTION, p.text_muted)
             }
@@ -203,8 +209,7 @@ pub fn tool_window<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, acrylic: bool,
 @inline
 pub fn tool_header<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, icon: UiIcon, title: str, body: |mut ui.View<Msg>| -> ()) {
     let p = th.pal
-    let bar_st = v.style(ui.Style { pad: ui.Insets { left: SP_12, top: 0.0, right: WIN_CAPTION_RESERVE_W + HEADER_EDGE, bottom: 0.0 } })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TOOL_HEADER_H }, gap: SP_8, align: .Center, style: bar_st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TOOL_HEADER_H }, gap: SP_8, align: .Center, pad: ui.Insets { left: SP_12, top: 0.0, right: WIN_CAPTION_RESERVE_W + HEADER_EDGE, bottom: 0.0 } }) { mut v =>
         ui_icon(mut v, "icon", icon, ICON_16, p.text_secondary)
         text_hug(mut v, "title", title, font_body_strong(), LINE_BODY, p.text_primary)
         v.describe_heading()
@@ -227,10 +232,11 @@ pub fn header_actions<Msg>(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) 
 
 /// Header button `width` points wide. At `HEADER_BUTTON` it is square and shows its icon alone, and
 /// its label is still what a screen reader says. The control is `<key>/action`.
-pub fn header_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Button, width: f32, move on_press: Msg) {
+pub fn header_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, move button: Button, width: f32, move on_press: Msg) {
     if width <= HEADER_BUTTON && button.icon is .Some(icon) {
+        let name = if button.name.len() > 0u64 { move button.name } else { move button.label }
         icon_button(mut v, th, key, IconButton {
-            name: if button.name.len() > 0u64 { button.name.clone() } else { button.label.clone() }
+            name: move name
             icon
             variant: button.variant
             size: HEADER_BUTTON
@@ -238,7 +244,10 @@ pub fn header_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Butt
         }, move on_press)
         return
     }
-    action_button(mut v, th, key, Button { height: HEADER_BUTTON, width, ..button.clone() }, move on_press)
+    let next = move button
+    next.height = HEADER_BUTTON
+    next.width = width
+    action_button(mut v, th, key, next, move on_press)
 }
 
 /// Outcome of the last action, shown in the window it happened in. A long one wraps. Announced
@@ -246,11 +255,10 @@ pub fn header_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Butt
 pub fn tool_status<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, note: str) {
     let p = th.pal
     let st = v.style(ui.Style { bg: .Some(p.bg_surface), corners: .Sharp })
-    let line_st = v.style(ui.Style { pad: ui.Insets.xy(SP_16, SP_8) })
     v.col(key, ui.Box { w: .Fill, h: .Hug, style: st }) { mut v =>
         v.describe_live_polite()
         divider_h(mut v, th, "rule")
-        v.row("line", ui.Box { w: .Fill, h: .Hug, gap: SP_8, style: line_st }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Hug, gap: SP_8, pad: ui.Insets.xy(SP_16, SP_8) }) { mut v =>
             v.row("mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: LINE_CAPTION }, align: .Center, justify: .Center }) { mut v =>
                 ui_icon(mut v, "icon", .Info, ICON_12, p.accent_ice)
             }
@@ -273,8 +281,7 @@ pub fn tool_status_h<Msg>(mut v: ui.View<Msg>, th: Theme, vp_w: f32, note: Optio
 /// Footer of a tool window, on the chrome under its sheet.
 @inline
 pub fn tool_footer<Msg>(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
-    let st = v.style(ui.Style { pad: ui.Insets.xy(SP_16, 0.0) })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TOOL_FOOTER_H }, gap: SP_16, align: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TOOL_FOOTER_H }, gap: SP_16, align: .Center, pad: ui.Insets.xy(SP_16, 0.0) }) { mut v =>
         body(mut v)
     }
 }
@@ -339,8 +346,7 @@ pub struct HotkeyHint {
 /// Footer with the current view's shortcuts and an optional readout on the right.
 pub fn bottom_hotkey_bar<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, hints: [HotkeyHint], readout: str) {
     let p = th.pal
-    let bar_st = v.style(ui.Style { pad: ui.Insets.xy(SP_16, 0.0) })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: HOTKEY_BAR_HEIGHT }, gap: SP_16, align: .Center, style: bar_st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: HOTKEY_BAR_HEIGHT }, gap: SP_16, align: .Center, pad: ui.Insets.xy(SP_16, 0.0) }) { mut v =>
         for i in 0u64..hints.len() {
             v.row_ix(i, ui.Box { w: .Hug, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
                 keycap_combo(mut v, th, "keys", hints[i].keys)
