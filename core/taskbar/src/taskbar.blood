@@ -1,7 +1,7 @@
-/// Pure taskbar composition state definitions (placeholder bootstrap).
+/// Built-in OLED taskbar presets and bootstrap compatibility types for `bloodtoys.taskbar`.
 namespace bloodtoys.taskbar
 
-/// Taskbar accent policy target state.
+/// Bootstrap taskbar accent enum retained for workspace entry compatibility.
 @derive(Copy, Eq, Show)
 pub enum AccentState {
     Normal
@@ -10,7 +10,104 @@ pub enum AccentState {
     Acrylic
 }
 
+/// Converts a bootstrap `AccentState` to the full `AccentStyle`.
+pub fn AccentState.to_style(state: AccentState) -> AccentStyle {
+    match state {
+        .Normal => .Normal
+        .Clear => .Clear
+        .Blur => .Blur
+        .Acrylic => .Acrylic
+    }
+}
+
 /// Returns the default OLED-friendly desktop taskbar state.
 pub fn default_desktop_state() -> AccentState {
     .Clear
+}
+
+/// Built-in OLED Clear preset: pure transparent desktop, dark OLED Acrylic on maximized windows,
+/// native Windows 11 on Start/Search/TaskView/Fullscreen, opaque dark on Battery Saver.
+pub fn preset_oled_clear() -> TaskbarRules {
+    TaskbarRules.default()
+}
+
+/// Built-in OLED Acrylic preset: subtle `#090A0DC8` Acrylic on desktop, opaque `#090A0DFF` on maximized/battery saver.
+pub fn preset_oled_acrylic() -> TaskbarRules {
+    let base = TaskbarRules.default()
+    TaskbarRules {
+        desktop: TaskbarAppearance.acrylic(0x090A_0DC8)
+        maximized_window: StateRule.enabled_with(
+            TaskbarAppearance.opaque(0x090A_0DFF).with_line(true),
+        )
+        ..base
+    }
+}
+
+/// Built-in Blur preset: frosted dark blur (`#090A0D99`) on desktop and Acrylic on maximized windows.
+pub fn preset_blur() -> TaskbarRules {
+    let base = TaskbarRules.default()
+    TaskbarRules {
+        desktop: TaskbarAppearance.blur(0x090A_0D99)
+        maximized_window: StateRule.enabled_with(
+            TaskbarAppearance.acrylic(0x090A_0DD8).with_line(true),
+        )
+        ..base
+    }
+}
+
+/// Built-in Opaque OLED Dark preset (`#090A0DFF`).
+pub fn preset_opaque() -> TaskbarRules {
+    let base = TaskbarRules.default()
+    let solid = TaskbarAppearance.opaque(0x090A_0DFF).with_line(true)
+    TaskbarRules {
+        desktop: solid
+        visible_window: StateRule.disabled_with(solid)
+        maximized_window: StateRule.enabled_with(solid)
+        ..base
+    }
+}
+
+/// Built-in Normal preset: disables custom composition everywhere so Windows 11 renders natively.
+pub fn preset_normal() -> TaskbarRules {
+    let native = TaskbarAppearance.normal().with_line(true)
+    TaskbarRules {
+        desktop: native
+        visible_window: StateRule.disabled_with(native)
+        maximized_window: StateRule.disabled_with(native)
+        start_opened: StateRule.disabled_with(native)
+        search_opened: StateRule.disabled_with(native)
+        task_view_opened: StateRule.disabled_with(native)
+        battery_saver: StateRule.disabled_with(native)
+        fullscreen: StateRule.disabled_with(TaskbarAppearance.normal())
+        priority_order: default_priority_order()
+        overrides: []
+        ignored_processes: []
+        ignored_classes: []
+    }
+}
+
+/// Looks up a built-in taskbar preset by name (ASCII case-insensitive).
+pub fn preset_by_name(name: str) -> Option<TaskbarRules> {
+    let trimmed = name.trim()
+    if ascii_eq_ignore_case(trimmed, "clear") || ascii_eq_ignore_case(trimmed, "oled-clear") {
+        return .Some(preset_oled_clear())
+    }
+    if ascii_eq_ignore_case(trimmed, "acrylic") || ascii_eq_ignore_case(trimmed, "oled-acrylic") {
+        return .Some(preset_oled_acrylic())
+    }
+    if ascii_eq_ignore_case(trimmed, "blur") {
+        return .Some(preset_blur())
+    }
+    if ascii_eq_ignore_case(trimmed, "opaque") || ascii_eq_ignore_case(trimmed, "oled-dark") {
+        return .Some(preset_opaque())
+    }
+    if ascii_eq_ignore_case(trimmed, "normal") || ascii_eq_ignore_case(trimmed, "default") {
+        return .Some(preset_normal())
+    }
+    .None
+}
+
+/// Lists the canonical names of built-in taskbar presets.
+pub fn preset_names() -> Vec<str> {
+    ["oled-clear", "oled-acrylic", "blur", "opaque", "normal"]
 }

@@ -1,0 +1,521 @@
+/// `pkg/verify` property tests and exhaustive state-machine model checking for `bloodtoys.taskbar`.
+namespace bloodtoys.taskbar
+
+// --- Exhaustive BFS State-Machine Model Checking (2 monitors, live + dry-run) ---
+
+const MODEL_HWND_1: u64 = 0x1001
+const MODEL_HWND_2: u64 = 0x2002
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SnapKind {
+    DesktopClear
+    MaximizedAcrylic
+    BatteryOpaque
+    StartNormal
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TbAction {
+    EvalMon1(SnapKind)
+    EvalMon2(SnapKind)
+    EvalNullHwnd(SnapKind)
+    Shutdown
+}
+
+@derive(Copy, Eq, Hash)
+priv struct TbModelState {
+    dry_run: bool
+    p1: Option<AccentPolicySpec>
+    p2: Option<AccentPolicySpec>
+    mod1: bool
+    mod2: bool
+    just_shut_down: bool
+    violated_dry_run: bool
+    violated_restore_pairing: bool
+    violated_shutdown_idempotent: bool
+    violated_unchanged_noop: bool
+    violated_null_hwnd: bool
+}
+
+@derive(Copy)
+priv struct TbModel {}
+
+priv fn snap_for_kind(monitor_id: u64, hwnd: u64, kind: SnapKind) -> DesktopSnapshot {
+    match kind {
+        .DesktopClear => DesktopSnapshot { monitor_id, tray_hwnd: hwnd }
+        .MaximizedAcrylic => DesktopSnapshot {
+            monitor_id
+            tray_hwnd: hwnd
+            has_maximized_window: true
+        }
+        .BatteryOpaque => DesktopSnapshot {
+            monitor_id
+            tray_hwnd: hwnd
+            battery_saver: true
+        }
+        .StartNormal => DesktopSnapshot {
+            monitor_id
+            tray_hwnd: hwnd
+            start_open: true
+        }
+    }
+}
+
+priv fn controller_from_model_state(s: TbModelState) -> TaskbarController {
+    let ctrl = TaskbarController.new(TaskbarRules.default(), s.dry_run)
+    controller_seed_tray(mut ctrl, MODEL_HWND_1, s.p1, s.mod1)
+    controller_seed_tray(mut ctrl, MODEL_HWND_2, s.p2, s.mod2)
+    ctrl
+}
+
+priv fn has_live_command(cmds: [TaskbarCommand]) -> bool {
+    for i in 0..cmds.len() {
+        if cmds[i] is .ApplyPolicy { .. } | .RestoreTray { .. } | .NotifyThemeChanged { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_cmd(cmds: [TaskbarCommand], want: TaskbarCommand) -> bool {
+    for i in 0..cmds.len() {
+        if cmds[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+impl verify.Named<TbAction> for TbModel {
+    fn action_name(_m: TbModel, a: TbAction) -> str {
+        match a {
+            .EvalMon1(_) => "eval_mon1"
+            .EvalMon2(_) => "eval_mon2"
+            .EvalNullHwnd(_) => "eval_null_hwnd"
+            .Shutdown => "shutdown"
+        }
+    }
+}
+
+impl verify.Model<TbModelState, TbAction> for TbModel {
+    fn init(_m: TbModel, mut out: Vec<TbModelState>) {
+        out.push(TbModelState {
+            dry_run: true
+            p1: .None
+            p2: .None
+            mod1: false
+            mod2: false
+            just_shut_down: false
+            violated_dry_run: false
+            violated_restore_pairing: false
+            violated_shutdown_idempotent: false
+            violated_unchanged_noop: false
+            violated_null_hwnd: false
+        })
+        out.push(TbModelState {
+            dry_run: false
+            p1: .None
+            p2: .None
+            mod1: false
+            mod2: false
+            just_shut_down: false
+            violated_dry_run: false
+            violated_restore_pairing: false
+            violated_shutdown_idempotent: false
+            violated_unchanged_noop: false
+            violated_null_hwnd: false
+        })
+    }
+
+    fn actions(_m: TbModel, _s: TbModelState, mut out: Vec<TbAction>) {
+        out.push(.EvalMon1(.DesktopClear))
+        out.push(.EvalMon1(.MaximizedAcrylic))
+        out.push(.EvalMon1(.BatteryOpaque))
+        out.push(.EvalMon1(.StartNormal))
+        out.push(.EvalMon2(.DesktopClear))
+        out.push(.EvalMon2(.MaximizedAcrylic))
+        out.push(.EvalMon2(.StartNormal))
+        out.push(.EvalNullHwnd(.DesktopClear))
+        out.push(.Shutdown)
+    }
+
+    fn step(_m: TbModel, s: TbModelState, a: TbAction) -> Option<TbModelState> {
+        let ctrl = controller_from_model_state(s)
+        let violated_dry_run = s.violated_dry_run
+        let violated_restore_pairing = s.violated_restore_pairing
+        let violated_shutdown_idempotent = s.violated_shutdown_idempotent
+        let violated_unchanged_noop = s.violated_unchanged_noop
+        let violated_null_hwnd = s.violated_null_hwnd
+        let just_shut_down = false
+
+        match a {
+            .EvalMon1(kind) => {
+                let snap = snap_for_kind(1, MODEL_HWND_1, kind)
+                let cmds = evaluate(mut ctrl, snap)
+                if s.dry_run && has_live_command(cmds) {
+                    violated_dry_run = true
+                }
+                // Re-evaluating the identical snapshot must always emit zero commands.
+                let repeat_cmds = evaluate(mut ctrl, snap)
+                if !repeat_cmds.is_empty() {
+                    violated_unchanged_noop = true
+                }
+            }
+            .EvalMon2(kind) => {
+                let snap = snap_for_kind(2, MODEL_HWND_2, kind)
+                let cmds = evaluate(mut ctrl, snap)
+                if s.dry_run && has_live_command(cmds) {
+                    violated_dry_run = true
+                }
+                let repeat_cmds = evaluate(mut ctrl, snap)
+                if !repeat_cmds.is_empty() {
+                    violated_unchanged_noop = true
+                }
+            }
+            .EvalNullHwnd(kind) => {
+                let snap = snap_for_kind(0, 0, kind)
+                let cmds = evaluate(mut ctrl, snap)
+                if !cmds.is_empty() {
+                    violated_null_hwnd = true
+                }
+            }
+            .Shutdown => {
+                let expected_h1 = s.mod1
+                let expected_h2 = s.mod2
+                let cmds = plan_shutdown_restore(mut ctrl)
+                if s.dry_run && !cmds.is_empty() {
+                    violated_dry_run = true
+                }
+                if s.just_shut_down && !cmds.is_empty() {
+                    violated_shutdown_idempotent = true
+                }
+                let expected_count: u64 = (if expected_h1 { 2 } else { 0 })
+                    + (if expected_h2 { 2 } else { 0 })
+                let h1_ok = if expected_h1 {
+                    contains_cmd(cmds, .RestoreTray { hwnd: MODEL_HWND_1 })
+                        && contains_cmd(cmds, .NotifyThemeChanged { hwnd: MODEL_HWND_1 })
+                } else {
+                    !contains_cmd(cmds, .RestoreTray { hwnd: MODEL_HWND_1 })
+                }
+                let h2_ok = if expected_h2 {
+                    contains_cmd(cmds, .RestoreTray { hwnd: MODEL_HWND_2 })
+                        && contains_cmd(cmds, .NotifyThemeChanged { hwnd: MODEL_HWND_2 })
+                } else {
+                    !contains_cmd(cmds, .RestoreTray { hwnd: MODEL_HWND_2 })
+                }
+                if cmds.len() != expected_count || !h1_ok || !h2_ok {
+                    violated_restore_pairing = true
+                }
+                // Immediate second shutdown call must be empty.
+                let second = plan_shutdown_restore(mut ctrl)
+                if !second.is_empty() {
+                    violated_shutdown_idempotent = true
+                }
+                just_shut_down = true
+            }
+        }
+
+        .Some(TbModelState {
+            dry_run: ctrl.dry_run
+            p1: ctrl.last_policy(MODEL_HWND_1)
+            p2: ctrl.last_policy(MODEL_HWND_2)
+            mod1: ctrl.is_modified(MODEL_HWND_1)
+            mod2: ctrl.is_modified(MODEL_HWND_2)
+            just_shut_down
+            violated_dry_run
+            violated_restore_pairing
+            violated_shutdown_idempotent
+            violated_unchanged_noop
+            violated_null_hwnd
+        })
+    }
+
+    fn check(_m: TbModel, s: TbModelState, mut broken: Vec<verify.FailureId>) {
+        if s.violated_dry_run {
+            broken.push(verify.FailureId.invariant("dry_run", .Custom("dry-run emitted live command")))
+        }
+        if s.violated_restore_pairing {
+            broken.push(verify.FailureId.invariant("shutdown", .Custom("restore mismatch")))
+        }
+        if s.violated_shutdown_idempotent {
+            broken.push(verify.FailureId.invariant("shutdown", .Custom("shutdown not idempotent")))
+        }
+        if s.violated_unchanged_noop {
+            broken.push(verify.FailureId.invariant("evaluate", .Custom("unchanged snapshot emitted cmds")))
+        }
+        if s.violated_null_hwnd {
+            broken.push(verify.FailureId.invariant("evaluate", .Custom("null hwnd emitted cmds")))
+        }
+    }
+}
+
+test "verify model: exhaustive BFS proves dry-run, restore pairing, idempotence, and noop invariants" {
+    let sp = verify.spec<TbModel, TbModelState, TbAction>(TbModel {})
+    let space = sp.explore(verify.ExploreOptions {
+        name: "taskbar_controller_bfs"
+        max_states: .Some(5000)
+        max_depth: .None
+        deadlock: false
+    })
+    assert space.is_exhausted()
+    assert space.states_len() > 20
+}
+
+// --- Randomized Tape Property Tests via `verify.property` ---
+
+priv fn draw_style(mut t: std.Tape) -> AccentStyle {
+    let idx = t.pick(5)
+    if idx == 0 { .Normal }
+    else if idx == 1 { .Opaque }
+    else if idx == 2 { .Clear }
+    else if idx == 3 { .Blur }
+    else { .Acrylic }
+}
+
+priv fn draw_appearance(mut t: std.Tape) -> TaskbarAppearance {
+    let style = draw_style(mut t)
+    let color_rgba = t.draw<u32>()
+    let show_line = t.bool()
+    let use_system_accent = t.bool()
+    TaskbarAppearance {
+        style
+        color_rgba
+        show_line
+        use_system_accent
+    }
+}
+
+priv fn draw_rules(mut t: std.Tape) -> TaskbarRules {
+    let base = TaskbarRules.default()
+    base.desktop = draw_appearance(mut t)
+    base.visible_window = StateRule {
+        enabled: t.bool()
+        appearance: draw_appearance(mut t)
+    }
+    base.maximized_window = StateRule {
+        enabled: t.bool()
+        appearance: draw_appearance(mut t)
+    }
+    base.start_opened = StateRule {
+        enabled: t.bool()
+        appearance: draw_appearance(mut t)
+    }
+    base.search_opened = StateRule {
+        enabled: t.bool()
+        appearance: draw_appearance(mut t)
+    }
+    base.task_view_opened = StateRule {
+        enabled: t.bool()
+        appearance: draw_appearance(mut t)
+    }
+    base.battery_saver = StateRule {
+        enabled: t.bool()
+        appearance: draw_appearance(mut t)
+    }
+    base.fullscreen = StateRule {
+        enabled: t.bool()
+        appearance: draw_appearance(mut t)
+    }
+    base
+}
+
+priv fn draw_snapshot(mut t: std.Tape, hwnd: u64) -> DesktopSnapshot {
+    let proc_choice = t.pick(4)
+    let fg_proc = if proc_choice == 0 { "" }
+        else if proc_choice == 1 { "firefox.exe" }
+        else if proc_choice == 2 { "code.exe" }
+        else { "explorer.exe" }
+    DesktopSnapshot {
+        monitor_id: hwnd
+        tray_hwnd: hwnd
+        has_visible_window: t.bool()
+        has_maximized_window: t.bool()
+        start_open: t.bool()
+        search_open: t.bool()
+        task_view_open: t.bool()
+        fullscreen_active: t.bool()
+        battery_saver: t.bool()
+        foreground_process: fg_proc
+        foreground_class: if t.bool() { "CabinetWClass" } else { "" }
+        system_accent_rgba: t.draw<u32>()
+    }
+}
+
+test "verify property: RGBA<->ABGR bijection, hex round-trip, and Acrylic alpha >= 1 floor" {
+    verify.property(
+        verify.TrialOptions { seed: 101, trials: 400, name: "color_and_acrylic_floor" },
+    ) { mut t =>
+        let rgba = t.draw<u32>()
+        let sys_accent = t.draw<u32>()
+        let abgr = rgba_to_abgr(rgba)
+        if abgr_to_rgba(abgr) != rgba { return false }
+
+        let hex = format_hex_rgba(rgba)
+        if parse_hex_rgba(hex) != .Some(rgba) { return false }
+
+        // Force zero-alpha Acrylic test half the time to stress the Win11 safety floor.
+        let test_rgba = if t.bool() { rgba & 0xFFFF_FF00 } else { rgba }
+        let test_sys = if t.bool() { sys_accent & 0xFFFF_FF00 } else { sys_accent }
+        let app = TaskbarAppearance {
+            style: .Acrylic
+            color_rgba: test_rgba
+            show_line: t.bool()
+            use_system_accent: t.bool()
+        }
+        let spec = appearance_to_policy(app, test_sys)
+        spec.accent_state == ACCENT_ENABLE_ACRYLICBLURBEHIND && spec.alpha() >= ACRYLIC_MIN_ALPHA
+    }
+}
+
+test "verify property: dry-run mode never emits ApplyPolicy or live shutdown mutations" {
+    verify.property(
+        verify.TrialOptions { seed: 202, trials: 300, name: "dry_run_never_applies" },
+    ) { mut t =>
+        let rules = draw_rules(mut t)
+        let ctrl = TaskbarController.new_dry_run(move rules)
+        let steps = t.uint_span(1, 20)
+        for _ in 0..steps {
+            let mon = t.pick(4)
+            let hwnd: u64 = if mon == 0 { 0 } else { 0x1000 + mon }
+            let snap = draw_snapshot(mut t, hwnd)
+            let cmds = evaluate(mut ctrl, snap)
+            if has_live_command(cmds) {
+                return false
+            }
+            if ctrl.modified_count() != 0 {
+                return false
+            }
+        }
+        plan_shutdown_restore(mut ctrl).is_empty()
+    }
+}
+
+test "verify property: every ApplyPolicy(hwnd) is paired with RestoreTray(hwnd) on shutdown and shutdown is idempotent" {
+    verify.property(
+        verify.TrialOptions { seed: 303, trials: 300, name: "apply_restore_pairing_and_idempotence" },
+    ) { mut t =>
+        let rules = draw_rules(mut t)
+        let ctrl = TaskbarController.new_live(move rules)
+        let applied_hwnds: Set<u64> = Set.new()
+        let steps = t.uint_span(1, 24)
+
+        for _ in 0..steps {
+            let mon = t.uint_span(1, 4)
+            let hwnd: u64 = 0x2000 + mon
+            let snap = draw_snapshot(mut t, hwnd)
+            let cmds = evaluate(mut ctrl, snap)
+            for cmd in cmds {
+                if cmd is .ApplyPolicy { hwnd: h, .. } {
+                    let _ = applied_hwnds.insert(h)
+                }
+            }
+        }
+
+        let shutdown_cmds = plan_shutdown_restore(mut ctrl)
+        // Expected exactly 2 commands (RestoreTray + NotifyThemeChanged) per uniquely modified hwnd.
+        if shutdown_cmds.len() != applied_hwnds.len() * 2 {
+            return false
+        }
+        for mon in 1u64..=4u64 {
+            let h: u64 = 0x2000 + mon
+            let was_applied = applied_hwnds.contains(h)
+            let has_restore = contains_cmd(shutdown_cmds, .RestoreTray { hwnd: h })
+            let has_notify = contains_cmd(shutdown_cmds, .NotifyThemeChanged { hwnd: h })
+            if was_applied && (!has_restore || !has_notify) {
+                return false
+            }
+            if !was_applied && (has_restore || has_notify) {
+                return false
+            }
+        }
+
+        // Second shutdown call must ALWAYS be empty (idempotent).
+        if !plan_shutdown_restore(mut ctrl).is_empty() {
+            return false
+        }
+        ctrl.modified_count() == 0
+    }
+}
+
+test "verify property: unchanged snapshots emit zero commands across both modes" {
+    verify.property(
+        verify.TrialOptions { seed: 404, trials: 300, name: "unchanged_snapshots_emit_zero" },
+    ) { mut t =>
+        let dry_run = t.bool()
+        let rules = draw_rules(mut t)
+        let ctrl = TaskbarController.new(move rules, dry_run)
+        let steps = t.uint_span(1, 16)
+        for _ in 0..steps {
+            let mon = t.uint_span(1, 3)
+            let hwnd: u64 = 0x3000 + mon
+            let snap = draw_snapshot(mut t, hwnd)
+            let _ = evaluate(mut ctrl, snap)
+            let repeat = evaluate(mut ctrl, snap)
+            if !repeat.is_empty() {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "verify property: mode switches and rule hot-reloads preserve dry-run and restore invariants" {
+    verify.property(
+        verify.TrialOptions { seed: 606, trials: 250, name: "mode_switch_and_hot_reload" },
+    ) { mut t =>
+        let ctrl = TaskbarController.new(draw_rules(mut t), t.bool())
+        let applied_hwnds: Set<u64> = Set.new()
+        let steps = t.uint_span(1, 20)
+        for _ in 0..steps {
+            let op = t.pick(5)
+            if op == 0 {
+                ctrl.set_dry_run(t.bool())
+            } else if op == 1 {
+                ctrl.set_rules(draw_rules(mut t))
+            } else {
+                let hwnd: u64 = 0x4000 + t.uint_span(1, 3)
+                let snap = draw_snapshot(mut t, hwnd)
+                let cmds = evaluate(mut ctrl, snap)
+                if ctrl.dry_run && has_live_command(cmds) {
+                    return false
+                }
+                for cmd in cmds {
+                    if cmd is .ApplyPolicy { hwnd: h, .. } {
+                        let _ = applied_hwnds.insert(h)
+                    }
+                }
+            }
+        }
+        let restore = plan_shutdown_restore(mut ctrl)
+        if restore.len() != applied_hwnds.len() * 2 {
+            return false
+        }
+        for i in 1u64..=3u64 {
+            let h: u64 = 0x4000 + i
+            let need = applied_hwnds.contains(h)
+            let got_r = contains_cmd(restore, .RestoreTray { hwnd: h })
+            let got_n = contains_cmd(restore, .NotifyThemeChanged { hwnd: h })
+            if need != got_r || need != got_n {
+                return false
+            }
+        }
+        plan_shutdown_restore(mut ctrl).is_empty()
+    }
+}
+
+test "verify property: TranslucentTB importer and hex parser never trap on arbitrary ASCII strings" {
+    verify.property(
+        verify.TrialOptions { seed: 505, trials: 250, name: "importer_never_traps" },
+    ) { mut t =>
+        let len = t.uint_span(0, 48)
+        let buf = std.bytes.Bytes.with_capacity(len)
+        for _ in 0..len {
+            let b = t.uint_span(32, 126).to_u8()
+            buf.push_byte(b)
+        }
+        let s = buf.to_str() ?? ""
+        let _ = parse_hex_rgba(s)
+        let _ = try import_translucent_tb_json(s)
+        true
+    }
+}

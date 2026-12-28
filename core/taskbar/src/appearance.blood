@@ -1,0 +1,364 @@
+/// Taskbar accent styles, appearance definitions, and Win32 `ACCENT_POLICY` conversion.
+namespace bloodtoys.taskbar
+
+/// Win32 `WINDOWCOMPOSITIONATTRIB` identifier for `WCA_ACCENT_POLICY`.
+pub const WCA_ACCENT_POLICY: u32 = 19
+
+/// Win32 `ACCENT_STATE` value disabling custom composition (native Windows 11 taskbar).
+pub const ACCENT_DISABLED: u32 = 0
+
+/// Win32 `ACCENT_STATE` value for solid opaque color fill (`ACCENT_ENABLE_GRADIENT`).
+pub const ACCENT_ENABLE_GRADIENT: u32 = 1
+
+/// Win32 `ACCENT_STATE` value for transparent tinted/clear fill (`ACCENT_ENABLE_TRANSPARENTGRADIENT`).
+pub const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2
+
+/// Win32 `ACCENT_STATE` value for legacy blur-behind (`ACCENT_ENABLE_BLURBEHIND`).
+pub const ACCENT_ENABLE_BLURBEHIND: u32 = 3
+
+/// Win32 `ACCENT_STATE` value for Fluent Acrylic blur (`ACCENT_ENABLE_ACRYLICBLURBEHIND`).
+pub const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4
+
+/// Win32 `ACCENT_STATE` sentinel for invalid policy state (`ACCENT_INVALID_STATE`).
+pub const ACCENT_INVALID_STATE: u32 = 5
+
+/// Win32 `ACCENT_POLICY.AccentFlags`: no extra flags.
+pub const ACCENT_FLAG_NONE: u32 = 0x0000_0000
+
+/// Win32 `ACCENT_POLICY.AccentFlags`: apply `GradientColor` tint.
+pub const ACCENT_FLAG_USE_GRADIENT: u32 = 0x0000_0002
+
+/// Win32 `ACCENT_POLICY.AccentFlags`: draw left border.
+pub const ACCENT_FLAG_DRAW_LEFT_BORDER: u32 = 0x0000_0020
+
+/// Win32 `ACCENT_POLICY.AccentFlags`: draw top border (Windows 11 taskbar top line).
+pub const ACCENT_FLAG_DRAW_TOP_BORDER: u32 = 0x0000_0040
+
+/// Win32 `ACCENT_POLICY.AccentFlags`: draw right border.
+pub const ACCENT_FLAG_DRAW_RIGHT_BORDER: u32 = 0x0000_0080
+
+/// Win32 `ACCENT_POLICY.AccentFlags`: draw bottom border.
+pub const ACCENT_FLAG_DRAW_BOTTOM_BORDER: u32 = 0x0000_0100
+
+/// Win32 `ACCENT_POLICY.AccentFlags`: draw all four borders.
+pub const ACCENT_FLAG_DRAW_ALL_BORDERS: u32 = 0x0000_01E0
+
+/// Minimum alpha required by Windows 11 DWM so `ACCENT_ENABLE_ACRYLICBLURBEHIND` is not dropped.
+pub const ACRYLIC_MIN_ALPHA: u8 = 1
+
+/// High-level TranslucentTB-compatible taskbar composition style.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AccentStyle {
+    /// Native Windows 11 taskbar appearance (`ACCENT_DISABLED`).
+    Normal
+    /// Solid opaque tint (`ACCENT_ENABLE_GRADIENT`).
+    Opaque
+    /// Fully transparent or tinted translucent fill (`ACCENT_ENABLE_TRANSPARENTGRADIENT`).
+    Clear
+    /// Classic DWM blur-behind (`ACCENT_ENABLE_BLURBEHIND`).
+    Blur
+    /// Windows 11 Fluent Acrylic blur with minimum alpha safety (`ACCENT_ENABLE_ACRYLICBLURBEHIND`).
+    Acrylic
+}
+
+/// Returns the Win32 `ACCENT_STATE` discriminant corresponding to `style`.
+pub fn AccentStyle.to_accent_state(style: AccentStyle) -> u32 {
+    match style {
+        .Normal => ACCENT_DISABLED
+        .Opaque => ACCENT_ENABLE_GRADIENT
+        .Clear => ACCENT_ENABLE_TRANSPARENTGRADIENT
+        .Blur => ACCENT_ENABLE_BLURBEHIND
+        .Acrylic => ACCENT_ENABLE_ACRYLICBLURBEHIND
+    }
+}
+
+/// Returns the lowercase TranslucentTB config token for `style`.
+pub fn AccentStyle.as_name(style: AccentStyle) -> str {
+    match style {
+        .Normal => "normal"
+        .Opaque => "opaque"
+        .Clear => "clear"
+        .Blur => "blur"
+        .Acrylic => "acrylic"
+    }
+}
+
+/// Parses a TranslucentTB accent token (ASCII case-insensitive) into an `AccentStyle`.
+pub fn AccentStyle.from_name(name: str) -> Option<AccentStyle> {
+    let trimmed = name.trim()
+    if ascii_eq_ignore_case(trimmed, "normal") { return .Some(.Normal) }
+    if ascii_eq_ignore_case(trimmed, "opaque") { return .Some(.Opaque) }
+    if ascii_eq_ignore_case(trimmed, "clear") { return .Some(.Clear) }
+    if ascii_eq_ignore_case(trimmed, "blur") { return .Some(.Blur) }
+    if ascii_eq_ignore_case(trimmed, "acrylic") { return .Some(.Acrylic) }
+    .None
+}
+
+/// Desired taskbar appearance for a rule state or custom override.
+/// `color_rgba` is packed in `0xRRGGBBAA` order.
+@derive(Copy, Eq, Hash, Show)
+pub struct TaskbarAppearance {
+    pub style: AccentStyle = .Clear
+    pub color_rgba: u32 = 0x0000_0000
+    pub show_line: bool = false
+    pub use_system_accent: bool = false
+}
+
+/// Returns a native Windows 11 taskbar appearance (`Normal`).
+pub fn TaskbarAppearance.normal() -> TaskbarAppearance {
+    TaskbarAppearance {
+        style: .Normal
+        color_rgba: 0x0000_0000
+        show_line: false
+        use_system_accent: false
+    }
+}
+
+/// Returns a fully transparent OLED-safe clear taskbar appearance (`Clear`, `#00000000`).
+pub fn TaskbarAppearance.clear() -> TaskbarAppearance {
+    TaskbarAppearance {
+        style: .Clear
+        color_rgba: 0x0000_0000
+        show_line: false
+        use_system_accent: false
+    }
+}
+
+/// Returns a solid opaque taskbar appearance tinted with `color_rgba` (`0xRRGGBBAA`).
+pub fn TaskbarAppearance.opaque(color_rgba: u32) -> TaskbarAppearance {
+    TaskbarAppearance {
+        style: .Opaque
+        color_rgba
+        show_line: false
+        use_system_accent: false
+    }
+}
+
+/// Returns a blur-behind taskbar appearance tinted with `color_rgba` (`0xRRGGBBAA`).
+pub fn TaskbarAppearance.blur(color_rgba: u32) -> TaskbarAppearance {
+    TaskbarAppearance {
+        style: .Blur
+        color_rgba
+        show_line: false
+        use_system_accent: false
+    }
+}
+
+/// Returns a Fluent Acrylic taskbar appearance tinted with `color_rgba` (`0xRRGGBBAA`).
+pub fn TaskbarAppearance.acrylic(color_rgba: u32) -> TaskbarAppearance {
+    TaskbarAppearance {
+        style: .Acrylic
+        color_rgba
+        show_line: false
+        use_system_accent: false
+    }
+}
+
+/// Returns a copy of `a` with `show_line` updated.
+pub fn TaskbarAppearance.with_line(a: TaskbarAppearance, show_line: bool) -> TaskbarAppearance {
+    TaskbarAppearance { show_line, ..a }
+}
+
+/// Returns a copy of `a` with `use_system_accent` updated.
+pub fn TaskbarAppearance.with_system_accent(
+    a: TaskbarAppearance,
+    use_system_accent: bool,
+) -> TaskbarAppearance {
+    TaskbarAppearance { use_system_accent, ..a }
+}
+
+/// Converts `a` into a Win32 `AccentPolicySpec` using `system_accent_rgba` (`0xRRGGBBAA`) when enabled.
+pub fn TaskbarAppearance.to_policy_spec(
+    a: TaskbarAppearance,
+    system_accent_rgba: u32,
+) -> AccentPolicySpec {
+    appearance_to_policy(a, system_accent_rgba)
+}
+
+/// Pure Win32 `ACCENT_POLICY` payload values ready for `SetWindowCompositionAttribute`.
+@derive(Copy, Eq, Hash, Show)
+pub struct AccentPolicySpec {
+    pub accent_state: u32 = 0
+    pub accent_flags: u32 = 0
+    pub abgr_gradient_color: u32 = 0
+    pub animation_id: u32 = 0
+    pub show_line: bool = false
+}
+
+/// Returns the canonical `ACCENT_DISABLED` restore policy (`0, 0, 0, 0`).
+pub fn AccentPolicySpec.disabled() -> AccentPolicySpec {
+    AccentPolicySpec {
+        accent_state: ACCENT_DISABLED
+        accent_flags: ACCENT_FLAG_NONE
+        abgr_gradient_color: 0
+        animation_id: 0
+        show_line: false
+    }
+}
+
+/// Returns `true` when `p` represents `ACCENT_DISABLED` (native Windows taskbar).
+pub fn AccentPolicySpec.is_disabled(p: AccentPolicySpec) -> bool {
+    p.accent_state == ACCENT_DISABLED
+}
+
+/// Extracts the 8-bit alpha channel (`0xAA`) from `p.abgr_gradient_color` (`0xAABBGGRR`).
+pub fn AccentPolicySpec.alpha(p: AccentPolicySpec) -> u8 {
+    ((p.abgr_gradient_color >> 24) & 0xFF).to_u8()
+}
+
+/// Packs 8-bit RGBA components into `0xRRGGBBAA`.
+pub fn rgba_from_parts(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    (r.to_u32() << 24) | (g.to_u32() << 16) | (b.to_u32() << 8) | a.to_u32()
+}
+
+/// Converts `0xRRGGBBAA` to Win32 `ACCENT_POLICY.GradientColor` byte order (`0xAABBGGRR`).
+pub fn rgba_to_abgr(color_rgba: u32) -> u32 {
+    let r = (color_rgba >> 24) & 0xFF
+    let g = (color_rgba >> 16) & 0xFF
+    let b = (color_rgba >> 8) & 0xFF
+    let a = color_rgba & 0xFF
+    (a << 24) | (b << 16) | (g << 8) | r
+}
+
+/// Converts Win32 `0xAABBGGRR` back to `0xRRGGBBAA`.
+pub fn abgr_to_rgba(color_abgr: u32) -> u32 {
+    let r = color_abgr & 0xFF
+    let g = (color_abgr >> 8) & 0xFF
+    let b = (color_abgr >> 16) & 0xFF
+    let a = (color_abgr >> 24) & 0xFF
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+/// Converts `appearance` into a Win32 `AccentPolicySpec`, applying system accent resolution
+/// and the Windows 11 Acrylic non-zero alpha floor (`alpha >= 1`).
+pub fn appearance_to_policy(
+    appearance: TaskbarAppearance,
+    system_accent_rgba: u32,
+) -> AccentPolicySpec {
+    if appearance.style is .Normal {
+        return AccentPolicySpec.disabled()
+    }
+
+    let base_rgba = resolve_effective_rgba(appearance, system_accent_rgba)
+    let flags = ACCENT_FLAG_USE_GRADIENT | (if appearance.show_line {
+        ACCENT_FLAG_DRAW_TOP_BORDER
+    } else {
+        ACCENT_FLAG_NONE
+    })
+
+    let final_rgba = match appearance.style {
+        .Opaque => base_rgba | 0x0000_00FF
+        .Acrylic => enforce_acrylic_alpha_floor(base_rgba)
+        .Clear | .Blur | .Normal => base_rgba
+    }
+
+    AccentPolicySpec {
+        accent_state: appearance.style.to_accent_state()
+        accent_flags: flags
+        abgr_gradient_color: rgba_to_abgr(final_rgba)
+        animation_id: 0
+        show_line: appearance.show_line
+    }
+}
+
+/// Parses a hex RGBA color string (`#RRGGBBAA`, `RRGGBBAA`, `#RRGGBB`, `RRGGBB`, or `0xRRGGBBAA`).
+/// 6-digit RGB strings default to opaque alpha (`0xFF`). Never traps on malformed input.
+pub fn parse_hex_rgba(text: str) -> Option<u32> {
+    let trimmed = text.trim()
+    let len = trimmed.len()
+    let start: u64 = if len >= 1 && trimmed.byte(0) == '#' {
+        1
+    } else if len >= 2 && trimmed.byte(0) == '0' && (trimmed.byte(1) == 'x' || trimmed.byte(1) == 'X') {
+        2
+    } else {
+        0
+    }
+    let digits_len = len - start
+    if digits_len != 6 && digits_len != 8 {
+        return .None
+    }
+    let acc: u32 = 0
+    for i in start..len {
+        let .Some(nib) = hex_nibble(trimmed.byte(i)) else { return .None }
+        acc = (acc << 4) | nib.to_u32()
+    }
+    if digits_len == 6 {
+        .Some((acc << 8) | 0xFF)
+    } else {
+        .Some(acc)
+    }
+}
+
+/// Formats `color_rgba` (`0xRRGGBBAA`) as uppercase `#RRGGBBAA`.
+pub fn format_hex_rgba(color_rgba: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(9)
+    out.push_byte('#')
+    for shift_idx in 0u32..8u32 {
+        let shift: u32 = (7 - shift_idx) * 4
+        let nib = ((color_rgba >> shift) & 0xF).to_u8()
+        out.push_byte(hex_upper_char(nib))
+    }
+    out.to_str() ?? "#00000000"
+}
+
+priv fn resolve_effective_rgba(appearance: TaskbarAppearance, system_accent_rgba: u32) -> u32 {
+    if !appearance.use_system_accent {
+        return appearance.color_rgba
+    }
+    let configured_alpha = appearance.color_rgba & 0x0000_00FF
+    if configured_alpha != 0 {
+        (system_accent_rgba & 0xFFFF_FF00) | configured_alpha
+    } else {
+        system_accent_rgba
+    }
+}
+
+priv fn enforce_acrylic_alpha_floor(color_rgba: u32) -> u32 {
+    if (color_rgba & 0x0000_00FF) == 0 {
+        color_rgba | ACRYLIC_MIN_ALPHA.to_u32()
+    } else {
+        color_rgba
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some((b - 'a') + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some((b - 'A') + 10)
+    }
+    .None
+}
+
+priv fn hex_upper_char(nib: u8) -> u8 {
+    if nib < 10 {
+        '0' + nib
+    } else {
+        'A' + (nib - 10)
+    }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0..n {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}

@@ -1,0 +1,617 @@
+/// Dynamic multi-monitor taskbar state machine, rule resolver, and safe controller.
+namespace bloodtoys.taskbar
+
+/// Built-in dynamic taskbar rule states ordered by precedence.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RuleState {
+    Fullscreen
+    StartOpened
+    SearchOpened
+    TaskViewOpened
+    MaximizedWindow
+    VisibleWindow
+    BatterySaver
+    Desktop
+}
+
+/// Returns a concise human-readable label for `state`.
+pub fn RuleState.as_name(state: RuleState) -> str {
+    match state {
+        .Fullscreen => "fullscreen"
+        .StartOpened => "start_opened"
+        .SearchOpened => "search_opened"
+        .TaskViewOpened => "task_view_opened"
+        .MaximizedWindow => "maximized_window"
+        .VisibleWindow => "visible_window"
+        .BatterySaver => "battery_saver"
+        .Desktop => "desktop"
+    }
+}
+
+/// Scope restricting when a custom process/class override rule applies.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OverrideScope {
+    /// Applies whenever the foreground process/class matches (below shell/fullscreen states).
+    AnyWindow
+    /// Applies when `has_visible_window` is true and the foreground window matches.
+    VisibleWindow
+    /// Applies when `has_maximized_window` is true and the foreground window matches.
+    MaximizedWindow
+}
+
+/// Toggleable appearance rule for a dynamic desktop state.
+@derive(Copy, Eq, Hash, Show)
+pub struct StateRule {
+    pub enabled: bool = false
+    pub appearance: TaskbarAppearance = TaskbarAppearance {}
+}
+
+/// Constructs an enabled `StateRule` with `appearance`.
+pub fn StateRule.enabled_with(appearance: TaskbarAppearance) -> StateRule {
+    StateRule { enabled: true, appearance }
+}
+
+/// Constructs a disabled `StateRule` storing `appearance`.
+pub fn StateRule.disabled_with(appearance: TaskbarAppearance) -> StateRule {
+    StateRule { enabled: false, appearance }
+}
+
+/// Custom process-name or window-class override rule.
+/// Empty `process_name` or `window_class` acts as a wildcard on that dimension;
+/// at least one must be non-empty for the rule to match. Matching is ASCII case-insensitive.
+@derive(Eq, Show)
+pub struct WindowOverrideRule {
+    pub enabled: bool = true
+    pub scope: OverrideScope = .AnyWindow
+    pub process_name: str = ""
+    pub window_class: str = ""
+    pub appearance: TaskbarAppearance = TaskbarAppearance {}
+}
+
+/// Per-monitor snapshot of desktop and shell state supplied by the Win32 observer.
+@derive(Eq, Show)
+pub struct DesktopSnapshot {
+    pub monitor_id: u64 = 0
+    pub tray_hwnd: u64 = 0
+    pub has_visible_window: bool = false
+    pub has_maximized_window: bool = false
+    pub start_open: bool = false
+    pub search_open: bool = false
+    pub task_view_open: bool = false
+    pub fullscreen_active: bool = false
+    pub battery_saver: bool = false
+    pub foreground_process: str = ""
+    pub foreground_class: str = ""
+    pub system_accent_rgba: u32 = 0x0078_D4FF
+}
+
+/// Full dynamic taskbar rule set with per-state toggles, custom overrides, and priority order.
+@derive(Eq, Show)
+pub struct TaskbarRules {
+    pub desktop: TaskbarAppearance = TaskbarAppearance {}
+    pub visible_window: StateRule = StateRule {}
+    pub maximized_window: StateRule = StateRule {}
+    pub start_opened: StateRule = StateRule {}
+    pub search_opened: StateRule = StateRule {}
+    pub task_view_opened: StateRule = StateRule {}
+    pub battery_saver: StateRule = StateRule {}
+    pub fullscreen: StateRule = StateRule {}
+    pub priority_order: Vec<RuleState> = []
+    pub overrides: Vec<WindowOverrideRule> = []
+    pub ignored_processes: Vec<str> = []
+    pub ignored_classes: Vec<str> = []
+}
+
+/// Returns the default precedence order:
+/// `Fullscreen` > `Start` > `Search` > `TaskView` > `Maximized` > `VisibleWindow` > `BatterySaver` > `Desktop`.
+pub fn default_priority_order() -> Vec<RuleState> {
+    [
+        .Fullscreen,
+        .StartOpened,
+        .SearchOpened,
+        .TaskViewOpened,
+        .MaximizedWindow,
+        .VisibleWindow,
+        .BatterySaver,
+        .Desktop,
+    ]
+}
+
+/// Returns the default OLED-friendly BloodToys taskbar rules.
+pub fn TaskbarRules.default() -> TaskbarRules {
+    TaskbarRules {
+        desktop: TaskbarAppearance.clear()
+        visible_window: StateRule.disabled_with(TaskbarAppearance.clear())
+        maximized_window: StateRule.enabled_with(
+            TaskbarAppearance.acrylic(0x090A_0DCC).with_line(true),
+        )
+        start_opened: StateRule.enabled_with(TaskbarAppearance.normal().with_line(true))
+        search_opened: StateRule.enabled_with(TaskbarAppearance.normal().with_line(true))
+        task_view_opened: StateRule.enabled_with(TaskbarAppearance.normal().with_line(true))
+        battery_saver: StateRule.enabled_with(
+            TaskbarAppearance.opaque(0x090A_0DFF).with_line(true),
+        )
+        fullscreen: StateRule.enabled_with(TaskbarAppearance.normal())
+        priority_order: default_priority_order()
+        overrides: []
+        ignored_processes: []
+        ignored_classes: []
+    }
+}
+
+/// Result of resolving `TaskbarRules` against a `DesktopSnapshot`.
+@derive(Copy, Eq, Show)
+pub struct ResolvedAppearance {
+    pub state: RuleState
+    pub matched_override: bool
+    pub appearance: TaskbarAppearance
+    pub policy: AccentPolicySpec
+}
+
+/// Returns `true` if a window with `process_name` or `window_class` is in `rules`'s ignore lists.
+pub fn is_window_ignored(rules: TaskbarRules, process_name: str, window_class: str) -> bool {
+    if !process_name.is_empty() {
+        let base = path_basename(process_name)
+        for ignored in rules.ignored_processes {
+            if !ignored.is_empty() && matches_process_name(ignored, process_name, base) {
+                return true
+            }
+        }
+    }
+    if !window_class.is_empty() {
+        for ignored in rules.ignored_classes {
+            if !ignored.is_empty() && ascii_eq_ignore_case(ignored, window_class) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Resolves the winning state, appearance, and Win32 `AccentPolicySpec` for `snapshot`.
+pub fn resolve_appearance(rules: TaskbarRules, snapshot: DesktopSnapshot) -> ResolvedAppearance {
+    let fg_ignored = is_window_ignored(rules, snapshot.foreground_process, snapshot.foreground_class)
+    if rules.priority_order.is_empty() {
+        let fallback_order = default_priority_order()
+        return resolve_with_order(rules, snapshot, fallback_order, fg_ignored)
+    }
+    resolve_with_order(rules, snapshot, rules.priority_order, fg_ignored)
+}
+
+/// Execution mode for `TaskbarController`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ExecutionMode {
+    /// Observe-only mode (`--safe-test` default): emits `LogDryRun`, never mutates live trays.
+    ObserveOnly
+    /// Live mode (`--live-taskbar`): emits `ApplyPolicy` and tracks trays for shutdown restore.
+    Live
+}
+
+/// Minimal Win32 command emitted by `TaskbarController`.
+@derive(Copy, Eq, Hash, Show)
+pub enum TaskbarCommand {
+    /// Apply `policy` to `hwnd` via `SetWindowCompositionAttribute(WCA_ACCENT_POLICY)`.
+    ApplyPolicy { hwnd: u64, policy: AccentPolicySpec }
+    /// Restore `hwnd` to `ACCENT_DISABLED` (`0`).
+    RestoreTray { hwnd: u64 }
+    /// Notify Explorer/DWM via non-blocking `SendMessageTimeoutW` (`WM_THEMECHANGED` + `WM_DWMCOMPOSITIONCHANGED`).
+    NotifyThemeChanged { hwnd: u64 }
+    /// Dry-run observe-only telemetry (no OS mutation).
+    LogDryRun { hwnd: u64, policy: AccentPolicySpec }
+}
+
+/// Pure stateful tracker holding per-tray last applied policies, modified HWNDs, and dry-run safety.
+pub struct TaskbarController {
+    pub rules: TaskbarRules
+    pub dry_run: bool = true
+    priv last_policies: Map<u64, AccentPolicySpec> = Map.new()
+    priv last_states: Map<u64, RuleState> = Map.new()
+    priv modified_hwnds: Vec<u64> = []
+    priv modified_set: Set<u64> = Set.new()
+}
+
+/// Creates a `TaskbarController` with explicit `rules` and `dry_run` flag.
+pub fn TaskbarController.new(move rules: TaskbarRules, dry_run: bool) -> TaskbarController {
+    TaskbarController {
+        rules
+        dry_run
+        last_policies: Map.new()
+        last_states: Map.new()
+        modified_hwnds: []
+        modified_set: Set.new()
+    }
+}
+
+/// Creates a safe-by-default observe-only (`dry_run: true`) controller.
+pub fn TaskbarController.new_dry_run(move rules: TaskbarRules) -> TaskbarController {
+    TaskbarController.new(move rules, true)
+}
+
+/// Creates a live (`dry_run: false`) controller that emits `ApplyPolicy` and tracks restore state.
+pub fn TaskbarController.new_live(move rules: TaskbarRules) -> TaskbarController {
+    TaskbarController.new(move rules, false)
+}
+
+/// Creates a controller configured for `mode`.
+pub fn TaskbarController.with_mode(
+    move rules: TaskbarRules,
+    mode: ExecutionMode,
+) -> TaskbarController {
+    let dry_run = mode is .ObserveOnly
+    TaskbarController.new(move rules, dry_run)
+}
+
+/// Returns the current `ExecutionMode` of `ctrl`.
+pub fn TaskbarController.mode(ctrl: TaskbarController) -> ExecutionMode {
+    if ctrl.dry_run { .ObserveOnly } else { .Live }
+}
+
+/// Switches `dry_run` mode. Clears cached last-seen policies on mode changes so switching from
+/// observe-only to live applies immediately, while preserving `modified_hwnds` for shutdown restore.
+pub fn TaskbarController.set_dry_run(mut ctrl: TaskbarController, dry_run: bool) {
+    if ctrl.dry_run != dry_run {
+        ctrl.dry_run = dry_run
+        ctrl.last_policies = Map.new()
+        ctrl.last_states = Map.new()
+    }
+}
+
+/// Switches execution mode between `ObserveOnly` and `Live`.
+pub fn TaskbarController.set_mode(mut ctrl: TaskbarController, mode: ExecutionMode) {
+    ctrl.set_dry_run(mode is .ObserveOnly)
+}
+
+/// Replaces `ctrl.rules`; the next `evaluate` emits minimal dirty-diff updates for changed trays.
+pub fn TaskbarController.set_rules(mut ctrl: TaskbarController, move rules: TaskbarRules) {
+    ctrl.rules = rules
+}
+
+/// Drops cached per-tray policies (e.g. after Explorer restarts) while retaining restore tracking.
+pub fn TaskbarController.invalidate_cache(mut ctrl: TaskbarController) {
+    ctrl.last_policies = Map.new()
+    ctrl.last_states = Map.new()
+}
+
+/// Removes a destroyed tray HWND from cache and restore tracking.
+pub fn TaskbarController.remove_stale_tray(mut ctrl: TaskbarController, hwnd: u64) {
+    let _ = ctrl.last_policies.remove(hwnd)
+    let _ = ctrl.last_states.remove(hwnd)
+    if ctrl.modified_set.remove(hwnd) {
+        let kept: Vec<u64> = []
+        for h in ctrl.modified_hwnds {
+            if h != hwnd {
+                kept.push(h)
+            }
+        }
+        ctrl.modified_hwnds = kept
+    }
+}
+
+/// Returns the last policy applied or observed for `hwnd`, if any.
+pub fn TaskbarController.last_policy(
+    ctrl: TaskbarController,
+    hwnd: u64,
+) -> Option<AccentPolicySpec> {
+    ctrl.last_policies.get_cloned(hwnd)
+}
+
+/// Returns the last resolved `RuleState` for `hwnd`, if any.
+pub fn TaskbarController.last_state(ctrl: TaskbarController, hwnd: u64) -> Option<RuleState> {
+    ctrl.last_states.get_cloned(hwnd)
+}
+
+/// Returns `true` if BloodToys has emitted a live policy mutation for `hwnd` since last restore.
+pub fn TaskbarController.is_modified(ctrl: TaskbarController, hwnd: u64) -> bool {
+    ctrl.modified_set.contains(hwnd)
+}
+
+/// Returns the number of tray HWNDs awaiting restoration on shutdown.
+pub fn TaskbarController.modified_count(ctrl: TaskbarController) -> u64 {
+    ctrl.modified_hwnds.len()
+}
+
+/// Borrows the ordered slice of tray HWNDs modified by BloodToys in this session.
+pub fn TaskbarController.modified_hwnds_view(ctrl: TaskbarController) -> [u64] {
+    ctrl.modified_hwnds.view_of()
+}
+
+/// Method alias for `evaluate(mut ctrl, snapshot)`.
+pub fn TaskbarController.evaluate(
+    mut ctrl: TaskbarController,
+    snapshot: DesktopSnapshot,
+) -> Vec<TaskbarCommand> {
+    evaluate(mut ctrl, snapshot)
+}
+
+/// Method alias for `evaluate_batch(mut ctrl, snapshots)`.
+pub fn TaskbarController.evaluate_batch(
+    mut ctrl: TaskbarController,
+    snapshots: [DesktopSnapshot],
+) -> Vec<TaskbarCommand> {
+    evaluate_batch(mut ctrl, snapshots)
+}
+
+/// Method alias for `plan_shutdown_restore(mut ctrl)`.
+pub fn TaskbarController.plan_shutdown_restore(
+    mut ctrl: TaskbarController,
+) -> Vec<TaskbarCommand> {
+    plan_shutdown_restore(mut ctrl)
+}
+
+/// Evaluates `snapshot` against `ctrl.rules` and emits minimal dirty-diff commands for its tray HWND.
+///
+/// Guarantees:
+/// - `tray_hwnd == 0` emits zero commands.
+/// - Unchanged resolved `AccentPolicySpec` emits zero commands.
+/// - `dry_run == true` emits only `LogDryRun` and never mutates `modified_hwnds` or emits live commands.
+pub fn evaluate(mut ctrl: TaskbarController, snapshot: DesktopSnapshot) -> Vec<TaskbarCommand> {
+    let hwnd = snapshot.tray_hwnd
+    if hwnd == 0 {
+        return []
+    }
+
+    let resolved = resolve_appearance(ctrl.rules, snapshot)
+    let policy = resolved.policy
+
+    if ctrl.last_policies.get_view(hwnd) is .Some(prev) && prev == policy {
+        ctrl.last_states.insert(hwnd, resolved.state)
+        return []
+    }
+
+    ctrl.last_policies.insert(hwnd, policy)
+    ctrl.last_states.insert(hwnd, resolved.state)
+
+    if ctrl.dry_run {
+        return [TaskbarCommand.LogDryRun { hwnd, policy }]
+    }
+
+    if policy.is_disabled() {
+        if !ctrl.modified_set.contains(hwnd) {
+            return []
+        }
+        return [
+            TaskbarCommand.RestoreTray { hwnd },
+            TaskbarCommand.NotifyThemeChanged { hwnd },
+        ]
+    }
+
+    if ctrl.modified_set.insert(hwnd) {
+        ctrl.modified_hwnds.push(hwnd)
+    }
+    [TaskbarCommand.ApplyPolicy { hwnd, policy }]
+}
+
+/// Evaluates a slice of per-monitor snapshots in order and concatenates emitted commands.
+pub fn evaluate_batch(
+    mut ctrl: TaskbarController,
+    snapshots: [DesktopSnapshot],
+) -> Vec<TaskbarCommand> {
+    let out: Vec<TaskbarCommand> = []
+    for i in 0..snapshots.len() {
+        let step = evaluate(mut ctrl, snapshots[i])
+        out.append_copy(step)
+    }
+    out
+}
+
+/// Idempotently plans shutdown restoration for every tray HWND actually modified by BloodToys.
+/// Emits `RestoreTray` (`ACCENT_DISABLED`) followed by `NotifyThemeChanged` per modified HWND,
+/// then clears all tracked state so repeated shutdown calls emit `[]`.
+pub fn plan_shutdown_restore(mut ctrl: TaskbarController) -> Vec<TaskbarCommand> {
+    let count = ctrl.modified_hwnds.len()
+    let cmds: Vec<TaskbarCommand> = Vec.with_capacity(count * 2)
+    for hwnd in ctrl.modified_hwnds {
+        cmds.push(TaskbarCommand.RestoreTray { hwnd })
+        cmds.push(TaskbarCommand.NotifyThemeChanged { hwnd })
+    }
+    ctrl.modified_hwnds.clear()
+    ctrl.modified_set = Set.new()
+    ctrl.last_policies = Map.new()
+    ctrl.last_states = Map.new()
+    cmds
+}
+
+priv fn resolve_with_order(
+    rules: TaskbarRules,
+    snapshot: DesktopSnapshot,
+    order: [RuleState],
+    fg_ignored: bool,
+) -> ResolvedAppearance {
+    for i in 0..order.len() {
+        let slot = order[i]
+        match slot {
+            .Fullscreen => {
+                if snapshot.fullscreen_active && rules.fullscreen.enabled {
+                    return build_resolved(.Fullscreen, false, rules.fullscreen.appearance, snapshot)
+                }
+            }
+            .StartOpened => {
+                if snapshot.start_open && rules.start_opened.enabled {
+                    return build_resolved(.StartOpened, false, rules.start_opened.appearance, snapshot)
+                }
+            }
+            .SearchOpened => {
+                if snapshot.search_open && rules.search_opened.enabled {
+                    return build_resolved(.SearchOpened, false, rules.search_opened.appearance, snapshot)
+                }
+            }
+            .TaskViewOpened => {
+                if snapshot.task_view_open && rules.task_view_opened.enabled {
+                    return build_resolved(
+                        .TaskViewOpened,
+                        false,
+                        rules.task_view_opened.appearance,
+                        snapshot,
+                    )
+                }
+            }
+            .MaximizedWindow => {
+                if snapshot.has_maximized_window {
+                    if !fg_ignored {
+                        if find_override(rules.overrides, .MaximizedWindow, snapshot) is .Some(app) {
+                            return build_resolved(.MaximizedWindow, true, app, snapshot)
+                        }
+                        if find_override(rules.overrides, .AnyWindow, snapshot) is .Some(app) {
+                            return build_resolved(.MaximizedWindow, true, app, snapshot)
+                        }
+                    }
+                    if rules.maximized_window.enabled {
+                        return build_resolved(
+                            .MaximizedWindow,
+                            false,
+                            rules.maximized_window.appearance,
+                            snapshot,
+                        )
+                    }
+                }
+            }
+            .VisibleWindow => {
+                if snapshot.has_visible_window {
+                    if !fg_ignored {
+                        if find_override(rules.overrides, .VisibleWindow, snapshot) is .Some(app) {
+                            return build_resolved(.VisibleWindow, true, app, snapshot)
+                        }
+                        if find_override(rules.overrides, .AnyWindow, snapshot) is .Some(app) {
+                            return build_resolved(.VisibleWindow, true, app, snapshot)
+                        }
+                    }
+                    if rules.visible_window.enabled {
+                        return build_resolved(
+                            .VisibleWindow,
+                            false,
+                            rules.visible_window.appearance,
+                            snapshot,
+                        )
+                    }
+                }
+            }
+            .BatterySaver => {
+                if snapshot.battery_saver && rules.battery_saver.enabled {
+                    return build_resolved(.BatterySaver, false, rules.battery_saver.appearance, snapshot)
+                }
+            }
+            .Desktop => {
+                if !fg_ignored {
+                    if find_override(rules.overrides, .AnyWindow, snapshot) is .Some(app) {
+                        return build_resolved(.Desktop, true, app, snapshot)
+                    }
+                }
+                return build_resolved(.Desktop, false, rules.desktop, snapshot)
+            }
+        }
+    }
+
+    if !fg_ignored {
+        if find_override(rules.overrides, .AnyWindow, snapshot) is .Some(app) {
+            return build_resolved(.Desktop, true, app, snapshot)
+        }
+    }
+    build_resolved(.Desktop, false, rules.desktop, snapshot)
+}
+
+priv fn build_resolved(
+    state: RuleState,
+    matched_override: bool,
+    appearance: TaskbarAppearance,
+    snapshot: DesktopSnapshot,
+) -> ResolvedAppearance {
+    let policy = appearance_to_policy(appearance, snapshot.system_accent_rgba)
+    ResolvedAppearance {
+        state
+        matched_override
+        appearance
+        policy
+    }
+}
+
+priv fn find_override(
+    overrides: [WindowOverrideRule],
+    scope: OverrideScope,
+    snapshot: DesktopSnapshot,
+) -> Option<TaskbarAppearance> {
+    let base_proc = path_basename(snapshot.foreground_process)
+    for i in 0..overrides.len() {
+        let rule = overrides[i]
+        if !rule.enabled || rule.scope != scope {
+            continue
+        }
+        if override_matches(rule, snapshot.foreground_process, base_proc, snapshot.foreground_class) {
+            return .Some(rule.appearance)
+        }
+    }
+    .None
+}
+
+priv fn override_matches(
+    rule: WindowOverrideRule,
+    fg_proc: str,
+    fg_proc_base: str,
+    fg_class: str,
+) -> bool {
+    let has_proc = !rule.process_name.is_empty()
+    let has_class = !rule.window_class.is_empty()
+    if !has_proc && !has_class {
+        return false
+    }
+    if has_proc && !matches_process_name(rule.process_name, fg_proc, fg_proc_base) {
+        return false
+    }
+    if has_class && !ascii_eq_ignore_case(rule.window_class, fg_class) {
+        return false
+    }
+    true
+}
+
+priv fn matches_process_name(pattern: str, full_proc: str, base_proc: str) -> bool {
+    if full_proc.is_empty() {
+        return false
+    }
+    if pattern_has_separator(pattern) {
+        ascii_eq_ignore_case(pattern, full_proc)
+    } else {
+        ascii_eq_ignore_case(pattern, base_proc)
+    }
+}
+
+priv fn pattern_has_separator(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b == '/' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_basename(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    for i in 0..n {
+        let b = path.byte(i)
+        if b == '\\' || b == '/' {
+            start = i + 1
+        }
+    }
+    if start == 0 {
+        path.clone()
+    } else if start >= n {
+        ""
+    } else {
+        let tail: view str = path[start..]
+        tail.to_owned()
+    }
+}
+
+priv fn controller_seed_tray(
+    mut ctrl: TaskbarController,
+    hwnd: u64,
+    last_policy: Option<AccentPolicySpec>,
+    modified: bool,
+) {
+    if last_policy is .Some(p) {
+        ctrl.last_policies.insert(hwnd, p)
+    }
+    if modified && ctrl.modified_set.insert(hwnd) {
+        ctrl.modified_hwnds.push(hwnd)
+    }
+}

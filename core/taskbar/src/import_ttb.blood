@@ -1,0 +1,549 @@
+/// Read-only TranslucentTB `settings.json` importer built on `std.json.Cursor`.
+namespace bloodtoys.taskbar
+
+/// Category of failure produced while importing a TranslucentTB `settings.json` payload.
+@derive(Copy, Eq, Hash, Show)
+pub enum ImportErrorKind {
+    InvalidJson
+    ExpectedObject
+    InvalidAccent
+    InvalidColor
+    InvalidFieldType
+}
+
+/// Recoverable error raised by `import_translucent_tb_json`.
+@derive(Eq, Show)
+pub struct ImportError {
+    pub kind: ImportErrorKind
+    pub field: str = ""
+    pub detail: str = ""
+}
+
+/// Parses a TranslucentTB `settings.json` string into `TaskbarRules`, merging onto
+/// `TaskbarRules.default()`. Unknown or missing fields are ignored safely without trapping.
+pub fn import_translucent_tb_json(json: str) -> TaskbarRules fails { ImportError } {
+    import_translucent_tb_json_into(json, TaskbarRules.default())?
+}
+
+/// Parses a TranslucentTB `settings.json` string and layers recognized settings onto `base`.
+/// Strips a leading UTF-8 BOM if present (common when edited in Windows Notepad).
+pub fn import_translucent_tb_json_into(
+    json: str,
+    base: TaskbarRules,
+) -> TaskbarRules fails { ImportError } {
+    let payload: view str = strip_utf8_bom(json)
+    let root = std.json.Cursor.new(payload)
+    let root_kind = cursor_kind(root, "$")?
+    if !(root_kind is .Object) {
+        fail ImportError {
+            kind: .ExpectedObject
+            field: "$"
+            detail: "TranslucentTB settings root must be a JSON object"
+        }
+    }
+
+    let rules = base.clone()
+    let it = root
+    loop {
+        let next = cursor_next_field(mut it, "$")?
+        let .Some(f) = next else { break }
+
+        if f.key_eq("desktop_appearance") {
+            let vkind = cursor_kind(f.value, "desktop_appearance")?
+            if !(vkind is .Null) {
+                rules.desktop = parse_appearance_obj(f.value, "desktop_appearance", rules.desktop)?
+            }
+        } else if f.key_eq("visible_window_appearance") {
+            let vkind = cursor_kind(f.value, "visible_window_appearance")?
+            if !(vkind is .Null) {
+                rules.visible_window = parse_state_rule_obj(
+                    f.value,
+                    "visible_window_appearance",
+                    rules.visible_window,
+                    .VisibleWindow,
+                    mut rules.overrides,
+                )?
+            }
+        } else if f.key_eq("maximized_window_appearance") {
+            let vkind = cursor_kind(f.value, "maximized_window_appearance")?
+            if !(vkind is .Null) {
+                rules.maximized_window = parse_state_rule_obj(
+                    f.value,
+                    "maximized_window_appearance",
+                    rules.maximized_window,
+                    .MaximizedWindow,
+                    mut rules.overrides,
+                )?
+            }
+        } else if f.key_eq("start_opened_appearance") {
+            let vkind = cursor_kind(f.value, "start_opened_appearance")?
+            if !(vkind is .Null) {
+                rules.start_opened = parse_simple_state_rule_obj(
+                    f.value,
+                    "start_opened_appearance",
+                    rules.start_opened,
+                )?
+            }
+        } else if f.key_eq("search_opened_appearance") {
+            let vkind = cursor_kind(f.value, "search_opened_appearance")?
+            if !(vkind is .Null) {
+                rules.search_opened = parse_simple_state_rule_obj(
+                    f.value,
+                    "search_opened_appearance",
+                    rules.search_opened,
+                )?
+            }
+        } else if f.key_eq("task_view_opened_appearance") {
+            let vkind = cursor_kind(f.value, "task_view_opened_appearance")?
+            if !(vkind is .Null) {
+                rules.task_view_opened = parse_simple_state_rule_obj(
+                    f.value,
+                    "task_view_opened_appearance",
+                    rules.task_view_opened,
+                )?
+            }
+        } else if f.key_eq("battery_saver_appearance") {
+            let vkind = cursor_kind(f.value, "battery_saver_appearance")?
+            if !(vkind is .Null) {
+                rules.battery_saver = parse_simple_state_rule_obj(
+                    f.value,
+                    "battery_saver_appearance",
+                    rules.battery_saver,
+                )?
+            }
+        } else if f.key_eq("fullscreen_appearance") {
+            let vkind = cursor_kind(f.value, "fullscreen_appearance")?
+            if !(vkind is .Null) {
+                rules.fullscreen = parse_simple_state_rule_obj(
+                    f.value,
+                    "fullscreen_appearance",
+                    rules.fullscreen,
+                )?
+            }
+        } else if f.key_eq("ignored_windows") {
+            let vkind = cursor_kind(f.value, "ignored_windows")?
+            if !(vkind is .Null) {
+                parse_ignored_windows(
+                    f.value,
+                    mut rules.ignored_processes,
+                    mut rules.ignored_classes,
+                )?
+            }
+        }
+    }
+
+    if !it.at_end() {
+        fail ImportError {
+            kind: .InvalidJson
+            field: "$"
+            detail: "trailing tokens after JSON root object"
+        }
+    }
+
+    rules
+}
+
+priv fn parse_appearance_obj(
+    c: std.json.Cursor,
+    field: str,
+    base: TaskbarAppearance,
+) -> TaskbarAppearance fails { ImportError } {
+    let kind = cursor_kind(c, field)?
+    if !(kind is .Object) {
+        fail ImportError {
+            kind: .ExpectedObject
+            field: field.clone()
+            detail: "appearance block must be a JSON object"
+        }
+    }
+    let out = base
+    let it = c
+    loop {
+        let next = cursor_next_field(mut it, field)?
+        let .Some(f) = next else { break }
+        apply_appearance_field(mut out, f, field)?
+    }
+    out
+}
+
+priv fn parse_simple_state_rule_obj(
+    c: std.json.Cursor,
+    field: str,
+    base: StateRule,
+) -> StateRule fails { ImportError } {
+    let kind = cursor_kind(c, field)?
+    if !(kind is .Object) {
+        fail ImportError {
+            kind: .ExpectedObject
+            field: field.clone()
+            detail: "state appearance block must be a JSON object"
+        }
+    }
+    let enabled = base.enabled
+    let app = base.appearance
+    let it = c
+    loop {
+        let next = cursor_next_field(mut it, field)?
+        let .Some(f) = next else { break }
+        if f.key_eq("enabled") {
+            let ek = cursor_kind(f.value, "$field.enabled")?
+            if !(ek is .Null) {
+                enabled = cursor_as_bool(f.value, "$field.enabled")?
+            }
+        } else {
+            apply_appearance_field(mut app, f, field)?
+        }
+    }
+    StateRule { enabled, appearance: app }
+}
+
+priv fn parse_state_rule_obj(
+    c: std.json.Cursor,
+    field: str,
+    base: StateRule,
+    scope: OverrideScope,
+    mut overrides: Vec<WindowOverrideRule>,
+) -> StateRule fails { ImportError } {
+    let kind = cursor_kind(c, field)?
+    if !(kind is .Object) {
+        fail ImportError {
+            kind: .ExpectedObject
+            field: field.clone()
+            detail: "state appearance block must be a JSON object"
+        }
+    }
+    let enabled = base.enabled
+    let app = base.appearance
+    let rules_cursor: Option<std.json.Cursor> = .None
+    let it = c
+    loop {
+        let next = cursor_next_field(mut it, field)?
+        let .Some(f) = next else { break }
+        if f.key_eq("enabled") {
+            let ek = cursor_kind(f.value, "$field.enabled")?
+            if !(ek is .Null) {
+                enabled = cursor_as_bool(f.value, "$field.enabled")?
+            }
+        } else if f.key_eq("rules") {
+            let rk = cursor_kind(f.value, "$field.rules")?
+            if !(rk is .Null) {
+                rules_cursor = .Some(f.value)
+            }
+        } else {
+            apply_appearance_field(mut app, f, field)?
+        }
+    }
+    if rules_cursor is .Some(rc) {
+        parse_rules_map(rc, "$field.rules", scope, app, mut overrides)?
+    }
+    StateRule { enabled, appearance: app }
+}
+
+priv fn apply_appearance_field(
+    mut app: TaskbarAppearance,
+    f: std.json.Field,
+    parent_field: str,
+) fails { ImportError } {
+    if f.key_eq("accent") {
+        let path = "$parent_field.accent"
+        let vk = cursor_kind(f.value, path)?
+        if !(vk is .Null) {
+            let raw = cursor_as_str(f.value, path)?
+            let .Some(style) = AccentStyle.from_name(raw) else {
+                fail ImportError {
+                    kind: .InvalidAccent
+                    field: path
+                    detail: "unknown TranslucentTB accent: '$raw'"
+                }
+            }
+            app.style = style
+        }
+    } else if f.key_eq("color") {
+        let path = "$parent_field.color"
+        let vk = cursor_kind(f.value, path)?
+        if !(vk is .Null) {
+            let raw = cursor_as_str(f.value, path)?
+            let .Some(rgba) = parse_hex_rgba(raw) else {
+                fail ImportError {
+                    kind: .InvalidColor
+                    field: path
+                    detail: "invalid hex RGBA color: '$raw'"
+                }
+            }
+            app.color_rgba = rgba
+        }
+    } else if f.key_eq("show_line") {
+        let path = "$parent_field.show_line"
+        let vk = cursor_kind(f.value, path)?
+        if !(vk is .Null) {
+            app.show_line = cursor_as_bool(f.value, path)?
+        }
+    } else if f.key_eq("use_system_accent") {
+        let path = "$parent_field.use_system_accent"
+        let vk = cursor_kind(f.value, path)?
+        if !(vk is .Null) {
+            app.use_system_accent = cursor_as_bool(f.value, path)?
+        }
+    }
+}
+
+priv fn parse_rules_map(
+    c: std.json.Cursor,
+    field: str,
+    scope: OverrideScope,
+    default_app: TaskbarAppearance,
+    mut overrides: Vec<WindowOverrideRule>,
+) fails { ImportError } {
+    let kind = cursor_kind(c, field)?
+    if !(kind is .Object) {
+        fail ImportError {
+            kind: .ExpectedObject
+            field: field.clone()
+            detail: "rules block must be a JSON object"
+        }
+    }
+    let it = c
+    loop {
+        let next = cursor_next_field(mut it, field)?
+        let .Some(f) = next else { break }
+        if f.key_eq("process_name") {
+            let vk = cursor_kind(f.value, "$field.process_name")?
+            if !(vk is .Null) {
+                parse_override_bucket(
+                    f.value,
+                    "$field.process_name",
+                    scope,
+                    true,
+                    default_app,
+                    mut overrides,
+                )?
+            }
+        } else if f.key_eq("window_class") {
+            let vk = cursor_kind(f.value, "$field.window_class")?
+            if !(vk is .Null) {
+                parse_override_bucket(
+                    f.value,
+                    "$field.window_class",
+                    scope,
+                    false,
+                    default_app,
+                    mut overrides,
+                )?
+            }
+        }
+    }
+}
+
+priv fn parse_override_bucket(
+    c: std.json.Cursor,
+    field: str,
+    scope: OverrideScope,
+    is_process: bool,
+    default_app: TaskbarAppearance,
+    mut overrides: Vec<WindowOverrideRule>,
+) fails { ImportError } {
+    let kind = cursor_kind(c, field)?
+    if !(kind is .Object) {
+        fail ImportError {
+            kind: .ExpectedObject
+            field: field.clone()
+            detail: "override bucket must be a JSON object"
+        }
+    }
+    let it = c
+    loop {
+        let next = cursor_next_field(mut it, field)?
+        let .Some(entry) = next else { break }
+        let key_name = field_key_str(entry, field)?
+        let entry_path = "$field.$key_name"
+        let vk = cursor_kind(entry.value, entry_path)?
+        if vk is .Null {
+            continue
+        }
+        let app = if vk is .Object {
+            parse_appearance_obj(entry.value, entry_path, default_app)?
+        } else if vk is .Str {
+            let raw = cursor_as_str(entry.value, entry_path)?
+            let .Some(style) = AccentStyle.from_name(raw) else {
+                fail ImportError {
+                    kind: .InvalidAccent
+                    field: entry_path
+                    detail: "unknown TranslucentTB accent: '$raw'"
+                }
+            }
+            TaskbarAppearance { style, ..default_app }
+        } else {
+            fail ImportError {
+                kind: .InvalidFieldType
+                field: entry_path
+                detail: "rule override value must be an appearance object or accent string"
+            }
+        }
+        if is_process {
+            overrides.push(WindowOverrideRule {
+                enabled: true
+                scope
+                process_name: key_name
+                window_class: ""
+                appearance: app
+            })
+        } else {
+            overrides.push(WindowOverrideRule {
+                enabled: true
+                scope
+                process_name: ""
+                window_class: key_name
+                appearance: app
+            })
+        }
+    }
+}
+
+priv fn parse_ignored_windows(
+    c: std.json.Cursor,
+    mut ignored_processes: Vec<str>,
+    mut ignored_classes: Vec<str>,
+) fails { ImportError } {
+    let kind = cursor_kind(c, "ignored_windows")?
+    if !(kind is .Object) {
+        fail ImportError {
+            kind: .ExpectedObject
+            field: "ignored_windows"
+            detail: "ignored_windows must be a JSON object"
+        }
+    }
+    let it = c
+    loop {
+        let next = cursor_next_field(mut it, "ignored_windows")?
+        let .Some(f) = next else { break }
+        if f.key_eq("process_name") {
+            let vk = cursor_kind(f.value, "ignored_windows.process_name")?
+            if !(vk is .Null) {
+                parse_str_array(f.value, "ignored_windows.process_name", mut ignored_processes)?
+            }
+        } else if f.key_eq("window_class") {
+            let vk = cursor_kind(f.value, "ignored_windows.window_class")?
+            if !(vk is .Null) {
+                parse_str_array(f.value, "ignored_windows.window_class", mut ignored_classes)?
+            }
+        }
+    }
+}
+
+priv fn parse_str_array(
+    c: std.json.Cursor,
+    field: str,
+    mut out: Vec<str>,
+) fails { ImportError } {
+    let kind = cursor_kind(c, field)?
+    if !(kind is .Array) {
+        fail ImportError {
+            kind: .InvalidFieldType
+            field: field.clone()
+            detail: "expected a JSON array of strings"
+        }
+    }
+    let it = c
+    loop {
+        let next = cursor_next_elem(mut it, field)?
+        let .Some(elem) = next else { break }
+        let ek = cursor_kind(elem, field)?
+        if ek is .Null {
+            continue
+        }
+        let s = cursor_as_str(elem, field)?
+        if !s.is_empty() {
+            out.push(s)
+        }
+    }
+}
+
+priv fn cursor_kind(c: std.json.Cursor, field: str) -> std.json.Kind fails { ImportError } {
+    c.kind() catch {
+        e => fail ImportError {
+            kind: .InvalidJson
+            field: field.clone()
+            detail: e.format()
+        }
+    }
+}
+
+priv fn cursor_next_field(
+    mut c: std.json.Cursor,
+    field: str,
+) -> Option<std.json.Field> fails { ImportError } {
+    c.next_field() catch {
+        e => fail ImportError {
+            kind: .InvalidJson
+            field: field.clone()
+            detail: e.format()
+        }
+    }
+}
+
+priv fn cursor_next_elem(
+    mut c: std.json.Cursor,
+    field: str,
+) -> Option<std.json.Cursor> fails { ImportError } {
+    c.next_elem() catch {
+        e => fail ImportError {
+            kind: .InvalidJson
+            field: field.clone()
+            detail: e.format()
+        }
+    }
+}
+
+priv fn cursor_as_str(c: std.json.Cursor, field: str) -> str fails { ImportError } {
+    let kind = cursor_kind(c, field)?
+    if !(kind is .Str) {
+        fail ImportError {
+            kind: .InvalidFieldType
+            field: field.clone()
+            detail: "expected JSON string"
+        }
+    }
+    c.as_str() catch {
+        e => fail ImportError {
+            kind: .InvalidJson
+            field: field.clone()
+            detail: e.format()
+        }
+    }
+}
+
+priv fn cursor_as_bool(c: std.json.Cursor, field: str) -> bool fails { ImportError } {
+    let kind = cursor_kind(c, field)?
+    if !(kind is .Bool) {
+        fail ImportError {
+            kind: .InvalidFieldType
+            field: field.clone()
+            detail: "expected JSON boolean"
+        }
+    }
+    c.as_bool() catch {
+        e => fail ImportError {
+            kind: .InvalidJson
+            field: field.clone()
+            detail: e.format()
+        }
+    }
+}
+
+priv fn field_key_str(f: std.json.Field, field: str) -> str fails { ImportError } {
+    f.key_str() catch {
+        e => fail ImportError {
+            kind: .InvalidJson
+            field: field.clone()
+            detail: e.format()
+        }
+    }
+}
+
+priv fn strip_utf8_bom(s: str) -> view str {
+    if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF {
+        s[3..]
+    } else {
+        s[..]
+    }
+}
