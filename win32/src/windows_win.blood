@@ -2589,8 +2589,9 @@ pub fn exclude_window_from_capture(hwnd: u64) -> bool needs { Win32Sys } {
 }
 
 /// Positions an own-process native window directly in physical virtual-screen pixels at
-/// `HWND_TOPMOST` without stealing focus (`SWP_NOACTIVATE | SWP_SHOWWINDOW`), ensuring
-/// full-desktop shields such as `ColorPickBackdrop` span mixed-DPI monitors without scaling drift.
+/// `HWND_TOPMOST` without stealing focus (`SWP_NOACTIVATE | SWP_SHOWWINDOW`), retrying once if
+/// a per-monitor DPI transition shifts the first placement so callers can verify exact coverage
+/// with `get_window_rect`.
 pub fn set_window_bounds_physical(
     hwnd: u64,
     x: i32,
@@ -2608,15 +2609,17 @@ pub fn set_window_bounds_physical(
     if own_pid == 0u32 || get_window_pid(hwnd) != own_pid {
         return false
     }
-    Win32Sys.set_window_pos(
-        hwnd,
-        HWND_TOPMOST,
-        x,
-        y,
-        w,
-        h,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-    ) != 0
+    let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW
+    if Win32Sys.set_window_pos(hwnd, HWND_TOPMOST, x, y, w, h, flags) == 0 {
+        return false
+    }
+    let expected = bloodtoys.zones.Rect.new(x, y, w, h)
+    if get_window_rect(hwnd) != .Some(expected) {
+        if Win32Sys.set_window_pos(hwnd, HWND_TOPMOST, x, y, w, h, flags) == 0 {
+            return false
+        }
+    }
+    true
 }
 
 /// Raises an own-process topmost overlay window above sibling topmost windows without moving,

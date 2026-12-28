@@ -1521,6 +1521,75 @@ pub fn write_file_create_new(path: str, data: [u8]) -> WriteNewOutcome needs { W
     }
 }
 
+/// Live-handle `CreateNewFileOps` layer that writes a partial byte to a real `CREATE_NEW` file
+/// and then injects a write error so `verify_create_new_failed_write_cleanup` exercises real NTFS
+/// `SetFileInformationByHandle(FileDispositionInfo)` delete-on-close strictly before `CloseHandle`.
+priv layer FailWriteLiveCleanupOps: CreateNewFileOps needs { Win32Sys } {
+    fn create_new(path: str) -> Result<u64, u32> {
+        let path_w = to_wide_nul(path)
+        defer keep_buf(path_w)
+        let h = Win32Sys.create_file_w(
+            path_w.view_of(),
+            GENERIC_WRITE | DELETE_ACCESS,
+            0u32,
+            0u64,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            0u64,
+        )
+        if h == 0u64 || h == INVALID_HANDLE_VALUE {
+            .Err(Win32Sys.get_last_error())
+        } else {
+            .Ok(h)
+        }
+    }
+    fn write_chunk(handle: u64, chunk: [u8]) -> Result<u32, u32> {
+        if !chunk.is_empty() {
+            let written: u32 = 0u32
+            let _ = Win32Sys.write_file(handle, chunk[0u64..1u64], 1u32, mut written, 0u64)
+        }
+        .Err(ERROR_WRITE_FAULT)
+    }
+    fn flush(_handle: u64) -> Result<(), u32> {
+        .Err(ERROR_WRITE_FAULT)
+    }
+    fn mark_delete_on_close(handle: u64) -> Result<(), u32> {
+        let disp = FileDispositionInfo { delete_file: 1u8 }
+        if Win32Sys.set_file_disposition_by_handle(
+            handle,
+            FILE_DISPOSITION_INFO_CLASS,
+            disp,
+            1u32,
+        ) == 0 {
+            .Err(Win32Sys.get_last_error())
+        } else {
+            .Ok(())
+        }
+    }
+    fn close(handle: u64) -> Result<(), u32> {
+        if Win32Sys.close_handle(handle) == 0 {
+            .Err(Win32Sys.get_last_error())
+        } else {
+            .Ok(())
+        }
+    }
+}
+
+/// Exercises `write_file_create_new_with_ops` against a real `CREATE_NEW` Win32 file handle,
+/// injecting a partial write failure so `SetFileInformationByHandle(FileDispositionInfo)` deletes
+/// the file on close. Returns `true` iff `.IoError` is returned with zero cleanup failure.
+pub fn verify_create_new_failed_write_cleanup(path: str) -> bool needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    provide { CreateNewFileOps = FailWriteLiveCleanupOps } {
+        match write_file_create_new_with_ops(path, [0x42u8, 0x54u8, 0x21u8]) {
+            .IoError(msg) => !msg.contains("cleanup failed") && !msg.contains("cleanup incomplete")
+            _ => false
+        }
+    }
+}
+
 /// Strictly read-only discovery of PowerToys and TranslucentTB JSON configs for one-click import.
 /// Never modifies or writes to PowerToys or TranslucentTB directories.
 pub fn discover_powertoys_imports() -> PowerToysImportSnapshot needs { std.sys.Env, std.sys.Fs } {

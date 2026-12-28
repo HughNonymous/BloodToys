@@ -9,6 +9,7 @@ pub enum CliAction {
     HeadlessSmoke { out_path: str }
     DumpShots { out_dir: str }
     SmokeSelfTest
+    NativeSelfTest
     RunDesktop(LaunchOptions)
     BadArgs(str)
 }
@@ -29,6 +30,9 @@ pub fn parse_cli_args(args: [str]) -> CliAction {
         }
         if a == "--smoke" {
             return .SmokeSelfTest
+        }
+        if a == "--self-test" {
+            return .NativeSelfTest
         }
     }
     if args[0u64] == "--headless-smoke" {
@@ -140,6 +144,423 @@ priv fn write_stderr_line(line: str) needs { std.sys.Stdio } {
     }
 }
 
+/// Runs the headless Direct3D 12 + DirectWrite `ui_kit` overview render check at 125% DPI,
+/// proving non-empty RGBA output, exact `1400x925` physical dimensions, zero layout-lint
+/// findings, and real DirectWrite text metrics directly inside `bloodtoys.exe`.
+priv fn self_test_ui_kit_d3d12() -> bool needs { ui.WindowHost } {
+    if bloodtoys.ui_kit.render_view_to_png(
+        0.0,
+        740.0,
+        bloodtoys.ui_kit.SCALE_125_PCT,
+        "bad",
+        SmokeState {},
+        draw_smoke_app,
+        "ignored.png",
+    ) {
+        return false
+    }
+    if bloodtoys.ui_kit.render_view_to_png(
+        1120.0,
+        740.0,
+        bloodtoys.ui_kit.SCALE_125_PCT,
+        "bad",
+        SmokeState {},
+        draw_smoke_app,
+        "",
+    ) {
+        return false
+    }
+
+    let sh = ui.Window.open(
+        1120.0,
+        740.0,
+        "BloodToys Self-Test",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: .Scale1x },
+    )
+    if !sh.is_open() {
+        return false
+    }
+    defer sh.close()
+    if !sh.set_ui_scale(bloodtoys.ui_kit.SCALE_125_PCT) {
+        return false
+    }
+
+    let scene = ui.Scene.open<HubMsg>(2048u64, 1120.0, 740.0)
+    defer scene.close()
+    let hub = HubViewState.sample_showcase()
+    hub.scale_milli = 1250u32
+    let kind = scene.step_host_with(hub, mut sh, draw_hub_view)
+    if kind is ui.engine.FrameKind.Idle {
+        return false
+    }
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    let lints = ui.lint_layout(
+        scene,
+        ui.LayoutLintConfig { min_hit_pt: 24.0, ..ui.LayoutLintConfig.strict() },
+    )
+    if !lints.is_empty() {
+        return false
+    }
+
+    // Verify real DirectWrite layout metrics produced positive geometry for titlebar search trigger.
+    let search_id = bloodtoys.ui_kit.titlebar_search_id(
+        ui.Id.root().child("hub").child("top").child("titlebar"),
+    )
+    let .Some(search_rect) = scene.rect_of(search_id) else {
+        return false
+    }
+    if !(search_rect.w > 40.0 && search_rect.h >= 20.0) {
+        return false
+    }
+
+    let ps = sh.pixel_size()
+    if ps.w != 1400u32 || ps.h != 925u32 {
+        return false
+    }
+    let byte_len = ps.w.to_u64() * ps.h.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.filled(byte_len, 0u8)
+    let read = sh.read_pixels(mut pixels.view_of_mut())
+    if read == 0u64 {
+        return false
+    }
+    let lit: u64 = 0u64
+    let first_r = pixels[0u64]
+    let varied = false
+    for i in 0u64..(byte_len / 4096u64) {
+        let off = i * 4096u64
+        let r = pixels[off]
+        let g = pixels[off + 1u64]
+        let b = pixels[off + 2u64]
+        if r != 0u8 || g != 0u8 || b != 0u8 {
+            lit += 1u64
+        }
+        if r != first_r {
+            varied = true
+        }
+    }
+    lit > 0u64 && varied
+}
+
+/// Verifies exact Win64 x86_64 ABI struct sizes and alignments used across Win32 FFI bindings.
+priv fn self_test_win64_abi_sizes() -> bool {
+    std.mem.size_of<bloodtoys.win32.WinRect>() == 16u64
+        && std.mem.align_of<bloodtoys.win32.WinRect>() == 4u64
+        && std.mem.size_of<bloodtoys.win32.WindowCompositionAttribData>() == 24u64
+        && std.mem.align_of<bloodtoys.win32.WindowCompositionAttribData>() == 8u64
+        && std.mem.size_of<bloodtoys.win32.DevModeW>() == 220u64
+        && std.mem.align_of<bloodtoys.win32.DevModeW>() == 4u64
+        && std.mem.size_of<bloodtoys.win32.OpenFileNameW>() == 152u64
+        && std.mem.align_of<bloodtoys.win32.OpenFileNameW>() == 8u64
+        && std.mem.size_of<bloodtoys.win32.BrowseInfoW>() == 64u64
+        && std.mem.align_of<bloodtoys.win32.BrowseInfoW>() == 8u64
+        && std.mem.size_of<bloodtoys.win32.WinSystemTime>() == 16u64
+        && std.mem.align_of<bloodtoys.win32.WinSystemTime>() == 2u64
+        && std.mem.size_of<bloodtoys.win32.FileDispositionInfo>() == 1u64
+        && std.mem.align_of<bloodtoys.win32.FileDispositionInfo>() == 1u64
+        && std.mem.size_of<bloodtoys.win32.ByHandleFileInformation>() == 52u64
+        && std.mem.align_of<bloodtoys.win32.ByHandleFileInformation>() == 4u64
+        && std.mem.size_of<bloodtoys.win32.ProcessMemoryCounters>() == 72u64
+        && std.mem.align_of<bloodtoys.win32.ProcessMemoryCounters>() == 8u64
+}
+
+/// Helper reading a file cleanly as `Option<Vec<u8>>` for self-test verification.
+priv fn self_test_read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Helper checking path existence without throwing for self-test verification.
+priv fn self_test_exists(path: str) -> Option<bool> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.exists(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Verifies `write_file_create_new` (success, `AlreadyExists` collision refusal, and real
+/// failed-write `FileDispositionInfo` delete-on-close) strictly inside `tmp_dir`.
+priv fn self_test_write_create_new(tmp_dir: str) -> bool
+    needs { std.sys.Fs, bloodtoys.win32.Win32Sys }
+{
+    let p_ok = join_app_path(tmp_dir, "atomic_ok.bin")
+    let payload: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    if bloodtoys.win32.write_file_create_new(p_ok, payload) != .Written {
+        return false
+    }
+    if self_test_read_bytes(p_ok) != .Some([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]) {
+        return false
+    }
+    if bloodtoys.win32.write_file_create_new(p_ok, [1u8, 2u8]) != .AlreadyExists {
+        return false
+    }
+    if self_test_read_bytes(p_ok) != .Some([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]) {
+        return false
+    }
+
+    let p_disp = join_app_path(tmp_dir, "atomic_disp_delete.bin")
+    if self_test_exists(p_disp) != .Some(false) {
+        return false
+    }
+    if !bloodtoys.win32.verify_create_new_failed_write_cleanup(p_disp) {
+        return false
+    }
+    self_test_exists(p_disp) == .Some(false)
+}
+
+/// Verifies `rename_verified_handle` same-handle NTFS identity checking (mismatch refusal,
+/// non-replacing collision refusal, valid rename with preserved identity) strictly inside `tmp_dir`.
+priv fn self_test_rename_verified_handle(tmp_dir: str) -> bool
+    needs { std.sys.Fs, bloodtoys.win32.Win32Sys }
+{
+    let src_a = join_app_path(tmp_dir, "rn_src_a.txt")
+    let existing_b = join_app_path(tmp_dir, "rn_existing_b.txt")
+    let dst_moved = join_app_path(tmp_dir, "rn_moved_a.txt")
+
+    if bloodtoys.win32.write_file_create_new(src_a, [11u8, 22u8, 33u8]) != .Written {
+        return false
+    }
+    if bloodtoys.win32.write_file_create_new(existing_b, [99u8, 88u8, 77u8]) != .Written {
+        return false
+    }
+
+    let .Some(id_a) = bloodtoys.win32.query_path_file_identity(src_a) else { return false }
+    let .Some(id_b) = bloodtoys.win32.query_path_file_identity(existing_b) else { return false }
+    if id_a == id_b {
+        return false
+    }
+
+    // 1. Mismatched NTFS identity MUST refuse rename without touching disk.
+    if bloodtoys.win32.rename_verified_handle(src_a, dst_moved, id_b).is_ok() {
+        return false
+    }
+    if self_test_exists(src_a) != .Some(true) || self_test_exists(dst_moved) != .Some(false) {
+        return false
+    }
+
+    // 2. Non-replacing collision refusal MUST leave existing_b untouched.
+    if bloodtoys.win32.rename_verified_handle(src_a, existing_b, id_a).is_ok() {
+        return false
+    }
+    if self_test_exists(src_a) != .Some(true)
+        || self_test_read_bytes(existing_b) != .Some([99u8, 88u8, 77u8])
+    {
+        return false
+    }
+
+    // 3. Valid rename moves atomically on the same verified handle and preserves NTFS file identity.
+    if bloodtoys.win32.rename_verified_handle(src_a, dst_moved, id_a).is_err() {
+        return false
+    }
+    self_test_exists(src_a) == .Some(false)
+        && self_test_exists(dst_moved) == .Some(true)
+        && self_test_read_bytes(dst_moved) == .Some([11u8, 22u8, 33u8])
+        && bloodtoys.win32.query_path_file_identity(dst_moved) == .Some(id_a)
+}
+
+/// Verifies `GlobalHotkeyRegistry` confirmed vs unresolved transitions, `is_emergency_exit_confirmed`,
+/// zero-HWND refusal, and live hidden-HWND register + teardown without touching desktop state.
+priv fn self_test_hotkeys() -> bool needs { bloodtoys.win32.Win32Sys } {
+    let safe_emer = bloodtoys.utilities.HotkeyConfig.for_preset(.SafeTest).emergency_exit
+
+    // 1. Zero-HWND registry refuses registration fail-closed.
+    let zero_reg = bloodtoys.win32.GlobalHotkeyRegistry.new(0u64)
+    if zero_reg.register(bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT, safe_emer)
+        != .Failed(bloodtoys.win32.ERROR_INVALID_WINDOW_HANDLE)
+    {
+        return false
+    }
+
+    // 2. Hidden own-process HWND_MESSAGE window (destroyed strictly AFTER hotkey unregister via LIFO defer).
+    let hk_hwnd = bloodtoys.win32.create_hidden_message_window("bt_selftest_hk")
+    if hk_hwnd == 0u64 {
+        return false
+    }
+    defer { let _ = bloodtoys.win32.destroy_hidden_message_window(hk_hwnd) }
+
+    // 3. Confirmed vs unresolved state machine & is_emergency_exit_confirmed checks.
+    let confirmed_entry = bloodtoys.win32.ConfirmedHotkey {
+        id: bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT
+        hwnd: hk_hwnd
+        mods: safe_emer.modifiers
+        vk: safe_emer.vk
+    }
+    let reg_ok = bloodtoys.win32.GlobalHotkeyRegistry.with_confirmed_for_test(
+        hk_hwnd,
+        [confirmed_entry],
+        [],
+    )
+    if !bloodtoys.win32.is_emergency_exit_confirmed(reg_ok, hk_hwnd, safe_emer.modifiers, safe_emer.vk) {
+        return false
+    }
+    if bloodtoys.win32.is_emergency_exit_confirmed(reg_ok, 0u64, safe_emer.modifiers, safe_emer.vk)
+        || bloodtoys.win32.is_emergency_exit_confirmed(reg_ok, hk_hwnd + 1u64, safe_emer.modifiers, safe_emer.vk)
+        || bloodtoys.win32.is_emergency_exit_confirmed(reg_ok, hk_hwnd, safe_emer.modifiers ^ 1u32, safe_emer.vk)
+        || bloodtoys.win32.is_emergency_exit_confirmed(reg_ok, hk_hwnd, safe_emer.modifiers, safe_emer.vk + 1u32)
+    {
+        return false
+    }
+    let reg_stuck = bloodtoys.win32.GlobalHotkeyRegistry.with_confirmed_for_test(
+        hk_hwnd,
+        [confirmed_entry],
+        [bloodtoys.win32.UnresolvedRemoval {
+            id: bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT
+            hwnd: hk_hwnd
+            last_error: 5u32
+        }],
+    )
+    if bloodtoys.win32.is_emergency_exit_confirmed(reg_stuck, hk_hwnd, safe_emer.modifiers, safe_emer.vk)
+        || reg_stuck.is_registered(bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT)
+        || reg_stuck.unresolved_removal_count() != 1u64
+    {
+        return false
+    }
+
+    // 4. Live RegisterHotKey / UnregisterHotKey round-trip on own hidden HWND.
+    let live_reg = bloodtoys.win32.GlobalHotkeyRegistry.new(hk_hwnd)
+    defer { let _ = live_reg.unregister_all() }
+    match live_reg.register(bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT, safe_emer) {
+        .Registered => {
+            if !bloodtoys.win32.is_emergency_exit_confirmed(
+                live_reg,
+                hk_hwnd,
+                safe_emer.modifiers,
+                safe_emer.vk,
+            ) {
+                return false
+            }
+            let removed = live_reg.unregister_all()
+            removed == 1u64
+                && live_reg.active_count() == 0u64
+                && !bloodtoys.win32.is_emergency_exit_confirmed(
+                    live_reg,
+                    hk_hwnd,
+                    safe_emer.modifiers,
+                    safe_emer.vk,
+                )
+        }
+        .AlreadyRegistered => {
+            // Safe fallback if another BloodToys SafeTest instance already holds the binding.
+            live_reg.active_count() == 0u64
+        }
+        .Failed(_) | .UnsupportedPlatform => false
+    }
+}
+
+/// Verifies read-only Windows desktop, display refresh, local clock, and working-set RAM probes.
+priv fn self_test_win32_read_only_probes() -> bool needs { bloodtoys.win32.Win32Sys } {
+    let vrect = bloodtoys.win32.get_virtual_screen_rect()
+    let vrect_ok = vrect.right > vrect.left && vrect.bottom > vrect.top
+
+    let hz = bloodtoys.win32.get_primary_refresh_hz()
+    let hz_ok = hz == 0u32 || (hz >= 20u32 && hz <= 1000u32)
+
+    let (hour, minute, second) = bloodtoys.win32.get_local_time_hms()
+    let time_ok = hour <= 23u32 && minute <= 59u32 && second <= 59u32
+
+    let ram_ok = match bloodtoys.win32.try_current_process_working_set_mb() {
+        .Some(mb) => mb >= 1u32
+        .None => false
+    }
+    vrect_ok && hz_ok && time_ok && ram_ok
+}
+
+/// Executes non-destructive native Windows 11 D3D12 `ui_kit` + Win32 FFI self-checks directly
+/// inside `bloodtoys.exe` (zero taskbar or user-file mutation).
+priv fn run_native_self_test() -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Stdio,
+        ui.WindowHost,
+        bloodtoys.win32.Win32Sys,
+    }
+{
+    if !(std.os.target() is .Windows) {
+        write_stderr_line("error: --self-test requires Windows")
+        return 7u8
+    }
+
+    let base_tmp = match std.sys.Env.var("TEMP") {
+        .Some(t) => if !t.trim().is_empty() { move t } else { "" }
+        .None => ""
+    }
+    if base_tmp.is_empty() {
+        base_tmp = match std.sys.Env.var("TMP") {
+            .Some(t) => if !t.trim().is_empty() { move t } else { "" }
+            .None => ""
+        }
+    }
+    if base_tmp.is_empty() {
+        base_tmp = match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(la) => if !la.trim().is_empty() { join_app_path(la, "Temp") } else { "" }
+            .None => ""
+        }
+    }
+    if base_tmp.is_empty() {
+        write_stderr_line("error: self-test could not resolve TEMP directory")
+        return 7u8
+    }
+    let pid = bloodtoys.win32.Win32Sys.get_current_process_id()
+    let stamp = std.sys.Clock.now()
+    let tmp_dir = join_app_path(base_tmp, "bloodtoys-selftest-${pid}-${stamp}")
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok {
+        write_stderr_line("error: self-test could not create temp directory")
+        return 7u8
+    }
+    defer {
+        let _ = try {
+            std.sys.Fs.remove_tree(tmp_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    let total: u64 = 6u64
+    let passed: u64 = 0u64
+
+    let c_ui_kit = self_test_ui_kit_d3d12()
+    if c_ui_kit { passed += 1u64 } else { write_stderr_line("FAIL: ui_kit_d3d12_125pct") }
+
+    let c_abi = self_test_win64_abi_sizes()
+    if c_abi { passed += 1u64 } else { write_stderr_line("FAIL: win64_abi_sizes") }
+
+    let c_create_new = self_test_write_create_new(tmp_dir)
+    if c_create_new { passed += 1u64 } else { write_stderr_line("FAIL: write_file_create_new_and_disposition") }
+
+    let c_rename = self_test_rename_verified_handle(tmp_dir)
+    if c_rename { passed += 1u64 } else { write_stderr_line("FAIL: rename_verified_handle") }
+
+    let c_hotkeys = self_test_hotkeys()
+    if c_hotkeys { passed += 1u64 } else { write_stderr_line("FAIL: global_hotkey_registry") }
+
+    let c_probes = self_test_win32_read_only_probes()
+    if c_probes { passed += 1u64 } else { write_stderr_line("FAIL: win32_read_only_probes") }
+
+    let win32_ok = c_abi && c_create_new && c_rename && c_hotkeys && c_probes
+    let ui_lbl = if c_ui_kit { "PASS" } else { "FAIL" }
+    let w32_lbl = if win32_ok { "PASS" } else { "FAIL" }
+    if c_ui_kit && win32_ok {
+        let _ = write_stdout_line("ok: self-test (ui_kit_d3d12=${ui_lbl}, win32_native=${w32_lbl}, checks=${passed}/${total})")
+        0u8
+    } else {
+        write_stderr_line("error: self-test (ui_kit_d3d12=${ui_lbl}, win32_native=${w32_lbl}, checks=${passed}/${total})")
+        7u8
+    }
+}
+
 /// Main executable entry point (`blood build bloodtoys.app.main -o bloodtoys.exe`).
 pub fn main() -> u8 {
     provide { std.Unsafe } {
@@ -181,6 +602,7 @@ pub fn main() -> u8 {
                     code
                 }
                 .SmokeSelfTest => run_smoke_self_test()
+                .NativeSelfTest => run_native_self_test()
                 .RunDesktop(opts) => run_desktop_app(opts)
                 .BadArgs(msg) => {
                     write_stderr_line(msg)

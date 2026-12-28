@@ -172,6 +172,9 @@ priv fn query_windows_appearance() -> (bool, bool, Option<u32>) needs { AppWinHo
 // Multi-window identity, messages, and launch options
 // ---------------------------------------------------------------------------
 
+/// Maximum number of monitors supported for per-monitor single-DPI ColorPicker capture shields.
+pub const MAX_COLOR_BACKDROPS: u64 = 4u64
+
 /// Every native top-level window managed by `ui.app.Runner<WinId, AppMsg>`.
 @derive(Copy, Eq, Show)
 pub enum WinId {
@@ -186,11 +189,14 @@ pub enum WinId {
     PowerRename
     ImageResizer
     Awake
-    ColorPickBackdrop
+    ColorPickBackdrop0
+    ColorPickBackdrop1
+    ColorPickBackdrop2
+    ColorPickBackdrop3
 }
 
-/// All 12 window IDs in fixed slot order.
-priv const ALL_WIN_IDS: [WinId; 12] = [
+/// All 15 window IDs in fixed slot order.
+priv const ALL_WIN_IDS: [WinId; 15] = [
     WinId.Hub,
     WinId.Palette,
     WinId.ZonesOverlay,
@@ -202,10 +208,45 @@ priv const ALL_WIN_IDS: [WinId; 12] = [
     WinId.PowerRename,
     WinId.ImageResizer,
     WinId.Awake,
-    WinId.ColorPickBackdrop,
+    WinId.ColorPickBackdrop0,
+    WinId.ColorPickBackdrop1,
+    WinId.ColorPickBackdrop2,
+    WinId.ColorPickBackdrop3,
 ]
 
-/// Dense index `0..12` for per-window host tracking arrays.
+/// The 4 per-monitor single-DPI ColorPicker backdrop window slots in monitor order.
+pub const COLOR_BACKDROP_WIN_IDS: [WinId; 4] = [
+    WinId.ColorPickBackdrop0,
+    WinId.ColorPickBackdrop1,
+    WinId.ColorPickBackdrop2,
+    WinId.ColorPickBackdrop3,
+]
+
+/// Maps backdrop slot `0..4` to its `WinId`.
+@budget(max_heap_allocs: 0)
+pub fn color_backdrop_win_id(slot: u64) -> Option<WinId> {
+    match slot {
+        0u64 => .Some(.ColorPickBackdrop0)
+        1u64 => .Some(.ColorPickBackdrop1)
+        2u64 => .Some(.ColorPickBackdrop2)
+        3u64 => .Some(.ColorPickBackdrop3)
+        _ => .None
+    }
+}
+
+/// Maps a ColorPicker backdrop `WinId` to its slot index `0..4`, or `.None` for other windows.
+@budget(max_heap_allocs: 0)
+pub fn color_backdrop_slot(id: WinId) -> Option<u64> {
+    match id {
+        .ColorPickBackdrop0 => .Some(0u64)
+        .ColorPickBackdrop1 => .Some(1u64)
+        .ColorPickBackdrop2 => .Some(2u64)
+        .ColorPickBackdrop3 => .Some(3u64)
+        _ => .None
+    }
+}
+
+/// Dense index `0..15` for per-window host tracking arrays.
 @budget(max_heap_allocs: 0)
 pub fn WinId.index(id: WinId) -> u64 {
     match id {
@@ -220,7 +261,10 @@ pub fn WinId.index(id: WinId) -> u64 {
         .PowerRename => 8u64
         .ImageResizer => 9u64
         .Awake => 10u64
-        .ColorPickBackdrop => 11u64
+        .ColorPickBackdrop0 => 11u64
+        .ColorPickBackdrop1 => 12u64
+        .ColorPickBackdrop2 => 13u64
+        .ColorPickBackdrop3 => 14u64
     }
 }
 
@@ -239,7 +283,10 @@ pub fn WinId.scope_key(id: WinId) -> str {
         .PowerRename => "win_power_rename"
         .ImageResizer => "win_image_resizer"
         .Awake => "win_awake"
-        .ColorPickBackdrop => "win_color_backdrop"
+        .ColorPickBackdrop0 => "win_color_backdrop_0"
+        .ColorPickBackdrop1 => "win_color_backdrop_1"
+        .ColorPickBackdrop2 => "win_color_backdrop_2"
+        .ColorPickBackdrop3 => "win_color_backdrop_3"
     }
 }
 
@@ -258,7 +305,10 @@ priv fn WinId.title(id: WinId) -> str {
         .PowerRename => "BloodToys PowerRename"
         .ImageResizer => "BloodToys Image Resizer"
         .Awake => "BloodToys Awake"
-        .ColorPickBackdrop => "BloodToys Color Picker Capture"
+        .ColorPickBackdrop0 => "BloodToys Color Picker Capture 1"
+        .ColorPickBackdrop1 => "BloodToys Color Picker Capture 2"
+        .ColorPickBackdrop2 => "BloodToys Color Picker Capture 3"
+        .ColorPickBackdrop3 => "BloodToys Color Picker Capture 4"
     }
 }
 
@@ -267,7 +317,14 @@ priv fn WinId.title(id: WinId) -> str {
 priv fn WinId.wants_acrylic_glass(id: WinId) -> bool {
     match id {
         .Palette | .ZoneEditor | .ColorInspector | .Peek | .PowerRename | .ImageResizer | .Awake => true
-        .Hub | .ZonesOverlay | .AotFrame | .ColorLoupe | .ColorPickBackdrop => false
+        .Hub
+        | .ZonesOverlay
+        | .AotFrame
+        | .ColorLoupe
+        | .ColorPickBackdrop0
+        | .ColorPickBackdrop1
+        | .ColorPickBackdrop2
+        | .ColorPickBackdrop3 => false
     }
 }
 
@@ -697,62 +754,19 @@ pub fn center_panel_origin_on_monitor(
     ui.app.Point.new(x, y)
 }
 
-/// Computes the exact physical virtual-screen pixel bounds `(x, y, w, h)` covering every monitor
-/// for `ColorPickBackdrop`'s `SetWindowPos(..., HWND_TOPMOST, ...)` placement on mixed-DPI desktops.
-pub fn compute_color_backdrop_physical_rect(
-    virtual_rect: bloodtoys.win32.WinRect,
-    monitors: [bloodtoys.win32.MonitorWorkArea],
-    fallback: bloodtoys.win32.MonitorWorkArea,
-) -> bloodtoys.zones.Rect {
-    let vw = virtual_rect.right - virtual_rect.left
-    let vh = virtual_rect.bottom - virtual_rect.top
-    if vw > 0i32 && vh > 0i32 {
-        return bloodtoys.zones.Rect {
-            x: virtual_rect.left
-            y: virtual_rect.top
-            w: vw
-            h: vh
-        }
+/// Computes exact `(origin_logical, size_logical, phys_rect)` for a SINGLE monitor's
+/// `ColorPickBackdrop0..3` shield strictly at `mon`'s own bounds and DPI scale so no backdrop
+/// window EVER spans two DPI scales or triggers `WM_DPICHANGED` shrinking.
+pub fn compute_single_monitor_backdrop_geometry(
+    mon: bloodtoys.win32.MonitorWorkArea,
+) -> Option<(ui.app.Point, ui.Size, bloodtoys.zones.Rect)> {
+    let b = mon.full_bounds
+    if b.w <= 0i32 || b.h <= 0i32 {
+        return .None
     }
-    if !monitors.is_empty() {
-        let min_x = monitors[0u64].full_bounds.x
-        let min_y = monitors[0u64].full_bounds.y
-        let max_x = monitors[0u64].full_bounds.right()
-        let max_y = monitors[0u64].full_bounds.bottom()
-        for i in 1u64..monitors.len() {
-            let b = monitors[i].full_bounds
-            min_x = std.num.min<i32>(min_x, b.x)
-            min_y = std.num.min<i32>(min_y, b.y)
-            max_x = std.num.max<i32>(max_x, b.right())
-            max_y = std.num.max<i32>(max_y, b.bottom())
-        }
-        let uw = max_x - min_x
-        let uh = max_y - min_y
-        if uw > 0i32 && uh > 0i32 {
-            return bloodtoys.zones.Rect { x: min_x, y: min_y, w: uw, h: uh }
-        }
-    }
-    let fb = fallback.full_bounds
-    bloodtoys.zones.Rect {
-        x: fb.x
-        y: fb.y
-        w: std.num.max<i32>(fb.w, 1i32)
-        h: std.num.max<i32>(fb.h, 1i32)
-    }
-}
-
-/// Converts a physical virtual-screen bounding rectangle into `(origin, size)` for the
-/// full-desktop borderless `ColorPickBackdrop` click-capture shield.
-pub fn compute_color_backdrop_geometry(
-    virtual_rect: bloodtoys.win32.WinRect,
-    monitors: [bloodtoys.win32.MonitorWorkArea],
-    fallback: bloodtoys.win32.MonitorWorkArea,
-) -> (ui.app.Point, ui.Size) {
-    let phys = compute_color_backdrop_physical_rect(virtual_rect, monitors, fallback)
-    let anchor = find_monitor_for_point(monitors, phys.x, phys.y) ?? fallback
-    let origin = phys_point_on_monitor_to_logical(anchor, phys.x, phys.y)
-    let size = phys_size_on_monitor_to_logical(anchor, phys.w, phys.h)
-    (origin, size)
+    let origin = phys_point_on_monitor_to_logical(mon, b.x, b.y)
+    let size = phys_size_on_monitor_to_logical(mon, b.w, b.h)
+    .Some((origin, size, b))
 }
 
 /// Computes smart-flipped ColorPicker loupe origin near `(cx, cy)` physical pixels within `mon`.
@@ -948,6 +962,7 @@ pub struct AppRuntime {
     pub hotkey_retry_attempts: u32 = 0u32
     pub taskbar_restore_retry_needed: bool = false
     pub aot_unpin_retry_needed: bool = false
+    pub awake_release_retry_needed: bool = false
     pub module_release_warning: Option<str> = .None
     pub folder_watch_attached: bool = false
     pub folder_watch_degraded: bool = false
@@ -974,18 +989,36 @@ pub struct AppRuntime {
     pub drag_overlay_active: bool = false
     pub last_snap_zone_idx: Option<u64> = .None
 
-    // ColorPicker live state
+    // ColorPicker live state (per-monitor single-DPI backdrops, up to 4 displays)
     pub color_history: bloodtoys.color_peek.ColorHistory
     pub color_picker_active: bool = false
     pub color_picker_return_to_inspector: bool = false
     pub loupe_origin: ui.app.Point = ui.app.Point.new(240.0, 240.0)
-    pub color_backdrop_origin: ui.app.Point = ui.app.Point.new(0.0, 0.0)
-    pub color_backdrop_size: ui.Size = ui.Size { w: 1920.0, h: 1080.0 }
-    pub color_backdrop_phys_rect: bloodtoys.zones.Rect = bloodtoys.zones.Rect.new(0, 0, 1920, 1080)
-    pub color_backdrop_open: bool = false
+    pub color_backdrop_count: u64 = 0u64
+    pub vis_color_backdrops: [bool; 4] = [false; 4]
+    pub color_backdrop_origins: [ui.app.Point; 4] = [
+        ui.app.Point.new(0.0, 0.0),
+        ui.app.Point.new(0.0, 0.0),
+        ui.app.Point.new(0.0, 0.0),
+        ui.app.Point.new(0.0, 0.0),
+    ]
+    pub color_backdrop_sizes: [ui.Size; 4] = [
+        ui.Size { w: 1920.0, h: 1080.0 },
+        ui.Size { w: 1920.0, h: 1080.0 },
+        ui.Size { w: 1920.0, h: 1080.0 },
+        ui.Size { w: 1920.0, h: 1080.0 },
+    ]
+    pub color_backdrop_phys_rects: [bloodtoys.zones.Rect; 4] = [
+        bloodtoys.zones.Rect.new(0, 0, 1920, 1080),
+        bloodtoys.zones.Rect.new(0, 0, 1920, 1080),
+        bloodtoys.zones.Rect.new(0, 0, 1920, 1080),
+        bloodtoys.zones.Rect.new(0, 0, 1920, 1080),
+    ]
+    pub color_backdrop_placed: [bool; 4] = [false; 4]
+    pub color_backdrop_verified: [bool; 4] = [false; 4]
+    pub color_backdrop_excluded_hwnds: [u64; 4] = [0u64; 4]
+    pub color_backdrop_verified_hwnds: [u64; 4] = [0u64; 4]
     pub loupe_excluded_hwnd: u64 = 0u64
-    pub backdrop_excluded_hwnd: u64 = 0u64
-    pub backdrop_positioned_hwnd: u64 = 0u64
     pub loupe_rgba: Vec<u8> = []
     pub loupe_tex_w: u32 = 0u32
     pub loupe_tex_h: u32 = 0u32
@@ -1028,7 +1061,6 @@ pub struct AppRuntime {
     pub vis_zone_editor: bool = false
     pub vis_aot_frame: bool = false
     pub vis_color_loupe: bool = false
-    pub vis_color_backdrop: bool = false
     pub vis_color_inspector: bool = false
     pub vis_peek: bool = false
     pub vis_power_rename: bool = false
@@ -1038,11 +1070,11 @@ pub struct AppRuntime {
     pub hub_w: f32 = 1180.0
     pub hub_h: f32 = 760.0
     pub last_palette_h: f32 = 0.0
-    pub glass_attempted: [bool; 12] = [false; 12]
-    pub glass_applied: [bool; 12] = [false; 12]
-    pub window_vp_w: [f32; 12] = [0.0; 12]
-    pub titlebar_applied_hwnd: [u64; 12] = [0u64; 12]
-    pub titlebar_applied_w: [f32; 12] = [0.0; 12]
+    pub glass_attempted: [bool; 15] = [false; 15]
+    pub glass_applied: [bool; 15] = [false; 15]
+    pub window_vp_w: [f32; 15] = [0.0; 15]
+    pub titlebar_applied_hwnd: [u64; 15] = [0u64; 15]
+    pub titlebar_applied_w: [f32; 15] = [0.0; 15]
     pub last_cutout_rect: ui.Rect = ui.Rect.zero()
     pub needs_palette_focus: bool = false
     pub needs_hotkeys_rebind: bool = true
@@ -1200,6 +1232,9 @@ pub fn AppRuntime.new_offline(opts: LaunchOptions) -> AppRuntime {
             POWER_RENAME_PANEL_W,
             RESIZER_PANEL_W,
             AWAKE_PANEL_W,
+            1920.0,
+            1920.0,
+            1920.0,
             1920.0,
         ]
         hub
@@ -1624,12 +1659,60 @@ priv fn set_module_release_warning(mut s: AppRuntime, warning: str) {
     }
 }
 
-/// Clears `s.module_release_warning` once every pending release retry has verified clean.
-priv fn clear_module_release_warning_if_resolved(mut s: AppRuntime) {
+/// Returns `true` when `s.awake_state` still holds or owes an OS sleep-lock release.
+@budget(max_heap_allocs: 0)
+priv fn awake_needs_os_release(s: AppRuntime) -> bool {
+    s.awake_state.is_active()
+        || s.awake_state.pending_flags().is_some()
+        || s.awake_state.applied_flags != bloodtoys.utilities.ExecutionFlags.release()
+}
+
+/// Returns `true` when any per-monitor ColorPicker backdrop slot (`0..4`) is currently visible.
+@budget(max_heap_allocs: 0)
+pub fn any_color_backdrop_visible(s: AppRuntime) -> bool {
+    s.vis_color_backdrops[0u64]
+        || s.vis_color_backdrops[1u64]
+        || s.vis_color_backdrops[2u64]
+        || s.vis_color_backdrops[3u64]
+}
+
+/// Returns `true` iff at least one per-monitor backdrop is active AND every active slot
+/// `0..color_backdrop_count` has been capture-excluded, physically positioned, and verified via
+/// `GetWindowRect` readback.
+@budget(max_heap_allocs: 0)
+pub fn all_color_backdrops_verified(s: AppRuntime) -> bool {
+    if s.color_backdrop_count == 0u64 || s.color_backdrop_count > MAX_COLOR_BACKDROPS {
+        return false
+    }
+    for i in 0u64..s.color_backdrop_count {
+        if !s.vis_color_backdrops[i] || !s.color_backdrop_verified[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Resets all 4 per-monitor ColorPicker backdrop visibility, placement, and verification slots.
+priv fn reset_color_backdrops(mut s: AppRuntime) {
+    s.color_backdrop_count = 0u64
+    for i in 0u64..MAX_COLOR_BACKDROPS {
+        s.vis_color_backdrops[i] = false
+        s.color_backdrop_placed[i] = false
+        s.color_backdrop_verified[i] = false
+        s.color_backdrop_excluded_hwnds[i] = 0u64
+        s.color_backdrop_verified_hwnds[i] = 0u64
+    }
+}
+
+/// Clears `s.module_release_warning` once every pending release retry (Taskbar, Always on Top,
+/// and Awake) has verified clean.
+pub fn clear_module_release_warning_if_resolved(mut s: AppRuntime) {
     if !s.taskbar_restore_retry_needed
         && !s.aot_unpin_retry_needed
+        && !s.awake_release_retry_needed
         && s.taskbar_ctrl.modified_count() == 0u64
         && (s.config.modules.always_on_top || s.aot_reg.is_empty())
+        && (s.config.modules.awake || !awake_needs_os_release(s))
     {
         s.module_release_warning = .None
     }
@@ -1738,6 +1821,9 @@ pub fn finalize_module_reconcile_pure(
 ) -> bool {
     s.taskbar_restore_retry_needed = failures.taskbar_restore_failed || s.taskbar_ctrl.modified_count() > 0u64
     s.aot_unpin_retry_needed = failures.aot_unpin_failed || (!s.config.modules.always_on_top && !s.aot_reg.is_empty())
+    if failures.awake_release_failed || (!s.config.modules.awake && awake_needs_os_release(s)) {
+        s.awake_release_retry_needed = true
+    }
     let errs: Vec<str> = []
     if failures.taskbar_restore_failed {
         errs.push("taskbar restore failed (${s.taskbar_ctrl.modified_count()} modified)")
@@ -1794,9 +1880,7 @@ pub fn reconcile_module_effects(mut s: AppRuntime) -> bool
         }
     }
     if !s.config.modules.awake {
-        let awake_needs_release = s.awake_state.is_active()
-            || s.awake_state.pending_flags().is_some()
-            || s.awake_state.applied_flags != bloodtoys.utilities.ExecutionFlags.release()
+        let awake_needs_release = awake_needs_os_release(s) || s.awake_release_retry_needed
         if awake_needs_release {
             let awake_ok = if s.awake_session.owner_thread_id != 0u32 && (std.os.target() is .Windows) {
                 bloodtoys.win32.shutdown_awake(s.awake_session, mut s.awake_state)
@@ -1806,7 +1890,11 @@ pub fn reconcile_module_effects(mut s: AppRuntime) -> bool
             }
             if !awake_ok {
                 awake_release_failed = true
+            } else {
+                s.awake_release_retry_needed = false
             }
+        } else {
+            s.awake_release_retry_needed = false
         }
         s.awake_session_custom_minutes = 0u32
         s.awake.selected_mode = 0u64
@@ -1833,9 +1921,7 @@ pub fn reconcile_module_effects(mut s: AppRuntime) -> bool
         s.color_picker_return_to_inspector = false
         s.loupe_rbutton_cancel_armed = false
         s.vis_color_loupe = false
-        s.vis_color_backdrop = false
-        s.color_backdrop_open = false
-        s.backdrop_positioned_hwnd = 0u64
+        reset_color_backdrops(mut s)
         s.loupe_capture_valid = false
         s.vis_color_inspector = false
     }
@@ -2207,11 +2293,6 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
                 s.hub.active_layout_idx = ix
                 let chosen = s.hub.zone_presets[ix]
                 s.config.zones.active_layout_name = chosen.name.clone()
-                s.config.zones.sensitivity_radius = chosen.sensitivity_radius
-                if chosen.kind is .Grid { spacing, show_spacing, .. } {
-                    s.config.zones.spacing = spacing
-                    s.config.zones.show_spacing = show_spacing
-                }
                 refresh_active_zones_overlay(mut s)
                 sync_hub_mirrors(mut s)
             }
@@ -2742,30 +2823,10 @@ pub struct LoupeInputSample {
     pub escape: bool = false
 }
 
-/// Pure edge detector for right-click cancel while `ColorPickBackdrop` is open: arms on
-/// right-button press and cancels ONLY on right-button release so the right-button-up never
-/// opens a context menu in an app underneath the backdrop.
-pub fn poll_backdrop_rbutton_cancel(
-    mut s: AppRuntime,
-    sample: LoupeInputSample,
-) -> LoupeInputAction {
-    if sample.rbutton && !s.loupe_prev_rbutton {
-        s.loupe_rbutton_cancel_armed = true
-    }
-    let rbutton_release = !sample.rbutton && s.loupe_prev_rbutton && s.loupe_rbutton_cancel_armed
-    if rbutton_release {
-        s.loupe_rbutton_cancel_armed = false
-    }
-    s.loupe_prev_lbutton = sample.lbutton
-    s.loupe_prev_rbutton = sample.rbutton
-    s.loupe_prev_enter = sample.enter
-    s.loupe_prev_escape = sample.escape
-    if rbutton_release { .Cancel } else { .None }
-}
-
-/// Pure edge detector for non-blocking ColorPicker loupe commit (Left-Click / Enter rising edge)
-/// and cancel (Escape rising edge, or Right-Click press-then-release falling edge so releasing
-/// right-click never opens a context menu underneath).
+/// Pure fail-closed cancel-only edge detector for ColorPicker polling: emits `.Cancel` on
+/// Escape rising edge OR Right-Click press-then-release falling edge (so releasing right-click
+/// never opens a context menu underneath). NEVER emits `.Commit` from unplaced left-click or
+/// Enter polling — picks are ONLY accepted via verified backdrop clicks!
 pub fn poll_loupe_input_action(
     mut s: AppRuntime,
     sample: LoupeInputSample,
@@ -2779,19 +2840,95 @@ pub fn poll_loupe_input_action(
     if cancel_edge {
         s.loupe_rbutton_cancel_armed = false
     }
-    let commit_edge = !s.loupe_rbutton_cancel_armed
-        && ((sample.lbutton && !s.loupe_prev_lbutton)
-            || (sample.enter && !s.loupe_prev_enter))
     s.loupe_prev_lbutton = sample.lbutton
     s.loupe_prev_rbutton = sample.rbutton
     s.loupe_prev_enter = sample.enter
     s.loupe_prev_escape = sample.escape
     if cancel_edge {
         .Cancel
-    } else if commit_edge {
-        .Commit
     } else {
         .None
+    }
+}
+
+/// Observed host lifecycle state for one per-monitor ColorPicker backdrop window.
+@derive(Copy, Eq, Show)
+pub enum BackdropHostState {
+    PendingOpen
+    OpenError
+    Open { hwnd: u64 }
+}
+
+/// Outcome of verifying one per-monitor ColorPicker backdrop slot (`0..4`).
+@derive(Copy, Eq, Show)
+pub enum BackdropVerifyOutcome {
+    PendingOpen
+    Verified
+    FailedOpen
+    FailedCover
+}
+
+/// Pure testable per-monitor ColorPicker shield verification for slot `slot` (`0..4`).
+/// Enforces fail-closed invariants:
+/// 1. `.OpenError` -> immediately aborts with `"Color Picker shield could not open."`.
+/// 2. `.PendingOpen` -> waits while blocking pick acceptance.
+/// 3. `.Open { hwnd: 0 }` -> immediately aborts (`FailedCover`).
+/// 4. Calls `exclude_fn(hwnd)`, `place_fn(hwnd, expected)`, and `read_rect_fn(hwnd)` and verifies
+///    `excluded && placed && actual_rect == .Some(expected)`; ANY failure immediately aborts via
+///    `abort_color_picker_pure`, closing all backdrops + loupe and restoring Inspector/Hub.
+pub fn verify_color_backdrop_slot_with(
+    mut s: AppRuntime,
+    slot: u64,
+    host_state: BackdropHostState,
+    exclude_fn: (u64) -> bool from { exclude_fn },
+    place_fn: (u64, bloodtoys.zones.Rect) -> bool from { place_fn },
+    read_rect_fn: (u64) -> Option<bloodtoys.zones.Rect> from { read_rect_fn },
+) -> BackdropVerifyOutcome {
+    if slot >= MAX_COLOR_BACKDROPS || slot >= s.color_backdrop_count || !s.vis_color_backdrops[slot] {
+        return .PendingOpen
+    }
+    let hwnd: u64 = match host_state {
+        .OpenError => {
+            abort_color_picker_pure(mut s, .Some("Color Picker shield could not open."))
+            return .FailedOpen
+        }
+        .PendingOpen => {
+            s.color_backdrop_placed[slot] = false
+            s.color_backdrop_verified[slot] = false
+            return .PendingOpen
+        }
+        .Open { hwnd } => hwnd
+    }
+    if hwnd == 0u64 {
+        abort_color_picker_pure(mut s, .Some("Color Picker shield could not cover display safely."))
+        return .FailedCover
+    }
+    if s.color_backdrop_verified[slot]
+        && s.color_backdrop_verified_hwnds[slot] == hwnd
+        && s.color_backdrop_excluded_hwnds[slot] == hwnd
+    {
+        return .Verified
+    }
+    let expected = s.color_backdrop_phys_rects[slot]
+    let excluded = if s.color_backdrop_excluded_hwnds[slot] == hwnd {
+        true
+    } else if exclude_fn(hwnd) {
+        s.color_backdrop_excluded_hwnds[slot] = hwnd
+        true
+    } else {
+        false
+    }
+    let placed = excluded && place_fn(hwnd, expected)
+    s.color_backdrop_placed[slot] = placed
+    let actual_opt: Option<bloodtoys.zones.Rect> = if placed { read_rect_fn(hwnd) } else { .None }
+    let matches = actual_opt == .Some(expected)
+    if excluded && placed && matches {
+        s.color_backdrop_verified[slot] = true
+        s.color_backdrop_verified_hwnds[slot] = hwnd
+        .Verified
+    } else {
+        abort_color_picker_pure(mut s, .Some("Color Picker shield could not cover display safely."))
+        .FailedCover
     }
 }
 
@@ -2833,38 +2970,92 @@ priv fn refresh_color_loupe_capture(mut s: AppRuntime) needs { bloodtoys.win32.W
     }
 }
 
-/// Pure ColorPicker entry transition: records whether ColorInspector was open ("Pick again" /
-/// hotkey while Inspector is visible) so cancel or sample failure restores Inspector instead of
-/// closing the app.
+/// Pure ColorPicker entry transition: plans one single-monitor, single-DPI backdrop shield per
+/// attached display (failing closed when `> 4` monitors are attached so no display is left
+/// uncovered), and captures `color_picker_return_to_inspector` ONLY when `!color_picker_active`
+/// so pressing the color hotkey twice never loses the Inspector return target.
 pub fn begin_color_picker_state_pure(mut s: AppRuntime) -> bool {
     if !s.config.modules.color_picker {
         merge_status_banner(mut s, "Color Picker is disabled. Enable it in the Hub to pick colors.")
         return false
     }
-    s.color_picker_return_to_inspector = s.vis_color_inspector
-    s.color_backdrop_open = false
-    s.backdrop_positioned_hwnd = 0u64
+    let target_mons: Vec<bloodtoys.win32.MonitorWorkArea> = if s.monitors.is_empty() {
+        [fallback_monitor(s)]
+    } else {
+        s.monitors.clone()
+    }
+    if target_mons.len() > MAX_COLOR_BACKDROPS {
+        let msg = "Color Picker supports up to ${MAX_COLOR_BACKDROPS} displays; cannot safely shield ${target_mons.len()} displays."
+        if s.color_picker_active {
+            abort_color_picker_pure(mut s, .Some(move msg))
+        } else {
+            merge_status_banner(mut s, msg)
+            sync_hub_mirrors(mut s)
+        }
+        return false
+    }
+    let planned_origins: [ui.app.Point; 4] = [
+        ui.app.Point.new(0.0, 0.0),
+        ui.app.Point.new(0.0, 0.0),
+        ui.app.Point.new(0.0, 0.0),
+        ui.app.Point.new(0.0, 0.0),
+    ]
+    let planned_sizes: [ui.Size; 4] = [
+        ui.Size { w: 1920.0, h: 1080.0 },
+        ui.Size { w: 1920.0, h: 1080.0 },
+        ui.Size { w: 1920.0, h: 1080.0 },
+        ui.Size { w: 1920.0, h: 1080.0 },
+    ]
+    let planned_phys: [bloodtoys.zones.Rect; 4] = [
+        bloodtoys.zones.Rect.new(0, 0, 1920, 1080),
+        bloodtoys.zones.Rect.new(0, 0, 1920, 1080),
+        bloodtoys.zones.Rect.new(0, 0, 1920, 1080),
+        bloodtoys.zones.Rect.new(0, 0, 1920, 1080),
+    ]
+    for i in 0u64..target_mons.len() {
+        let .Some((org, sz, phys)) = compute_single_monitor_backdrop_geometry(target_mons[i]) else {
+            let msg = "Color Picker shield could not determine valid bounds for display ${i + 1u64}."
+            if s.color_picker_active {
+                abort_color_picker_pure(mut s, .Some(move msg))
+            } else {
+                merge_status_banner(mut s, msg)
+                sync_hub_mirrors(mut s)
+            }
+            return false
+        }
+        planned_origins[i] = org
+        planned_sizes[i] = sz
+        planned_phys[i] = phys
+    }
+    if !s.color_picker_active {
+        s.color_picker_return_to_inspector = s.vis_color_inspector
+    }
+    reset_color_backdrops(mut s)
+    s.color_backdrop_count = target_mons.len()
+    for i in 0u64..target_mons.len() {
+        s.vis_color_backdrops[i] = true
+        s.color_backdrop_origins[i] = planned_origins[i]
+        s.color_backdrop_sizes[i] = planned_sizes[i]
+        s.color_backdrop_phys_rects[i] = planned_phys[i]
+    }
     s.loupe_capture_valid = false
     s.loupe_rbutton_cancel_armed = false
     s.color_picker_active = true
     s.vis_color_inspector = false
-    s.vis_color_backdrop = true
     s.vis_color_loupe = s.config.color_picker.show_loupe
     true
 }
 
 /// Aborts an active ColorPicker session without picking (Esc, right-click cancel, failed pixel
-/// capture, or failed backdrop open). NEVER quits the app: restores ColorInspector if pick
-/// started from Inspector, otherwise restores Hub when `!background_mode` and zero interactive
-/// windows remain visible.
+/// capture, or failed backdrop open/placement verification). NEVER quits the app: closes all 4
+/// backdrop slots + loupe and restores ColorInspector if pick started from Inspector, otherwise
+/// restores Hub when `!background_mode` and zero interactive windows remain visible.
 pub fn abort_color_picker_pure(mut s: AppRuntime, banner: Option<str>) {
     let return_to_inspector = s.color_picker_return_to_inspector
     s.color_picker_return_to_inspector = false
     s.color_picker_active = false
     s.vis_color_loupe = false
-    s.vis_color_backdrop = false
-    s.color_backdrop_open = false
-    s.backdrop_positioned_hwnd = 0u64
+    reset_color_backdrops(mut s)
     s.loupe_capture_valid = false
     s.loupe_rbutton_cancel_armed = false
     if return_to_inspector {
@@ -2879,29 +3070,21 @@ pub fn abort_color_picker_pure(mut s: AppRuntime, banner: Option<str>) {
     sync_hub_mirrors(mut s)
 }
 
-/// Starts ColorPicker capture mode, sizing the full-virtual-screen click-capture shield
-/// (`WinId.ColorPickBackdrop`), seeding button/key states, and respecting `show_loupe`.
+/// Starts ColorPicker capture mode, refreshing attached monitors before sizing per-monitor
+/// single-DPI shields (`WinId.ColorPickBackdrop0..3`), seeding button/key states, and respecting
+/// `show_loupe`.
 priv fn start_color_picker_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
-    if !begin_color_picker_state_pure(mut s) {
+    if !s.config.modules.color_picker {
+        merge_status_banner(mut s, "Color Picker is disabled. Enable it in the Hub to pick colors.")
         return
     }
     let mons = bloodtoys.win32.list_monitors()
     if !mons.is_empty() {
         s.monitors = move mons
     }
-    let vrect = bloodtoys.win32.get_virtual_screen_rect()
-    s.color_backdrop_phys_rect = compute_color_backdrop_physical_rect(
-        vrect,
-        s.monitors.view_of(),
-        fallback_monitor(s),
-    )
-    let (bd_origin, bd_size) = compute_color_backdrop_geometry(
-        vrect,
-        s.monitors.view_of(),
-        fallback_monitor(s),
-    )
-    s.color_backdrop_origin = bd_origin
-    s.color_backdrop_size = bd_size
+    if !begin_color_picker_state_pure(mut s) {
+        return
+    }
     s.loupe_prev_lbutton = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_LBUTTON)
     s.loupe_prev_rbutton = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_RBUTTON)
     s.loupe_prev_enter = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_RETURN)
@@ -2909,7 +3092,7 @@ priv fn start_color_picker_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32
     refresh_color_loupe_capture(mut s)
 }
 
-/// Pure testable ColorPicker cancellation: closes loupe + click-capture backdrop, restores
+/// Pure testable ColorPicker cancellation: closes loupe + all click-capture backdrops, restores
 /// ColorInspector (when started from Inspector) or Hub (when `!background_mode` and no other
 /// interactive window is open), and NEVER quits the app.
 pub fn cancel_color_picker_with(
@@ -2921,7 +3104,7 @@ pub fn cancel_color_picker_with(
     false
 }
 
-/// Cancels an active ColorPicker session, closing both loupe and click-capture backdrop and
+/// Cancels an active ColorPicker session, closing loupe and all click-capture backdrops and
 /// restoring ColorInspector or Hub without ever quitting the app.
 pub fn cancel_color_picker_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
     needs { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys }
@@ -2929,13 +3112,16 @@ pub fn cancel_color_picker_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
     let _ = cancel_color_picker_with(mut s, mut cmds, |mut rt| shutdown_runtime(mut rt))
 }
 
-/// Pure testable ColorPicker commit helper: commits a valid sampled pixel into history and opens
-/// Inspector, or on failed pixel capture aborts cleanly via `abort_color_picker_pure` (restoring
-/// Inspector/Hub and NEVER quitting the app).
+/// Pure testable ColorPicker commit helper: fail-closed refuses pick acceptance unless
+/// `all_color_backdrops_verified(s)` is `true`; commits a valid sampled pixel into history and
+/// opens Inspector, or on failed pixel capture aborts cleanly via `abort_color_picker_pure`.
 pub fn commit_color_pick_with(
     mut s: AppRuntime,
     copy_fn: (AppRuntime, str) -> bool from { copy_fn },
 ) -> bool {
+    if !all_color_backdrops_verified(s) {
+        return false
+    }
     if !s.loupe_capture_valid {
         abort_color_picker_pure(
             mut s,
@@ -2961,9 +3147,7 @@ pub fn commit_color_pick_with(
     s.color_picker_return_to_inspector = false
     s.color_picker_active = false
     s.vis_color_loupe = false
-    s.vis_color_backdrop = false
-    s.color_backdrop_open = false
-    s.backdrop_positioned_hwnd = 0u64
+    reset_color_backdrops(mut s)
     s.loupe_capture_valid = false
     s.loupe_rbutton_cancel_armed = false
     s.vis_color_inspector = true
@@ -4241,7 +4425,7 @@ pub fn is_high_cadence_active(s: AppRuntime) -> bool {
     s.dragging_target.is_some()
         || s.color_picker_active
         || s.vis_color_loupe
-        || s.vis_color_backdrop
+        || any_color_backdrop_visible(s)
 }
 
 /// Begins a drained WinEvent batch: if the ring queue overflowed, immediately cancels any active
@@ -4505,8 +4689,9 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
         }
     }
 
-    // 3. Drive ColorPicker capture & guarded input polling (fallback when ColorPickBackdrop is not
-    //    yet open; when open, backdrop captures clicks/Enter/Esc so we only poll right-click cancel).
+    // 3. Drive ColorPicker capture & cancel-only input polling (Escape rising edge or right-click
+    //    press-then-release). Picks are NEVER accepted from unplaced left-click/Enter polling —
+    //    ONLY verified per-monitor backdrop clicks commit picks!
     if s.color_picker_active || s.vis_color_loupe {
         refresh_color_loupe_capture(mut s)
         let sample = LoupeInputSample {
@@ -4515,19 +4700,8 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
             enter: bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_RETURN)
             escape: bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_ESCAPE)
         }
-        let action: LoupeInputAction = if s.color_backdrop_open {
-            poll_backdrop_rbutton_cancel(mut s, sample)
-        } else {
-            poll_loupe_input_action(mut s, sample)
-        }
-        match action {
-            .Commit => {
-                commit_color_pick_live(mut s)
-            }
-            .Cancel => {
-                cancel_color_picker_live(mut s, mut cmds)
-            }
-            .None => {}
+        if poll_loupe_input_action(mut s, sample) is .Cancel {
+            cancel_color_picker_live(mut s, mut cmds)
         }
     }
     if s.color_copy_clear_ticks > 0u32 {
@@ -4561,7 +4735,11 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
 
     // 4. Advance Awake session on the UI owner thread.
     if s.config.modules.awake || s.awake_state.is_active() || s.awake_state.pending_flags().is_some() {
-        let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, elapsed_ms, now_epoch)
+        let awake_step_ok = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, elapsed_ms, now_epoch)
+        if s.awake_release_retry_needed && awake_step_ok && !awake_needs_os_release(s) {
+            s.awake_release_retry_needed = false
+            clear_module_release_warning_if_resolved(mut s)
+        }
     }
 
     let high_cadence = is_high_cadence_active(s)
@@ -4590,7 +4768,7 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
         }
     }
 
-    // 5. Retry pending failed restores/unpins when disabled, otherwise step Taskbar controller.
+    // 5. Retry pending failed restores/unpins/releases when disabled, otherwise step Taskbar controller.
     if !high_cadence && s.taskbar_restore_retry_needed && !bloodtoys.win32.allows_live_taskbar(s.safety_mode) {
         if s.taskbar_ctrl.modified_count() > 0u64 {
             let rep = bloodtoys.win32.shutdown_restore_taskbar(mut s.taskbar_ctrl)
@@ -4613,6 +4791,18 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
             }
         } else {
             s.aot_unpin_retry_needed = false
+            clear_module_release_warning_if_resolved(mut s)
+        }
+    }
+    if !high_cadence && s.awake_release_retry_needed && !s.config.modules.awake {
+        let awake_ok = if s.awake_session.owner_thread_id != 0u32 && (std.os.target() is .Windows) {
+            bloodtoys.win32.shutdown_awake(s.awake_session, mut s.awake_state)
+        } else {
+            let _ = s.awake_state.shutdown()
+            true
+        }
+        if awake_ok && !awake_needs_os_release(s) {
+            s.awake_release_retry_needed = false
             clear_module_release_warning_if_resolved(mut s)
         }
     }
@@ -4737,9 +4927,8 @@ priv fn run_shutdown_attempt(mut s: AppRuntime) -> Vec<str>
     }
 
     // 3. Release Awake sleep locks on the UI owner thread.
-    let awake_needs_release = s.awake_state.is_active()
-        || s.awake_state.pending_flags().is_some()
-        || s.awake_state.applied_flags != bloodtoys.utilities.ExecutionFlags.release()
+    let awake_needs_release = awake_needs_os_release(s)
+        || s.awake_release_retry_needed
         || s.awake_session.owner_thread_id != 0u32
     let awake_ok = if awake_needs_release && (std.os.target() is .Windows) {
         bloodtoys.win32.shutdown_awake(s.awake_session, mut s.awake_state)
@@ -4748,7 +4937,10 @@ priv fn run_shutdown_attempt(mut s: AppRuntime) -> Vec<str>
         true
     }
     if !awake_ok {
+        s.awake_release_retry_needed = true
         unresolved.push("awake")
+    } else {
+        s.awake_release_retry_needed = false
     }
 
     // 4. Uninstall non-blocking WinEvent hooks on the owner thread and require teardown_published.
@@ -4792,10 +4984,7 @@ pub fn has_remaining_live_effects(s: AppRuntime) -> bool {
     if !s.aot_reg.is_empty() {
         return true
     }
-    if s.awake_state.is_active()
-        || s.awake_state.pending_flags().is_some()
-        || s.awake_state.applied_flags != bloodtoys.utilities.ExecutionFlags.release()
-    {
+    if awake_needs_os_release(s) || s.awake_release_retry_needed {
         return true
     }
     if s.hotkeys is .Some(hk) && hk.active_count() > 0u64 {
@@ -4804,7 +4993,7 @@ pub fn has_remaining_live_effects(s: AppRuntime) -> bool {
     if s.win_events is .Some(we) && (we.is_active() || !we.teardown_published()) {
         return true
     }
-    if s.color_picker_active || s.vis_color_loupe || s.vis_color_backdrop {
+    if s.color_picker_active || s.vis_color_loupe || any_color_backdrop_visible(s) || s.color_backdrop_count > 0u64 {
         return true
     }
     if s.dragging_target.is_some() || s.vis_zones_overlay || s.vis_aot_frame {
@@ -4847,9 +5036,7 @@ pub fn shutdown_runtime_with_watch(
     s.color_picker_active = false
     s.color_picker_return_to_inspector = false
     s.vis_color_loupe = false
-    s.vis_color_backdrop = false
-    s.color_backdrop_open = false
-    s.backdrop_positioned_hwnd = 0u64
+    reset_color_backdrops(mut s)
     s.loupe_capture_valid = false
     s.loupe_rbutton_cancel_armed = false
     s.aot_active_hwnd = 0u64
@@ -4892,9 +5079,7 @@ pub fn shutdown_runtime(mut s: AppRuntime) -> bool
     s.color_picker_active = false
     s.color_picker_return_to_inspector = false
     s.vis_color_loupe = false
-    s.vis_color_backdrop = false
-    s.color_backdrop_open = false
-    s.backdrop_positioned_hwnd = 0u64
+    reset_color_backdrops(mut s)
     s.loupe_capture_valid = false
     s.loupe_rbutton_cancel_armed = false
     s.aot_active_hwnd = 0u64
@@ -5023,20 +5208,26 @@ pub fn window_spec_for(s: AppRuntime, id: WinId) -> ui.app.WindowSpec {
             screen_share_private: true
             capacity: 512u64
         }
-        .ColorPickBackdrop => ui.app.WindowSpec {
-            kind: .FloatingPanel {
-                size: to_app_size(s.color_backdrop_size)
-                origin: .Some(s.color_backdrop_origin)
-                min: .None
-                focus: .Activating
-                ignores_mouse: false
-                close: .Hide
-                visible: s.vis_color_backdrop
+        .ColorPickBackdrop0
+        | .ColorPickBackdrop1
+        | .ColorPickBackdrop2
+        | .ColorPickBackdrop3 => {
+            let slot = color_backdrop_slot(id) ?? 0u64
+            ui.app.WindowSpec {
+                kind: .FloatingPanel {
+                    size: to_app_size(s.color_backdrop_sizes[slot])
+                    origin: .Some(s.color_backdrop_origins[slot])
+                    min: .None
+                    focus: .Activating
+                    ignores_mouse: false
+                    close: .Hide
+                    visible: s.vis_color_backdrops[slot]
+                }
+                theme: .Dark
+                motion
+                screen_share_private: true
+                capacity: 64u64
             }
-            theme: .Dark
-            motion
-            screen_share_private: true
-            capacity: 64u64
         }
         .ColorInspector => ui.app.WindowSpec {
             kind: .FloatingPanel {
@@ -5132,9 +5323,12 @@ pub fn shell_app(s: AppRuntime, mut sh: ui.app.Shell<WinId, AppMsg>) {
         sh.window_with(.AotFrame, WinId.AotFrame.title(), window_spec_for(s, .AotFrame))
         sh.on_close(AppMsg.WindowClosed(.AotFrame))
     }
-    if s.vis_color_backdrop {
-        sh.window_with(.ColorPickBackdrop, WinId.ColorPickBackdrop.title(), window_spec_for(s, .ColorPickBackdrop))
-        sh.on_close(AppMsg.WindowClosed(.ColorPickBackdrop))
+    for slot in 0u64..MAX_COLOR_BACKDROPS {
+        if s.vis_color_backdrops[slot] {
+            let wid = COLOR_BACKDROP_WIN_IDS[slot]
+            sh.window_with(wid, wid.title(), window_spec_for(s, wid))
+            sh.on_close(AppMsg.WindowClosed(wid))
+        }
     }
     if s.vis_color_loupe {
         sh.window_with(.ColorLoupe, WinId.ColorLoupe.title(), window_spec_for(s, .ColorLoupe))
@@ -5246,8 +5440,11 @@ pub fn draw_app_window(wid: WinId, s: AppRuntime, mut v: ui.View<AppMsg>) {
                 draw_color_loupe(s.color_loupe, mut cv)
             })
         }
-        .ColorPickBackdrop => {
-            v.scope(WinId.ColorPickBackdrop.scope_key(), |move m: ColorLoupeMsg| -> AppMsg { .ColorLoupe(move m) }, |mut cv| {
+        .ColorPickBackdrop0
+        | .ColorPickBackdrop1
+        | .ColorPickBackdrop2
+        | .ColorPickBackdrop3 => {
+            v.scope(wid.scope_key(), |move m: ColorLoupeMsg| -> AppMsg { .ColorLoupe(move m) }, |mut cv| {
                 draw_color_pick_backdrop(mut cv)
             })
         }
@@ -5415,11 +5612,14 @@ pub fn handle_window_open_failures_with(
             .AotFrame => { s.vis_aot_frame = false }
             .ColorLoupe => {
                 s.vis_color_loupe = false
-                if !s.vis_color_backdrop {
+                if !any_color_backdrop_visible(s) {
                     backdrop_failed = true
                 }
             }
-            .ColorPickBackdrop => {
+            .ColorPickBackdrop0
+            | .ColorPickBackdrop1
+            | .ColorPickBackdrop2
+            | .ColorPickBackdrop3 => {
                 backdrop_failed = true
             }
             .ColorInspector => { s.vis_color_inspector = false }
@@ -5430,9 +5630,10 @@ pub fn handle_window_open_failures_with(
         }
     }
     if backdrop_failed {
-        abort_color_picker_pure(mut s, .None)
+        abort_color_picker_pure(mut s, .Some("Color Picker shield could not open."))
+    } else {
+        merge_status_banner(mut s, "Could not open window: ${names}.")
     }
-    merge_status_banner(mut s, "Could not open window: ${names}.")
     if hub_failed {
         enter_quitting_mode(mut s)
         let _ = on_shutdown(mut s)
@@ -5440,7 +5641,12 @@ pub fn handle_window_open_failures_with(
         sync_hub_mirrors(mut s)
         return true
     }
-    if !any_user_window_visible(s) && !s.background_mode && s.active_picker.is_none() && !s.quit_requested {
+    if !any_user_window_visible(s)
+        && !s.background_mode
+        && !s.color_picker_active
+        && s.active_picker.is_none()
+        && !s.quit_requested
+    {
         s.vis_hub = true
     }
     sync_hub_mirrors(mut s)
@@ -5547,6 +5753,7 @@ pub fn finish_user_window_hide_with(
 ) -> bool {
     if !rt.background_mode
         && !any_user_window_visible(rt)
+        && !rt.color_picker_active
         && rt.active_picker.is_none()
         && !rt.quit_requested
     {
@@ -5592,7 +5799,11 @@ pub fn handle_window_closed_with(
         .ZonesOverlay => { cancel_active_drag(mut s) }
         .ZoneEditor => { s.vis_zone_editor = false }
         .AotFrame => { s.vis_aot_frame = false }
-        .ColorLoupe | .ColorPickBackdrop => {
+        .ColorLoupe
+        | .ColorPickBackdrop0
+        | .ColorPickBackdrop1
+        | .ColorPickBackdrop2
+        | .ColorPickBackdrop3 => {
             abort_color_picker_pure(mut s, .None)
             return false
         }
@@ -5826,6 +6037,7 @@ pub fn update_app(
                     let aot_fail = !s.aot_reg.is_empty()
                     s.taskbar_restore_retry_needed = tb_fail
                     s.aot_unpin_retry_needed = aot_fail
+                    s.awake_release_retry_needed = !awake_ok
                     sync_hub_mirrors(mut s)
                     if !tb_fail && !aot_fail && awake_ok {
                         s.module_release_warning = .None
@@ -5889,7 +6101,9 @@ pub fn update_app(
         .ColorLoupe(lmsg) => {
             match lmsg {
                 .Pick => {
-                    commit_color_pick_live(mut s)
+                    if all_color_backdrops_verified(s) {
+                        commit_color_pick_live(mut s)
+                    }
                 }
                 .Cancel => {
                     cancel_color_picker_live(mut s, mut cmds)
@@ -6033,7 +6247,11 @@ pub fn update_app(
                 .ReleaseNow => {
                     s.awake_session_custom_minutes = 0u32
                     s.awake.selected_mode = 0u64
-                    let _ = bloodtoys.win32.shutdown_awake(s.awake_session, mut s.awake_state)
+                    let awake_ok = bloodtoys.win32.shutdown_awake(s.awake_session, mut s.awake_state)
+                    if awake_ok && !awake_needs_os_release(s) {
+                        s.awake_release_retry_needed = false
+                        clear_module_release_warning_if_resolved(mut s)
+                    }
                     sync_hub_mirrors(mut s)
                 }
                 .Close => handle_window_closed(mut s, .Awake, mut cmds)
@@ -6081,14 +6299,16 @@ priv fn sync_runner_post_turn(
             r.request_quit()
             return
         }
+        r.wake_now()
     }
 
     // 1. Resolve real host HWNDs directly from `r.window_handle(wid)` via `ui_win_hwnd_for_host`,
     //    clearing stale cached handles when closed/missing, applying WDA_EXCLUDEFROMCAPTURE to
-    //    ColorLoupe & ColorPickBackdrop, and respecting `set_glass` return value.
+    //    ColorLoupe, verifying each per-monitor ColorPickBackdrop0..3 with `get_window_rect`
+    //    readback, and respecting `set_glass` return value.
     s.own_hwnds.clear()
     s.hub_hwnd = 0u64
-    let win_hwnds: [u64; 12] = [0u64; 12]
+    let win_hwnds: [u64; 15] = [0u64; 15]
     for wid in ALL_WIN_IDS {
         let idx = wid.index()
         let h = r.window_handle(wid)
@@ -6099,10 +6319,11 @@ priv fn sync_runner_post_turn(
             s.titlebar_applied_w[idx] = 0.0
             if wid == .ColorLoupe {
                 s.loupe_excluded_hwnd = 0u64
-            } else if wid == .ColorPickBackdrop {
-                s.backdrop_excluded_hwnd = 0u64
-                s.backdrop_positioned_hwnd = 0u64
-                s.color_backdrop_open = false
+            } else if color_backdrop_slot(wid) is .Some(slot) {
+                s.color_backdrop_excluded_hwnds[slot] = 0u64
+                s.color_backdrop_verified_hwnds[slot] = 0u64
+                s.color_backdrop_placed[slot] = false
+                s.color_backdrop_verified[slot] = false
             }
             continue
         }
@@ -6116,27 +6337,8 @@ priv fn sync_runner_post_turn(
                 if bloodtoys.win32.exclude_window_from_capture(hwnd) {
                     s.loupe_excluded_hwnd = hwnd
                 }
-            } else if wid == .ColorPickBackdrop {
-                if s.backdrop_excluded_hwnd != hwnd {
-                    if bloodtoys.win32.exclude_window_from_capture(hwnd) {
-                        s.backdrop_excluded_hwnd = hwnd
-                    }
-                }
-                if s.backdrop_positioned_hwnd != hwnd {
-                    let vrect = bloodtoys.win32.get_virtual_screen_rect()
-                    let phys = compute_color_backdrop_physical_rect(
-                        vrect,
-                        s.monitors.view_of(),
-                        fallback_monitor(s),
-                    )
-                    s.color_backdrop_phys_rect = phys
-                    if bloodtoys.win32.set_window_bounds_physical(hwnd, phys.x, phys.y, phys.w, phys.h) {
-                        s.backdrop_positioned_hwnd = hwnd
-                        let loupe_hwnd = win_hwnds[WinId.ColorLoupe.index()]
-                        if loupe_hwnd != 0u64 {
-                            let _ = bloodtoys.win32.raise_own_window_topmost(loupe_hwnd)
-                        }
-                    }
+                if s.color_picker_active {
+                    let _ = bloodtoys.win32.raise_own_window_topmost(hwnd)
                 }
             }
         }
@@ -6150,9 +6352,50 @@ priv fn sync_runner_post_turn(
             s.glass_applied[idx] = ok
         }
     }
-    s.color_backdrop_open = s.vis_color_backdrop
-        && r.is_open(.ColorPickBackdrop)
-        && win_hwnds[WinId.ColorPickBackdrop.index()] != 0u64
+    if s.color_picker_active {
+        let any_newly_verified = false
+        let backdrop_count = std.num.min<u64>(s.color_backdrop_count, MAX_COLOR_BACKDROPS)
+        for slot in 0u64..backdrop_count {
+            if !s.color_picker_active {
+                break
+            }
+            let wid = COLOR_BACKDROP_WIN_IDS[slot]
+            let was_verified = s.color_backdrop_verified[slot]
+            let host_state: BackdropHostState = if r.has_open_error(wid) {
+                .OpenError
+            } else if r.is_open(wid) {
+                .Open { hwnd: win_hwnds[wid.index()] }
+            } else {
+                .PendingOpen
+            }
+            let outcome = verify_color_backdrop_slot_with(
+                mut s,
+                slot,
+                host_state,
+                |h| bloodtoys.win32.exclude_window_from_capture(h),
+                |h, rect| bloodtoys.win32.set_window_bounds_physical(h, rect.x, rect.y, rect.w, rect.h),
+                |h| bloodtoys.win32.get_window_rect(h),
+            )
+            match outcome {
+                .Verified => {
+                    if !was_verified {
+                        any_newly_verified = true
+                    }
+                }
+                .FailedOpen | .FailedCover => {
+                    r.wake_now()
+                    break
+                }
+                .PendingOpen => {}
+            }
+        }
+        if any_newly_verified && s.color_picker_active {
+            let loupe_hwnd = win_hwnds[WinId.ColorLoupe.index()]
+            if loupe_hwnd != 0u64 {
+                let _ = bloodtoys.win32.raise_own_window_topmost(loupe_hwnd)
+            }
+        }
+    }
     sync_panel_acrylic(mut s)
 
     // 2. Sync unified titlebar multi-rect HTCLIENT cutouts on open AND resize for ALL 5 standard
@@ -6638,6 +6881,7 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
             }
             if !state.background_mode
                 && !any_user_window_visible(state)
+                && !state.color_picker_active
                 && state.active_picker.is_none()
                 && !state.quit_requested
             {
@@ -6824,7 +7068,7 @@ pub fn run_smoke_self_test() -> u8
         state,
         mut fake3,
         ui.OutlineText {},
-        |st, mut v| { draw_app_window(.ColorPickBackdrop, st, mut v) },
+        |st, mut v| { draw_app_window(.ColorPickBackdrop0, st, mut v) },
     )
     if bk_kind is ui.engine.FrameKind.Idle {
         return 31u8

@@ -7,6 +7,7 @@ test "CLI parser handles all flags and safe defaults" {
     assert parse_cli_args(["--version"]) == .PrintVersion
     assert parse_cli_args(["--check-wiring"]) == .CheckWiring
     assert parse_cli_args(["--smoke"]) == .SmokeSelfTest
+    assert parse_cli_args(["--self-test"]) == .NativeSelfTest
     assert parse_cli_args(["--headless-smoke", "out.png"]) == .HeadlessSmoke { out_path: "out.png" }
     assert parse_cli_args(["--dump-shots", "shots"]) == .DumpShots { out_dir: "shots" }
     assert parse_cli_args(["--live-taskbar", "--standard-hotkeys"]) == .RunDesktop(LaunchOptions {
@@ -111,7 +112,15 @@ test "WindowSpec enforces Unified tool windows with UI-5 minimums, Activating pa
         }
     }
 
-    let compact_floating: [WinId; 4] = [.Palette, .ColorInspector, .Awake, .ColorPickBackdrop]
+    let compact_floating: [WinId; 7] = [
+        .Palette,
+        .ColorInspector,
+        .Awake,
+        .ColorPickBackdrop0,
+        .ColorPickBackdrop1,
+        .ColorPickBackdrop2,
+        .ColorPickBackdrop3,
+    ]
     for wid in compact_floating {
         assert window_spec_for(s, wid).kind is .FloatingPanel {
             focus: ui.PanelFocus.Activating
@@ -119,7 +128,9 @@ test "WindowSpec enforces Unified tool windows with UI-5 minimums, Activating pa
             ..
         }
     }
-    assert window_spec_for(s, .ColorPickBackdrop).screen_share_private
+    for wid in COLOR_BACKDROP_WIN_IDS {
+        assert window_spec_for(s, wid).screen_share_private
+    }
     assert window_spec_for(s, .ColorLoupe).screen_share_private
 
     let overlays: [WinId; 3] = [.ZonesOverlay, .AotFrame, .ColorLoupe]
@@ -231,22 +242,21 @@ test "handle_window_closed excludes OverlayHuds and quits cleanly when last user
     }
 }
 
-test "ColorPicker loupe rising-edge input detection and high-cadence activity flag" {
+test "ColorPicker cancel-only polling rejects left-click/Enter commits and keeps Esc and right-click release" {
     let s = AppRuntime.new_offline(LaunchOptions {})
     assert !is_high_cadence_active(s)
     s.vis_color_loupe = true
     assert is_high_cadence_active(s)
 
-    // Holding LButton on initial sample emits Commit once, then None while held.
-    assert poll_loupe_input_action(mut s, LoupeInputSample { lbutton: true }) == .Commit
+    // Unplaced left-click and Enter polling MUST NEVER emit .Commit (fail-closed!).
+    assert poll_loupe_input_action(mut s, LoupeInputSample { lbutton: true }) == .None
     assert poll_loupe_input_action(mut s, LoupeInputSample { lbutton: true }) == .None
     assert poll_loupe_input_action(mut s, LoupeInputSample {}) == .None
-
-    // Enter commits on rising edge; Escape cancels on rising edge (priority over commit).
-    assert poll_loupe_input_action(mut s, LoupeInputSample { enter: true }) == .Commit
     assert poll_loupe_input_action(mut s, LoupeInputSample { enter: true }) == .None
+    assert poll_loupe_input_action(mut s, LoupeInputSample { enter: true }) == .None
+
+    // Escape cancels on rising edge; right-click arms on press and cancels ONLY on release.
     assert poll_loupe_input_action(mut s, LoupeInputSample { lbutton: true, escape: true }) == .Cancel
-    // Right-click arms on press and cancels ONLY on release so the release never opens a context menu underneath.
     assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: true }) == .None
     assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: true }) == .None
     assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: false }) == .Cancel
@@ -1022,11 +1032,13 @@ test "Quit lock disables Live taskbar and shutdown_runtime refuses cached shortc
     assert can_skip_cached_shutdown(s2, false)
     assert !can_skip_cached_shutdown(s2, true)
     s2.color_picker_active = true
-    s2.vis_color_backdrop = true
+    s2.vis_color_backdrops[0u64] = true
+    s2.color_backdrop_count = 1u64
     assert has_remaining_live_effects(s2)
     assert !can_skip_cached_shutdown(s2, false)
     s2.color_picker_active = false
-    s2.vis_color_backdrop = false
+    s2.vis_color_backdrops[0u64] = false
+    s2.color_backdrop_count = 0u64
     assert can_skip_cached_shutdown(s2, false)
 
     // Modified taskbar tray or active Awake also defeats cached shutdown_complete shortcut.
@@ -1048,10 +1060,8 @@ test "Quit lock disables Live taskbar and shutdown_runtime refuses cached shortc
 test "Pressing Esc / Hub Close while ColorPicker is active cancels pick without quitting or hiding Hub" {
     let s = AppRuntime.new_offline(LaunchOptions {})
     assert s.vis_hub
-    s.color_picker_active = true
-    s.vis_color_loupe = true
-    s.vis_color_backdrop = true
-    s.color_backdrop_open = true
+    assert begin_color_picker_state_pure(mut s)
+    s.color_backdrop_verified[0u64] = true
 
     // Hub Close via handle_window_closed_with cancels pick, keeps Hub open, and does NOT quit!
     let cmds = ui.Cmds.new<AppMsg>()
@@ -1064,50 +1074,46 @@ test "Pressing Esc / Hub Close while ColorPicker is active cancels pick without 
     assert !shutdown_called
     assert !s.color_picker_active
     assert !s.vis_color_loupe
-    assert !s.vis_color_backdrop
-    assert !s.color_backdrop_open
+    assert !any_color_backdrop_visible(s)
+    assert !all_color_backdrops_verified(s)
     assert s.vis_hub
     assert !s.quit_requested
     assert !s.quitting
     assert cmds.is_empty()
 
     // Pure Hub Close reducer also cancels pick while keeping Hub visible.
-    s.color_picker_active = true
-    s.vis_color_loupe = true
-    s.vis_color_backdrop = true
+    assert begin_color_picker_state_pure(mut s)
     apply_hub_msg_pure(mut s, .Close)
     assert !s.color_picker_active
     assert !s.vis_color_loupe
-    assert !s.vis_color_backdrop
+    assert !any_color_backdrop_visible(s)
     assert s.vis_hub
 }
 
-test "ColorPickBackdrop covers virtual screen and excludes itself from user-window keepalive" {
-    let primary = bloodtoys.win32.MonitorWorkArea {
-        monitor_id: 1u64
-        full_bounds: bloodtoys.zones.Rect.new(0, 0, 3840, 2160)
-        work_area: bloodtoys.zones.Rect.new(0, 0, 3840, 2100)
-        is_primary: true
-        scale_milli: 1500u32
-    }
+test "Per-monitor single-DPI ColorPickBackdrop excludes itself from user-window keepalive" {
     let left_mon = bloodtoys.win32.MonitorWorkArea {
         monitor_id: 2u64
         full_bounds: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1080)
         work_area: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1040)
         is_primary: false
-        scale_milli: 1000u32
+        scale_milli: 1500u32
     }
-    let vrect = bloodtoys.win32.WinRect { left: -1920, top: 0, right: 3840, bottom: 2160 }
-    let (origin, size) = compute_color_backdrop_geometry(vrect, [primary, left_mon], primary)
+    let .Some((origin, size, phys)) = compute_single_monitor_backdrop_geometry(left_mon) else {
+        assert false
+        return
+    }
     assert origin.x == -1920.0 && origin.y == 0.0
-    assert size.w == 5760.0 && size.h == 2160.0
+    assert size.w == 1280.0 && size.h == 720.0
+    assert phys == bloodtoys.zones.Rect.new(-1920, 0, 1920, 1080)
 
     let s = AppRuntime.new_offline(LaunchOptions {})
     s.vis_hub = false
-    s.vis_color_backdrop = true
+    s.vis_color_backdrops[0u64] = true
     assert !any_user_window_visible(s)
     assert is_high_cadence_active(s)
-    assert window_spec_for(s, .ColorPickBackdrop).screen_share_private
+    for wid in COLOR_BACKDROP_WIN_IDS {
+        assert window_spec_for(s, wid).screen_share_private
+    }
 }
 
 test "Unified tool titlebar cutouts match UI-5 header rects across narrow and wide widths" {
@@ -1432,7 +1438,7 @@ test "Esc, right-click release, or failed pixel sample during Pick again never q
     assert s.color_picker_active
     assert s.color_picker_return_to_inspector
     assert !s.vis_color_inspector
-    assert s.vis_color_backdrop
+    assert s.vis_color_backdrops[0u64]
 
     // Esc via cancel_color_picker_with restores Inspector, keeps Hub hidden, and NEVER calls cmds.quit()!
     let cmds = ui.Cmds.new<AppMsg>()
@@ -1451,8 +1457,10 @@ test "Esc, right-click release, or failed pixel sample during Pick again never q
     assert s.vis_color_inspector
     assert !s.vis_hub
 
-    // Failed pixel sample during Pick again restores Inspector and NEVER quits!
+    // Failed pixel sample during Pick again (with verified backdrop) restores Inspector and NEVER quits!
     assert begin_color_picker_state_pure(mut s)
+    s.color_backdrop_verified[0u64] = true
+    assert all_color_backdrops_verified(s)
     s.loupe_capture_valid = false
     assert !commit_color_pick_with(mut s, |_rt, _t| true)
     assert s.vis_color_inspector
@@ -1466,6 +1474,7 @@ test "Esc, right-click release, or failed pixel sample during Pick again never q
     s2.vis_hub = false
     s2.vis_color_inspector = false
     assert begin_color_picker_state_pure(mut s2)
+    s2.color_backdrop_verified[0u64] = true
     s2.loupe_capture_valid = false
     assert !commit_color_pick_with(mut s2, |_rt, _t| true)
     assert !s2.vis_color_inspector
@@ -1477,22 +1486,15 @@ test "Esc, right-click release, or failed pixel sample during Pick again never q
     let s3 = AppRuntime.new_offline(LaunchOptions {})
     s3.loupe_prev_rbutton = true
     s3.loupe_rbutton_cancel_armed = false
-    assert poll_backdrop_rbutton_cancel(mut s3, LoupeInputSample { rbutton: false }) == .None
-    assert poll_backdrop_rbutton_cancel(mut s3, LoupeInputSample { rbutton: true }) == .None
+    assert poll_loupe_input_action(mut s3, LoupeInputSample { rbutton: false }) == .None
+    assert poll_loupe_input_action(mut s3, LoupeInputSample { rbutton: true }) == .None
     assert s3.loupe_rbutton_cancel_armed
-    assert poll_backdrop_rbutton_cancel(mut s3, LoupeInputSample { rbutton: true }) == .None
-    assert poll_backdrop_rbutton_cancel(mut s3, LoupeInputSample { rbutton: false }) == .Cancel
+    assert poll_loupe_input_action(mut s3, LoupeInputSample { rbutton: true }) == .None
+    assert poll_loupe_input_action(mut s3, LoupeInputSample { rbutton: false }) == .Cancel
     assert !s3.loupe_rbutton_cancel_armed
 }
 
-test "Mixed-DPI ColorPickBackdrop physical bounds cover 1920x1080@150% left + 2560x1440@100% primary and fail-closed on open error" {
-    let left_150 = bloodtoys.win32.MonitorWorkArea {
-        monitor_id: 2u64
-        full_bounds: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1080)
-        work_area: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1040)
-        is_primary: false
-        scale_milli: 1500u32
-    }
+test "Per-monitor single-DPI ColorPickBackdrops: 2-monitor mixed DPI, readback failure abort, unverified refusal, and >4 monitor fail-closed" {
     let primary_100 = bloodtoys.win32.MonitorWorkArea {
         monitor_id: 1u64
         full_bounds: bloodtoys.zones.Rect.new(0, 0, 2560, 1440)
@@ -1500,33 +1502,126 @@ test "Mixed-DPI ColorPickBackdrop physical bounds cover 1920x1080@150% left + 25
         is_primary: true
         scale_milli: 1000u32
     }
-    let vrect = bloodtoys.win32.WinRect { left: -1920, top: 0, right: 2560, bottom: 1440 }
-    let phys = compute_color_backdrop_physical_rect(vrect, [primary_100, left_150], primary_100)
-    assert phys == bloodtoys.zones.Rect.new(-1920, 0, 4480, 1440)
+    let left_150 = bloodtoys.win32.MonitorWorkArea {
+        monitor_id: 2u64
+        full_bounds: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1080)
+        work_area: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1040)
+        is_primary: false
+        scale_milli: 1500u32
+    }
 
-    // Even when GetSystemMetrics virtual rect is empty, monitor union computes exact (-1920, 0, 4480, 1440).
-    let phys_union = compute_color_backdrop_physical_rect(
-        bloodtoys.win32.WinRect {},
-        [primary_100, left_150],
-        primary_100,
-    )
-    assert phys_union == bloodtoys.zones.Rect.new(-1920, 0, 4480, 1440)
-
-    // ColorPickBackdrop open failure cancels pick cleanly (closes loupe too!), restores Inspector, never quits!
+    // (a) Mixed-DPI 2-monitor layout opens TWO distinct single-monitor backdrops at each monitor's exact bounds & DPI!
     let s = AppRuntime.new_offline(LaunchOptions {})
+    s.monitors = [primary_100, left_150]
     s.vis_hub = false
     s.vis_color_inspector = true
     assert begin_color_picker_state_pure(mut s)
-    assert s.color_picker_active && s.vis_color_loupe && s.vis_color_backdrop
-    let quit = handle_window_open_failures_with(mut s, [.ColorPickBackdrop], |_rt| true)
-    assert !quit
+    assert s.color_picker_active
+    assert s.color_backdrop_count == 2u64
+    assert s.vis_color_backdrops[0u64] && s.vis_color_backdrops[1u64]
+    assert !s.vis_color_backdrops[2u64] && !s.vis_color_backdrops[3u64]
+    assert s.color_backdrop_phys_rects[0u64] == bloodtoys.zones.Rect.new(0, 0, 2560, 1440)
+    assert s.color_backdrop_origins[0u64] == ui.app.Point.new(0.0, 0.0)
+    assert s.color_backdrop_sizes[0u64] == ui.Size { w: 2560.0, h: 1440.0 }
+    assert s.color_backdrop_phys_rects[1u64] == bloodtoys.zones.Rect.new(-1920, 0, 1920, 1080)
+    assert s.color_backdrop_origins[1u64] == ui.app.Point.new(-1920.0, 0.0)
+    assert s.color_backdrop_sizes[1u64] == ui.Size { w: 1280.0, h: 720.0 }
+
+    // (c) Unverified backdrop MUST refuse pick acceptance even when loupe_capture_valid == true!
+    s.loupe_capture_valid = true
+    assert !all_color_backdrops_verified(s)
+    let hist_before = s.color_history.len()
+    assert !commit_color_pick_with(mut s, |_rt, _t| true)
+    assert s.color_history.len() == hist_before
+    assert s.color_picker_active
+    assert !s.vis_color_inspector
+
+    // Verify slot 0 cleanly; slot 1 still unverified -> STILL refuses pick acceptance!
+    assert verify_color_backdrop_slot_with(
+        mut s,
+        0u64,
+        .Open { hwnd: 0xAA01u64 },
+        |_h| true,
+        |_h, _r| true,
+        |_h| .Some(bloodtoys.zones.Rect.new(0, 0, 2560, 1440)),
+    ) == .Verified
+    assert s.color_backdrop_placed[0u64] && s.color_backdrop_verified[0u64]
+    assert !all_color_backdrops_verified(s)
+    assert !commit_color_pick_with(mut s, |_rt, _t| true)
+    assert s.color_history.len() == hist_before
+
+    // (b) Failed get_window_rect readback (e.g. shrunk rect 2987x960 != expected) immediately aborts
+    //     color picking, closes ALL backdrops + loupe, and restores Inspector!
+    assert verify_color_backdrop_slot_with(
+        mut s,
+        1u64,
+        .Open { hwnd: 0xAA02u64 },
+        |_h| true,
+        |_h, _r| true,
+        |_h| .Some(bloodtoys.zones.Rect.new(-1920, 0, 2987, 960)),
+    ) == .FailedCover
     assert !s.color_picker_active
     assert !s.vis_color_loupe
-    assert !s.vis_color_backdrop
-    assert !s.color_backdrop_open
+    assert !any_color_backdrop_visible(s)
+    assert !all_color_backdrops_verified(s)
+    assert s.color_backdrop_count == 0u64
     assert s.vis_color_inspector
     assert !s.vis_hub
-    assert s.hub.status_banner is .Some(_)
+    if s.hub.status_banner is .Some(msg) {
+        assert msg.contains("could not cover display safely")
+    } else {
+        assert false
+    }
+
+    // Open reported success with 0 HWND also fails closed immediately and restores Hub when Hub was hidden.
+    let s_zero = AppRuntime.new_offline(LaunchOptions {})
+    s_zero.monitors = [primary_100]
+    s_zero.vis_hub = false
+    s_zero.vis_color_inspector = false
+    assert begin_color_picker_state_pure(mut s_zero)
+    assert verify_color_backdrop_slot_with(
+        mut s_zero,
+        0u64,
+        .Open { hwnd: 0u64 },
+        |_h| true,
+        |_h, _r| true,
+        |_h| .Some(primary_100.full_bounds),
+    ) == .FailedCover
+    assert !s_zero.color_picker_active
+    assert !any_color_backdrop_visible(s_zero)
+    assert s_zero.vis_hub
+
+    // Open failure on ColorPickBackdrop1 aborts cleanly, restores Inspector, and never quits.
+    let s_open_err = AppRuntime.new_offline(LaunchOptions {})
+    s_open_err.monitors = [primary_100, left_150]
+    s_open_err.vis_hub = false
+    s_open_err.vis_color_inspector = true
+    assert begin_color_picker_state_pure(mut s_open_err)
+    let quit = handle_window_open_failures_with(mut s_open_err, [.ColorPickBackdrop1], |_rt| true)
+    assert !quit
+    assert !s_open_err.color_picker_active
+    assert !s_open_err.vis_color_loupe
+    assert !any_color_backdrop_visible(s_open_err)
+    assert s_open_err.vis_color_inspector
+    assert !s_open_err.vis_hub
+    if s_open_err.hub.status_banner is .Some(msg) {
+        assert msg.contains("Color Picker shield could not open.")
+    } else {
+        assert false
+    }
+
+    // Desktop with > 4 monitors fails closed with explicit status message (no uncovered monitors!).
+    let s_five = AppRuntime.new_offline(LaunchOptions {})
+    s_five.monitors = [primary_100, left_150, primary_100, left_150, primary_100]
+    assert !begin_color_picker_state_pure(mut s_five)
+    assert !s_five.color_picker_active
+    assert !any_color_backdrop_visible(s_five)
+    assert s_five.color_backdrop_count == 0u64
+    if s_five.hub.status_banner is .Some(msg) {
+        assert msg.contains("up to 4 displays")
+    } else {
+        assert false
+    }
 }
 
 test "Hub spacing, sensitivity, and show_spacing edits persist across TOML round-trip and preserve open ZoneEditor draft" {
@@ -1714,4 +1809,100 @@ test "Active STA picker counts as live effect for shutdown and prevents false ca
     assert settle_active_picker_for_shutdown_with(mut s, |_h| .Done(.Cancelled))
     assert s.active_picker is .None
     assert !has_remaining_live_effects(s)
+}
+
+test "Awake release failure sets awake_release_retry_needed, survives unrelated Taskbar restore, and merges hotkey warnings" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.config.modules.awake = false
+    assert !finalize_module_reconcile_pure(
+        mut s,
+        ModuleReconcileFailures {
+            taskbar_restore_failed: false
+            aot_unpin_failed: false
+            awake_release_failed: true
+        },
+    )
+    assert s.awake_release_retry_needed
+    assert s.module_release_warning.is_some()
+    assert has_remaining_live_effects(s)
+
+    // Unrelated Taskbar restore clearing taskbar_restore_retry_needed MUST NOT clear the Awake warning!
+    s.taskbar_restore_retry_needed = false
+    clear_module_release_warning_if_resolved(mut s)
+    assert s.awake_release_retry_needed
+    assert s.module_release_warning.is_some()
+
+    // Subsequent hotkey warning MUST merge with the preserved Awake release warning instead of replacing it!
+    let _ = apply_emergency_exit_status_pure(mut s, true, .None, 1u64)
+    if s.hub.status_banner is .Some(merged) {
+        assert merged.contains("Awake sleep lock release failed")
+        assert merged.contains("1 previous shortcut(s) failed to unregister")
+    } else {
+        assert false
+    }
+
+    // Once Awake release actually succeeds, clearing awake_release_retry_needed resolves module_release_warning.
+    s.awake_release_retry_needed = false
+    clear_module_release_warning_if_resolved(mut s)
+    assert s.module_release_warning is .None
+}
+
+test "Hiding Palette during active ColorPicker never quits, double color hotkey keeps Inspector target, and gapless layout switch keeps global spacing" {
+    // 1. Hiding Palette while ColorPicker is active MUST NOT quit the app even when Hub is hidden!
+    let s1 = AppRuntime.new_offline(LaunchOptions {})
+    s1.vis_hub = false
+    s1.vis_palette = true
+    assert begin_color_picker_state_pure(mut s1)
+    s1.vis_palette = false
+    let cmds = ui.Cmds.new<AppMsg>()
+    let shutdown_called = false
+    assert !finish_user_window_hide_with(mut s1, mut cmds, |_rt| {
+        shutdown_called = true
+        true
+    })
+    assert !shutdown_called
+    assert !s1.quit_requested
+    assert cmds.is_empty()
+
+    // 2. Pressing ColorPicker hotkey twice while Inspector was open preserves color_picker_return_to_inspector!
+    let s2 = AppRuntime.new_offline(LaunchOptions {})
+    s2.vis_hub = false
+    s2.vis_color_inspector = true
+    assert begin_color_picker_state_pure(mut s2)
+    assert s2.color_picker_active && s2.color_picker_return_to_inspector && !s2.vis_color_inspector
+    // Second hotkey press while already picking must NOT overwrite color_picker_return_to_inspector with false!
+    assert begin_color_picker_state_pure(mut s2)
+    assert s2.color_picker_active && s2.color_picker_return_to_inspector
+    abort_color_picker_pure(mut s2, .None)
+    assert s2.vis_color_inspector
+    assert !s2.vis_hub
+
+    // 3. Selecting a gapless layout MUST NOT overwrite global config.zones.{spacing, show_spacing}!
+    let s3 = AppRuntime.new_offline(LaunchOptions {})
+    assert s3.config.zones.spacing == 16i32 && s3.config.zones.show_spacing
+    let gapless = s3.hub.zone_presets[2u64].clone()
+    gapless.id = "custom-gapless"
+    gapless.name = "Gapless Grid"
+    let _ = try bloodtoys.zones.set_spacing(mut gapless, 0i32)
+    let _ = try bloodtoys.zones.set_show_spacing(mut gapless, false)
+    s3.hub.zone_presets.push(gapless.clone())
+    upsert_custom_zone_layout(mut s3.config.zones.custom_layouts, gapless)
+    let gapless_ix = s3.hub.zone_presets.len() - 1u64
+
+    apply_hub_msg_pure(mut s3, .ZonesSelectLayout(gapless_ix))
+    assert s3.config.zones.active_layout_name == "Gapless Grid"
+    assert s3.config.zones.spacing == 16i32
+    assert s3.config.zones.show_spacing
+
+    // Restart/reload from TOML: Gapless Grid stays gapless, and built-in 4 Grid keeps its 16px gaps!
+    let toml_out = bloodtoys.utilities.serialize_config_toml(s3.config)
+    let parsed_res: Result<bloodtoys.utilities.BloodToysConfig, bloodtoys.utilities.ConfigError> =
+        try bloodtoys.utilities.parse_config_toml(toml_out)
+    let .Ok(reloaded) = move parsed_res else { assert false; return }
+    let s4 = AppRuntime.new_offline(LaunchOptions {})
+    apply_persisted_config_with_launch_policy(mut s4, reloaded)
+    assert s4.hub.zone_presets[2u64].kind is .Grid { spacing: 16i32, show_spacing: true, .. }
+    let active4 = s4.hub.zone_presets[s4.hub.active_layout_idx]
+    assert active4.name == "Gapless Grid"
+    assert active4.kind is .Grid { spacing: 0i32, show_spacing: false, .. }
 }
