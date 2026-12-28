@@ -217,37 +217,39 @@ test "live runtime starts PowerRename, Image Resizer, and RAM empty with zero sh
 
 test "handle_window_closed excludes OverlayHuds and quits cleanly when last user window or --peek closes" {
     provide { std.Unsafe } {
-        provide { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys } {
-            // 1. Decorative overlays (AotFrame, ZonesOverlay, ColorLoupe) must NOT keep process alive!
-            let s = AppRuntime.new_offline(LaunchOptions {})
-            s.vis_aot_frame = true
-            s.vis_zones_overlay = true
-            s.vis_color_loupe = true
-            let cmds = ui.Cmds.new<AppMsg>()
-            handle_window_closed(mut s, .Hub, mut cmds)
-            assert !s.vis_hub
-            assert !any_user_window_visible(s)
-            assert s.quit_requested
-            assert s.shutdown_complete
-            assert !cmds.is_empty()
+        provide { std.sys.Clock.Fixed } {
+            provide { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys } {
+                // 1. Decorative overlays (AotFrame, ZonesOverlay, ColorLoupe) must NOT keep process alive!
+                let s = AppRuntime.new_offline(LaunchOptions {})
+                s.vis_aot_frame = true
+                s.vis_zones_overlay = true
+                s.vis_color_loupe = true
+                let cmds = ui.Cmds.new<AppMsg>()
+                handle_window_closed(mut s, .Hub, mut cmds)
+                assert !s.vis_hub
+                assert !any_user_window_visible(s)
+                assert s.quit_requested
+                assert s.shutdown_complete
+                assert !cmds.is_empty()
 
-            // 2. --peek <file> starts with Hub hidden; closing Peek quits cleanly!
-            let sp = AppRuntime.new_offline(LaunchOptions { peek_path: .Some("README.md") })
-            assert !sp.vis_hub && sp.vis_peek && !sp.background_mode
-            let cmds_p = ui.Cmds.new<AppMsg>()
-            handle_window_closed(mut sp, .Peek, mut cmds_p)
-            assert !sp.vis_peek
-            assert sp.quit_requested
-            assert sp.shutdown_complete
+                // 2. --peek <file> starts with Hub hidden; closing Peek quits cleanly!
+                let sp = AppRuntime.new_offline(LaunchOptions { peek_path: .Some("README.md") })
+                assert !sp.vis_hub && sp.vis_peek && !sp.background_mode
+                let cmds_p = ui.Cmds.new<AppMsg>()
+                handle_window_closed(mut sp, .Peek, mut cmds_p)
+                assert !sp.vis_peek
+                assert sp.quit_requested
+                assert sp.shutdown_complete
 
-            // 3. Explicit background mode (`start_hidden`) stays alive when last user window closes.
-            let sb = AppRuntime.new_offline(LaunchOptions {})
-            sb.background_mode = true
-            let cmds_b = ui.Cmds.new<AppMsg>()
-            handle_window_closed(mut sb, .Hub, mut cmds_b)
-            assert !sb.vis_hub
-            assert !sb.quit_requested
-            assert cmds_b.is_empty()
+                // 3. Explicit background mode (`start_hidden`) stays alive when last user window closes.
+                let sb = AppRuntime.new_offline(LaunchOptions {})
+                sb.background_mode = true
+                let cmds_b = ui.Cmds.new<AppMsg>()
+                handle_window_closed(mut sb, .Hub, mut cmds_b)
+                assert !sb.vis_hub
+                assert !sb.quit_requested
+                assert cmds_b.is_empty()
+            }
         }
     }
 }
@@ -363,6 +365,7 @@ test "reconcile_module_effects releases Taskbar, Zones, AlwaysOnTop, and Awake c
             assert reconcile_module_effects(mut s)
 
             assert !bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+            assert !s.pending_live_taskbar_auth
             assert !s.hub.taskbar_live_mode
             assert s.dragging_target is .None
             assert !s.drag_overlay_active
@@ -479,16 +482,21 @@ test "overflow drag backlog discards queued MoveSizeStart and MoveSizeEnd across
     assert bloodtoys.zones.hit_test(zones.view_of(), boundary, 32, true) is .Multi { .. }
 }
 
-test "Confirmed Emergency Exit enforcement, module-filtered hotkeys, and unresolved removal warnings" {
+test "Confirmed Emergency Exit enforcement, pending --live-taskbar auth, module-filtered hotkeys, and unresolved removal warnings" {
     let s = AppRuntime.new_offline(LaunchOptions {
         safe_test: false
         live_taskbar: true
         standard_hotkeys: false
         peek_path: .None
     })
-    // Without confirmed Emergency Exit binding on a live Hub HWND, Live entry & mutation are blocked!
+    // `--live-taskbar` starts in SafeTest/ObserveOnly as pending authorization until Emergency
+    // Exit is confirmed on a live, freshly validated owned Hub HWND!
+    assert !bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+    assert s.taskbar_ctrl.mode() is .ObserveOnly
+    assert s.pending_live_taskbar_auth
     assert can_enable_live_taskbar(s) is .Err(_)
     assert !can_step_live_taskbar_mutation(s)
+    assert !try_authorize_pending_live_taskbar_pure(mut s, true)
 
     let hub_hwnd: u64 = 0x5555u64
     let emer = effective_hotkey_config(s).emergency_exit
@@ -504,6 +512,17 @@ test "Confirmed Emergency Exit enforcement, module-filtered hotkeys, and unresol
         }],
         [],
     ))
+    // Pending auth MUST refuse promotion when fresh owned-HWND verification failed!
+    assert !try_authorize_pending_live_taskbar_pure(mut s, false)
+    assert s.pending_live_taskbar_auth
+    assert !bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+
+    // Once fresh owned-HWND verification + confirmed Emergency Exit succeed, Live mode authorizes cleanly!
+    assert try_authorize_pending_live_taskbar_pure(mut s, true)
+    assert !s.pending_live_taskbar_auth
+    assert bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+    assert s.taskbar_ctrl.mode() is .Live
+    assert s.taskbar_dirty
     assert can_enable_live_taskbar(s) is .Ok(_)
     assert can_step_live_taskbar_mutation(s)
 
@@ -523,6 +542,7 @@ test "Confirmed Emergency Exit enforcement, module-filtered hotkeys, and unresol
     )
     assert lost_needs_tb
     assert s.emergency_exit_missing
+    assert !s.pending_live_taskbar_auth
     assert !bloodtoys.win32.allows_live_taskbar(s.safety_mode)
     assert s.taskbar_ctrl.mode() is .ObserveOnly
     assert !s.hub.taskbar_live_mode
@@ -1035,6 +1055,7 @@ test "Quit lock disables Live taskbar and shutdown_runtime refuses cached shortc
     assert s.quitting
     assert s.quit_requested
     assert !bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+    assert !s.pending_live_taskbar_auth
     assert s.taskbar_ctrl.mode() is .ObserveOnly
     assert !s.hub.taskbar_live_mode
     assert can_enable_live_taskbar(s) is .Err(_)
@@ -2412,4 +2433,457 @@ test "SafeTest zero-probe idle taskbar gate and ResizerPool shutdown tracking" {
     })
     assert sr.resizer_pool.is_none()
     assert !has_remaining_live_effects(sr)
+}
+
+test "AlwaysOnTop final eviction hides ghost frame immediately and drag retains aot_geom_dirty" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    let target = bloodtoys.utilities.AotTargetWindow {
+        hwnd: 0xAA10u64
+        pid: 42u32
+        generation: 99u64
+    }
+    assert s.aot_reg.ack_pinned(target)
+    s.aot_active_hwnd = 0xAA10u64
+    s.vis_aot_frame = true
+    s.dirty_windows_mask = 0u32
+    s.shell_changed = false
+
+    // Destroy the single pinned window and run the eviction handler -> vis_aot_frame hides immediately!
+    assert s.aot_reg.remove_closed(0xAA10u64)
+    assert s.aot_reg.is_empty()
+    handle_aot_window_evicted_pure(mut s, 0xAA10u64)
+    assert !s.vis_aot_frame
+    assert s.aot_active_hwnd == 0u64
+    assert is_window_dirty(s, .AotFrame)
+    assert s.shell_changed
+
+    // Even if a ghost frame is ever left visible after aot_reg empties, should_sync_aot_geometry_pure
+    // still allows geometry sync to run and hide it once high_cadence ends!
+    let sg = AppRuntime.new_offline(LaunchOptions {})
+    sg.vis_aot_frame = true
+    sg.aot_geom_dirty = true
+    assert !should_sync_aot_geometry_pure(sg, true, 1000u64)
+    // Skipping during drag MUST NOT clear aot_geom_dirty, so the next eligible tick fires cleanly!
+    assert sg.aot_geom_dirty
+    assert should_sync_aot_geometry_pure(sg, false, 1000u64)
+
+    // With a pinned window active, aot_geom_dirty raised during drag fires on the next non-drag tick.
+    let sd = AppRuntime.new_offline(LaunchOptions {})
+    assert sd.aot_reg.ack_pinned(bloodtoys.utilities.AotTargetWindow {
+        hwnd: 0xBB20u64
+        pid: 77u32
+        generation: 123u64
+    })
+    sd.aot_active_hwnd = 0xBB20u64
+    sd.last_aot_sync_ms = 1000u64
+    sd.aot_geom_dirty = true
+    assert !should_sync_aot_geometry_pure(sd, true, 1050u64)
+    assert sd.aot_geom_dirty
+    assert should_sync_aot_geometry_pure(sd, false, 1083u64)
+}
+
+test "Background catalog completion preserves Palette selection by entry ID and rejects stale FileFolder rev" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.vis_palette = true
+    s.dirty_windows_mask = 0u32
+
+    let initial_files: Vec<bloodtoys.launcher.LauncherEntry> = [
+        bloodtoys.launcher.LauncherEntry {
+            id: "file:alpha_1"
+            title: "alpha_doc_1"
+            subtitle: "File"
+            keywords: "alpha"
+            kind: .FileFolder
+            target: .OpenPath("C:\\Docs\\alpha_doc_1.txt")
+        },
+        bloodtoys.launcher.LauncherEntry {
+            id: "file:alpha_2"
+            title: "alpha_doc_2"
+            subtitle: "File"
+            keywords: "alpha"
+            kind: .FileFolder
+            target: .OpenPath("C:\\Docs\\alpha_doc_2.txt")
+        },
+        bloodtoys.launcher.LauncherEntry {
+            id: "file:alpha_3"
+            title: "alpha_doc_3"
+            subtitle: "File"
+            keywords: "alpha"
+            kind: .FileFolder
+            target: .OpenPath("C:\\Docs\\alpha_doc_3.txt")
+        },
+        bloodtoys.launcher.LauncherEntry {
+            id: "file:alpha_4"
+            title: "alpha_doc_4"
+            subtitle: "File"
+            keywords: "alpha"
+            kind: .FileFolder
+            target: .OpenPath("C:\\Docs\\alpha_doc_4.txt")
+        },
+        bloodtoys.launcher.LauncherEntry {
+            id: "file:alpha_5"
+            title: "alpha_doc_5"
+            subtitle: "File"
+            keywords: "alpha"
+            kind: .FileFolder
+            target: .OpenPath("C:\\Docs\\alpha_doc_5.txt")
+        },
+    ]
+    replace_catalog_kind_and_bump_rev(mut s, .FileFolder, move initial_files)
+    refresh_palette_search(mut s, "alpha", 1000u64)
+    assert s.palette.hits.len() >= 4u64
+    apply_palette_msg_pure(mut s, .SelectIndex(3u64), 1000u64)
+    assert s.palette.selected == 3u64
+    let tracked_id = s.palette.hits[3u64].entry_id.clone()
+
+    // (a) Background catalog completion inserts higher-scoring "alpha" App & Steam entries ->
+    //     selection MUST track `tracked_id` at its new index instead of resetting to row 0!
+    let snap_revs = s.catalog_kind_rev
+    let fresh_apps: Vec<bloodtoys.launcher.LauncherEntry> = [
+        bloodtoys.launcher.LauncherEntry {
+            id: "app:alpha_exact"
+            title: "alpha"
+            subtitle: "Application"
+            keywords: "alpha"
+            kind: .App
+            target: .ExecPath { path: "C:\\Apps\\alpha.exe", args: "" }
+        },
+    ]
+    let fresh_steam: Vec<bloodtoys.launcher.LauncherEntry> = [
+        bloodtoys.launcher.LauncherEntry {
+            id: "steam:alpha_game"
+            title: "alpha"
+            subtitle: "Steam Game"
+            keywords: "alpha"
+            kind: .SteamGame
+            target: .SteamAppId(777u64)
+        },
+    ]
+    // Simulate a live FolderWatch refresh bumping `.FileFolder` rev BEFORE startup worker finishes!
+    let watch_files: Vec<bloodtoys.launcher.LauncherEntry> = [
+        bloodtoys.launcher.LauncherEntry {
+            id: "file:alpha_1"
+            title: "alpha_doc_1"
+            subtitle: "File"
+            keywords: "alpha"
+            kind: .FileFolder
+            target: .OpenPath("C:\\Docs\\alpha_doc_1.txt")
+        },
+        bloodtoys.launcher.LauncherEntry {
+            id: "file:alpha_2"
+            title: "alpha_doc_2"
+            subtitle: "File"
+            keywords: "alpha"
+            kind: .FileFolder
+            target: .OpenPath("C:\\Docs\\alpha_doc_2.txt")
+        },
+        bloodtoys.launcher.LauncherEntry {
+            id: "file:alpha_3"
+            title: "alpha_doc_3"
+            subtitle: "File"
+            keywords: "alpha"
+            kind: .FileFolder
+            target: .OpenPath("C:\\Docs\\alpha_doc_3.txt")
+        },
+        bloodtoys.launcher.LauncherEntry {
+            id: "file:alpha_4"
+            title: "alpha_doc_4"
+            subtitle: "File"
+            keywords: "alpha"
+            kind: .FileFolder
+            target: .OpenPath("C:\\Docs\\alpha_doc_4.txt")
+        },
+        bloodtoys.launcher.LauncherEntry {
+            id: "file:alpha_watch_new"
+            title: "alpha_watch_fresh"
+            subtitle: "File"
+            keywords: "alpha"
+            kind: .FileFolder
+            target: .OpenPath("C:\\Docs\\alpha_watch_fresh.txt")
+        },
+    ]
+    replace_catalog_kind_and_bump_rev(mut s, .FileFolder, move watch_files)
+    assert s.catalog_kind_rev[catalog_kind_slot(.FileFolder)] == snap_revs[catalog_kind_slot(.FileFolder)] + 1u64
+
+    // (b) Stale startup `.FileFolder` payload MUST be rejected while `.App` and `.SteamGame` apply!
+    let stale_files: Vec<bloodtoys.launcher.LauncherEntry> = [
+        bloodtoys.launcher.LauncherEntry {
+            id: "file:stale_startup_only"
+            title: "stale_startup_item"
+            subtitle: "File"
+            keywords: "stale"
+            kind: .FileFolder
+            target: .OpenPath("C:\\Docs\\stale.txt")
+        },
+    ]
+    assert apply_background_catalog_results_pure(
+        mut s,
+        move fresh_apps,
+        move fresh_steam,
+        move stale_files,
+        snap_revs,
+        2000u64,
+    )
+    assert s.catalog.contains("app:alpha_exact")
+    assert s.catalog.contains("steam:alpha_game")
+    assert s.catalog.contains("file:alpha_watch_new")
+    assert !s.catalog.contains("file:stale_startup_only")
+
+    // Selection stayed pinned to `tracked_id` (shifted below the higher-scoring App/Steam hits, NOT row 0)!
+    assert s.palette.selected < s.palette.hits.len()
+    assert s.palette.hits[s.palette.selected].entry_id == tracked_id
+    assert s.palette.selected > 0u64
+    assert is_window_dirty(s, .Palette)
+
+    // Removing the currently selected item clamps cleanly without out-of-bounds panic.
+    let empty_files: Vec<bloodtoys.launcher.LauncherEntry> = []
+    replace_catalog_kind_and_bump_rev(mut s, .FileFolder, move empty_files)
+    refresh_palette_search_preserving_selection(mut s, 3000u64)
+    assert !s.palette.hits.is_empty()
+    assert s.palette.selected < s.palette.hits.len()
+}
+
+test "PowerRename typing after failed folder check re-checks disk instead of building a fake ready plan" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        let s = AppRuntime.new_offline(LaunchOptions {})
+        let fid1 = bloodtoys.win32.WinFileIdentity { volume_serial: 11u32, file_index_high: 0u32, file_index_low: 5u32 }
+        let ok_entries: Vec<bloodtoys.utilities.RenameItemInput> = [
+            bloodtoys.utilities.RenameItemInput { dir: "C:\\Work\\Photos", original_name: "old_photo.png" },
+        ]
+        assert apply_power_rename_dir_load_result(
+            mut s,
+            "C:\\Work\\Photos",
+            [],
+            move Result.Ok(move ok_entries),
+            |_p| .Some(fid1),
+        )
+        s.power_rename.dry_run_only = false
+        assert apply_power_rename_msg_with_replan_flag(mut s, .SearchChanged("old"))
+        assert apply_power_rename_msg_with_replan_flag(mut s, .ReplaceChanged("new"))
+        assert s.rename_inventory_valid
+        assert s.power_rename.can_apply()
+
+        // Simulate failed folder check while stale cached `items` / `existing_entries` remain in memory.
+        s.rename_dir = "${dir}\\missing_folder_after_load_999"
+        replan_power_rename_live(mut s)
+        assert !s.rename_inventory_valid
+        assert !s.power_rename.can_apply()
+        assert s.power_rename.plan.previews.is_empty()
+        assert s.power_rename.status_note.is_some()
+        assert !s.power_rename.existing_entries.is_empty()
+
+        // Pure edit guard MUST apply option text while refusing to rebuild a fake ready plan!
+        assert !apply_power_rename_msg_with_replan_flag(mut s, .SearchChanged("old"))
+        assert s.power_rename.opts.search == "old"
+        assert !s.rename_inventory_valid
+        assert !s.power_rename.can_apply()
+        assert s.power_rename.plan.previews.is_empty()
+        assert s.power_rename.status_note.is_some()
+
+        // Live edit handler MUST apply option edit AND call `replan_power_rename_live` against disk!
+        handle_power_rename_edit_live(mut s, .ReplaceChanged("fresh"))
+        assert s.power_rename.opts.replace == "fresh"
+        assert !s.rename_inventory_valid
+        assert !s.power_rename.can_apply()
+        assert s.power_rename.plan.previews.is_empty()
+        assert s.power_rename.status_note.is_some()
+
+        handle_power_rename_edit_live(mut s, .ToggleCaseSensitive)
+        assert s.power_rename.opts.case_sensitive
+        assert !s.rename_inventory_valid
+        assert !s.power_rename.can_apply()
+        assert s.power_rename.plan.previews.is_empty()
+
+        // When the directory is valid again on disk (Windows drive path), typing recovers cleanly!
+        if bloodtoys.win32.is_safe_rename_dir(dir) {
+            let fpath = join_app_path(dir, "old_photo.png")
+            std.sys.Fs.write(fpath, [1u8, 2u8])?
+            s.rename_dir = dir.clone()
+            s.power_rename.items = [
+                bloodtoys.utilities.RenameItemInput { dir: dir.clone(), original_name: "old_photo.png" },
+            ]
+            handle_power_rename_edit_live(mut s, .ReplaceChanged("recovered"))
+            assert s.rename_inventory_valid
+            assert s.power_rename.can_apply()
+            assert s.power_rename.status_note is .None
+        }
+    }
+}
+
+test "Pre-tick Hub HWND change downgrades Live, 3-phase shutdown orders cancel->OS->reap, taskbar retry backoff, picker guard, WriteNewOutcome.Cancelled, and Peek sibling recovery" {
+    // 1. Pre-tick Hub HWND change immediately invalidates Emergency Exit, downgrades Live -> SafeTest,
+    //    and requests taskbar restore!
+    let s_hub = AppRuntime.new_offline(LaunchOptions {
+        safe_test: false
+        live_taskbar: true
+        standard_hotkeys: false
+        peek_path: .None
+    })
+    let old_hwnd: u64 = 0x5555u64
+    let emer = effective_hotkey_config(s_hub).emergency_exit
+    s_hub.hub_hwnd = old_hwnd
+    s_hub.hotkeys_bound_hwnd = old_hwnd
+    s_hub.hotkeys = .Some(bloodtoys.win32.GlobalHotkeyRegistry.with_confirmed_for_test(
+        old_hwnd,
+        [bloodtoys.win32.ConfirmedHotkey {
+            id: bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT
+            hwnd: old_hwnd
+            mods: emer.modifiers
+            vk: emer.vk
+        }],
+        [],
+    ))
+    assert try_authorize_pending_live_taskbar_pure(mut s_hub, true)
+    assert bloodtoys.win32.allows_live_taskbar(s_hub.safety_mode)
+    let needs_restore = reconcile_fresh_hub_hwnd_pure(mut s_hub, 0x6666u64)
+    assert needs_restore
+    assert s_hub.hub_hwnd == 0x6666u64
+    assert s_hub.emergency_exit_missing
+    assert s_hub.needs_hotkeys_rebind
+    assert !bloodtoys.win32.allows_live_taskbar(s_hub.safety_mode)
+    assert !s_hub.pending_live_taskbar_auth
+
+    // 2. 3-phase shutdown executes strictly: Phase 1 (signal cancel) -> Phase 2 (OS restore) -> Phase 3 (reap workers).
+    let s_shut = AppRuntime.new_offline(LaunchOptions {})
+    s_shut.rename_dir = ""
+    let shut_ok = run_shutdown_phases_with(
+        mut s_shut,
+        |mut rt| { rt.rename_dir = "${rt.rename_dir}cancel," },
+        |mut rt| {
+            rt.rename_dir = "${rt.rename_dir}restore_os,"
+            []
+        },
+        |mut rt| {
+            rt.rename_dir = "${rt.rename_dir}reap_workers,"
+            []
+        },
+    )
+    assert shut_ok && s_shut.shutdown_complete
+    assert s_shut.rename_dir == "cancel,restore_os,reap_workers,"
+
+    // 3. Taskbar failure keeps taskbar_dirty = true with 250ms retry backoff; WinEvents set taskbar_dirty
+    //    on MoveSizeEnd, MinimizeStart, MinimizeEnd, and ring overflow.
+    let s_tb = AppRuntime.new_offline(LaunchOptions {})
+    apply_taskbar_step_outcome_pure(mut s_tb, 1u64, 1000u64)
+    assert s_tb.taskbar_dirty
+    assert s_tb.taskbar_retry_after_ms == 1000u64 + TASKBAR_RETRY_BACKOFF_MS
+    assert s_tb.last_taskbar_full_rescan_ms == 1000u64
+    apply_taskbar_step_outcome_pure(mut s_tb, 0u64, 1250u64)
+    assert !s_tb.taskbar_dirty
+    assert s_tb.taskbar_retry_after_ms == 0u64
+
+    let ev_ms_end: [bloodtoys.win32.DesktopEvent; 1] = [
+        .WinEvent { kind: .MoveSizeEnd, hwnd: 0x10u64 },
+    ]
+    assert process_win_event_batch_with(
+        mut s_tb,
+        false,
+        ev_ms_end,
+        |_rt, _h| {},
+        |_rt, _d, _h| {},
+        |_rt, _h| {},
+        |_rt, _h| {},
+    )
+    let ev_min_start: [bloodtoys.win32.DesktopEvent; 1] = [
+        .WinEvent { kind: .Other(EVENT_SYSTEM_MINIMIZESTART_RAW), hwnd: 0x10u64 },
+    ]
+    assert process_win_event_batch_with(
+        mut s_tb,
+        false,
+        ev_min_start,
+        |_rt, _h| {},
+        |_rt, _d, _h| {},
+        |_rt, _h| {},
+        |_rt, _h| {},
+    )
+    let ev_min_end: [bloodtoys.win32.DesktopEvent; 1] = [
+        .WinEvent { kind: .Other(EVENT_SYSTEM_MINIMIZEEND_RAW), hwnd: 0x10u64 },
+    ]
+    assert process_win_event_batch_with(
+        mut s_tb,
+        false,
+        ev_min_end,
+        |_rt, _h| {},
+        |_rt, _d, _h| {},
+        |_rt, _h| {},
+        |_rt, _h| {},
+    )
+    let ev_empty: Vec<bloodtoys.win32.DesktopEvent> = []
+    assert process_win_event_batch_with(
+        mut s_tb,
+        true,
+        ev_empty.view_of(),
+        |_rt, _h| {},
+        |_rt, _d, _h| {},
+        |_rt, _h| {},
+        |_rt, _h| {},
+    )
+
+    // 4. STA picker disabled-module guard discards stale results and marks target window dirty;
+    //    show_peek_error_state and apply_picker_error_pure mark target window dirty too!
+    let s_pk = AppRuntime.new_offline(LaunchOptions {})
+    s_pk.config.modules.peek = false
+    s_pk.vis_peek = true
+    s_pk.dirty_windows_mask = 0u32
+    s_pk.shell_changed = false
+    assert !should_apply_picker_outcome_pure(mut s_pk, .PeekFile)
+    assert !s_pk.vis_peek
+    assert is_window_dirty(s_pk, .Peek)
+    assert s_pk.shell_changed
+
+    s_pk.dirty_windows_mask = 0u32
+    assert !request_picker_pure(mut s_pk, .PeekFile)
+    assert is_window_dirty(s_pk, .Peek)
+
+    s_pk.config.modules.peek = true
+    s_pk.dirty_windows_mask = 0u32
+    apply_picker_error_pure(mut s_pk, .PowerRenameFolder, "dialog failed")
+    assert is_window_dirty(s_pk, .PowerRename)
+
+    s_pk.dirty_windows_mask = 0u32
+    s_pk.shell_changed = false
+    show_peek_error_state(mut s_pk, .Some("C:\\Docs\\bad.bin"), "unreadable", false)
+    assert is_window_dirty(s_pk, .Peek)
+    assert s_pk.shell_changed
+
+    // 5. Resizer publish_resized_file_outcome_with stops immediately on WriteNewOutcome.Cancelled.
+    let cancel_tries: u64 = 0u64
+    let cancel_out = publish_resized_file_outcome_with("C:\\Pics", "out.png", "C:\\Pics\\src.png", |_cand| {
+        cancel_tries += 1u64
+        .Cancelled
+    })
+    assert cancel_out == .Cancelled
+    assert cancel_tries == 1u64
+
+    // 6. Peek sibling recovery re-lists folder when cached Next path was deleted and opens next surviving file!
+    let s_sib = AppRuntime.new_offline(LaunchOptions {})
+    s_sib.peek_siblings = ["C:\\Docs\\a.txt", "C:\\Docs\\b.txt", "C:\\Docs\\c.txt"]
+    s_sib.peek.full_path = "C:\\Docs\\a.txt"
+    s_sib.peek.sibling_index = 0u64
+    s_sib.peek.sibling_total = 3u64
+    let opened_path = ""
+    let fresh_sibs: Vec<str> = ["C:\\Docs\\c.txt", "C:\\Docs\\a.txt"]
+    let recovered = recover_peek_sibling_after_failure_with(
+        mut s_sib,
+        1i32,
+        "C:\\Docs\\a.txt",
+        "C:\\Docs\\b.txt",
+        move fresh_sibs,
+        |mut rt, p, ix| {
+            opened_path = p.clone()
+            rt.peek.full_path = p.clone()
+            rt.peek.sibling_index = ix
+            rt.peek.sibling_total = rt.peek_siblings.len()
+            .Ok(())
+        },
+    )
+    assert recovered
+    assert opened_path == "C:\\Docs\\c.txt"
+    assert s_sib.peek_siblings.len() == 2u64
+    assert s_sib.peek.sibling_index == 1u64
+    assert s_sib.peek.sibling_total == 2u64
 }
