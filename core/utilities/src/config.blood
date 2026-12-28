@@ -34,6 +34,7 @@ pub const VK_RIGHT: u32 = 0x27u32
 pub const VK_A: u32 = 0x41u32
 pub const VK_B: u32 = 0x42u32
 pub const VK_C: u32 = 0x43u32
+pub const VK_P: u32 = 0x50u32
 pub const VK_T: u32 = 0x54u32
 pub const VK_OEM_3: u32 = 0xC0u32
 
@@ -67,6 +68,7 @@ pub struct HotkeyConfig {
     pub awake_toggle: HotkeyBinding,
     pub hub: HotkeyBinding,
     pub emergency_exit: HotkeyBinding,
+    pub peek: HotkeyBinding,
 }
 
 /// Constructs a complete `HotkeyConfig` for the requested built-in preset.
@@ -85,9 +87,11 @@ pub fn HotkeyConfig.for_preset(preset: HotkeyPreset) -> HotkeyConfig {
             awake_toggle: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_A, label: "Ctrl+Alt+Shift+A" },
             hub: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_B, label: "Ctrl+Alt+Shift+B" },
             emergency_exit: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_BACKSPACE, label: "Ctrl+Alt+Shift+Backspace" },
+            peek: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_P, label: "Ctrl+Alt+Shift+P" },
         },
         HotkeyPreset.Standard => {
             let mod_alt_nr = MOD_ALT | MOD_NOREPEAT
+            let mod_ctrl_nr = MOD_CONTROL | MOD_NOREPEAT
             let mod_win_nr = MOD_WIN | MOD_NOREPEAT
             let mod_win_ctrl_nr = MOD_WIN | MOD_CONTROL | MOD_NOREPEAT
             let mod_win_shift_nr = MOD_WIN | MOD_SHIFT | MOD_NOREPEAT
@@ -104,6 +108,7 @@ pub fn HotkeyConfig.for_preset(preset: HotkeyPreset) -> HotkeyConfig {
                 awake_toggle: HotkeyBinding { modifiers: mod_win_ctrl_nr, vk: VK_A, label: "Win+Ctrl+A" },
                 hub: HotkeyBinding { modifiers: mod_win_ctrl_nr, vk: VK_B, label: "Win+Ctrl+B" },
                 emergency_exit: HotkeyBinding { modifiers: MOD_SAFE_TEST, vk: VK_BACKSPACE, label: "Ctrl+Alt+Shift+Backspace" },
+                peek: HotkeyBinding { modifiers: mod_ctrl_nr, vk: VK_SPACE, label: "Ctrl+Space" },
             }
         },
     }
@@ -247,7 +252,7 @@ priv struct NamedHotkey {
     vk: u32,
 }
 
-/// Returns all 11 global hotkey bindings paired with their TOML slot names.
+/// Returns all 12 global hotkey bindings paired with their TOML slot names.
 priv fn collect_named_hotkeys(hk: HotkeyConfig) -> Vec<NamedHotkey> {
     [
         NamedHotkey { name: "launcher", modifiers: hk.launcher.modifiers, vk: hk.launcher.vk },
@@ -261,6 +266,7 @@ priv fn collect_named_hotkeys(hk: HotkeyConfig) -> Vec<NamedHotkey> {
         NamedHotkey { name: "awake_toggle", modifiers: hk.awake_toggle.modifiers, vk: hk.awake_toggle.vk },
         NamedHotkey { name: "hub", modifiers: hk.hub.modifiers, vk: hk.hub.vk },
         NamedHotkey { name: "emergency_exit", modifiers: hk.emergency_exit.modifiers, vk: hk.emergency_exit.vk },
+        NamedHotkey { name: "peek", modifiers: hk.peek.modifiers, vk: hk.peek.vk },
     ]
 }
 
@@ -268,7 +274,7 @@ priv fn collect_named_hotkeys(hk: HotkeyConfig) -> Vec<NamedHotkey> {
 ///
 /// Checks numeric bounds (including zones spacing `0..=512` and sensitivity `0..=256`),
 /// enum values, hex colors, Win32 hotkey modifier bitmasks (`<= 0x400F`), non-zero VK codes,
-/// and duplicate effective `(modifiers & 0x000F, vk)` hotkey collisions across all 11 bindings.
+/// and duplicate effective `(modifiers & 0x000F, vk)` hotkey collisions across all 12 bindings.
 pub fn validate_config(cfg: BloodToysConfig) -> Vec<str> {
     let errors: Vec<str> = []
 
@@ -626,6 +632,7 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
         hk.awake_toggle = parse_hotkey_binding(t, "awake_toggle", hk.awake_toggle)?
         hk.hub = parse_hotkey_binding(t, "hub", hk.hub)?
         hk.emergency_exit = parse_hotkey_binding(t, "emergency_exit", hk.emergency_exit)?
+        hk.peek = parse_hotkey_binding(t, "peek", hk.peek)?
         cfg.hotkeys = move hk
     } else if !cfg.general.safe_test_default {
         cfg.hotkeys = HotkeyConfig.for_preset(HotkeyPreset.Standard)
@@ -760,6 +767,7 @@ pub fn serialize_config_toml(cfg: BloodToysConfig) -> str {
     push_hotkey_table(mut out, "awake_toggle", cfg.hotkeys.awake_toggle)
     push_hotkey_table(mut out, "hub", cfg.hotkeys.hub)
     push_hotkey_table(mut out, "emergency_exit", cfg.hotkeys.emergency_exit)
+    push_hotkey_table(mut out, "peek", cfg.hotkeys.peek)
 
     out.into_str_lossy()
 }

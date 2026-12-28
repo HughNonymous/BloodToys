@@ -54,6 +54,15 @@ test "repr(C) Win32 structs match Win64 x86_64 SDK sizes and alignments" {
 
     assert std.mem.size_of<ProcessMemoryCounters>() == 72u64
     assert std.mem.align_of<ProcessMemoryCounters>() == 8u64
+
+    assert std.mem.size_of<DevModeW>() == 220u64
+    assert std.mem.align_of<DevModeW>() == 4u64
+
+    assert std.mem.size_of<OpenFileNameW>() == 152u64
+    assert std.mem.align_of<OpenFileNameW>() == 8u64
+
+    assert std.mem.size_of<BrowseInfoW>() == 64u64
+    assert std.mem.align_of<BrowseInfoW>() == 8u64
 }
 
 test "UTF-16 wide string helpers round-trip ASCII, Unicode, and stop at NUL" {
@@ -223,6 +232,8 @@ test "read-only live Windows probes: monitors, cursor, WCA proc, screen capture,
                 assert capture_screen_patch(0, 0, 5000, 15).is_none()
 
                 // Additional safe read-only probes.
+                let refresh_hz = get_primary_refresh_hz()
+                assert refresh_hz == 0u32 || (refresh_hz >= 20u32 && refresh_hz <= 1000u32)
                 let _fs = is_fullscreen_game_active()
                 let _bs = is_battery_saver_active()
                 let _shift = is_shift_down()
@@ -615,20 +626,30 @@ test "FolderWatch rejects zero roots, surfaces degraded partial roots, and close
             assert false
         }
 
-        // Partial attach surfaces degraded=true and failed_root_count=1.
+        // Partial attach surfaces degraded=true, failed_root_count=1, and close_checked() == false.
         let partial = FolderWatch.open([tmp.path(), missing], 50u64)
         if move partial is .Some(fw) {
             assert fw.root_count() == 1u64
             assert fw.failed_root_count() == 1u64
             assert fw.is_degraded()
             assert fw.poll_error_count() == 0u64
-            fw.close()
+            assert !fw.close_checked()
+        } else {
+            assert false
+        }
+
+        // Healthy watch closes with close_checked() == true.
+        let clean_fw = FolderWatch.open([tmp.path()], 50u64)
+        if move clean_fw is .Some(fw) {
+            assert !fw.is_degraded()
+            assert fw.close_checked()
         } else {
             assert false
         }
 
         // Healthy watch reports degraded=false, overflow_count=0, watch_error_count=0,
-        // and surfaces overflow events via `is_degraded() == true` + `overflow_count() >= 1`.
+        // and surfaces overflow events via `is_degraded() == true`, `overflow_count() >= 1`,
+        // and `close_checked() == false`.
         let opt_fw = FolderWatch.open([tmp.path()], 50u64)
         if move opt_fw is .Some(fw) {
             assert fw.root_count() == 1u64
@@ -643,7 +664,7 @@ test "FolderWatch rejects zero roots, surfaces degraded partial roots, and close
             let _after_ov = fw.poll_changes(0u64)
             assert fw.overflow_count() >= 1u64
             assert fw.is_degraded()
-            fw.close()
+            assert !fw.close_checked()
         } else {
             assert false
         }
@@ -2347,4 +2368,319 @@ test "fail-closed retained-hook counter, teardown publication failure, and insta
         assert rem_g == 1u64 && pub_g && guarded_l.teardown_published()
         assert std.hot.with_box<MockHookState, u32>(b_guard, |st| st.guard_tid) == 0u32
     }
+}
+
+priv struct MockCreateNewState {
+    create_err: u32 = 0u32
+    max_bytes_per_write: u32 = 1_048_576u32
+    fail_on_write_call: u64 = 0u64
+    write_err: u32 = ERROR_WRITE_FAULT
+    fail_flush: bool = false
+    write_calls: u64 = 0u64
+    flush_calls: u64 = 0u64
+    close_calls: u64 = 0u64
+    delete_calls: u64 = 0u64
+    seq: u64 = 0u64
+    close_seq: u64 = 0u64
+    delete_seq: u64 = 0u64
+    written_bytes: Vec<u8> = []
+}
+
+priv layer MockCreateNewOps(box_id: u64): CreateNewFileOps {
+    fn create_new(_path: str) -> Result<u64, u32> {
+        std.hot.with_box<MockCreateNewState, Result<u64, u32>>(box_id, |st| {
+            if st.create_err != 0u32 { .Err(st.create_err) } else { .Ok(77u64) }
+        })
+    }
+    fn write_chunk(_handle: u64, chunk: [u8]) -> Result<u32, u32> {
+        std.hot.with_box_mut<MockCreateNewState, Result<u32, u32>>(box_id, |mut st| {
+            st.write_calls += 1u64
+            if st.fail_on_write_call != 0u64 && st.write_calls == st.fail_on_write_call {
+                return .Err(st.write_err)
+            }
+            let take = std.num.min<u64>(chunk.len(), st.max_bytes_per_write.to_u64())
+            for i in 0u64..take {
+                st.written_bytes.push(chunk[i])
+            }
+            .Ok(take.to_u32())
+        })
+    }
+    fn flush(_handle: u64) -> Result<(), u32> {
+        std.hot.with_box_mut<MockCreateNewState, Result<(), u32>>(box_id, |mut st| {
+            st.flush_calls += 1u64
+            if st.fail_flush { .Err(ERROR_WRITE_FAULT) } else { .Ok(()) }
+        })
+    }
+    fn close(_handle: u64) -> Result<(), u32> {
+        std.hot.with_box_mut<MockCreateNewState, Result<(), u32>>(box_id, |mut st| {
+            st.close_calls += 1u64
+            st.seq += 1u64
+            st.close_seq = st.seq
+            .Ok(())
+        })
+    }
+    fn delete_file(_path: str) -> bool {
+        std.hot.with_box_mut<MockCreateNewState, bool>(box_id, |mut st| {
+            st.delete_calls += 1u64
+            st.seq += 1u64
+            st.delete_seq = st.seq
+            true
+        })
+    }
+}
+
+test "mocked and live write_file_create_new: no-replace, partial-write loop, close-before-delete cleanup" {
+    // 1. Multi-chunk write loop completes cleanly with zero DeleteFileW calls.
+    let b_ok = std.hot.box_new<MockCreateNewState>(MockCreateNewState { max_bytes_per_write: 3u32 })
+    defer std.hot.box_drop<MockCreateNewState>(b_ok)
+    provide { CreateNewFileOps = MockCreateNewOps(b_ok) } {
+        let out = write_file_create_new_with_ops("C:\\Temp\\out.png", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8])
+        assert out == .Written
+    }
+    let (wc, fc, cc, dc, bytes) =
+        std.hot.with_box<MockCreateNewState, (u64, u64, u64, u64, Vec<u8>)>(b_ok, |st| {
+            (st.write_calls, st.flush_calls, st.close_calls, st.delete_calls, st.written_bytes.clone())
+        })
+    assert wc == 3u64 && fc == 1u64 && cc == 1u64 && dc == 0u64
+    assert bytes == [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+
+    // 2. ERROR_FILE_EXISTS (80) and ERROR_ALREADY_EXISTS (183) map to .AlreadyExists with ZERO deletes.
+    for code in [ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS] {
+        let b_ex = std.hot.box_new<MockCreateNewState>(MockCreateNewState { create_err: code })
+        defer std.hot.box_drop<MockCreateNewState>(b_ex)
+        provide { CreateNewFileOps = MockCreateNewOps(b_ex) } {
+            assert write_file_create_new_with_ops("C:\\Temp\\dup.png", [9u8]) == .AlreadyExists
+        }
+        assert std.hot.with_box<MockCreateNewState, u64>(b_ex, |st| st.delete_calls) == 0u64
+    }
+
+    // 3. Mid-write failure closes handle STRICTLY BEFORE deleting partial file!
+    let b_mid = std.hot.box_new<MockCreateNewState>(MockCreateNewState {
+        max_bytes_per_write: 2u32
+        fail_on_write_call: 2u64
+        write_err: 112u32
+    })
+    defer std.hot.box_drop<MockCreateNewState>(b_mid)
+    provide { CreateNewFileOps = MockCreateNewOps(b_mid) } {
+        assert write_file_create_new_with_ops("C:\\Temp\\part.png", [1u8, 2u8, 3u8, 4u8]) == .IoError(112u32)
+    }
+    let (c_seq, d_seq, d_cnt) = std.hot.with_box<MockCreateNewState, (u64, u64, u64)>(b_mid, |st| {
+        (st.close_seq, st.delete_seq, st.delete_calls)
+    })
+    assert d_cnt == 1u64 && c_seq == 1u64 && d_seq == 2u64
+
+    // 4. Flush failure also closes strictly before deleting partial file.
+    let b_flush = std.hot.box_new<MockCreateNewState>(MockCreateNewState { fail_flush: true })
+    defer std.hot.box_drop<MockCreateNewState>(b_flush)
+    provide { CreateNewFileOps = MockCreateNewOps(b_flush) } {
+        assert write_file_create_new_with_ops("C:\\Temp\\flush.png", [5u8]) == .IoError(ERROR_WRITE_FAULT)
+    }
+    let (fc_seq, fd_seq) = std.hot.with_box<MockCreateNewState, (u64, u64)>(b_flush, |st| {
+        (st.close_seq, st.delete_seq)
+    })
+    assert fc_seq == 1u64 && fd_seq == 2u64
+
+    // 5. Live TempDir check on Windows: creates atomically, refuses replace without clobbering.
+    provide { std.sys.Host, Win32Sys } {
+        if std.os.target() is .Windows {
+            let tmp = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let p = "${tmp.path()}\\atomic_out.bin"
+            assert write_file_create_new(p, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]) == .Written
+            assert std.sys.Fs.read(p)? == [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+            assert write_file_create_new(p, [1u8, 2u8]) == .AlreadyExists
+            assert std.sys.Fs.read(p)? == [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        }
+    }
+}
+
+test "execute_rename_plan_verified checks previewed NTFS identities, rolls back on mismatch, and propagates cycle staging IDs" {
+    let id_a = WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 }
+    let id_b = WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 20u32 }
+    let id_wrong = WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 99u32 }
+
+    let items: Vec<bloodtoys.utilities.RenameItemInput> = [
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\SafeDir", original_name: "a.txt" },
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\SafeDir", original_name: "b.txt" },
+    ]
+    let plan = bloodtoys.utilities.plan_batch(
+        items.view_of(),
+        bloodtoys.utilities.RenameOptions { search: ".txt", replace: "_new.txt" },
+    )
+    assert !plan.has_errors()
+    assert plan.ordered_steps.len() == 2u64
+
+    // 1. Mismatched expected_ids length fails closed with zero moves.
+    let b_len = std.hot.box_new<MockRenameFsState>(MockRenameFsState {})
+    defer std.hot.box_drop<MockRenameFsState>(b_len)
+    provide { RenameFsOps = MockRenameFsOps(b_len) } {
+        let rep = execute_rename_plan_verified_with_ops(plan, [.Some(id_a)])
+        assert !rep.succeeded && rep.completed_steps == 0u64 && rep.error_message.is_some()
+    }
+    assert std.hot.with_box<MockRenameFsState, u64>(b_len, |st| st.move_calls) == 0u64
+
+    // 2. Step 0 identity mismatch aborts BEFORE any MoveFileExW call.
+    let b_m0 = std.hot.box_new<MockRenameFsState>(MockRenameFsState {})
+    defer std.hot.box_drop<MockRenameFsState>(b_m0)
+    provide { RenameFsOps = MockRenameFsOps(b_m0) } {
+        let rep = execute_rename_plan_verified_with_ops(plan, [.Some(id_wrong), .Some(id_b)])
+        assert !rep.succeeded && rep.completed_steps == 0u64 && rep.rolled_back_steps == 0u64
+        assert rep.error_message.is_some()
+    }
+    assert std.hot.with_box<MockRenameFsState, u64>(b_m0, |st| st.move_calls) == 0u64
+
+    // 3. Step 1 identity mismatch aborts BEFORE moving step 1 AND rolls back step 0 cleanly!
+    let b_m1 = std.hot.box_new<MockRenameFsState>(MockRenameFsState {})
+    defer std.hot.box_drop<MockRenameFsState>(b_m1)
+    provide { RenameFsOps = MockRenameFsOps(b_m1) } {
+        let rep = execute_rename_plan_verified_with_ops(plan, [.Some(id_a), .Some(id_wrong)])
+        assert !rep.succeeded
+        assert rep.completed_steps == 1u64
+        assert rep.rolled_back_steps == 1u64
+        assert rep.unrecovered_steps.is_empty()
+        assert rep.error_message.is_some()
+    }
+    let (m1_moves, m1_rb) = std.hot.with_box<MockRenameFsState, (u64, u64)>(b_m1, |st| {
+        (st.move_calls, st.rollback_move_calls)
+    })
+    assert m1_moves == 2u64 && m1_rb == 1u64
+
+    // 4. Matching expected IDs succeed and populate undo_steps_with_ids.
+    let b_ok = std.hot.box_new<MockRenameFsState>(MockRenameFsState {})
+    defer std.hot.box_drop<MockRenameFsState>(b_ok)
+    provide { RenameFsOps = MockRenameFsOps(b_ok) } {
+        let rep = execute_rename_plan_verified_with_ops(plan, [.Some(id_a), .Some(id_b)])
+        assert rep.succeeded && rep.completed_steps == 2u64 && rep.undo_steps_with_ids.len() == 2u64
+    }
+
+    // 5. Cycle swap staging propagation attaches previewed id_a to BOTH staging and final steps!
+    let cycle_plan = bloodtoys.utilities.RenamePlan {
+        previews: [
+            bloodtoys.utilities.RenameItemPreview {
+                index: 0u64
+                dir: "C:\\SafeDir"
+                original_name: "a.txt"
+                proposed_name: "b.txt"
+                changed: true
+                status: .Ready
+            },
+            bloodtoys.utilities.RenameItemPreview {
+                index: 1u64
+                dir: "C:\\SafeDir"
+                original_name: "b.txt"
+                proposed_name: "a.txt"
+                changed: true
+                status: .Ready
+            },
+        ]
+        ordered_steps: [
+            bloodtoys.utilities.RenameStep {
+                dir: "C:\\SafeDir"
+                from_name: "a.txt"
+                to_name: "__bloodtoys_tmp_0_a.txt"
+                is_staging: true
+            },
+            bloodtoys.utilities.RenameStep {
+                dir: "C:\\SafeDir"
+                from_name: "b.txt"
+                to_name: "a.txt"
+                is_staging: false
+            },
+            bloodtoys.utilities.RenameStep {
+                dir: "C:\\SafeDir"
+                from_name: "__bloodtoys_tmp_0_a.txt"
+                to_name: "b.txt"
+                is_staging: false
+            },
+        ]
+        undo_steps: []
+        ready_count: 2u64
+        error_count: 0u64
+    }
+    let .Ok(built_cycle) = build_verified_forward_steps(cycle_plan, [.Some(id_a), .Some(id_b)]) else {
+        assert false
+        return
+    }
+    assert built_cycle.len() == 3u64
+    assert built_cycle[0u64].expected_src_id == .Some(id_a)
+    assert built_cycle[1u64].expected_src_id == .Some(id_b)
+    assert built_cycle[2u64].expected_src_id == .Some(id_a)
+
+    // 6. Live TempDir verification via query_path_file_identity + execute_rename_plan_verified.
+    provide { std.sys.Host, Win32Sys } {
+        if std.os.target() is .Windows {
+            let tmp = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+            let fa = "${dir}\\alpha.txt"
+            let fb = "${dir}\\beta.txt"
+            std.sys.Fs.write(fa, [11u8])?
+            std.sys.Fs.write(fb, [22u8])?
+            let snap_a = query_path_file_identity(fa)
+            let snap_b = query_path_file_identity(fb)
+            assert snap_a.is_some() && snap_b.is_some()
+
+            let .Ok(live_plan) = plan_dir_rename(
+                dir,
+                ["alpha.txt", "beta.txt"],
+                bloodtoys.utilities.RenameOptions { search: ".txt", replace: "_v2.txt" },
+            ) else {
+                assert false
+                return
+            }
+            let live_rep = execute_rename_plan_verified(live_plan, [snap_a, snap_b])
+            assert live_rep.succeeded
+            assert live_rep.completed_steps == 2u64
+            assert live_rep.undo_steps_with_ids.len() == 2u64
+            assert std.sys.Fs.read("${dir}\\alpha_v2.txt")? == [11u8]
+            assert std.sys.Fs.read("${dir}\\beta_v2.txt")? == [22u8]
+        }
+    }
+}
+
+test "native dialog filter builder, multi-select UTF-16 parser, and Peek hotkey ID 12" {
+    assert HOTKEY_ID_PEEK == 12i32
+
+    // Filter builder creates double-NUL-terminated pairs and strips embedded NULs.
+    let f1 = build_ofn_filter_wide("Images (*.png;*.jpg)", "*.png;*.jpg")
+    assert f1.len() >= 4u64
+    assert f1[f1.len() - 1u64] == 0u16
+    assert f1[f1.len() - 2u64] == 0u16
+    assert from_wide_nul(f1.view_of()) == "Images (*.png;*.jpg)"
+
+    let f_empty = build_ofn_filter_wide("", "")
+    assert from_wide_nul(f_empty.view_of()) == "All Files (*.*)"
+    assert f_empty[f_empty.len() - 1u64] == 0u16
+    assert f_empty[f_empty.len() - 2u64] == 0u16
+
+    // Single selection (`"C:\\Photos\\hero.png\0\0"`).
+    let single_w = to_wide_nul("C:\\Photos\\hero.png")
+    single_w.push(0u16)
+    assert parse_ofn_multi_select_wide(single_w.view_of()) == ["C:\\Photos\\hero.png"]
+
+    // Multi selection (`"C:\\Photos\0one.png\0two.jpg\0\0"`).
+    let multi_w: Vec<u16> = []
+    push_wide_nul_segment(mut multi_w, "C:\\Photos")
+    push_wide_nul_segment(mut multi_w, "one.png")
+    push_wide_nul_segment(mut multi_w, "two.jpg")
+    multi_w.push(0u16)
+    assert parse_ofn_multi_select_wide(multi_w.view_of()) == [
+        "C:\\Photos\\one.png",
+        "C:\\Photos\\two.jpg",
+    ]
+
+    // Drive root multi selection (`"C:\\\0root.txt\0日本語.png\0\0"`) avoids double backslashes.
+    let root_w: Vec<u16> = []
+    push_wide_nul_segment(mut root_w, "C:\\")
+    push_wide_nul_segment(mut root_w, "root.txt")
+    push_wide_nul_segment(mut root_w, "日本語.png")
+    root_w.push(0u16)
+    assert parse_ofn_multi_select_wide(root_w.view_of()) == [
+        "C:\\root.txt",
+        "C:\\日本語.png",
+    ]
+
+    // Empty buffer returns [].
+    assert parse_ofn_multi_select_wide([]).is_empty()
+    assert parse_ofn_multi_select_wide([0u16, 0u16]).is_empty()
 }

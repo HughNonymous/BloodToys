@@ -39,6 +39,8 @@ pub const MONITOR_DEFAULTTONULL: u32 = 0u32
 pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1u32
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2u32
 pub const MDT_EFFECTIVE_DPI: u32 = 0u32
+pub const ENUM_CURRENT_SETTINGS: u32 = 0xFFFF_FFFFu32
+pub const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000u32
 
 // --- DWM attributes & sentinels ---
 pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9u32
@@ -113,12 +115,32 @@ pub const RRF_RT_REG_SZ: u32 = 0x0000_0002u32
 pub const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004u32
 pub const SYSTEM_STATUS_FLAG_POWER_SAVER: u8 = 0x01u8
 pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const GENERIC_WRITE: u32 = 0x4000_0000u32
 pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
 pub const FILE_SHARE_WRITE: u32 = 0x0000_0002u32
 pub const FILE_SHARE_DELETE: u32 = 0x0000_0004u32
+pub const CREATE_NEW: u32 = 1u32
 pub const OPEN_EXISTING: u32 = 3u32
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080u32
 pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000u32
 pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000u32
+pub const ERROR_WRITE_FAULT: u32 = 29u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_FILE_EXISTS: u32 = 80u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+
+// --- Common file / folder dialog & COM STA constants ---
+pub const OFN_NOCHANGEDIR: u32 = 0x0000_0008u32
+pub const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200u32
+pub const OFN_PATHMUSTEXIST: u32 = 0x0000_0800u32
+pub const OFN_FILEMUSTEXIST: u32 = 0x0000_1000u32
+pub const OFN_EXPLORER: u32 = 0x0008_0000u32
+pub const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001u32
+pub const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040u32
+pub const COINIT_APARTMENTTHREADED: u32 = 0x0000_0002u32
+pub const COINIT_DISABLE_OLE1DDE: u32 = 0x0000_0004u32
+pub const RPC_E_CHANGED_MODE: i32 = -2_147_417_850i32
 
 /// Win32 `RECT` (16 bytes, align 4).
 @repr(C)
@@ -280,6 +302,86 @@ pub struct ProcessMemoryCounters {
     pub peak_pagefile_usage: u64 = 0u64
 }
 
+/// Win32 `DEVMODEW` (220 bytes, align 4 on Win64; `dmSize` @ 68, `dmFields` @ 72,
+/// `dmDisplayFrequency` @ 184 per Windows SDK `wingdi.h`).
+@repr(C)
+@derive(Eq, Show)
+pub struct DevModeW {
+    pub dm_device_name: [u16; 32] = [0u16; 32]
+    pub dm_spec_version: u16 = 0u16
+    pub dm_driver_version: u16 = 0u16
+    pub dm_size: u16 = 220u16
+    pub dm_driver_extra: u16 = 0u16
+    pub dm_fields: u32 = 0u32
+    pub dm_position_x: i32 = 0i32
+    pub dm_position_y: i32 = 0i32
+    pub dm_display_orientation: u32 = 0u32
+    pub dm_display_fixed_output: u32 = 0u32
+    pub dm_color: i16 = 0i16
+    pub dm_duplex: i16 = 0i16
+    pub dm_y_resolution: i16 = 0i16
+    pub dm_tt_option: i16 = 0i16
+    pub dm_collate: i16 = 0i16
+    pub dm_form_name: [u16; 32] = [0u16; 32]
+    pub dm_log_pixels: u16 = 0u16
+    pub dm_bits_per_pel: u32 = 0u32
+    pub dm_pels_width: u32 = 0u32
+    pub dm_pels_height: u32 = 0u32
+    pub dm_display_flags: u32 = 0u32
+    pub dm_display_frequency: u32 = 0u32
+    pub dm_icm_method: u32 = 0u32
+    pub dm_icm_intent: u32 = 0u32
+    pub dm_media_type: u32 = 0u32
+    pub dm_dither_type: u32 = 0u32
+    pub dm_reserved1: u32 = 0u32
+    pub dm_reserved2: u32 = 0u32
+    pub dm_panning_width: u32 = 0u32
+    pub dm_panning_height: u32 = 0u32
+}
+
+/// Win32 `OPENFILENAMEW` (152 bytes, align 8 on Win64 per Windows SDK `commdlg.h`).
+@repr(C)
+@derive(Eq, Show)
+pub struct OpenFileNameW {
+    pub l_struct_size: u32 = 152u32
+    pub hwnd_owner: u64 = 0u64
+    pub h_instance: u64 = 0u64
+    pub lpstr_filter: u64 = 0u64
+    pub lpstr_custom_filter: u64 = 0u64
+    pub n_max_cust_filter: u32 = 0u32
+    pub n_filter_index: u32 = 0u32
+    pub lpstr_file: u64 = 0u64
+    pub n_max_file: u32 = 0u32
+    pub lpstr_file_title: u64 = 0u64
+    pub n_max_file_title: u32 = 0u32
+    pub lpstr_initial_dir: u64 = 0u64
+    pub lpstr_title: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub n_file_offset: u16 = 0u16
+    pub n_file_extension: u16 = 0u16
+    pub lpstr_def_ext: u64 = 0u64
+    pub l_cust_data: i64 = 0i64
+    pub lpfn_hook: u64 = 0u64
+    pub lp_template_name: u64 = 0u64
+    pub pv_reserved: u64 = 0u64
+    pub dw_reserved: u32 = 0u32
+    pub flags_ex: u32 = 0u32
+}
+
+/// Win32 `BROWSEINFOW` (64 bytes, align 8 on Win64 per Windows SDK `shlobj_core.h`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BrowseInfoW {
+    pub hwnd_owner: u64 = 0u64
+    pub pidl_root: u64 = 0u64
+    pub psz_display_name: u64 = 0u64
+    pub lpsz_title: u64 = 0u64
+    pub ul_flags: u32 = 0u32
+    pub lpfn: u64 = 0u64
+    pub l_param: i64 = 0i64
+    pub i_image: i32 = 0i32
+}
+
 /// Dedicated dynamic-dispatch service for undocumented `user32.dll` exports.
 /// Kept separate from `Win32Sys` so `@c_fn` callbacks never depend on an `@indirect` service.
 @target(os: "windows")
@@ -307,6 +409,11 @@ pub shareable extern service Win32Sys {
         cb: (u64, u64, Option<WinRect>, std.ffi.Ctx) -> i32,
         ctx: std.ffi.Ctx,
     ) -> i32 = "EnumDisplayMonitors"
+    fn enum_display_settings_w(
+        @ptr device_name: Option<[u16]>,
+        mode_num: u32,
+        mut dev_mode: DevModeW,
+    ) -> i32 = "EnumDisplaySettingsW"
     fn get_monitor_info_w(hmon: u64, mut info: WinMonitorInfo) -> i32 = "GetMonitorInfoW"
     fn get_dpi_for_monitor(hmon: u64, dpi_type: u32, mut dpi_x: u32, mut dpi_y: u32) -> i32 = "GetDpiForMonitor"
     fn get_dpi_for_window(hwnd: u64) -> u32 = "GetDpiForWindow"
@@ -463,6 +570,15 @@ pub shareable extern service Win32Sys {
         flags_and_attrs: u32,
         template_file: u64,
     ) -> u64 = "CreateFileW"
+    fn write_file(
+        hfile: u64,
+        @ptr buf: [u8],
+        bytes_to_write: u32,
+        mut bytes_written: u32,
+        overlapped: u64,
+    ) -> i32 = "WriteFile"
+    fn flush_file_buffers(hfile: u64) -> i32 = "FlushFileBuffers"
+    fn delete_file_w(@ptr file_name: [u16]) -> i32 = "DeleteFileW"
     fn get_file_information_by_handle(
         hfile: u64,
         mut info: ByHandleFileInformation,
@@ -472,10 +588,19 @@ pub shareable extern service Win32Sys {
     fn set_thread_execution_state(flags: u32) -> u32 = "SetThreadExecutionState"
     fn move_file_ex_w(@ptr existing: [u16], @ptr new_name: [u16], flags: u32) -> i32 = "MoveFileExW"
     fn memmove_u16_to_raw(dst: u64, @ptr src: [u16], bytes: std.ffi.CSize) -> u64 = "memmove"
+    fn memmove_raw_to_u16(@ptr mut dst: [u16], src: u64, bytes: std.ffi.CSize) -> u64 = "memmove"
     fn memmove_accent_to_raw(dst: u64, src: AccentPolicy, bytes: std.ffi.CSize) -> u64 = "memmove"
 
-    // --- shell32 ---
+    // --- comdlg32 ---
+    fn get_open_file_name_w(mut ofn: OpenFileNameW) -> i32 = "GetOpenFileNameW"
+
+    // --- shell32 & ole32 ---
     fn sh_query_user_notification_state(mut state: u32) -> i32 = "SHQueryUserNotificationState"
+    fn sh_browse_for_folder_w(mut bi: BrowseInfoW) -> u64 = "SHBrowseForFolderW"
+    fn sh_get_path_from_id_list_w(pidl: u64, @ptr mut path_buf: [u16]) -> i32 = "SHGetPathFromIDListW"
+    fn co_initialize_ex(reserved: u64, co_init: u32) -> i32 = "CoInitializeEx"
+    fn co_uninitialize() = "CoUninitialize"
+    fn co_task_mem_free(pv: u64) = "CoTaskMemFree"
     fn shell_execute_w(
         hwnd: u64,
         @ptr op: Option<[u16]>,

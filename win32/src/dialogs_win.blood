@@ -1,0 +1,369 @@
+/// Native Windows common file and folder picker dialogs (`GetOpenFileNameW`, `SHBrowseForFolderW`).
+namespace bloodtoys.win32
+
+/// Capacity (in UTF-16 code units) of `OPENFILENAMEW.lpstrFile` buffers (64 KiB, large enough
+/// for long paths and multi-file selections).
+priv const OFN_FILE_BUF_UNITS: u64 = 32_768u64
+
+/// Capacity (in UTF-16 code units) of `BROWSEINFOW.pszDisplayName` (exceeds `MAX_PATH = 260`).
+priv const BROWSE_DISPLAY_BUF_UNITS: u64 = 1024u64
+
+/// Capacity (in UTF-16 code units) of the `SHGetPathFromIDListW` output buffer.
+priv const BROWSE_PATH_BUF_UNITS: u64 = 32_768u64
+
+/// Strips embedded NUL bytes from a caller-provided dialog label/pattern/title string so
+/// malformed input cannot truncate a double-NUL Win32 filter list prematurely.
+priv fn strip_embedded_nuls(s: str) -> str {
+    let bytes: [u8] = s
+    let has_nul = for b in bytes {
+        if b == 0u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_nul {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Appends `s` encoded as UTF-16 followed by a single `0u16` NUL terminator into `out`.
+priv fn push_wide_nul_segment(mut out: Vec<u16>, s: str) {
+    let seg = to_wide_nul(strip_embedded_nuls(s))
+    for u in seg {
+        out.push(u)
+    }
+}
+
+/// Builds a Win32 `OPENFILENAMEW.lpstrFilter` double-NUL-terminated UTF-16 filter buffer.
+/// Includes `All Files (*.*)` as a fallback unless the primary pattern is already `*.*`.
+priv fn build_ofn_filter_wide(filter_label: str, filter_pattern: str) -> Vec<u16> {
+    let clean_pat = strip_embedded_nuls(filter_pattern).trim()
+    let clean_lbl = strip_embedded_nuls(filter_label).trim()
+    let out: Vec<u16> = Vec.with_capacity(64u64)
+    if clean_pat.is_empty() {
+        push_wide_nul_segment(mut out, "All Files (*.*)")
+        push_wide_nul_segment(mut out, "*.*")
+    } else {
+        let lbl = if clean_lbl.is_empty() { clean_pat.clone() } else { clean_lbl }
+        push_wide_nul_segment(mut out, lbl)
+        push_wide_nul_segment(mut out, clean_pat)
+        if clean_pat != "*.*" {
+            push_wide_nul_segment(mut out, "All Files (*.*)")
+            push_wide_nul_segment(mut out, "*.*")
+        }
+    }
+    // Final extra NUL terminates the filter pair list (`...\0\0`).
+    out.push(0u16)
+    out
+}
+
+/// Parses a Win32 `GetOpenFileNameW` (`OFN_ALLOWMULTISELECT | OFN_EXPLORER`) UTF-16 result buffer.
+/// Handles BOTH:
+/// - Single selection: `"C:\\Dir\\file.png\0\0"` -> `["C:\\Dir\\file.png"]`
+/// - Multi selection: `"C:\\Dir\0a.png\0b.png\0\0"` -> `["C:\\Dir\\a.png", "C:\\Dir\\b.png"]`
+/// - Drive-root multi selection: `"C:\\\0a.png\0b.png\0\0"` -> `["C:\\a.png", "C:\\b.png"]`
+priv fn parse_ofn_multi_select_wide(buf: [u16]) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = buf.len()
+    if n == 0u64 || buf[0u64] == 0u16 {
+        return out
+    }
+    let first_end: u64 = 0u64
+    while first_end < n && buf[first_end] != 0u16 {
+        first_end += 1u64
+    }
+    let first = std.utf16.utf16_to_utf8_lossy(buf[0u64..first_end])
+    if first.is_empty() {
+        return out
+    }
+    let pos = first_end + 1u64
+    if pos >= n || buf[pos] == 0u16 {
+        // Single-file selection: the first segment is the full file path.
+        out.push(move first)
+        return out
+    }
+    // Multi-file selection: `first` is the parent directory, followed by NUL-separated filenames.
+    while pos < n && buf[pos] != 0u16 {
+        let seg_start = pos
+        while pos < n && buf[pos] != 0u16 {
+            pos += 1u64
+        }
+        if pos > seg_start {
+            let name = std.utf16.utf16_to_utf8_lossy(buf[seg_start..pos])
+            if !name.is_empty() {
+                out.push(join_win_path(first, name))
+            }
+        }
+        if pos < n {
+            pos += 1u64
+        }
+    }
+    out
+}
+
+/// Allocates a zero-initialized process-heap buffer of `units` UTF-16 code units (`units * 2` bytes).
+priv fn alloc_wide_heap_zeroed(heap: u64, units: u64) -> u64 needs { Win32Sys } {
+    if heap == 0u64 || units == 0u64 {
+        return 0u64
+    }
+    Win32Sys.heap_alloc(heap, HEAP_ZERO_MEMORY, std.ffi.CSize.from_u64(units * 2u64))
+}
+
+/// Copies a UTF-16 slice into a newly allocated zero-initialized process-heap buffer.
+priv fn alloc_wide_heap_copy(heap: u64, wide: [u16]) -> u64 needs { Win32Sys } {
+    if heap == 0u64 || wide.is_empty() {
+        return 0u64
+    }
+    let bytes = wide.len() * 2u64
+    let raw = Win32Sys.heap_alloc(heap, HEAP_ZERO_MEMORY, std.ffi.CSize.from_u64(bytes))
+    if raw == 0u64 {
+        return 0u64
+    }
+    let _ = Win32Sys.memmove_u16_to_raw(raw, wide, std.ffi.CSize.from_u64(bytes))
+    raw
+}
+
+/// Copies `units` UTF-16 code units from a process-heap buffer into an owned Blood `Vec<u16>`.
+priv fn read_wide_heap_buf(raw: u64, units: u64) -> Vec<u16> needs { Win32Sys } {
+    let buf: Vec<u16> = Vec.with_capacity(units)
+    for _ in 0u64..units {
+        buf.push(0u16)
+    }
+    if raw != 0u64 && units > 0u64 {
+        let _ = Win32Sys.memmove_raw_to_u16(mut buf, raw, std.ffi.CSize.from_u64(units * 2u64))
+    }
+    buf
+}
+
+/// Validates an optional Win32 dialog owner HWND, falling back to `0` if invalid.
+priv fn sanitize_dialog_owner_hwnd(owner_hwnd: u64) -> u64 needs { Win32Sys } {
+    if owner_hwnd != 0u64 && is_window_valid(owner_hwnd) {
+        owner_hwnd
+    } else {
+        0u64
+    }
+}
+
+/// Opens a native Windows single-file selection dialog (`GetOpenFileNameW` with
+/// `OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR`), returning `.None` if cancelled or
+/// unavailable.
+pub fn pick_single_file_dialog(
+    owner_hwnd: u64,
+    title: str,
+    filter_label: str,
+    filter_pattern: str,
+) -> Option<str> needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    let heap = Win32Sys.get_process_heap()
+    if heap == 0u64 {
+        return .None
+    }
+
+    let file_raw = alloc_wide_heap_zeroed(heap, OFN_FILE_BUF_UNITS)
+    if file_raw == 0u64 {
+        return .None
+    }
+    defer { let _ = Win32Sys.heap_free(heap, 0u32, file_raw) }
+
+    let filter_w = build_ofn_filter_wide(filter_label, filter_pattern)
+    defer keep_buf(filter_w)
+    let filter_raw = alloc_wide_heap_copy(heap, filter_w.view_of())
+    if filter_raw == 0u64 {
+        return .None
+    }
+    defer { let _ = Win32Sys.heap_free(heap, 0u32, filter_raw) }
+
+    let title_clean = strip_embedded_nuls(title)
+    let title_raw: u64 = if !title_clean.is_empty() {
+        let title_w = to_wide_nul(title_clean)
+        defer keep_buf(title_w)
+        alloc_wide_heap_copy(heap, title_w.view_of())
+    } else {
+        0u64
+    }
+    defer {
+        if title_raw != 0u64 {
+            let _ = Win32Sys.heap_free(heap, 0u32, title_raw)
+        }
+    }
+
+    let ofn = OpenFileNameW {
+        l_struct_size: 152u32
+        hwnd_owner: sanitize_dialog_owner_hwnd(owner_hwnd)
+        lpstr_filter: filter_raw
+        n_filter_index: 1u32
+        lpstr_file: file_raw
+        n_max_file: OFN_FILE_BUF_UNITS.to_u32()
+        lpstr_title: title_raw
+        flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    }
+    if Win32Sys.get_open_file_name_w(mut ofn) == 0 {
+        return .None
+    }
+
+    let out_wide = read_wide_heap_buf(file_raw, OFN_FILE_BUF_UNITS)
+    defer keep_buf(out_wide)
+    let selected = from_wide_nul(out_wide.view_of())
+    if selected.is_empty() {
+        .None
+    } else {
+        .Some(move selected)
+    }
+}
+
+/// Opens a native Windows multi-file selection dialog (`GetOpenFileNameW` with
+/// `OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR`),
+/// returning an empty `Vec` if cancelled or unavailable.
+pub fn pick_multi_files_dialog(
+    owner_hwnd: u64,
+    title: str,
+    filter_label: str,
+    filter_pattern: str,
+) -> Vec<str> needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return []
+    }
+    let heap = Win32Sys.get_process_heap()
+    if heap == 0u64 {
+        return []
+    }
+
+    let file_raw = alloc_wide_heap_zeroed(heap, OFN_FILE_BUF_UNITS)
+    if file_raw == 0u64 {
+        return []
+    }
+    defer { let _ = Win32Sys.heap_free(heap, 0u32, file_raw) }
+
+    let filter_w = build_ofn_filter_wide(filter_label, filter_pattern)
+    defer keep_buf(filter_w)
+    let filter_raw = alloc_wide_heap_copy(heap, filter_w.view_of())
+    if filter_raw == 0u64 {
+        return []
+    }
+    defer { let _ = Win32Sys.heap_free(heap, 0u32, filter_raw) }
+
+    let title_clean = strip_embedded_nuls(title)
+    let title_raw: u64 = if !title_clean.is_empty() {
+        let title_w = to_wide_nul(title_clean)
+        defer keep_buf(title_w)
+        alloc_wide_heap_copy(heap, title_w.view_of())
+    } else {
+        0u64
+    }
+    defer {
+        if title_raw != 0u64 {
+            let _ = Win32Sys.heap_free(heap, 0u32, title_raw)
+        }
+    }
+
+    let ofn = OpenFileNameW {
+        l_struct_size: 152u32
+        hwnd_owner: sanitize_dialog_owner_hwnd(owner_hwnd)
+        lpstr_filter: filter_raw
+        n_filter_index: 1u32
+        lpstr_file: file_raw
+        n_max_file: OFN_FILE_BUF_UNITS.to_u32()
+        lpstr_title: title_raw
+        flags: OFN_ALLOWMULTISELECT
+            | OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+    }
+    if Win32Sys.get_open_file_name_w(mut ofn) == 0 {
+        return []
+    }
+
+    let out_wide = read_wide_heap_buf(file_raw, OFN_FILE_BUF_UNITS)
+    defer keep_buf(out_wide)
+    parse_ofn_multi_select_wide(out_wide.view_of())
+}
+
+/// Opens a native Windows folder selection dialog (`SHBrowseForFolderW` with
+/// `BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE` -> `SHGetPathFromIDListW`, releasing the returned
+/// `PIDLIST_ABSOLUTE` via `defer CoTaskMemFree`), returning `.None` if cancelled or unavailable.
+pub fn pick_folder_dialog(owner_hwnd: u64, title: str) -> Option<str> needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    let heap = Win32Sys.get_process_heap()
+    if heap == 0u64 {
+        return .None
+    }
+
+    // `BIF_NEWDIALOGSTYLE` requires COM STA initialization on the calling thread.
+    let com_hr = Win32Sys.co_initialize_ex(
+        0u64,
+        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+    )
+    let com_needs_uninit = com_hr == 0i32 || com_hr == 1i32
+    defer {
+        if com_needs_uninit {
+            Win32Sys.co_uninitialize()
+        }
+    }
+    let browse_flags = if com_needs_uninit {
+        BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+    } else if com_hr == RPC_E_CHANGED_MODE {
+        BIF_RETURNONLYFSDIRS
+    } else {
+        BIF_RETURNONLYFSDIRS
+    }
+
+    let display_raw = alloc_wide_heap_zeroed(heap, BROWSE_DISPLAY_BUF_UNITS)
+    if display_raw == 0u64 {
+        return .None
+    }
+    defer { let _ = Win32Sys.heap_free(heap, 0u32, display_raw) }
+
+    let title_clean = strip_embedded_nuls(title)
+    let title_raw: u64 = if !title_clean.is_empty() {
+        let title_w = to_wide_nul(title_clean)
+        defer keep_buf(title_w)
+        alloc_wide_heap_copy(heap, title_w.view_of())
+    } else {
+        0u64
+    }
+    defer {
+        if title_raw != 0u64 {
+            let _ = Win32Sys.heap_free(heap, 0u32, title_raw)
+        }
+    }
+
+    let bi = BrowseInfoW {
+        hwnd_owner: sanitize_dialog_owner_hwnd(owner_hwnd)
+        psz_display_name: display_raw
+        lpsz_title: title_raw
+        ul_flags: browse_flags
+    }
+    let pidl = Win32Sys.sh_browse_for_folder_w(mut bi)
+    if pidl == 0u64 {
+        return .None
+    }
+    defer { Win32Sys.co_task_mem_free(pidl) }
+
+    let path_buf: Vec<u16> = Vec.with_capacity(BROWSE_PATH_BUF_UNITS)
+    for _ in 0u64..BROWSE_PATH_BUF_UNITS {
+        path_buf.push(0u16)
+    }
+    defer keep_buf(path_buf)
+    if Win32Sys.sh_get_path_from_id_list_w(pidl, mut path_buf) == 0 {
+        return .None
+    }
+    let folder = from_wide_nul(path_buf.view_of())
+    if folder.is_empty() {
+        .None
+    } else {
+        .Some(move folder)
+    }
+}

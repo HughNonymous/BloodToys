@@ -3061,9 +3061,9 @@ pub fn shell_app(s: AppRuntime, mut sh: ui.app.Shell<WinId, AppMsg>) {
     sh.every("tick", std.time.millis(tick_ms), AppMsg.Tick)
 }
 
-/// Binds all 11 Win32 `WM_HOTKEY` IDs delivered to the persistent Hub window.
+/// Binds all 12 Win32 `WM_HOTKEY` IDs delivered to the persistent Hub window.
 priv fn bind_hub_global_hotkey_keys(mut v: ui.View<AppMsg>) {
-    let ids: [i32; 11] = [
+    let ids: [i32; 12] = [
         bloodtoys.win32.HOTKEY_ID_LAUNCHER,
         bloodtoys.win32.HOTKEY_ID_COLOR_PICKER,
         bloodtoys.win32.HOTKEY_ID_ALWAYS_ON_TOP,
@@ -3075,6 +3075,7 @@ priv fn bind_hub_global_hotkey_keys(mut v: ui.View<AppMsg>) {
         bloodtoys.win32.HOTKEY_ID_AWAKE_TOGGLE,
         bloodtoys.win32.HOTKEY_ID_HUB,
         bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT,
+        bloodtoys.win32.HOTKEY_ID_PEEK,
     ]
     for id in ids {
         let msg = if id == bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT {
@@ -3981,11 +3982,11 @@ pub fn run_smoke_self_test() -> u8
         }
     }
     state.hotkeys = .Some(move hk_reg)
-    if hk_results.len() != 11u64 {
+    if hk_results.len() != 12u64 {
         return 16u8
     }
     if std.os.target() is .Windows
-        && (hk_failed != 0u64 || hk_registered + hk_already != 11u64 || hk_registered == 0u64)
+        && (hk_failed != 0u64 || hk_registered + hk_already != 12u64 || hk_registered == 0u64)
     {
         return 28u8
     }
@@ -4065,7 +4066,7 @@ pub fn run_smoke_self_test() -> u8
         return 23u8
     }
 
-    let summary = "ok: smoke (monitors=${monitors_n}, catalog=${catalog_n}, ram_mb=${state.hub.live_ram_mb}, hotkeys=${hk_registered}/11, already=${hk_already}, hooks=${hooks_n}, taskbar_modified=0, teardown_published=true)\n"
+    let summary = "ok: smoke (monitors=${monitors_n}, catalog=${catalog_n}, ram_mb=${state.hub.live_ram_mb}, hotkeys=${hk_registered}/12, already=${hk_already}, hooks=${hooks_n}, taskbar_modified=0, teardown_published=true)\n"
     let _ = try {
         std.sys.Stdio.write_out(summary)?
         true

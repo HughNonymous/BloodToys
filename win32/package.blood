@@ -22,6 +22,7 @@ Package {
             "FindWindowExW",
             "EnumWindows",
             "EnumDisplayMonitors",
+            "EnumDisplaySettingsW",
             "GetMonitorInfoW",
             "GetDpiForMonitor",
             "GetDpiForWindow",
@@ -91,18 +92,27 @@ Package {
             "GetProcessTimes",
             "QueryFullProcessImageNameW",
             "CreateFileW",
+            "WriteFile",
+            "FlushFileBuffers",
+            "DeleteFileW",
             "GetFileInformationByHandle",
             "CloseHandle",
             "GetSystemPowerStatus",
             "SetThreadExecutionState",
             "MoveFileExW",
             "memmove",
+            "GetOpenFileNameW",
             "SHQueryUserNotificationState",
+            "SHBrowseForFolderW",
+            "SHGetPathFromIDListW",
             "ShellExecuteW",
+            "CoInitializeEx",
+            "CoUninitialize",
+            "CoTaskMemFree",
             "RegGetValueW",
         ]
         windows: Link {
-            libs: ["user32", "dwmapi", "gdi32", "shell32", "ole32", "advapi32", "shcore"]
+            libs: ["user32", "dwmapi", "gdi32", "comdlg32", "shell32", "ole32", "advapi32", "shcore"]
         }
     }
 }

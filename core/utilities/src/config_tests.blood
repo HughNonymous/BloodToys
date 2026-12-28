@@ -1,9 +1,9 @@
 /// Unit tests for unified TOML config, validation, hotkey presets, and live-reload diff (`config.blood`).
 namespace bloodtoys.utilities
 
-/// Asserts that all 11 hotkey bindings in `hk` have distinct effective `(modifiers & 0xF, vk)` pairs.
+/// Asserts that all 12 hotkey bindings in `hk` have distinct effective `(modifiers & 0xF, vk)` pairs.
 priv fn all_hotkeys_unique(hk: HotkeyConfig) -> bool {
-    let pairs: [(u32, u32); 11] = [
+    let pairs: [(u32, u32); 12] = [
         (hk.launcher.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK, hk.launcher.vk),
         (hk.color_picker.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK, hk.color_picker.vk),
         (hk.always_on_top.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK, hk.always_on_top.vk),
@@ -15,9 +15,10 @@ priv fn all_hotkeys_unique(hk: HotkeyConfig) -> bool {
         (hk.awake_toggle.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK, hk.awake_toggle.vk),
         (hk.hub.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK, hk.hub.vk),
         (hk.emergency_exit.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK, hk.emergency_exit.vk),
+        (hk.peek.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK, hk.peek.vk),
     ]
-    for i in 0u64..11u64 {
-        for j in (i + 1u64)..11u64 {
+    for i in 0u64..12u64 {
+        for j in (i + 1u64)..12u64 {
             if pairs[i] == pairs[j] {
                 return false
             }
@@ -52,6 +53,7 @@ test "config defaults and SafeTest zero-collision hotkey map" {
     assert st.awake_toggle == HotkeyBinding { modifiers: 0x4007u32, vk: 0x41u32, label: "Ctrl+Alt+Shift+A" }
     assert st.hub == HotkeyBinding { modifiers: 0x4007u32, vk: 0x42u32, label: "Ctrl+Alt+Shift+B" }
     assert st.emergency_exit == HotkeyBinding { modifiers: 0x4007u32, vk: 0x08u32, label: "Ctrl+Alt+Shift+Backspace" }
+    assert st.peek == HotkeyBinding { modifiers: 0x4007u32, vk: 0x50u32, label: "Ctrl+Alt+Shift+P" }
     assert all_hotkeys_unique(st)
 
     let std_cfg = BloodToysConfig {
@@ -60,6 +62,11 @@ test "config defaults and SafeTest zero-collision hotkey map" {
     }
     assert validate_config(std_cfg).is_empty()
     assert std_cfg.hotkeys.launcher.vk == 0x20u32
+    assert std_cfg.hotkeys.peek == HotkeyBinding {
+        modifiers: MOD_CONTROL | MOD_NOREPEAT,
+        vk: VK_SPACE,
+        label: "Ctrl+Space",
+    }
     assert all_hotkeys_unique(std_cfg.hotkeys)
 }
 
@@ -96,6 +103,25 @@ test "config aligns zone bounds with zones editor and rejects invalid or collidi
     let dup_errs = validate_config(dup_cfg)
     assert dup_errs.len() == 1u64
     assert dup_errs[0u64].contains("emergency_exit")
+
+    // Peek hotkey collision with launcher is rejected in both TOML and validate_config.
+    let peek_dup_toml = """
+    [hotkeys.peek]
+    modifiers = 7
+    vk = 32
+    label = "Ctrl+Alt+Shift+Space"
+    """
+    assert (try parse_config_toml(peek_dup_toml)) is .Err(ConfigError.InvalidValue { .. })
+
+    let peek_dup_cfg = BloodToysConfig.default()
+    peek_dup_cfg.hotkeys.peek = HotkeyBinding {
+        modifiers: MOD_SAFE_TEST,
+        vk: VK_SPACE,
+        label: "Ctrl+Alt+Shift+Space",
+    }
+    let peek_dup_errs = validate_config(peek_dup_cfg)
+    assert peek_dup_errs.len() == 1u64
+    assert peek_dup_errs[0u64].contains("peek")
 
     // Invalid modifier bits outside 0x400F (e.g. 0x0010, 0x8000).
     let bad_mod_toml = """
@@ -143,6 +169,7 @@ test "config TOML round-trip and partial override" {
     custom.color_picker.default_format = "oklch"
     custom.hotkeys = HotkeyConfig.for_preset(HotkeyPreset.Standard)
     custom.hotkeys.hub = HotkeyBinding { modifiers: 0x4007u32, vk: 0x48u32, label: "Ctrl+Alt+Shift+H" }
+    custom.hotkeys.peek = HotkeyBinding { modifiers: 0x4007u32, vk: 0x51u32, label: "Ctrl+Alt+Shift+Q" }
 
     let encoded_custom = serialize_config_toml(custom)
     let decoded_custom = parse_config_toml(encoded_custom)?

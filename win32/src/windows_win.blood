@@ -1302,6 +1302,24 @@ pub fn list_monitors() -> Vec<MonitorWorkArea> needs { Win32Sys } {
     monitors
 }
 
+/// Queries the primary display monitor's current vertical refresh rate in Hz via
+/// `EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, ...)`, returning `0` on failure or when
+/// Windows reports the hardware-default sentinel (`<= 1`).
+pub fn get_primary_refresh_hz() -> u32 needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return 0u32
+    }
+    let dm = DevModeW { dm_size: 220u16, dm_driver_extra: 0u16 }
+    if Win32Sys.enum_display_settings_w(.None, ENUM_CURRENT_SETTINGS, mut dm) == 0 {
+        return 0u32
+    }
+    if dm.dm_display_frequency > 1u32 {
+        dm.dm_display_frequency
+    } else {
+        0u32
+    }
+}
+
 /// Reads the UTF-8 title of `hwnd`, returning `""` if empty or inaccessible.
 pub fn get_window_title(hwnd: u64) -> str needs { Win32Sys } {
     if hwnd == 0u64 {

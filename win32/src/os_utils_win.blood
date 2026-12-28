@@ -14,6 +14,7 @@ pub const HOTKEY_ID_SNAP_PREV: i32 = 8i32
 pub const HOTKEY_ID_AWAKE_TOGGLE: i32 = 9i32
 pub const HOTKEY_ID_HUB: i32 = 10i32
 pub const HOTKEY_ID_EMERGENCY_EXIT: i32 = 11i32
+pub const HOTKEY_ID_PEEK: i32 = 12i32
 
 /// Read-only snapshot of existing PowerToys / TranslucentTB JSON configs discovered on disk.
 @derive(Eq, Show)
@@ -42,8 +43,24 @@ pub struct UndoStepWithId {
     pub expected_id: WinFileIdentity
 }
 
-/// Execution report returned by `execute_rename_plan`, `execute_rename_steps`, and
-/// `execute_undo_steps_with_ids`.
+/// One forward PowerRename step paired with an optional preview-time NTFS file identity
+/// verified before `MoveFileExW(..., 0)`.
+@derive(Eq, Show)
+pub struct ForwardStepWithExpectedId {
+    pub step: bloodtoys.utilities.RenameStep
+    pub expected_src_id: Option<WinFileIdentity>
+}
+
+/// Outcome of an atomic no-replace file publish (`write_file_create_new`).
+@derive(Copy, Eq, Show)
+pub enum WriteNewOutcome {
+    Written
+    AlreadyExists
+    IoError(u32)
+}
+
+/// Execution report returned by `execute_rename_plan`, `execute_rename_plan_verified`,
+/// `execute_rename_steps`, `execute_forward_steps_verified`, and `execute_undo_steps_with_ids`.
 @derive(Eq, Show)
 pub struct RenameExecReport {
     pub completed_steps: u64 = 0u64
@@ -270,7 +287,7 @@ pub fn GlobalHotkeyRegistry.register_config(
     mut reg: GlobalHotkeyRegistry,
     cfg: bloodtoys.utilities.HotkeyConfig,
 ) -> Vec<HotkeyRegistration> needs { Win32Sys } {
-    let results: Vec<HotkeyRegistration> = Vec.with_capacity(11u64)
+    let results: Vec<HotkeyRegistration> = Vec.with_capacity(12u64)
     register_one_binding(mut reg, mut results, HOTKEY_ID_LAUNCHER, cfg.launcher)
     register_one_binding(mut reg, mut results, HOTKEY_ID_COLOR_PICKER, cfg.color_picker)
     register_one_binding(mut reg, mut results, HOTKEY_ID_ALWAYS_ON_TOP, cfg.always_on_top)
@@ -282,6 +299,7 @@ pub fn GlobalHotkeyRegistry.register_config(
     register_one_binding(mut reg, mut results, HOTKEY_ID_AWAKE_TOGGLE, cfg.awake_toggle)
     register_one_binding(mut reg, mut results, HOTKEY_ID_HUB, cfg.hub)
     register_one_binding(mut reg, mut results, HOTKEY_ID_EMERGENCY_EXIT, cfg.emergency_exit)
+    register_one_binding(mut reg, mut results, HOTKEY_ID_PEEK, cfg.peek)
     results
 }
 
@@ -874,6 +892,162 @@ pub fn FolderWatch.close(move fw: FolderWatch) needs { std.sys.Fs } {
     inner.close()
 }
 
+/// Verifies whether `fw` stayed clean (no failed roots, poll errors, unreported overflows,
+/// backend `watch_errors()`, or retired roots) and closes the underlying `watch.Watch` handle.
+/// Returns `true` when teardown completed cleanly, or `false` if already degraded or watch errors
+/// were observed.
+pub fn FolderWatch.close_checked(move fw: FolderWatch) -> bool needs { std.sys.Fs } {
+    let overflows: Vec<watch.Overflow> = []
+    let pending_ov = fw.inner.take_overflow(mut overflows)
+    let clean = !fw.is_degraded() && pending_ov == 0u64 && fw.watched_roots > 0u64
+    let FolderWatch { inner, .. } = move fw
+    inner.close()
+    clean
+}
+
+/// Internal mockable Win32 boundary for atomic `CREATE_NEW` file publishing so short writes,
+/// `ERROR_FILE_EXISTS`/`ERROR_ALREADY_EXISTS`, flush failures, and `CloseHandle`-before-`DeleteFileW`
+/// cleanup order can be tested deterministically.
+priv service CreateNewFileOps {
+    fn create_new(path: str) -> Result<u64, u32>
+    fn write_chunk(handle: u64, chunk: [u8]) -> Result<u32, u32>
+    fn flush(handle: u64) -> Result<(), u32>
+    fn close(handle: u64) -> Result<(), u32>
+    fn delete_file(path: str) -> bool
+}
+
+priv layer LiveCreateNewFileOps: CreateNewFileOps needs { Win32Sys } {
+    fn create_new(path: str) -> Result<u64, u32> {
+        let path_w = to_wide_nul(path)
+        defer keep_buf(path_w)
+        let h = Win32Sys.create_file_w(
+            path_w.view_of(),
+            GENERIC_WRITE,
+            0u32,
+            0u64,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            0u64,
+        )
+        if h == 0u64 || h == INVALID_HANDLE_VALUE {
+            .Err(Win32Sys.get_last_error())
+        } else {
+            .Ok(h)
+        }
+    }
+    fn write_chunk(handle: u64, chunk: [u8]) -> Result<u32, u32> {
+        let written: u32 = 0u32
+        if Win32Sys.write_file(
+            handle,
+            chunk,
+            chunk.len().to_u32(),
+            mut written,
+            0u64,
+        ) == 0 {
+            .Err(Win32Sys.get_last_error())
+        } else {
+            .Ok(written)
+        }
+    }
+    fn flush(handle: u64) -> Result<(), u32> {
+        if Win32Sys.flush_file_buffers(handle) == 0 {
+            .Err(Win32Sys.get_last_error())
+        } else {
+            .Ok(())
+        }
+    }
+    fn close(handle: u64) -> Result<(), u32> {
+        if Win32Sys.close_handle(handle) == 0 {
+            .Err(Win32Sys.get_last_error())
+        } else {
+            .Ok(())
+        }
+    }
+    fn delete_file(path: str) -> bool {
+        let path_w = to_wide_nul(path)
+        defer keep_buf(path_w)
+        Win32Sys.delete_file_w(path_w.view_of()) != 0
+    }
+}
+
+/// Core `CREATE_NEW` atomic write routine parameterized over `CreateNewFileOps`.
+/// Enforces:
+/// - `ERROR_FILE_EXISTS` (80) / `ERROR_ALREADY_EXISTS` (183) map to `.AlreadyExists` with zero delete.
+/// - Loops `WriteFile` in <= 1 MiB chunks until every byte in `data` is written.
+/// - On mid-write, flush, or close error, guarantees `CloseHandle` runs BEFORE `DeleteFileW`
+///   (required on Windows because `CreateFileW` opened the file with `dwShareMode = 0`).
+priv fn write_file_create_new_with_ops(
+    path: str,
+    data: [u8],
+) -> WriteNewOutcome needs { CreateNewFileOps } {
+    if path.is_empty() {
+        return .IoError(ERROR_INVALID_PARAMETER)
+    }
+    let h = match CreateNewFileOps.create_new(path) {
+        .Ok(handle) => handle
+        .Err(err) => {
+            if err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS {
+                return .AlreadyExists
+            }
+            return .IoError(err)
+        }
+    }
+
+    // LIFO defer ordering guarantees `CloseHandle(h)` executes strictly BEFORE `DeleteFileW(path)`.
+    let cleanup_partial = true
+    defer {
+        if cleanup_partial {
+            let _ = CreateNewFileOps.delete_file(path)
+        }
+    }
+    let handle_closed = false
+    defer {
+        if !handle_closed {
+            let _ = CreateNewFileOps.close(h)
+        }
+    }
+
+    let offset: u64 = 0u64
+    let max_chunk: u64 = 1_048_576u64
+    while offset < data.len() {
+        let remaining = data.len() - offset
+        let chunk_len = std.num.min<u64>(remaining, max_chunk)
+        let chunk = data[offset..(offset + chunk_len)]
+        match CreateNewFileOps.write_chunk(h, chunk) {
+            .Ok(written) => {
+                if written == 0u32 || written.to_u64() > chunk_len {
+                    return .IoError(ERROR_WRITE_FAULT)
+                }
+                offset += written.to_u64()
+            }
+            .Err(err) => return .IoError(if err == 0u32 { ERROR_WRITE_FAULT } else { err })
+        }
+    }
+
+    if CreateNewFileOps.flush(h) is .Err(err) {
+        return .IoError(if err == 0u32 { ERROR_WRITE_FAULT } else { err })
+    }
+    handle_closed = true
+    if CreateNewFileOps.close(h) is .Err(err) {
+        return .IoError(if err == 0u32 { ERROR_WRITE_FAULT } else { err })
+    }
+    cleanup_partial = false
+    .Written
+}
+
+/// Atomically creates and publishes a brand-new file at `path` using `CreateFileW(..., CREATE_NEW, ...)`
+/// so an existing file can NEVER be overwritten or raced.
+/// Writes all bytes in a loop, flushes and closes the handle, and deletes any partial file via
+/// `DeleteFileW` (after closing the exclusive handle) if writing or flushing fails mid-way.
+pub fn write_file_create_new(path: str, data: [u8]) -> WriteNewOutcome needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .IoError(ERROR_NOT_SUPPORTED)
+    }
+    provide { CreateNewFileOps = LiveCreateNewFileOps } {
+        write_file_create_new_with_ops(path, data)
+    }
+}
+
 /// Strictly read-only discovery of PowerToys and TranslucentTB JSON configs for one-click import.
 /// Never modifies or writes to PowerToys or TranslucentTB directories.
 pub fn discover_powertoys_imports() -> PowerToysImportSnapshot needs { std.sys.Env, std.sys.Fs } {
@@ -1017,6 +1191,12 @@ pub fn query_file_identity(path: str) -> Option<WinFileIdentity> needs { Win32Sy
         file_index_high: info.n_file_index_high
         file_index_low: info.n_file_index_low
     })
+}
+
+/// Public alias for `query_file_identity` so callers can snapshot preview-time NTFS identities
+/// for `execute_rename_plan_verified`.
+pub fn query_path_file_identity(path: str) -> Option<WinFileIdentity> needs { Win32Sys } {
+    query_file_identity(path)
 }
 
 /// Performs one atomic non-replacing rename (`MoveFileExW(..., dwFlags = 0)` on Windows — NEVER
@@ -1406,6 +1586,237 @@ pub fn execute_rename_steps(
 ) -> RenameExecReport needs { Win32Sys } {
     provide { RenameFsOps = LiveRenameFsOps } {
         execute_rename_steps_with_ops(steps)
+    }
+}
+
+/// Normalizes `(dir, name)` into a case-folded NTFS lookup key matching `bloodtoys.utilities`.
+priv fn normalize_rename_path_key(dir: str, name: str) -> str {
+    let folded_dir = bloodtoys.utilities.fold_filename_case(dir.trim())
+    let db: [u8] = folded_dir
+    let out = std.bytes.Bytes.with_capacity(db.len())
+    for i in 0u64..db.len() {
+        let b = db[i]
+        out.push_byte(if b == '/' { '\\' } else { b })
+    }
+    let norm = out.into_str_lossy()
+    let nb: [u8] = norm
+    let end = nb.len()
+    while end > 1u64 && nb[end - 1u64] == '\\' {
+        if end == 3u64 && nb[1u64] == ':' {
+            break
+        }
+        end -= 1u64
+    }
+    let dir_v: view str = norm[0u64..end]
+    let folded_name = bloodtoys.utilities.fold_filename_case(name)
+    "${dir_v.to_owned()}\n${folded_name}"
+}
+
+/// Pairs every step in `plan.ordered_steps` with its previewed NTFS `expected_src_id` from
+/// `expected_ids` (parallel to `plan.previews`), propagating expected identities across staging
+/// moves so cycle swaps verify BOTH the staging step (`orig -> __tmp`) and final step (`__tmp -> dst`).
+priv fn build_verified_forward_steps(
+    plan: bloodtoys.utilities.RenamePlan,
+    expected_ids: [Option<WinFileIdentity>],
+) -> Result<Vec<ForwardStepWithExpectedId>, str> {
+    if expected_ids.len() != plan.previews.len() {
+        return .Err(
+            "expected file identity count (${expected_ids.len()}) does not match plan previews (${plan.previews.len()})",
+        )
+    }
+    let expected_by_key: Map<str, WinFileIdentity> = Map.new()
+    for i in 0u64..plan.previews.len() {
+        if expected_ids[i] is .Some(fid) {
+            let p = plan.previews[i]
+            expected_by_key.insert(normalize_rename_path_key(p.dir, p.original_name), fid)
+        }
+    }
+    let staged_by_key: Map<str, WinFileIdentity> = Map.new()
+    let out: Vec<ForwardStepWithExpectedId> = Vec.with_capacity(plan.ordered_steps.len())
+    for step in plan.ordered_steps {
+        let from_key = normalize_rename_path_key(step.dir, step.from_name)
+        let expected_src_id: Option<WinFileIdentity> = match expected_by_key.lookup(from_key) {
+            .Some(fid) => .Some(fid)
+            .None => staged_by_key.lookup(from_key)
+        }
+        if step.is_staging {
+            if expected_src_id is .Some(fid) {
+                let to_key = normalize_rename_path_key(step.dir, step.to_name)
+                staged_by_key.insert(move to_key, fid)
+            }
+        }
+        out.push(ForwardStepWithExpectedId {
+            step: step.clone()
+            expected_src_id
+        })
+    }
+    .Ok(move out)
+}
+
+/// Executes an ordered sequence of `ForwardStepWithExpectedId` steps through `RenameFsOps`.
+/// Validates every directory and filename upfront, captures live NTFS `query_file_identity` before
+/// each move, and whenever `entry.expected_src_id` is `.Some(expected)` strictly verifies
+/// `src_id == expected` BEFORE calling `MoveFileExW(..., 0)` (aborting and rolling back the
+/// completed prefix in reverse order on mismatch or move failure).
+priv fn execute_forward_steps_verified_with_ops(
+    steps: [ForwardStepWithExpectedId],
+) -> RenameExecReport needs { RenameFsOps } {
+    for entry in steps {
+        let step = entry.step
+        if !is_safe_rename_dir(step.dir) {
+            return RenameExecReport {
+                completed_steps: 0u64
+                rolled_back_steps: 0u64
+                unrecovered_steps: []
+                undo_steps_with_ids: []
+                succeeded: false
+                error_message: .Some("rename step contains unsafe or non-absolute directory path")
+            }
+        }
+        if bloodtoys.utilities.validate_windows_filename(step.from_name) is .Some(_)
+            || bloodtoys.utilities.validate_windows_filename(step.to_name) is .Some(_)
+        {
+            return RenameExecReport {
+                completed_steps: 0u64
+                rolled_back_steps: 0u64
+                unrecovered_steps: []
+                undo_steps_with_ids: []
+                succeeded: false
+                error_message: .Some("rename step contains unsafe filename or path separator")
+            }
+        }
+    }
+    let executed: Vec<ExecutedRenameStep> = Vec.with_capacity(steps.len())
+    for entry in steps {
+        let step = entry.step
+        let from_path = join_win_path(step.dir, step.from_name)
+        let to_path = join_win_path(step.dir, step.to_name)
+        let .Some(src_id) = RenameFsOps.query_file_identity(from_path) else {
+            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
+            return RenameExecReport {
+                completed_steps: executed.len()
+                rolled_back_steps: rolled
+                unrecovered_steps: move unrecovered
+                undo_steps_with_ids: []
+                succeeded: false
+                error_message: .Some(
+                    "rename aborted (${step.from_name} -> ${step.to_name}): failed to capture source file identity",
+                )
+            }
+        }
+        if entry.expected_src_id is .Some(expected) && src_id != expected {
+            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
+            return RenameExecReport {
+                completed_steps: executed.len()
+                rolled_back_steps: rolled
+                unrecovered_steps: move unrecovered
+                undo_steps_with_ids: []
+                succeeded: false
+                error_message: .Some(
+                    "rename aborted (${step.from_name} -> ${step.to_name}): source file identity changed since preview",
+                )
+            }
+        }
+        if RenameFsOps.move_no_replace(from_path, to_path) is .Some(reason) {
+            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
+            return RenameExecReport {
+                completed_steps: executed.len()
+                rolled_back_steps: rolled
+                unrecovered_steps: move unrecovered
+                undo_steps_with_ids: []
+                succeeded: false
+                error_message: .Some(
+                    "rename failed (${step.from_name} -> ${step.to_name}): ${reason}",
+                )
+            }
+        }
+        executed.push(ExecutedRenameStep {
+            dir: step.dir.clone()
+            from_name: step.from_name.clone()
+            to_name: step.to_name.clone()
+            is_staging: step.is_staging
+            from_path: move from_path
+            to_path: move to_path
+            file_id: .Some(src_id)
+        })
+    }
+    let undo_steps_with_ids: Vec<UndoStepWithId> = Vec.with_capacity(executed.len())
+    let rev = executed.len()
+    while rev > 0u64 {
+        rev -= 1u64
+        let done = executed[rev]
+        if done.file_id is .Some(fid) {
+            undo_steps_with_ids.push(UndoStepWithId {
+                step: bloodtoys.utilities.RenameStep {
+                    dir: done.dir.clone()
+                    from_name: done.to_name.clone()
+                    to_name: done.from_name.clone()
+                    is_staging: done.is_staging
+                }
+                expected_id: fid
+            })
+        }
+    }
+    RenameExecReport {
+        completed_steps: executed.len()
+        rolled_back_steps: 0u64
+        unrecovered_steps: []
+        undo_steps_with_ids: move undo_steps_with_ids
+        succeeded: true
+        error_message: .None
+    }
+}
+
+/// Executes a validated `RenamePlan` through `RenameFsOps` while verifying every previewed
+/// source NTFS file identity in `expected_ids` (parallel to `plan.previews`) before moving.
+priv fn execute_rename_plan_verified_with_ops(
+    plan: bloodtoys.utilities.RenamePlan,
+    expected_ids: [Option<WinFileIdentity>],
+) -> RenameExecReport needs { RenameFsOps } {
+    if plan.has_errors() {
+        return RenameExecReport {
+            completed_steps: 0u64
+            rolled_back_steps: 0u64
+            unrecovered_steps: []
+            undo_steps_with_ids: []
+            succeeded: false
+            error_message: .Some("rename plan contains ${plan.error_count} error(s)")
+        }
+    }
+    match build_verified_forward_steps(plan, expected_ids) {
+        .Ok(verified_steps) => execute_forward_steps_verified_with_ops(verified_steps.view_of())
+        .Err(msg) => RenameExecReport {
+            completed_steps: 0u64
+            rolled_back_steps: 0u64
+            unrecovered_steps: []
+            undo_steps_with_ids: []
+            succeeded: false
+            error_message: .Some(move msg)
+        }
+    }
+}
+
+/// Executes an ordered sequence of `ForwardStepWithExpectedId` steps against the live Win32
+/// filesystem, verifying previewed NTFS source identities before each `MoveFileExW(..., 0)`.
+pub fn execute_forward_steps_verified(
+    steps: [ForwardStepWithExpectedId],
+) -> RenameExecReport needs { Win32Sys } {
+    provide { RenameFsOps = LiveRenameFsOps } {
+        execute_forward_steps_verified_with_ops(steps)
+    }
+}
+
+/// Executes a validated `bloodtoys.utilities.RenamePlan` while verifying every previewed source
+/// file's NTFS `(volume_serial, file_index)` identity in `expected_ids` (parallel to
+/// `plan.previews`, including propagation across cycle staging steps) BEFORE calling
+/// `MoveFileExW(..., 0)`. Aborts and rolls back the completed prefix in reverse order on any
+/// identity mismatch or move failure, and returns `RenameExecReport` (with `undo_steps_with_ids`).
+pub fn execute_rename_plan_verified(
+    plan: bloodtoys.utilities.RenamePlan,
+    expected_ids: [Option<WinFileIdentity>],
+) -> RenameExecReport needs { Win32Sys } {
+    provide { RenameFsOps = LiveRenameFsOps } {
+        execute_rename_plan_verified_with_ops(plan, expected_ids)
     }
 }
 
