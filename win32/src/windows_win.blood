@@ -73,19 +73,43 @@ pub enum DesktopEvent {
 priv const WINEVENT_FLAG_DESTROY_NOTED: u64 = 0x0000_0001_0000_0000u64
 
 /// Upper bound on distinct HWNDs stored in `Win32SharedRuntimeState.destroy_epochs` before
-/// monotonic compaction raises `destroy_floor_epoch`.
+/// evicting the oldest non-pinned entry (never raising a global floor for live windows).
 priv const DESTROY_EPOCH_MAP_CAP: u64 = 4096u64
 
-/// Process-wide thread-safe runtime state shared across WinEvent callbacks, hook teardown, and
-/// AlwaysOnTop generation observation via `std.hot.box_new_shared`.
+/// Process-wide thread-safe runtime state shared across WinEvent callbacks, hook teardown,
+/// same-thread installation guards, and AlwaysOnTop generation observation via
+/// `std.hot.try_box_new_shared`.
 priv struct Win32SharedRuntimeState {
     retained_failed_hooks: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-    destroy_floor_epoch: u64 = 0u64
+    active_listener_threads: Set<u32> = Set.new()
+    global_destroy_seq: u64 = 1u64
     destroy_epochs: Map<u64, u64> = Map.new()
+    pinned_hwnds: Set<u64> = Set.new()
 }
 
-/// Saturating atomic subtraction preventing underflow on `retained_failed_hooks`.
-priv fn atomic_saturating_sub(a: std.sync.Atomic<u64>, delta: u64) -> u64 {
+/// Saturating atomic addition returning `.None` if CAS retries are exhausted.
+priv fn try_atomic_saturating_add(a: std.sync.Atomic<u64>, delta: u64) -> Option<u64> {
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        let cur = a.load(std.sync.Ordering.Acquire)
+        let next = cur.saturating_add(delta)
+        let (_, ok) = a.compare_exchange(
+            cur,
+            next,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if ok {
+            return .Some(next)
+        }
+    }
+    .None
+}
+
+/// Saturating atomic subtraction preventing underflow on `retained_failed_hooks`, returning
+/// `.None` if CAS retries are exhausted.
+priv fn try_atomic_saturating_sub(a: std.sync.Atomic<u64>, delta: u64) -> Option<u64> {
     let tries: u64 = 0u64
     while tries < 64u64 {
         tries += 1u64
@@ -98,14 +122,61 @@ priv fn atomic_saturating_sub(a: std.sync.Atomic<u64>, delta: u64) -> u64 {
             std.sync.Ordering.Acquire,
         )
         if ok {
-            return next
+            return .Some(next)
         }
     }
-    a.load(std.sync.Ordering.Acquire)
+    .None
 }
 
-/// Pure strictly monotonic, bounded per-HWND destruction-epoch bump helper (compacts at `cap`
-/// by raising `destroy_floor_epoch` to the maximum seen epoch so epochs never move backwards).
+/// Marks `hwnd` as pinned in `st` so compaction never evicts its destruction-epoch entry while
+/// AlwaysOnTop tracks it.
+priv fn mark_hwnd_pinned_in_state(mut st: Win32SharedRuntimeState, hwnd: u64) -> bool {
+    if hwnd == 0u64 {
+        return false
+    }
+    let _ = st.pinned_hwnds.insert(hwnd)
+    true
+}
+
+/// Clears `hwnd`'s pinned mark in `st` after AlwaysOnTop unpins or evicts it.
+priv fn unmark_hwnd_pinned_in_state(mut st: Win32SharedRuntimeState, hwnd: u64) -> bool {
+    if hwnd == 0u64 {
+        return false
+    }
+    let _ = st.pinned_hwnds.remove(hwnd)
+    true
+}
+
+/// Finds the oldest (smallest-epoch) non-pinned HWND in `st.destroy_epochs`, if any exists.
+priv fn find_oldest_non_pinned_destroy_entry(st: Win32SharedRuntimeState) -> Option<u64> {
+    let keys = st.destroy_epochs.keys_view()
+    let vals = st.destroy_epochs.values_view()
+    let n = std.num.min(keys.len(), vals.len())
+    let found = false
+    let victim_hwnd: u64 = 0u64
+    let victim_epoch: u64 = 0u64
+    for i in 0u64..n {
+        let k = keys[i]
+        if st.pinned_hwnds.contains(k) {
+            continue
+        }
+        let ep = vals[i]
+        if !found || ep < victim_epoch {
+            found = true
+            victim_hwnd = k
+            victim_epoch = ep
+        }
+    }
+    if found { .Some(victim_hwnd) } else { .None }
+}
+
+/// Pure strictly monotonic, bounded per-HWND destruction-epoch recorder.
+/// Tracks `global_destroy_seq` starting at `1`; un-destroyed windows ALWAYS read epoch `0`,
+/// and only destroyed windows are stamped with `global_destroy_seq += 1`.
+/// When `destroy_epochs` reaches `cap`, evicts ONLY the oldest non-pinned entry and NEVER raises
+/// a global floor, so unrelated live or pinned windows' generations never change on compaction.
+/// When a pinned HWND is destroyed, stamps its epoch immediately while keeping it protected from
+/// eviction until AlwaysOnTop unmarks it.
 priv fn record_destroy_epoch_in_state(
     mut st: Win32SharedRuntimeState,
     hwnd: u64,
@@ -114,34 +185,24 @@ priv fn record_destroy_epoch_in_state(
     if hwnd == 0u64 {
         return 0u64
     }
-    let prev = st.destroy_epochs.lookup(hwnd) ?? st.destroy_floor_epoch
-    if !st.destroy_epochs.contains(hwnd) && cap > 0u64 && st.destroy_epochs.len() >= cap {
-        let max_seen = st.destroy_floor_epoch
-        let vals = st.destroy_epochs.values_view()
-        for i in 0u64..vals.len() {
-            if vals[i] > max_seen {
-                max_seen = vals[i]
-            }
+    if !st.destroy_epochs.contains(hwnd) && cap > 0u64 {
+        while st.destroy_epochs.len() >= cap {
+            let .Some(victim_hwnd) = find_oldest_non_pinned_destroy_entry(st) else { break }
+            let _ = st.destroy_epochs.remove(victim_hwnd)
         }
-        st.destroy_floor_epoch = max_seen
-        st.destroy_epochs.clear()
-        let base = if prev > max_seen { prev } else { max_seen }
-        let next = base.saturating_add(1u64)
-        st.destroy_epochs.insert(hwnd, next)
-        return next
     }
-    let base = if prev > st.destroy_floor_epoch { prev } else { st.destroy_floor_epoch }
-    let next = base.saturating_add(1u64)
+    st.global_destroy_seq = st.global_destroy_seq.saturating_add(1u64)
+    let next = st.global_destroy_seq
     st.destroy_epochs.insert(hwnd, next)
     next
 }
 
-/// Pure lookup returning the current observed destruction epoch for `hwnd`.
+/// Pure lookup returning the stamped destruction epoch for `hwnd` (`0` for un-destroyed windows).
 priv fn read_destroy_epoch_in_state(st: Win32SharedRuntimeState, hwnd: u64) -> u64 {
     if hwnd == 0u64 {
         return 0u64
     }
-    st.destroy_epochs.lookup(hwnd) ?? st.destroy_floor_epoch
+    st.destroy_epochs.lookup(hwnd) ?? 0u64
 }
 
 /// Builds the per-process message-only window title anchoring `Win32SharedRuntimeState`.
@@ -180,6 +241,39 @@ priv fn find_own_message_window(pid: u32, title: str) -> u64 needs { Win32Sys } 
     0u64
 }
 
+/// Finds the canonical (oldest / bottom-most in Z-order) `STATIC` message-only (`HWND_MESSAGE`)
+/// window with exact `title` owned by `pid` so concurrent creators always converge on the
+/// first-created window. Returns `0` if none exists or if the bounded hop limit is exceeded.
+priv fn find_canonical_own_message_window(pid: u32, title: str) -> u64 needs { Win32Sys } {
+    if !(std.os.target() is .Windows) || pid == 0u32 {
+        return 0u64
+    }
+    let cls_w = to_wide_nul("STATIC")
+    defer keep_buf(cls_w)
+    let title_w = to_wide_nul(title)
+    defer keep_buf(title_w)
+    let after: u64 = 0u64
+    let oldest_own: u64 = 0u64
+    let hops: u64 = 0u64
+    while hops < 64u64 {
+        hops += 1u64
+        let hwnd = Win32Sys.find_window_ex_w(
+            HWND_MESSAGE,
+            after,
+            .Some(cls_w.view_of()),
+            .Some(title_w.view_of()),
+        )
+        if hwnd == 0u64 {
+            return oldest_own
+        }
+        if get_window_pid(hwnd) == pid {
+            oldest_own = hwnd
+        }
+        after = hwnd
+    }
+    0u64
+}
+
 /// Reads `GWLP_USERDATA` from an own-PID message-only window, retrying briefly if a concurrent
 /// thread has just created the window and is publishing its `std.hot` box handle.
 priv fn read_message_window_box_id(hwnd: u64) -> u64 needs { Win32Sys } {
@@ -187,7 +281,7 @@ priv fn read_message_window_box_id(hwnd: u64) -> u64 needs { Win32Sys } {
         return 0u64
     }
     let tries: u64 = 0u64
-    while tries < 16u64 {
+    while tries < 64u64 {
         let id = Win32Sys.get_window_long_ptr_w(hwnd, GWLP_USERDATA).to_u64()
         if id != 0u64 {
             return id
@@ -197,28 +291,31 @@ priv fn read_message_window_box_id(hwnd: u64) -> u64 needs { Win32Sys } {
     0u64
 }
 
-/// Locates (or lazily creates when `create_if_missing` is true) the process-wide shared
-/// `Win32SharedRuntimeState` `std.hot` box handle anchored on an own-PID `HWND_MESSAGE` window.
-priv fn get_runtime_state_box(create_if_missing: bool) -> u64 needs { Win32Sys } {
+/// Lazily initializes (once per process) and returns the shared `Win32SharedRuntimeState`
+/// `std.hot` box handle anchored on an own-PID `HWND_MESSAGE` window.
+/// Returns `.None` if initialization or lookup fails so every caller can fail closed.
+priv fn try_get_runtime_state_box() -> Option<u64> needs { Win32Sys } {
     if !(std.os.target() is .Windows) {
-        return 0u64
+        return .None
     }
     let pid = Win32Sys.get_current_process_id()
     if pid == 0u32 {
-        return 0u64
+        return .None
     }
     let title = runtime_state_window_title(pid)
-    let existing = find_own_message_window(pid, title)
+    let existing = find_canonical_own_message_window(pid, title)
     if existing != 0u64 {
         let box_id = read_message_window_box_id(existing)
         if box_id != 0u64 {
-            return box_id
+            return .Some(box_id)
         }
+        return .None
     }
-    if !create_if_missing {
-        return 0u64
+    let .Ok(new_box) = std.hot.try_box_new_shared<Win32SharedRuntimeState>(
+        Win32SharedRuntimeState {},
+    ) else {
+        return .None
     }
-    let new_box = std.hot.box_new_shared<Win32SharedRuntimeState>(Win32SharedRuntimeState {})
     let cls_w = to_wide_nul("STATIC")
     defer keep_buf(cls_w)
     let title_w = to_wide_nul(title)
@@ -239,89 +336,251 @@ priv fn get_runtime_state_box(create_if_missing: bool) -> u64 needs { Win32Sys }
     )
     if hwnd == 0u64 {
         let _ = std.hot.try_box_drop<Win32SharedRuntimeState>(new_box)
-        return 0u64
+        return .None
     }
-    let _ = Win32Sys.set_window_long_ptr_w(hwnd, GWLP_USERDATA, new_box.to_i64())
-    let winner = find_own_message_window(pid, title)
-    if winner != 0u64 && winner != hwnd {
+    Win32Sys.set_last_error(0u32)
+    let prev_ud = Win32Sys.set_window_long_ptr_w(hwnd, GWLP_USERDATA, new_box.to_i64())
+    if prev_ud == 0i64 && Win32Sys.get_last_error() != 0u32 {
+        let _ = Win32Sys.destroy_window(hwnd)
+        let _ = std.hot.try_box_drop<Win32SharedRuntimeState>(new_box)
+        return .None
+    }
+    let winner = find_canonical_own_message_window(pid, title)
+    if winner == 0u64 {
+        let _ = Win32Sys.destroy_window(hwnd)
+        let _ = std.hot.try_box_drop<Win32SharedRuntimeState>(new_box)
+        return .None
+    }
+    if winner != hwnd {
         let win_box = read_message_window_box_id(winner)
+        let _ = Win32Sys.destroy_window(hwnd)
+        let _ = std.hot.try_box_drop<Win32SharedRuntimeState>(new_box)
         if win_box != 0u64 {
-            let _ = Win32Sys.destroy_window(hwnd)
-            let _ = std.hot.try_box_drop<Win32SharedRuntimeState>(new_box)
-            return win_box
+            return .Some(win_box)
+        }
+        return .None
+    }
+    let published = read_message_window_box_id(hwnd)
+    if published == 0u64 {
+        let _ = Win32Sys.destroy_window(hwnd)
+        let _ = std.hot.try_box_drop<Win32SharedRuntimeState>(new_box)
+        return .None
+    }
+    .Some(published)
+}
+
+/// Fail-closed mapping from a fallible retained-failed-hooks read to a count (`>= 1` on failure).
+priv fn retained_failed_hook_count_from_opt(count: Option<u64>) -> u64 {
+    count ?? 1u64
+}
+
+/// Reads the retained-failed-hooks counter from an optional shared box, returning `.None` on any
+/// lookup or box-claim failure.
+priv fn try_read_retained_hooks_from_box(box_id: Option<u64>) -> Option<u64> {
+    let raw = box_id?
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box<Win32SharedRuntimeState, u64>(raw, |st| {
+            st.retained_failed_hooks.load(std.sync.Ordering.Acquire)
+        }) is .Some(n) {
+            return .Some(n)
         }
     }
-    new_box
+    .None
+}
+
+/// Atomically adds `delta` to `retained_failed_hooks` inside `box_id`, returning `false` on failure.
+priv fn try_add_retained_hooks_in_box(box_id: Option<u64>, delta: u64) -> bool {
+    if delta == 0u64 {
+        return true
+    }
+    let .Some(raw) = box_id else { return false }
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box<Win32SharedRuntimeState, bool>(raw, |st| {
+            try_atomic_saturating_add(st.retained_failed_hooks, delta).is_some()
+        }) is .Some(true) {
+            return true
+        }
+    }
+    false
+}
+
+/// Atomically subtracts `delta` (saturating at 0) from `retained_failed_hooks` inside `box_id`,
+/// returning `false` if publication failed.
+priv fn try_sub_retained_hooks_in_box(box_id: Option<u64>, delta: u64) -> bool {
+    if delta == 0u64 {
+        return true
+    }
+    let .Some(raw) = box_id else { return false }
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box<Win32SharedRuntimeState, bool>(raw, |st| {
+            try_atomic_saturating_sub(st.retained_failed_hooks, delta).is_some()
+        }) is .Some(true) {
+            return true
+        }
+    }
+    false
+}
+
+/// Acquires the per-thread installation guard inside `box_id`, failing closed (`false`) if the
+/// thread is already guarded or shared-state access fails.
+priv fn try_acquire_thread_guard_in_box(box_id: Option<u64>, tid: u32) -> bool {
+    if tid == 0u32 {
+        return false
+    }
+    let .Some(raw) = box_id else { return false }
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box_mut<Win32SharedRuntimeState, bool>(raw, |mut st| {
+            if st.active_listener_threads.contains(tid) {
+                false
+            } else {
+                let _ = st.active_listener_threads.insert(tid)
+                true
+            }
+        }) is .Some(acquired) {
+            return acquired
+        }
+    }
+    false
+}
+
+/// Releases the per-thread installation guard inside `box_id`, returning `false` on failure.
+priv fn try_release_thread_guard_in_box(box_id: Option<u64>, tid: u32) -> bool {
+    if tid == 0u32 {
+        return false
+    }
+    let .Some(raw) = box_id else { return false }
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box_mut<Win32SharedRuntimeState, bool>(raw, |mut st| {
+            let _ = st.active_listener_threads.remove(tid)
+            true
+        }) is .Some(ok) {
+            return ok
+        }
+    }
+    false
+}
+
+/// Reads the destruction epoch for `hwnd` from an optional shared box, returning `.None` if
+/// `hwnd == 0` or shared-state access fails (never silently falling back to `0`).
+priv fn try_read_destroy_epoch_from_box(box_id: Option<u64>, hwnd: u64) -> Option<u64> {
+    if hwnd == 0u64 {
+        return .None
+    }
+    let raw = box_id?
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box<Win32SharedRuntimeState, u64>(raw, |st| {
+            read_destroy_epoch_in_state(st, hwnd)
+        }) is .Some(ep) {
+            return .Some(ep)
+        }
+    }
+    .None
+}
+
+/// Attempts to read the process-wide count of retained failed WinEvent hooks awaiting retry
+/// teardown, lazily initializing shared runtime state and returning `.None` on failure.
+pub fn try_retained_failed_hook_count() -> Option<u64> needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .Some(0u64)
+    }
+    try_read_retained_hooks_from_box(try_get_runtime_state_box())
 }
 
 /// Returns the process-wide count of retained failed WinEvent hooks awaiting retry teardown.
+/// Fails closed on Windows by returning `1` (`>= 1`, refusing reinstall) if the counter cannot
+/// be initialized or read.
 pub fn retained_failed_hook_count() -> u64 needs { Win32Sys } {
-    let box_id = get_runtime_state_box(false)
-    if box_id == 0u64 {
+    if !(std.os.target() is .Windows) {
         return 0u64
     }
-    let tries: u64 = 0u64
-    while tries < 64u64 {
-        tries += 1u64
-        if std.hot.try_with_box<Win32SharedRuntimeState, u64>(box_id, |st| {
-            st.retained_failed_hooks.load(std.sync.Ordering.Acquire)
-        }) is .Some(n) {
-            return n
-        }
-    }
-    0u64
+    retained_failed_hook_count_from_opt(try_retained_failed_hook_count())
 }
 
-/// Atomically adds `delta` to the process-wide retained failed WinEvent hook counter.
-priv fn add_retained_failed_hooks(delta: u64) -> u64 needs { Win32Sys } {
+/// Atomically publishes an addition of `delta` to the process-wide retained failed WinEvent hook
+/// counter, returning `false` if publication failed.
+priv fn try_add_retained_failed_hooks(delta: u64) -> bool needs { Win32Sys } {
     if delta == 0u64 {
-        return retained_failed_hook_count()
+        return true
     }
-    let box_id = get_runtime_state_box(true)
-    if box_id == 0u64 {
-        return 0u64
+    if !(std.os.target() is .Windows) {
+        return false
     }
-    let tries: u64 = 0u64
-    while tries < 64u64 {
-        tries += 1u64
-        if std.hot.try_with_box<Win32SharedRuntimeState, u64>(box_id, |st| {
-            st.retained_failed_hooks.fetch_add(delta, std.sync.Ordering.AcqRel) + delta
-        }) is .Some(n) {
-            return n
-        }
-    }
-    0u64
+    try_add_retained_hooks_in_box(try_get_runtime_state_box(), delta)
 }
 
-/// Atomically subtracts `delta` (saturating at 0) from the process-wide retained failed hook counter.
-priv fn sub_retained_failed_hooks(delta: u64) -> u64 needs { Win32Sys } {
+/// Atomically publishes a saturating subtraction of `delta` from the process-wide retained failed
+/// WinEvent hook counter, returning `false` if teardown publication failed.
+priv fn try_sub_retained_failed_hooks(delta: u64) -> bool needs { Win32Sys } {
     if delta == 0u64 {
-        return retained_failed_hook_count()
+        return true
     }
-    let box_id = get_runtime_state_box(false)
-    if box_id == 0u64 {
-        return 0u64
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    try_sub_retained_hooks_in_box(try_get_runtime_state_box(), delta)
+}
+
+/// Marks `hwnd` as pinned in the process-wide epoch table so compaction across unrelated windows
+/// never alters its observed destruction epoch.
+pub fn mark_hwnd_pinned(hwnd: u64) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return false
+    }
+    let .Some(box_id) = try_get_runtime_state_box() else {
+        return false
     }
     let tries: u64 = 0u64
     while tries < 64u64 {
         tries += 1u64
-        if std.hot.try_with_box<Win32SharedRuntimeState, u64>(box_id, |st| {
-            atomic_saturating_sub(st.retained_failed_hooks, delta)
-        }) is .Some(n) {
-            return n
+        if std.hot.try_with_box_mut<Win32SharedRuntimeState, bool>(box_id, |mut st| {
+            mark_hwnd_pinned_in_state(mut st, hwnd)
+        }) is .Some(ok) {
+            return ok
         }
     }
-    0u64
+    false
+}
+
+/// Clears `hwnd`'s pinned mark in the process-wide epoch table after AlwaysOnTop unpins or evicts it.
+pub fn unmark_hwnd_pinned(hwnd: u64) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return false
+    }
+    let .Some(box_id) = try_get_runtime_state_box() else {
+        return false
+    }
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box_mut<Win32SharedRuntimeState, bool>(box_id, |mut st| {
+            unmark_hwnd_pinned_in_state(mut st, hwnd)
+        }) is .Some(ok) {
+            return ok
+        }
+    }
+    false
 }
 
 /// Increments the thread-safe process-wide destruction epoch for `hwnd` so any same-process,
 /// same-class recycled HWND observes a strictly different generation token.
+/// Returns `0` if shared-state recording failed so callers can retry instead of marking noted.
 pub fn note_window_destroyed(hwnd: u64) -> u64 needs { Win32Sys } {
     if hwnd == 0u64 || !(std.os.target() is .Windows) {
         return 0u64
     }
-    let box_id = get_runtime_state_box(true)
-    if box_id == 0u64 {
+    let .Some(box_id) = try_get_runtime_state_box() else {
         return 0u64
     }
     let tries: u64 = 0u64
@@ -336,25 +595,13 @@ pub fn note_window_destroyed(hwnd: u64) -> u64 needs { Win32Sys } {
     0u64
 }
 
-/// Returns the current thread-safe destruction epoch observed for `hwnd` (`0` if none observed).
-pub fn window_destruction_epoch(hwnd: u64) -> u64 needs { Win32Sys } {
+/// Returns the current thread-safe destruction epoch observed for `hwnd` (`.Some(0)` if never
+/// destroyed), or `.None` if `hwnd == 0`, non-Windows, or shared-state access fails.
+pub fn try_window_destruction_epoch(hwnd: u64) -> Option<u64> needs { Win32Sys } {
     if hwnd == 0u64 || !(std.os.target() is .Windows) {
-        return 0u64
+        return .None
     }
-    let box_id = get_runtime_state_box(false)
-    if box_id == 0u64 {
-        return 0u64
-    }
-    let tries: u64 = 0u64
-    while tries < 64u64 {
-        tries += 1u64
-        if std.hot.try_with_box<Win32SharedRuntimeState, u64>(box_id, |st| {
-            read_destroy_epoch_in_state(st, hwnd)
-        }) is .Some(ep) {
-            return ep
-        }
-    }
-    0u64
+    try_read_destroy_epoch_from_box(try_get_runtime_state_box(), hwnd)
 }
 
 /// Records `hwnd` as destroyed (bumping its destruction epoch) and evicts any stale AlwaysOnTop
@@ -364,8 +611,8 @@ pub fn note_window_destroyed_and_evict_aot(
     hwnd: u64,
 ) -> u64 needs { Win32Sys } {
     let ep = note_window_destroyed(hwnd)
-    if hwnd != 0u64 {
-        let _ = reg.remove_closed(hwnd)
+    if hwnd != 0u64 && reg.remove_closed(hwnd) {
+        let _ = unmark_hwnd_pinned(hwnd)
     }
     ep
 }
@@ -378,11 +625,14 @@ pub struct WinEventListener {
     priv drop_box_id: u64 = 0u64
     priv drop_hwnd: u64 = 0u64
     priv retained_failed_count: u64 = 0u64
+    priv install_guard_held: bool = false
+    priv teardown_published: bool = true
     priv dropped_snapshot: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 }
 
-/// Internal service isolating hook install/teardown, retained-hook guard, thread-ID checks,
-/// `PeekMessageW` / `PostQuitMessage`, and destroy-epoch updates for deterministic unit testing.
+/// Internal service isolating hook install/teardown, retained-hook guard, same-thread guard,
+/// thread-ID checks, `PostThreadMessageW`, `PeekMessageW` / `PostQuitMessage`, and destroy-epoch
+/// updates for deterministic unit testing.
 priv service WinEventOps {
     fn current_thread_id() -> u32
     fn set_win_event_hook(event_min: u32, event_max: u32) -> u64
@@ -390,9 +640,13 @@ priv service WinEventOps {
     fn create_drop_window(tid: u32, drop_box_id: u64) -> u64
     fn destroy_window(hwnd: u64) -> bool
     fn has_thread_drop_window(tid: u32) -> bool
-    fn retained_failed_hooks_load() -> u64
-    fn retained_failed_hooks_add(delta: u64) -> u64
-    fn retained_failed_hooks_sub(delta: u64) -> u64
+    fn acquire_thread_install_guard(tid: u32) -> bool
+    fn release_thread_install_guard(tid: u32) -> bool
+    fn retained_failed_hooks_load() -> Option<u64>
+    fn retained_failed_hooks_add(delta: u64) -> bool
+    fn retained_failed_hooks_sub(delta: u64) -> bool
+    fn post_thread_message_w(thread_id: u32, msg: u32, w_param: u64, l_param: i64) -> bool
+    fn record_dropped_win_event(tid: u32)
     fn peek_message_w(
         mut msg: WinMsg,
         hwnd: u64,
@@ -432,14 +686,33 @@ priv layer LiveWinEventOps: WinEventOps needs { Win32Sys } {
         let pid = Win32Sys.get_current_process_id()
         find_own_message_window(pid, drop_counter_window_title(pid, tid)) != 0u64
     }
-    fn retained_failed_hooks_load() -> u64 {
-        retained_failed_hook_count()
+    fn acquire_thread_install_guard(tid: u32) -> bool {
+        if !(std.os.target() is .Windows) || tid == 0u32 {
+            return false
+        }
+        try_acquire_thread_guard_in_box(try_get_runtime_state_box(), tid)
     }
-    fn retained_failed_hooks_add(delta: u64) -> u64 {
-        add_retained_failed_hooks(delta)
+    fn release_thread_install_guard(tid: u32) -> bool {
+        if !(std.os.target() is .Windows) || tid == 0u32 {
+            return false
+        }
+        try_release_thread_guard_in_box(try_get_runtime_state_box(), tid)
     }
-    fn retained_failed_hooks_sub(delta: u64) -> u64 {
-        sub_retained_failed_hooks(delta)
+    fn retained_failed_hooks_load() -> Option<u64> {
+        try_retained_failed_hook_count()
+    }
+    fn retained_failed_hooks_add(delta: u64) -> bool {
+        try_add_retained_failed_hooks(delta)
+    }
+    fn retained_failed_hooks_sub(delta: u64) -> bool {
+        try_sub_retained_failed_hooks(delta)
+    }
+    fn post_thread_message_w(thread_id: u32, msg: u32, w_param: u64, l_param: i64) -> bool {
+        std.os.target() is .Windows
+            && Win32Sys.post_thread_message_w(thread_id, msg, w_param, l_param) != 0
+    }
+    fn record_dropped_win_event(tid: u32) {
+        record_dropped_win_event(tid)
     }
     fn peek_message_w(
         mut msg: WinMsg,
@@ -495,7 +768,12 @@ priv fn create_drop_counter_window(tid: u32, drop_box_id: u64) -> u64 needs { Wi
         0u64,
     )
     if hwnd != 0u64 {
-        let _ = Win32Sys.set_window_long_ptr_w(hwnd, GWLP_USERDATA, drop_box_id.to_i64())
+        Win32Sys.set_last_error(0u32)
+        let prev = Win32Sys.set_window_long_ptr_w(hwnd, GWLP_USERDATA, drop_box_id.to_i64())
+        if prev == 0i64 && Win32Sys.get_last_error() != 0u32 {
+            let _ = Win32Sys.destroy_window(hwnd)
+            return 0u64
+        }
     }
     hwnd
 }
@@ -555,9 +833,43 @@ pub fn decode_win_event_kind(raw_event: u32) -> DesktopEventKind {
     }
 }
 
+/// Internal testable WinEvent dispatch forwarding filtered window-level events via `WinEventOps`.
+/// Sets `WINEVENT_FLAG_DESTROY_NOTED` ONLY when `note_window_destroyed(hwnd) > 0u64` so a failed
+/// destruction recording is retried when polling drains the message.
+priv fn dispatch_win_event_to_thread_with_ops(
+    target_tid: u32,
+    event: u32,
+    hwnd: u64,
+    id_object: i32,
+    id_child: i32,
+) -> bool needs { WinEventOps } {
+    if id_object == OBJID_WINDOW && id_child == CHILDID_SELF && hwnd != 0u64 {
+        let w_param = event.to_u64()
+        if event == EVENT_OBJECT_DESTROY && WinEventOps.note_window_destroyed(hwnd) > 0u64 {
+            w_param = w_param | WINEVENT_FLAG_DESTROY_NOTED
+        }
+        if target_tid == 0u32 {
+            WinEventOps.record_dropped_win_event(WinEventOps.current_thread_id())
+            return false
+        }
+        if !WinEventOps.post_thread_message_w(
+            target_tid,
+            WM_APP_WINEVENT,
+            w_param,
+            hwnd.to_i64(),
+        ) {
+            WinEventOps.record_dropped_win_event(WinEventOps.current_thread_id())
+            return false
+        }
+        return true
+    }
+    false
+}
+
 /// Posts a filtered window-level WinEvent (`WM_APP_WINEVENT` = `WM_APP + 0x41`) to `target_tid`,
-/// immediately bumping the per-HWND destruction epoch on `EVENT_OBJECT_DESTROY` and recording any
-/// dropped `PostThreadMessageW` failure in the calling thread's `Atomic<u64>` counter.
+/// immediately bumping the per-HWND destruction epoch on `EVENT_OBJECT_DESTROY` (setting
+/// `WINEVENT_FLAG_DESTROY_NOTED` only when recording succeeds) and recording any dropped
+/// `PostThreadMessageW` failure in the calling thread's `Atomic<u64>` counter.
 priv fn dispatch_win_event_to_thread(
     target_tid: u32,
     event: u32,
@@ -566,29 +878,12 @@ priv fn dispatch_win_event_to_thread(
     id_child: i32,
 ) -> bool needs { Win32Sys } {
     if std.os.target() is .Windows {
-        if id_object == OBJID_WINDOW && id_child == CHILDID_SELF && hwnd != 0u64 {
-            let w_param = event.to_u64()
-            if event == EVENT_OBJECT_DESTROY {
-                let _ = note_window_destroyed(hwnd)
-                w_param = w_param | WINEVENT_FLAG_DESTROY_NOTED
-            }
-            if target_tid == 0u32 {
-                record_dropped_win_event(Win32Sys.get_current_thread_id())
-                return false
-            }
-            if Win32Sys.post_thread_message_w(
-                target_tid,
-                WM_APP_WINEVENT,
-                w_param,
-                hwnd.to_i64(),
-            ) == 0 {
-                record_dropped_win_event(Win32Sys.get_current_thread_id())
-                return false
-            }
-            return true
+        provide { WinEventOps = LiveWinEventOps } {
+            dispatch_win_event_to_thread_with_ops(target_tid, event, hwnd, id_object, id_child)
         }
+    } else {
+        false
     }
-    false
 }
 
 /// Plain Blood dispatch body shared by `@c_fn("bt_win_event_proc")` and unit tests.
@@ -615,13 +910,20 @@ pub fn bt_win_event_proc(
 }
 
 /// Internal guarded WinEvent listener installer refusing installation while retained failed
-/// hooks exist globally or an active listener is already registered on the calling thread.
+/// hooks exist (or cannot be read) or an active listener/guard is already registered on the
+/// calling thread. If drop-window creation fails after hooks are installed, immediately attempts
+/// `UnhookWinEvent` on every installed hook, retaining any failed hook with the global counter
+/// incremented and the same-thread installation guard kept locked.
 priv fn install_win_event_listener_with_ops() -> WinEventListener needs { WinEventOps } {
     let owner_thread_id = WinEventOps.current_thread_id()
-    if owner_thread_id == 0u32
-        || WinEventOps.retained_failed_hooks_load() > 0u64
-        || WinEventOps.has_thread_drop_window(owner_thread_id)
-    {
+    if owner_thread_id == 0u32 {
+        return WinEventListener {}
+    }
+    let retained_now = retained_failed_hook_count_from_opt(WinEventOps.retained_failed_hooks_load())
+    if retained_now > 0u64 || WinEventOps.has_thread_drop_window(owner_thread_id) {
+        return WinEventListener {}
+    }
+    if !WinEventOps.acquire_thread_install_guard(owner_thread_id) {
         return WinEventListener {}
     }
     let hooks: Vec<u64> = []
@@ -639,14 +941,46 @@ priv fn install_win_event_listener_with_ops() -> WinEventListener needs { WinEve
     if h_obj != 0u64 {
         hooks.push(h_obj)
     }
-    let drop_box_id: u64 = 0u64
-    let drop_hwnd: u64 = 0u64
-    if !hooks.is_empty() {
-        drop_box_id = std.hot.box_new_shared<std.sync.Atomic<u64>>(std.sync.Atomic.new(0u64))
-        drop_hwnd = WinEventOps.create_drop_window(owner_thread_id, drop_box_id)
-        if drop_hwnd == 0u64 {
+    if hooks.is_empty() {
+        let _ = WinEventOps.release_thread_install_guard(owner_thread_id)
+        return WinEventListener {}
+    }
+    let drop_box_id = match std.hot.try_box_new_shared<std.sync.Atomic<u64>>(
+        std.sync.Atomic.new(0u64),
+    ) {
+        .Ok(id) => id
+        .Err(_) => 0u64
+    }
+    let drop_hwnd = if drop_box_id != 0u64 {
+        WinEventOps.create_drop_window(owner_thread_id, drop_box_id)
+    } else {
+        0u64
+    }
+    if drop_hwnd == 0u64 {
+        if drop_box_id != 0u64 {
             let _ = std.hot.try_box_drop<std.sync.Atomic<u64>>(drop_box_id)
-            drop_box_id = 0u64
+        }
+        let retained: Vec<u64> = []
+        for hook in hooks {
+            if hook != 0u64 && !WinEventOps.unhook_win_event(hook) {
+                retained.push(hook)
+            }
+        }
+        if retained.is_empty() {
+            let _ = WinEventOps.release_thread_install_guard(owner_thread_id)
+            return WinEventListener {}
+        }
+        let retained_len = retained.len()
+        let published = WinEventOps.retained_failed_hooks_add(retained_len)
+        return WinEventListener {
+            hooks: move retained
+            owner_thread_id
+            drop_box_id: 0u64
+            drop_hwnd: 0u64
+            retained_failed_count: if published { retained_len } else { 0u64 }
+            install_guard_held: true
+            teardown_published: published
+            dropped_snapshot: std.sync.Atomic.new(0u64)
         }
     }
     WinEventListener {
@@ -655,14 +989,17 @@ priv fn install_win_event_listener_with_ops() -> WinEventListener needs { WinEve
         drop_box_id
         drop_hwnd
         retained_failed_count: 0u64
+        install_guard_held: true
+        teardown_published: true
         dropped_snapshot: std.sync.Atomic.new(0u64)
     }
 }
 
 /// Installs non-blocking `WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS` listeners on the current
 /// thread, binding `owner_thread_id` and an `Atomic<u64>` dropped-event counter.
-/// Refuses installation (returning an inactive listener) if any retained failed hooks exist or
-/// this thread already has an active listener. Never installs `WH_KEYBOARD_LL` or `WH_MOUSE_LL`.
+/// Refuses installation (returning an inactive listener) if any retained failed hooks exist (or
+/// cannot be read) or this thread already has an active listener/guard. Never installs
+/// `WH_KEYBOARD_LL` or `WH_MOUSE_LL`.
 pub fn WinEventListener.install() -> WinEventListener needs { Win32Sys } {
     if std.os.target() is .Windows {
         provide { WinEventOps = LiveWinEventOps } {
@@ -686,6 +1023,11 @@ pub fn WinEventListener.hook_count(listener: WinEventListener) -> u64 {
 /// Returns the Win32 thread ID that installed `listener` (`0` on non-Windows).
 pub fn WinEventListener.owner_thread_id(listener: WinEventListener) -> u32 {
     listener.owner_thread_id
+}
+
+/// Returns `true` when the latest teardown/retained-hook state publication succeeded.
+pub fn WinEventListener.teardown_published(listener: WinEventListener) -> bool {
+    listener.teardown_published
 }
 
 /// Returns the number of dropped `PostThreadMessageW` callbacks observed by `listener`.
@@ -771,18 +1113,54 @@ pub fn WinEventListener.poll_events(
     }
 }
 
-/// Internal thread-checked teardown retaining any hook whose `UnhookWinEvent` fails and updating
-/// the global retained-failed-hooks counter so reinstallation is refused until cleanup succeeds.
+/// Publishes any retained-failed-hooks counter delta for `listener`, updating
+/// `listener.retained_failed_count` ONLY on confirmed publication and returning `false` if
+/// shared-state publication fails.
+priv fn publish_retained_failed_hooks_delta(
+    mut listener: WinEventListener,
+    new_retained: u64,
+) -> bool needs { WinEventOps } {
+    if new_retained > listener.retained_failed_count {
+        let delta = new_retained - listener.retained_failed_count
+        if WinEventOps.retained_failed_hooks_add(delta) {
+            listener.retained_failed_count = new_retained
+            true
+        } else {
+            false
+        }
+    } else if listener.retained_failed_count > new_retained {
+        let delta = listener.retained_failed_count - new_retained
+        if WinEventOps.retained_failed_hooks_sub(delta) {
+            listener.retained_failed_count = new_retained
+            true
+        } else {
+            false
+        }
+    } else {
+        true
+    }
+}
+
+/// Internal thread-checked teardown retaining any hook whose `UnhookWinEvent` fails and
+/// publishing retained-hook counter changes fail-closed. Returns `(removed_hooks, published)`,
+/// where `published` is `false` whenever cross-thread teardown is refused or counter/guard
+/// teardown publication fails.
 priv fn uninstall_win_event_listener_with_ops(
     mut listener: WinEventListener,
-) -> u64 needs { WinEventOps } {
-    if listener.hooks.is_empty() {
-        return 0u64
+) -> (u64, bool) needs { WinEventOps } {
+    if listener.hooks.is_empty()
+        && listener.retained_failed_count == 0u64
+        && !listener.install_guard_held
+        && listener.drop_hwnd == 0u64
+        && listener.drop_box_id == 0u64
+    {
+        listener.teardown_published = true
+        return (0u64, true)
     }
     if listener.owner_thread_id != 0u32
         && WinEventOps.current_thread_id() != listener.owner_thread_id
     {
-        return 0u64
+        return (0u64, false)
     }
     let removed: u64 = 0u64
     let retained: Vec<u64> = []
@@ -797,40 +1175,58 @@ priv fn uninstall_win_event_listener_with_ops(
         }
     }
     let new_retained = retained.len()
-    if new_retained > listener.retained_failed_count {
-        let _ = WinEventOps.retained_failed_hooks_add(new_retained - listener.retained_failed_count)
-    } else if listener.retained_failed_count > new_retained {
-        let _ = WinEventOps.retained_failed_hooks_sub(listener.retained_failed_count - new_retained)
-    }
-    listener.retained_failed_count = new_retained
+    let published = publish_retained_failed_hooks_delta(mut listener, new_retained)
     listener.hooks = move retained
-    if listener.hooks.is_empty() {
+    if listener.hooks.is_empty() && listener.retained_failed_count == 0u64 {
         let final_drops = listener.dropped_event_count()
         listener.dropped_snapshot.store(final_drops, std.sync.Ordering.Release)
         if listener.drop_hwnd != 0u64 {
-            let _ = WinEventOps.destroy_window(listener.drop_hwnd)
-            listener.drop_hwnd = 0u64
+            if WinEventOps.destroy_window(listener.drop_hwnd) {
+                listener.drop_hwnd = 0u64
+            } else {
+                published = false
+            }
         }
-        if listener.drop_box_id != 0u64 {
+        if listener.drop_hwnd == 0u64 && listener.drop_box_id != 0u64 {
             let _ = std.hot.try_box_drop<std.sync.Atomic<u64>>(listener.drop_box_id)
             listener.drop_box_id = 0u64
         }
+        if published && listener.install_guard_held && listener.owner_thread_id != 0u32 {
+            if WinEventOps.release_thread_install_guard(listener.owner_thread_id) {
+                listener.install_guard_held = false
+            } else {
+                published = false
+            }
+        }
     }
-    removed
+    listener.teardown_published = published
+    (removed, published)
 }
 
-/// Unhooks every active WinEvent hook held by `listener` on `owner_thread_id`.
-/// Refuses cross-thread teardown and retains any hook handle whose `UnhookWinEvent` fails
-/// so a subsequent retry can complete cleanup. Returns the count of hooks unhooked.
-pub fn WinEventListener.uninstall(mut listener: WinEventListener) -> u64 needs { Win32Sys } {
+/// Unhooks every active WinEvent hook held by `listener` on `owner_thread_id`, returning
+/// `(unhooked_count, publication_ok)`. `publication_ok` is `false` whenever teardown is refused
+/// cross-thread or shared-state publication (retained-hook counter update, drop-window teardown,
+/// or thread-guard release) fails so callers know teardown did not publish.
+pub fn WinEventListener.try_uninstall(
+    mut listener: WinEventListener,
+) -> (u64, bool) needs { Win32Sys } {
     if std.os.target() is .Windows {
         provide { WinEventOps = LiveWinEventOps } {
             uninstall_win_event_listener_with_ops(mut listener)
         }
     } else {
         listener.hooks.clear()
-        0u64
+        listener.install_guard_held = false
+        listener.teardown_published = true
+        (0u64, true)
     }
+}
+
+/// Unhooks every active WinEvent hook held by `listener` on `owner_thread_id`.
+/// Refuses cross-thread teardown and retains any hook handle whose `UnhookWinEvent` fails
+/// so a subsequent retry can complete cleanup. Returns the count of hooks unhooked.
+pub fn WinEventListener.uninstall(mut listener: WinEventListener) -> u64 needs { Win32Sys } {
+    listener.try_uninstall().0
 }
 
 /// Enumerates all attached display monitors in physical pixels (primary monitor ordered first).
@@ -1089,10 +1485,35 @@ pub fn try_get_process_creation_time(pid: u32) -> Option<u64> needs { Win32Sys }
     .Some(creation.as_u64())
 }
 
+/// Pure fail-closed helper combining observed live window properties with a fallible
+/// destruction-epoch read (returns `.None` whenever `destroy_epoch` is `.None`).
+priv fn observe_window_generation_from_parts(
+    creation_time_100ns: u64,
+    class_name: str,
+    owner_thread_id: u32,
+    hinstance: u64,
+    owner_hwnd: u64,
+    destroy_epoch: Option<u64>,
+) -> Option<u64> {
+    if class_name.is_empty() || owner_thread_id == 0u32 {
+        return .None
+    }
+    let epoch = destroy_epoch?
+    .Some(compute_window_generation_full(
+        creation_time_100ns,
+        class_name,
+        owner_thread_id,
+        hinstance,
+        owner_hwnd,
+        epoch,
+    ))
+}
+
 /// Observes the live lifetime `generation: u64` for `(hwnd, expected_pid)` by combining
 /// `GetProcessTimes`, window class name, owning thread ID (`GetWindowThreadProcessId`),
 /// `GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)`, `GetWindow(hwnd, GW_OWNER)`, and the global
-/// per-HWND destruction epoch. Returns `.None` if identity or observation fails.
+/// per-HWND destruction epoch. Fails closed (`.None`) whenever identity, metadata, or
+/// `try_window_destruction_epoch` observation fails.
 pub fn try_observe_window_generation(hwnd: u64, expected_pid: u32) -> Option<u64> needs { Win32Sys } {
     if !(classify_window_identity(hwnd, expected_pid) is .Matches) {
         return .None
@@ -1109,15 +1530,15 @@ pub fn try_observe_window_generation(hwnd: u64, expected_pid: u32) -> Option<u64
     let creation = try_get_process_creation_time(expected_pid)?
     let hinstance = Win32Sys.get_window_long_ptr_w(hwnd, GWLP_HINSTANCE).to_u64()
     let owner_hwnd = Win32Sys.get_window(hwnd, GW_OWNER)
-    let destroy_epoch = window_destruction_epoch(hwnd)
-    .Some(compute_window_generation_full(
+    let destroy_epoch = try_window_destruction_epoch(hwnd)
+    observe_window_generation_from_parts(
         creation,
         cls,
         owner_tid,
         hinstance,
         owner_hwnd,
         destroy_epoch,
-    ))
+    )
 }
 
 /// Reads the executable basename (e.g. `notepad.exe`) owning `hwnd`, or `""` if inaccessible.
@@ -1397,26 +1818,29 @@ pub fn is_fullscreen_game_active() -> bool needs { Win32Sys } {
     }
 }
 
-/// Result of one guarded AlwaysOnTop toggle combining the planned action, OS ack status, and
-/// whether post-`SetWindowPos` `WS_EX_TOPMOST` observation failed (`verification_uncertain`).
+/// Tri-state result of one guarded `SetWindowPos` + post-call `WS_EX_TOPMOST` verification.
+/// `AppliedUncertain` means `SetWindowPos` succeeded (`!= 0`) while post-call `WS_EX_TOPMOST`
+/// observation returned `.None`, so callers must still track a pinned window for shutdown cleanup.
+@derive(Copy, Eq, Show)
+pub enum AotApplyStatus {
+    Applied
+    AppliedUncertain
+    Rejected
+}
+
+/// Result of one guarded AlwaysOnTop toggle combining the planned action, OS ack status,
+/// typed `AotApplyStatus`, and whether post-`SetWindowPos` `WS_EX_TOPMOST` observation failed.
 @derive(Copy, Eq, Show)
 pub struct AotToggleOutcome {
     pub action: bloodtoys.utilities.AotAction
     pub applied: bool
     pub verification_uncertain: bool = false
-}
-
-/// Internal classification of one guarded `SetWindowPos` + post-call `WS_EX_TOPMOST` check.
-@derive(Copy, Eq, Show)
-priv enum AotApplyStatus {
-    Confirmed
-    UncertainVerification
-    Failed
+    pub status: AotApplyStatus = .Rejected
 }
 
 /// Internal mockable Win32 boundary for AlwaysOnTop so recycling, hung-window checks, shell-window
-/// rejection, synchronous `SetWindowPos`, and post-call `WS_EX_TOPMOST` verification can be tested
-/// deterministically without mutating live desktop windows.
+/// rejection, synchronous `SetWindowPos`, post-call `WS_EX_TOPMOST` verification, and pinned-HWND
+/// epoch protection can be tested deterministically without mutating live desktop windows.
 priv service AotWinOps {
     fn is_window(hwnd: u64) -> bool
     fn get_shell_window() -> u64
@@ -1429,6 +1853,8 @@ priv service AotWinOps {
     fn is_hung(hwnd: u64) -> bool
     fn is_fullscreen_game() -> bool
     fn set_topmost_sync(hwnd: u64, topmost: bool) -> bool
+    fn mark_hwnd_pinned(hwnd: u64)
+    fn unmark_hwnd_pinned(hwnd: u64)
 }
 
 priv layer LiveAotWinOps: AotWinOps needs { Win32Sys } {
@@ -1457,6 +1883,12 @@ priv layer LiveAotWinOps: AotWinOps needs { Win32Sys } {
         let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
         let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }
         Win32Sys.set_window_pos(hwnd, insert_after, 0i32, 0i32, 0i32, 0i32, swp_flags) != 0
+    }
+    fn mark_hwnd_pinned(hwnd: u64) {
+        let _ = mark_hwnd_pinned(hwnd)
+    }
+    fn unmark_hwnd_pinned(hwnd: u64) {
+        let _ = unmark_hwnd_pinned(hwnd)
     }
 }
 
@@ -1517,81 +1949,105 @@ priv fn is_aot_target_confirmed_gone(
 
 /// Executes an `AotAction` through `AotWinOps` with strict non-zero PID + non-zero generation
 /// verification, shell-window protection on BOTH pin and unpin, hung-window guard, synchronous
-/// `SetWindowPos`, and post-call `WS_EX_TOPMOST` observation. Distinguishes `Confirmed`,
-/// `UncertainVerification` (`SetWindowPos` succeeded but `try_is_topmost` returned `.None`),
-/// and `Failed`. Never writes `DWMWA_BORDER_COLOR` on foreign windows.
+/// `SetWindowPos`, pinned-HWND epoch protection, and post-call `WS_EX_TOPMOST` observation.
+/// Distinguishes `Applied`, `AppliedUncertain` (`SetWindowPos` succeeded but `try_is_topmost`
+/// returned `.None`), and `Rejected`. Never writes `DWMWA_BORDER_COLOR` on foreign windows.
 priv fn apply_aot_action_status_with_ops(
     action: bloodtoys.utilities.AotAction,
     expected_pid: u32,
     expected_generation: u64,
 ) -> AotApplyStatus needs { AotWinOps } {
     if expected_pid == 0u32 || expected_generation == 0u64 {
-        return .Failed
+        return .Rejected
     }
     match action {
         .Pin { hwnd } => {
             if !verify_aot_target_live(hwnd, expected_pid, expected_generation) {
-                return .Failed
+                return .Rejected
             }
             if !AotWinOps.set_topmost_sync(hwnd, true) {
-                return .Failed
+                return .Rejected
             }
             match AotWinOps.try_is_topmost(hwnd) {
-                .Some(true) => .Confirmed
-                .Some(false) => .Failed
-                .None => .UncertainVerification
+                .Some(true) => {
+                    AotWinOps.mark_hwnd_pinned(hwnd)
+                    .Applied
+                }
+                .Some(false) => .Rejected
+                .None => {
+                    AotWinOps.mark_hwnd_pinned(hwnd)
+                    .AppliedUncertain
+                }
             }
         }
         .Unpin { hwnd, restore_notopmost } => {
             if !verify_aot_target_live(hwnd, expected_pid, expected_generation) {
-                return .Failed
+                return .Rejected
             }
             if !restore_notopmost {
-                return .Confirmed
+                AotWinOps.unmark_hwnd_pinned(hwnd)
+                return .Applied
             }
             if !AotWinOps.set_topmost_sync(hwnd, false) {
-                return .Failed
+                return .Rejected
             }
             match AotWinOps.try_is_topmost(hwnd) {
-                .Some(false) => .Confirmed
-                .Some(true) => .Failed
-                .None => .UncertainVerification
+                .Some(false) => {
+                    AotWinOps.unmark_hwnd_pinned(hwnd)
+                    .Applied
+                }
+                .Some(true) => .Rejected
+                .None => .AppliedUncertain
             }
         }
-        .SuppressedGameMode | .ExcludedApp | .InvalidWindow => .Failed
+        .SuppressedGameMode | .ExcludedApp | .InvalidWindow => .Rejected
     }
 }
 
-/// Boolean helper returning `true` only when `apply_aot_action_status_with_ops` reached `.Confirmed`.
+/// Boolean helper returning `true` only when `apply_aot_action_status_with_ops` reached `.Applied`.
 priv fn apply_aot_action_with_ops(
     action: bloodtoys.utilities.AotAction,
     expected_pid: u32,
     expected_generation: u64,
 ) -> bool needs { AotWinOps } {
-    apply_aot_action_status_with_ops(action, expected_pid, expected_generation) is .Confirmed
+    apply_aot_action_status_with_ops(action, expected_pid, expected_generation) is .Applied
 }
 
 /// Applies an `AotAction` (`Pin` / `Unpin`) after strictly verifying non-zero `expected_pid`,
 /// non-zero `expected_generation`, non-shell/non-hung state on BOTH pin and unpin, synchronous
-/// `SetWindowPos`, and post-call `WS_EX_TOPMOST` verification. Never modifies foreign `DWMWA_BORDER_COLOR`.
+/// `SetWindowPos`, and post-call `WS_EX_TOPMOST` observation, returning the tri-state
+/// `AotApplyStatus` so an uncertain successful pin (`.AppliedUncertain`) never collapses to `false`.
+pub fn apply_aot_action_checked_status(
+    action: bloodtoys.utilities.AotAction,
+    expected_pid: u32,
+    expected_generation: u64,
+) -> AotApplyStatus needs { Win32Sys } {
+    if !(std.os.target() is .Windows) || expected_pid == 0u32 || expected_generation == 0u64 {
+        return .Rejected
+    }
+    provide { AotWinOps = LiveAotWinOps } {
+        apply_aot_action_status_with_ops(action, expected_pid, expected_generation)
+    }
+}
+
+/// Applies an `AotAction` (`Pin` / `Unpin`) after strictly verifying non-zero `expected_pid`,
+/// non-zero `expected_generation`, non-shell/non-hung state on BOTH pin and unpin, synchronous
+/// `SetWindowPos`, and post-call `WS_EX_TOPMOST` verification. Never modifies foreign
+/// `DWMWA_BORDER_COLOR`. Callers needing to preserve `.AppliedUncertain` should call
+/// `apply_aot_action_checked_status`.
 pub fn apply_aot_action_checked(
     action: bloodtoys.utilities.AotAction,
     expected_pid: u32,
     expected_generation: u64,
 ) -> bool needs { Win32Sys } {
-    if !(std.os.target() is .Windows) || expected_pid == 0u32 || expected_generation == 0u64 {
-        return false
-    }
-    provide { AotWinOps = LiveAotWinOps } {
-        apply_aot_action_with_ops(action, expected_pid, expected_generation)
-    }
+    apply_aot_action_checked_status(action, expected_pid, expected_generation) is .Applied
 }
 
 /// Internal testable AlwaysOnTop toggle step driving `plan_toggle`, identity/generation/style/hung
 /// checks, synchronous `SetWindowPos`, post-call `WS_EX_TOPMOST` verification, and `ack_applied`.
 /// When `SetWindowPos` succeeds on pin (`!= 0`) but post-call `try_is_topmost` returns `.None`,
-/// records the window in `reg` AND marks `verification_uncertain = true` so shutdown never leaks a
-/// pinned window.
+/// preserves `AotApplyStatus.AppliedUncertain`, tracks the window in `reg`, and sets
+/// `verification_uncertain = true` so shutdown never leaks a pinned window.
 priv fn step_aot_toggle_with_ops(
     mut reg: bloodtoys.utilities.AotRegistry,
     hwnd: u64,
@@ -1601,7 +2057,9 @@ priv fn step_aot_toggle_with_ops(
         return AotToggleOutcome { action: .InvalidWindow, applied: false }
     }
     if !AotWinOps.is_window(hwnd) {
-        let _ = reg.remove_closed(hwnd)
+        if reg.remove_closed(hwnd) {
+            AotWinOps.unmark_hwnd_pinned(hwnd)
+        }
         return AotToggleOutcome { action: .InvalidWindow, applied: false }
     }
     if hwnd == AotWinOps.get_shell_window() {
@@ -1613,8 +2071,8 @@ priv fn step_aot_toggle_with_ops(
     }
     let pid = AotWinOps.get_window_pid(hwnd)
     if pid == 0u32 {
-        if !AotWinOps.is_window(hwnd) {
-            let _ = reg.remove_closed(hwnd)
+        if !AotWinOps.is_window(hwnd) && reg.remove_closed(hwnd) {
+            AotWinOps.unmark_hwnd_pinned(hwnd)
         }
         return AotToggleOutcome { action: .InvalidWindow, applied: false }
     }
@@ -1639,44 +2097,86 @@ priv fn step_aot_toggle_with_ops(
     let action = bloodtoys.utilities.plan_toggle(mut reg, target, cfg)
     match action {
         .Pin { .. } => {
-            match apply_aot_action_status_with_ops(action, pid, generation) {
-                .Confirmed => {
+            let status = apply_aot_action_status_with_ops(action, pid, generation)
+            match status {
+                .Applied => {
                     let _ = reg.ack_applied(target, action)
-                    AotToggleOutcome { action, applied: true, verification_uncertain: false }
+                    AotToggleOutcome {
+                        action
+                        applied: true
+                        verification_uncertain: false
+                        status
+                    }
                 }
-                .UncertainVerification => {
+                .AppliedUncertain => {
                     // SetWindowPos succeeded (!= 0) but post-call observation failed (.None):
                     // track the window so shutdown never leaks a pinned window.
                     let _ = reg.ack_applied(target, action)
-                    AotToggleOutcome { action, applied: true, verification_uncertain: true }
+                    AotToggleOutcome {
+                        action
+                        applied: true
+                        verification_uncertain: true
+                        status
+                    }
                 }
-                .Failed => {
-                    AotToggleOutcome { action, applied: false, verification_uncertain: false }
+                .Rejected => {
+                    if !reg.is_pinned(hwnd) {
+                        AotWinOps.unmark_hwnd_pinned(hwnd)
+                    }
+                    AotToggleOutcome {
+                        action
+                        applied: false
+                        verification_uncertain: false
+                        status
+                    }
                 }
             }
         }
         .Unpin { .. } => {
-            match apply_aot_action_status_with_ops(action, pid, generation) {
-                .Confirmed => {
+            let status = apply_aot_action_status_with_ops(action, pid, generation)
+            match status {
+                .Applied => {
                     let _ = reg.ack_applied(target, action)
-                    AotToggleOutcome { action, applied: true, verification_uncertain: false }
-                }
-                .UncertainVerification => {
-                    if is_aot_target_confirmed_gone(hwnd, pid, generation) {
-                        let _ = reg.remove_closed(hwnd)
+                    AotToggleOutcome {
+                        action
+                        applied: true
+                        verification_uncertain: false
+                        status
                     }
-                    AotToggleOutcome { action, applied: false, verification_uncertain: true }
                 }
-                .Failed => {
-                    if is_aot_target_confirmed_gone(hwnd, pid, generation) {
-                        let _ = reg.remove_closed(hwnd)
+                .AppliedUncertain => {
+                    if is_aot_target_confirmed_gone(hwnd, pid, generation)
+                        && reg.remove_closed(hwnd)
+                    {
+                        AotWinOps.unmark_hwnd_pinned(hwnd)
                     }
-                    AotToggleOutcome { action, applied: false, verification_uncertain: false }
+                    AotToggleOutcome {
+                        action
+                        applied: false
+                        verification_uncertain: true
+                        status
+                    }
+                }
+                .Rejected => {
+                    if is_aot_target_confirmed_gone(hwnd, pid, generation)
+                        && reg.remove_closed(hwnd)
+                    {
+                        AotWinOps.unmark_hwnd_pinned(hwnd)
+                    }
+                    AotToggleOutcome {
+                        action
+                        applied: false
+                        verification_uncertain: false
+                        status
+                    }
                 }
             }
         }
         .SuppressedGameMode | .ExcludedApp | .InvalidWindow => {
-            AotToggleOutcome { action, applied: false }
+            if !reg.is_pinned(hwnd) {
+                AotWinOps.unmark_hwnd_pinned(hwnd)
+            }
+            AotToggleOutcome { action, applied: false, status: .Rejected }
         }
     }
 }
@@ -1684,7 +2184,7 @@ priv fn step_aot_toggle_with_ops(
 /// Probes live window identity (`pid` + `GetProcessTimes`/class/thread/hinstance/owner/epoch
 /// `generation`) and `WS_EX_TOPMOST` via `try_is_window_topmost`, rejects shell windows and hung
 /// windows on both pin and unpin, executes synchronous `SetWindowPos` without touching
-/// `DWMWA_BORDER_COLOR`, and commits `ack_applied` on verified or post-pin-uncertain apply so
+/// `DWMWA_BORDER_COLOR`, and commits `ack_applied` on `.Applied` or `.AppliedUncertain` pin so
 /// shutdown never leaks a pinned window.
 pub fn step_aot_toggle(
     mut reg: bloodtoys.utilities.AotRegistry,
@@ -1711,7 +2211,9 @@ priv fn shutdown_unpin_registry_with_ops(
             continue
         }
         if is_aot_target_confirmed_gone(entry.hwnd, entry.pid, entry.generation) {
-            let _ = reg.remove_closed(entry.hwnd)
+            if reg.remove_closed(entry.hwnd) {
+                AotWinOps.unmark_hwnd_pinned(entry.hwnd)
+            }
             continue
         }
         if !verify_aot_target_live(entry.hwnd, entry.pid, entry.generation) {
@@ -1721,9 +2223,12 @@ priv fn shutdown_unpin_registry_with_ops(
             && AotWinOps.try_is_topmost(entry.hwnd) == .Some(false)
         {
             let _ = reg.ack_unpinned(entry.hwnd)
+            AotWinOps.unmark_hwnd_pinned(entry.hwnd)
             restored += 1u64
-        } else if is_aot_target_confirmed_gone(entry.hwnd, entry.pid, entry.generation) {
-            let _ = reg.remove_closed(entry.hwnd)
+        } else if is_aot_target_confirmed_gone(entry.hwnd, entry.pid, entry.generation)
+            && reg.remove_closed(entry.hwnd)
+        {
+            AotWinOps.unmark_hwnd_pinned(entry.hwnd)
         }
     }
 
@@ -1737,6 +2242,7 @@ priv fn shutdown_unpin_registry_with_ops(
     }
     for hwnd in already_topmost {
         let _ = reg.ack_unpinned(hwnd)
+        AotWinOps.unmark_hwnd_pinned(hwnd)
     }
 
     restored
@@ -1770,6 +2276,7 @@ priv fn shutdown_unpin_identities_with_ops(
         if AotWinOps.set_topmost_sync(target.hwnd, false)
             && AotWinOps.try_is_topmost(target.hwnd) == .Some(false)
         {
+            AotWinOps.unmark_hwnd_pinned(target.hwnd)
             restored += 1u64
         }
     }
