@@ -182,6 +182,56 @@ test "build_preview rasterizes SVG with aspect-fit and viewBox metadata" {
         },
         _ => assert false,
     }
+    // Preserve non-zero, negative, and fractional viewBox values (skipping decoy comments).
+    let shifted_svg = "<?xml version=\"1.0\"?><!-- <svg viewBox=\"9 9 9 9\"> --><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"32\" viewBox=\"-16 -8 64 32\"><rect x=\"-16\" y=\"-8\" width=\"64\" height=\"32\" fill=\"#4CC9F0\"/></svg>"
+    match build_preview("shifted.svg", std.bytes.of_str(shifted_svg).view_of(), 1280u32) {
+        .SvgPreview { width, height, viewbox_label, .. } => {
+            assert width == 64u32
+            assert height == 32u32
+            assert viewbox_label == "-16 -8 64 32"
+        },
+        _ => assert false,
+    }
+
+    let comma_svg = "<svg viewBox='10.5, -2.25, 120, 60'><rect x='10.5' y='-2.25' width='120' height='60' fill='#FF0000'/></svg>"
+    match build_preview("comma.svg", std.bytes.of_str(comma_svg).view_of(), 60u32) {
+        .SvgPreview { width, height, viewbox_label, .. } => {
+            assert width == 60u32
+            assert height == 30u32
+            assert viewbox_label == "10.5 -2.25 120 60"
+        },
+        _ => assert false,
+    }
+
+    let no_vb_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80\" height=\"40\"><rect width=\"80\" height=\"40\" fill=\"#4CC9F0\"/></svg>"
+    match build_preview("plain.svg", std.bytes.of_str(no_vb_svg).view_of(), 1280u32) {
+        .SvgPreview { width, height, viewbox_label, .. } => {
+            assert width == 80u32
+            assert height == 40u32
+            assert viewbox_label == "0 0 80 40"
+        },
+        _ => assert false,
+    }
+
+    // Enforce strict SVG raster dimension & input byte budgets even when caller asks for 4096px.
+    let huge_dim_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"3000\" height=\"3000\" viewBox=\"0 0 3000 3000\"><rect width=\"3000\" height=\"3000\" fill=\"#112233\"/></svg>"
+    match build_preview("poster.svg", std.bytes.of_str(huge_dim_svg).view_of(), HARD_MAX_PREVIEW_DIM) {
+        .SvgPreview { rgba, width, height, viewbox_label } => {
+            assert width == PEEK_MAX_SVG_DIM
+            assert height == PEEK_MAX_SVG_DIM
+            assert rgba.len() <= PEEK_MAX_SVG_CANVAS_BYTES
+            assert viewbox_label == "0 0 3000 3000"
+        },
+        _ => assert false,
+    }
+
+    let oversized_svg = Vec.filled<u8>(PEEK_MAX_SVG_BYTES + 32u64, ' ')
+    oversized_svg[0u64] = '<'
+    oversized_svg[1u64] = 's'
+    oversized_svg[2u64] = 'v'
+    oversized_svg[3u64] = 'g'
+    oversized_svg[4u64] = '>'
+    assert build_preview("huge.svg", oversized_svg.view_of(), 1280u32) is .BinaryPreview { .. }
 }
 
 test "build_preview extracts Markdown title, headings, plain lines, and word count" {
@@ -284,6 +334,7 @@ test "build_preview decodes synthetic FLAC audio, Vorbis tags, and 96-bar wavefo
             title,
             artist,
             album,
+            waveform_available,
             waveform_peaks,
         } => {
             assert sample_rate == 44100u32
@@ -294,6 +345,7 @@ test "build_preview decodes synthetic FLAC audio, Vorbis tags, and 96-bar wavefo
             assert title == "OLED Pulse"
             assert artist == "Synth Lab"
             assert album == "Night Suite"
+            assert waveform_available
             assert waveform_peaks.len() == FLAC_WAVEFORM_BARS
             let max_peak = 0.0f32
             for p in waveform_peaks {
@@ -305,16 +357,65 @@ test "build_preview decodes synthetic FLAC audio, Vorbis tags, and 96-bar wavefo
         _ => assert false,
     }
 
-    // Silent FLAC produces all-zero waveform bars without division-by-zero.
+    // Genuine silent FLAC decodes cleanly with `waveform_available == true` and all-zero bars.
     let silent = make_synthetic_flac(48000u32, 1u8, 480u64, 0i16)
     let silent_prev = build_preview("silence.flac", silent.view_of(), 1280u32)
     match silent_prev {
-        .FlacPreview { duration_ms, waveform_peaks, .. } => {
+        .FlacPreview { duration_ms, waveform_available, waveform_peaks, .. } => {
             assert duration_ms == 10u64
+            assert waveform_available
             assert waveform_peaks.len() == FLAC_WAVEFORM_BARS
             for p in waveform_peaks {
                 assert p == 0.0f32
             }
+        },
+        _ => assert false,
+    }
+
+    // Long FLAC (>16 MiB decoded PCM) sets `waveform_available == false` and empty `waveform_peaks`
+    // rather than faking a flat silent 96-bar waveform.
+    let long_flac: Vec<u8> = Vec.with_capacity<u8>(tagged.len())
+    for b in tagged { long_flac.push(b) }
+    // Patch STREAMINFO 36-bit total_samples (bytes 21..26) to 5_000_000 frames (~113.4s @ 44.1kHz stereo).
+    let long_samples: u64 = 5_000_000u64
+    long_flac[21u64] = (long_flac[21u64] & 0xF0u8) | ((long_samples >> 32u64) & 0x0Fu64).to_u8()
+    long_flac[22u64] = ((long_samples >> 24u64) & 0xFFu64).to_u8()
+    long_flac[23u64] = ((long_samples >> 16u64) & 0xFFu64).to_u8()
+    long_flac[24u64] = ((long_samples >> 8u64) & 0xFFu64).to_u8()
+    long_flac[25u64] = (long_samples & 0xFFu64).to_u8()
+    match build_preview("symphony.flac", long_flac.view_of(), 1280u32) {
+        .FlacPreview {
+            sample_rate,
+            channels,
+            bits_per_sample,
+            total_samples,
+            duration_ms,
+            title,
+            artist,
+            album,
+            waveform_available,
+            waveform_peaks,
+        } => {
+            assert sample_rate == 44100u32
+            assert channels == 2u8
+            assert bits_per_sample == 16u8
+            assert total_samples == long_samples
+            assert duration_ms == 113_378u64
+            assert title == "OLED Pulse"
+            assert artist == "Synth Lab"
+            assert album == "Night Suite"
+            assert !waveform_available
+            assert waveform_peaks.is_empty()
+        },
+        _ => assert false,
+    }
+
+    // Also verify bounded-cap decode on a real unmodified non-silent FLAC stream.
+    match build_flac_preview_with_cap(tagged.view_of(), 128u64) {
+        .FlacPreview { title, waveform_available, waveform_peaks, .. } => {
+            assert title == "OLED Pulse"
+            assert !waveform_available
+            assert waveform_peaks.is_empty()
         },
         _ => assert false,
     }
@@ -354,6 +455,48 @@ test "build_preview handles plain text and degrades corrupt or binary files grac
             assert lines[0u64] == "line one"
             assert lines[1u64] == "line two"
             assert lines[2u64] == "line three"
+        },
+        _ => assert false,
+    }
+
+    // Streaming huge multi-thousand-line text file counts all lines without materializing >400.
+    let huge_txt = std.bytes.Bytes.with_capacity(200_000u64)
+    for i in 0u64..15_000u64 {
+        huge_txt.push_str("row ")
+        huge_txt.push_str("${i}\n")
+    }
+    match build_preview("huge.log", huge_txt.view_of(), 1280u32) {
+        .TextPreview { lines, total_lines, truncated } => {
+            assert total_lines == 15_000u32
+            assert lines.len() == PEEK_MAX_PREVIEW_LINES
+            assert truncated
+            assert lines[0u64] == "row 0"
+            assert lines[399u64] == "row 399"
+        },
+        _ => assert false,
+    }
+
+    // Single minified line exceeding PEEK_MAX_LINE_BYTES with multi-byte UTF-8 boundary is capped safely.
+    let long_line = std.bytes.Bytes.with_capacity(PEEK_MAX_LINE_BYTES + 256u64)
+    // Push 2047 ASCII bytes + 2-byte 'é' (0xC3 0xA9) so byte 2048 splits 'é' mid-codepoint!
+    for _ in 0u64..(PEEK_MAX_LINE_BYTES - 1u64) {
+        long_line.push_byte('a')
+    }
+    long_line.push_str("étrailing")
+    match build_preview("minified.txt", long_line.view_of(), 1280u32) {
+        .TextPreview { lines, total_lines, truncated } => {
+            assert total_lines == 1u32
+            assert truncated
+            assert lines.len() == 1u64
+            assert lines[0u64].len() == PEEK_MAX_LINE_BYTES - 1u64
+        },
+        _ => assert false,
+    }
+    match build_preview("minified.js", long_line.view_of(), 1280u32) {
+        .CodePreview { lines, total_lines, truncated, .. } => {
+            assert total_lines == 1u32
+            assert truncated
+            assert lines.len() == 1u64
         },
         _ => assert false,
     }
@@ -455,12 +598,16 @@ test "verify: classify_file and build_preview never trap on arbitrary or truncat
             },
             .MarkdownPreview { plain_lines, .. } => plain_lines.len() <= PEEK_MAX_PREVIEW_LINES,
             .CodePreview { lines, .. } => lines.len() <= PEEK_MAX_PREVIEW_LINES,
-            .FlacPreview { waveform_peaks, .. } => {
-                if waveform_peaks.len() != FLAC_WAVEFORM_BARS { return false }
-                for p in waveform_peaks {
-                    if !(p >= 0.0f32 && p <= 1.0f32) { return false }
+            .FlacPreview { waveform_available, waveform_peaks, .. } => {
+                if !waveform_available {
+                    waveform_peaks.is_empty()
+                } else {
+                    if waveform_peaks.len() != FLAC_WAVEFORM_BARS { return false }
+                    for p in waveform_peaks {
+                        if !(p >= 0.0f32 && p <= 1.0f32) { return false }
+                    }
+                    true
                 }
-                true
             },
             .TextPreview { lines, .. } => lines.len() <= PEEK_MAX_PREVIEW_LINES,
             .BinaryPreview { byte_len, .. } => byte_len == payload.len(),

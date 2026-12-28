@@ -85,6 +85,47 @@ test "calc programmer radixes and hex/bin conversions" {
     assert r_zero_bin.formatted == "0b0"
 }
 
+test "calc preserves exact checked i64 precision for >2^53 programmer expressions" {
+    // 0x20000000000001 = 2^53 + 1; pure f64 loses the low bit and evaluates difference to 0.
+    let .Some(diff) = eval_calc("0x20000000000001 - 0x20000000000000") else { assert false; return }
+    assert diff.formatted == "1"
+    assert diff.copy_value == "1"
+
+    let .Some(diff_hex) = eval_calc("0x20000000000001 - 0x20000000000000 to hex") else { assert false; return }
+    assert diff_hex.formatted == "0x1"
+
+    let .Some(add_big) = eval_calc("0x20000000000001 + 1") else { assert false; return }
+    assert add_big.formatted == "9007199254740994"
+
+    let .Some(mod_big) = eval_calc("0x20000000000001 % 2") else { assert false; return }
+    assert mod_big.formatted == "1"
+
+    let .Some(hex_big) = eval_calc("0x20000000000001 to hex") else { assert false; return }
+    assert hex_big.formatted == "0x20000000000001"
+
+    let .Some(pow_exact) = eval_calc("2 ^ 53 + 1 - 2 ^ 53") else { assert false; return }
+    assert pow_exact.formatted == "1"
+
+    let .Some(dec_exact) = eval_calc("9007199254740993 - 9007199254740992") else { assert false; return }
+    assert dec_exact.formatted == "1"
+
+    let .Some(max_minus) = eval_calc("0x7FFFFFFFFFFFFFFF - 1") else { assert false; return }
+    assert max_minus.formatted == "9223372036854775806"
+
+    // Exact i64.MIN edge cases never trap.
+    let .Some(min_rem) = eval_calc("(-9223372036854775807 - 1) % -1") else { assert false; return }
+    assert min_rem.formatted == "0"
+    assert eval_calc("(-9223372036854775807 - 1) / -1").is_some()
+
+    // Reject lossy/inexact float modulo and lossy float-to-radix conversions instead of garbage.
+    assert eval_calc("1e20 % 3").is_none()
+    assert eval_calc("10 % 1e-18").is_none()
+    assert eval_calc("1e20 to hex").is_none()
+    assert eval_calc("1e20 to bin").is_none()
+    assert eval_calc("1.0000000001 to hex").is_none()
+    assert eval_calc("0x7FFFFFFFFFFFFFFF + 1 to hex").is_none()
+}
+
 test "calc percentages and unit conversions" {
     let .Some(r_pct) = try_auto_calc("125%") else { assert false; return }
     assert r_pct.formatted == "1.25"

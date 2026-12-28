@@ -77,6 +77,23 @@ test "verify: calculator never traps on arbitrary ASCII and UTF-8 inputs" {
         let r = eval_calc(expr)
         if r is .Some(v) { !v.formatted.is_empty() && !v.copy_value.is_empty() } else { true }
     }
+
+    // Exact checked i64 arithmetic above IEEE 754 f64 exact-integer range (2^53).
+    verify.property(
+        verify.TrialOptions { name: "calc_exact_i64_above_f64_precision", seed: 304u64, trials: 250u64 },
+    ) { mut t =>
+        // Pick base in [2^53, 2^61] and small positive delta in [1, 1000].
+        let base = 9_007_199_254_740_992u64 + t.uint_span(0u64, 1_000_000_000_000u64)
+        let delta = t.uint_span(1u64, 1000u64)
+        let hi = base + delta
+        let hi_hex = std.text.fmt_hex_u64_upper(hi, 1u64)
+        let lo_hex = std.text.fmt_hex_u64_upper(base, 1u64)
+        let .Some(diff) = eval_calc("0x${hi_hex} - 0x${lo_hex}") else { return false }
+        if diff.formatted != "${delta}" { return false }
+        let m = t.uint_span(2u64, 97u64)
+        let .Some(rem) = eval_calc("0x${hi_hex} % ${m}") else { return false }
+        rem.formatted == "${hi % m}"
+    }
 }
 
 test "verify: search obeys limit, deterministic total order, and UTF-8 match_position bounds" {

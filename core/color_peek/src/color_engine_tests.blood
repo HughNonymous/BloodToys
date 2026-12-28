@@ -77,6 +77,24 @@ test "analyze_color matches reference white, black, red, cyan, and OLED dark" {
     assert oled.wcag_on_white.aaa_normal
 }
 
+test "WCAG contrast uses full f64 precision on exact AA boundary pairs" {
+    // W3C WCAG 2.1 exact ratio for #13C545 vs #5E0C9E is 4.5000000695... (>= 4.5 -> AA pass).
+    let fg = Rgb8.new(0x13u8, 0xC5u8, 0x45u8)
+    let bg = Rgb8.new(0x5Eu8, 0x0Cu8, 0x9Eu8)
+    let report = contrast_between(fg, bg)
+    assert (report.ratio - 4.5000000695).abs() < 1e-8
+    assert report.ratio >= 4.5
+    assert report.aa_normal
+    assert report.aa_large
+    assert !report.aaa_normal
+    assert contrast_between(bg, fg) == report
+
+    let fg_readout = analyze_color(fg)
+    let bg_readout = analyze_color(bg)
+    let expected = (fg_readout.relative_luminance + 0.05) / (bg_readout.relative_luminance + 0.05)
+    assert (expected - report.ratio).abs() < 1e-12
+}
+
 test "shade_strip centers exact base color with monotonic perceptual lightness" {
     let cyan = Rgb8.new(76u8, 201u8, 240u8)
     let strip = shade_strip(cyan)
@@ -191,6 +209,35 @@ test "import_powertoys_color_settings parses nested, wrapped, and malformed JSON
     assert broken.history_limit == DEFAULT_HISTORY_CAPACITY
 }
 
+test "import_powertoys_color_history_json parses standalone colorHistory.json safely" {
+    let raw = "\u{FEFF}[\"#4CC9F0\", \"255|9|10|13\", \"#4cc9f0\", \"0xFFFF0000\", \"not-a-color\", 42, \"rgb(1, 2, 3)\"]"
+    let hist = import_powertoys_color_history_json(raw, 3u64)
+    assert hist.capacity == 3u64
+    assert hist.len() == 3u64
+    assert hist.items[0u64] == Rgb8.new(76u8, 201u8, 240u8)
+    assert hist.items[1u64] == Rgb8.new(9u8, 10u8, 13u8)
+    assert hist.items[2u64] == Rgb8.new(255u8, 0u8, 0u8)
+
+    // Capacity is clamped to MAX_IMPORTED_HISTORY_CAPACITY and zero capacity yields empty history.
+    let big_cap = import_powertoys_color_history_json("[\"#112233\"]", 9999u64)
+    assert big_cap.capacity == MAX_IMPORTED_HISTORY_CAPACITY
+    assert big_cap.len() == 1u64
+    assert big_cap.items[0u64] == Rgb8.new(0x11u8, 0x22u8, 0x33u8)
+
+    let zero_cap = import_powertoys_color_history_json("[\"#112233\"]", 0u64)
+    assert zero_cap.capacity == 0u64
+    assert zero_cap.is_empty()
+
+    // Non-array JSON and malformed JSON return empty history without trapping.
+    let obj_json = import_powertoys_color_history_json("{\"colorhistory\": [\"#112233\"]}", 10u64)
+    assert obj_json.is_empty()
+    assert obj_json.capacity == 10u64
+
+    let bad_json = import_powertoys_color_history_json("[\"#112233\", broken", 10u64)
+    assert bad_json.is_empty()
+    assert bad_json.capacity == 10u64
+}
+
 test "LoupeGrid converts BGRA capture to 195x195 RGBA8 and handles edges safely" {
     let w = 20u32
     let h = 20u32
@@ -244,6 +291,88 @@ test "LoupeGrid converts BGRA capture to 195x195 RGBA8 and handles edges safely"
     let empty_loupe = build_default_loupe([], 0u32, 0u32, -5i32, -5i32)
     assert empty_loupe.center_color == OLED_DARK
     assert empty_loupe.rgba.len() == 195u64 * 195u64 * 4u64
+}
+
+test "LoupeGrid and overlay_center_reticle never overflow or trap on u32.MAX arguments" {
+    let tiny_bgra: [u8; 4] = [10u8, 20u8, 30u8, 255u8]
+
+    // Huge src_width/src_height and huge center_x/center_y would overflow `(uy * w + ux) * 4`.
+    let huge_center = build_loupe_grid(
+        tiny_bgra,
+        std.u32.MAX,
+        std.u32.MAX,
+        std.i32.MAX,
+        std.i32.MAX,
+        15u32,
+        13u32,
+    )
+    assert huge_center.center_color == OLED_DARK
+    assert huge_center.rgba.len() == 195u64 * 195u64 * 4u64
+
+    // Center at (0, 0) with u32.MAX dimensions still samples pixel 0 safely and pads rest with OLED_DARK.
+    let origin_huge = build_loupe_grid(
+        tiny_bgra,
+        std.u32.MAX,
+        std.u32.MAX,
+        0i32,
+        0i32,
+        3u32,
+        4u32,
+    )
+    assert origin_huge.center_color == Rgb8.new(30u8, 20u8, 10u8)
+    assert origin_huge.rgba[0u64] == OLED_DARK.r
+
+    // Manually constructed malformed LoupeGrid with u32.MAX dimensions never traps in reticle overlay.
+    let bad_max = LoupeGrid {
+        cells_wide: std.u32.MAX,
+        cells_high: std.u32.MAX,
+        cell_scale: std.u32.MAX,
+        texture_width: std.u32.MAX,
+        texture_height: std.u32.MAX,
+        center_color: PURE_WHITE,
+        rgba: [],
+    }
+    bad_max.overlay_center_reticle()
+    assert bad_max.rgba.is_empty()
+
+    let bad_partial = LoupeGrid {
+        cells_wide: 5u32,
+        cells_high: 5u32,
+        cell_scale: 4u32,
+        texture_width: std.u32.MAX,
+        texture_height: 2u32,
+        center_color: PURE_WHITE,
+        rgba: Vec.filled<u8>(64u64, 7u8),
+    }
+    bad_partial.overlay_center_reticle()
+    assert bad_partial.rgba[0u64] == 7u8
+}
+
+test "verify: loupe builder and reticle overlay never trap on extreme dimensions or offsets" {
+    let extreme_u32: [u32; 6] = [0u32, 1u32, 2u32, 65536u32, std.u32.MAX - 1u32, std.u32.MAX]
+    let extreme_i32: [i32; 6] = [std.i32.MIN, -10i32, 0i32, 1i32, std.i32.MAX - 1i32, std.i32.MAX]
+    verify.property(verify.TrialOptions { trials: 300u64, name: "loupe_overflow_safety" }) { mut t =>
+        let buf = t.bytes(64u64)
+        let w = extreme_u32[t.pick(6u64)]
+        let h = extreme_u32[t.pick(6u64)]
+        let cx = extreme_i32[t.pick(6u64)]
+        let cy = extreme_i32[t.pick(6u64)]
+        let g = build_loupe_grid(buf.view_of(), w, h, cx, cy, 5u32, 4u32)
+        if g.rgba.len() != 20u64 * 20u64 * 4u64 { return false }
+        g.overlay_center_reticle()
+
+        let malformed = LoupeGrid {
+            cells_wide: extreme_u32[t.pick(6u64)],
+            cells_high: extreme_u32[t.pick(6u64)],
+            cell_scale: extreme_u32[t.pick(6u64)],
+            texture_width: extreme_u32[t.pick(6u64)],
+            texture_height: extreme_u32[t.pick(6u64)],
+            center_color: OLED_DARK,
+            rgba: buf,
+        }
+        malformed.overlay_center_reticle()
+        true
+    }
 }
 
 test "verify: WCAG contrast is symmetric and always within [1.0, 21.0]" {

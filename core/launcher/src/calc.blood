@@ -207,11 +207,159 @@ priv fn convert_unit(val: f64, from: UnitKind, to: UnitKind) -> Option<f64> {
     normalize_finite(out)
 }
 
+@derive(Copy, Eq)
+priv enum NumberValue {
+    Int(i64),
+    Float(f64),
+}
+
 priv fn normalize_finite(v: f64) -> Option<f64> {
     if !v.is_finite() {
         return .None
     }
     .Some(if v == 0.0 { 0.0 } else { v })
+}
+
+priv fn num_float(v: f64) -> Option<NumberValue> {
+    .Some(.Float(normalize_finite(v)?))
+}
+
+priv fn num_to_f64(v: NumberValue) -> Option<f64> {
+    match v {
+        .Int(i) => normalize_finite(i.to_f64()),
+        .Float(f) => normalize_finite(f),
+    }
+}
+
+priv fn num_neg(v: NumberValue) -> Option<NumberValue> {
+    match v {
+        .Int(i) => try {
+            .Some(.Int(std.i64.checked_neg(i)?))
+        } catch {
+            std.Overflow { .. } => num_float(-i.to_f64())
+        }
+        .Float(f) => num_float(-f),
+    }
+}
+
+priv fn num_add(a: NumberValue, b: NumberValue) -> Option<NumberValue> {
+    if a is .Int(x) {
+        if b is .Int(y) {
+            return try {
+                .Some(.Int(std.i64.checked_add(x, y)?))
+            } catch {
+                std.Overflow { .. } => num_float(x.to_f64() + y.to_f64())
+            }
+        }
+    }
+    num_float(num_to_f64(a)? + num_to_f64(b)?)
+}
+
+priv fn num_sub(a: NumberValue, b: NumberValue) -> Option<NumberValue> {
+    if a is .Int(x) {
+        if b is .Int(y) {
+            return try {
+                .Some(.Int(std.i64.checked_sub(x, y)?))
+            } catch {
+                std.Overflow { .. } => num_float(x.to_f64() - y.to_f64())
+            }
+        }
+    }
+    num_float(num_to_f64(a)? - num_to_f64(b)?)
+}
+
+priv fn num_mul(a: NumberValue, b: NumberValue) -> Option<NumberValue> {
+    if a is .Int(x) {
+        if b is .Int(y) {
+            return try {
+                .Some(.Int(std.i64.checked_mul(x, y)?))
+            } catch {
+                std.Overflow { .. } => num_float(x.to_f64() * y.to_f64())
+            }
+        }
+    }
+    num_float(num_to_f64(a)? * num_to_f64(b)?)
+}
+
+priv fn num_div(a: NumberValue, b: NumberValue) -> Option<NumberValue> {
+    if a is .Int(x) {
+        if b is .Int(y) {
+            if y == 0i64 { return .None }
+            return try {
+                let rem = std.i64.checked_rem(x, y)?
+                if rem == 0i64 {
+                    .Some(.Int(std.i64.checked_div(x, y)?))
+                } else {
+                    num_float(x.to_f64() / y.to_f64())
+                }
+            } catch {
+                std.DivByZero { .. } => .None,
+                std.Overflow { .. } => num_float(x.to_f64() / y.to_f64()),
+            }
+        }
+    }
+    let rhs = num_to_f64(b)?
+    if rhs == 0.0 { return .None }
+    num_float(num_to_f64(a)? / rhs)
+}
+
+priv fn num_rem(a: NumberValue, b: NumberValue) -> Option<NumberValue> {
+    if a is .Int(x) {
+        if b is .Int(y) {
+            if y == 0i64 { return .None }
+            return try {
+                .Some(.Int(std.i64.checked_rem(x, y)?))
+            } catch {
+                std.DivByZero { .. } => .None,
+                std.Overflow { .. } => .Some(.Int(0i64)),
+            }
+        }
+    }
+    let lhs = num_to_f64(a)?
+    let rhs = num_to_f64(b)?
+    if rhs == 0.0 { return .None }
+    if std.f64.abs(lhs) > MAX_EXACT_F64_INT || std.f64.abs(rhs) > MAX_EXACT_F64_INT {
+        return .None
+    }
+    let q_raw = lhs / rhs
+    if !q_raw.is_finite() || std.f64.abs(q_raw) > MAX_EXACT_F64_INT {
+        return .None
+    }
+    let q = std.f64.trunc(q_raw)
+    num_float(lhs - q * rhs)
+}
+
+priv fn checked_i64_pow(base: i64, exp: u64) -> Option<i64> {
+    let acc: i64 = 1i64
+    let b: i64 = base
+    let e: u64 = exp
+    while e > 0u64 {
+        if (e & 1u64) != 0u64 {
+            acc = try { std.i64.checked_mul(acc, b)? } catch { std.Overflow { .. } => return .None }
+        }
+        e >>= 1u64
+        if e > 0u64 {
+            b = try { std.i64.checked_mul(b, b)? } catch { std.Overflow { .. } => return .None }
+        }
+    }
+    .Some(acc)
+}
+
+priv fn num_pow(base: NumberValue, exp: NumberValue) -> Option<NumberValue> {
+    if base is .Int(b) {
+        if exp is .Int(e) {
+            if e >= 0i64 {
+                if checked_i64_pow(b, e.to_u64()) is .Some(exact) {
+                    return .Some(.Int(exact))
+                }
+            }
+        }
+    }
+    let bf = num_to_f64(base)?
+    let ef = num_to_f64(exp)?
+    if bf == 0.0 && ef < 0.0 { return .None }
+    if bf < 0.0 && std.f64.trunc(ef) != ef { return .None }
+    num_float(std.f64.pow(bf, ef))
 }
 
 priv fn format_f64_clean(v: f64) -> str {
@@ -224,6 +372,13 @@ priv fn format_f64_clean(v: f64) -> str {
         out.push_f64_trimmed(x, 10u8)
     }
     if out == "-0" { "0" } else { out }
+}
+
+priv fn format_num_clean(v: NumberValue) -> str {
+    match v {
+        .Int(i) => "${i}",
+        .Float(f) => format_f64_clean(f),
+    }
 }
 
 priv fn format_hex_u64_compact(v: u64) -> str {
@@ -268,22 +423,34 @@ priv fn format_bin_u64_compact(v: u64) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn extract_exact_int_mag(v: f64) -> Option<(bool, u64)> {
-    if !v.is_finite() { return .None }
-    let neg = v < 0.0
-    let mag = std.f64.abs(v)
-    if mag > MAX_EXACT_F64_INT { return .None }
-    let rounded = std.f64.round(mag)
-    if std.f64.abs(mag - rounded) > 0.000_000_001 {
-        return .None
+priv fn extract_exact_int_mag(v: NumberValue) -> Option<(bool, u64)> {
+    match v {
+        .Int(i) => {
+            if i < 0i64 {
+                if i == std.i64.MIN {
+                    .Some((true, 9_223_372_036_854_775_808u64))
+                } else {
+                    .Some((true, (-i).to_u64()))
+                }
+            } else {
+                .Some((false, i.to_u64()))
+            }
+        }
+        .Float(f) => {
+            if !f.is_finite() { return .None }
+            let neg = f < 0.0
+            let mag = std.f64.abs(f)
+            if mag > MAX_EXACT_F64_INT { return .None }
+            if std.f64.trunc(mag) != mag { return .None }
+            let u = mag.to_u64()
+            .Some((neg && u > 0u64, u))
+        }
     }
-    let u = rounded.to_u64()
-    .Some((neg && u > 0u64, u))
 }
 
-priv fn format_radix_value(v: f64, target: RadixTarget) -> Option<str> {
+priv fn format_radix_value(v: NumberValue, target: RadixTarget) -> Option<str> {
     match target {
-        .Dec => .Some(format_f64_clean(v)),
+        .Dec => .Some(format_num_clean(v)),
         .Hex => {
             let (neg, mag) = extract_exact_int_mag(v)?
             let body = format_hex_u64_compact(mag)
@@ -334,12 +501,12 @@ priv fn cp_peek(p: CalcParser) -> Option<u8> {
     }
 }
 
-priv fn parse_expr(mut p: CalcParser, depth: u64) -> Option<f64> {
+priv fn parse_expr(mut p: CalcParser, depth: u64) -> Option<NumberValue> {
     if depth > MAX_CALC_DEPTH { return .None }
     parse_add(mut p, depth + 1u64)
 }
 
-priv fn parse_add(mut p: CalcParser, depth: u64) -> Option<f64> {
+priv fn parse_add(mut p: CalcParser, depth: u64) -> Option<NumberValue> {
     if depth > MAX_CALC_DEPTH { return .None }
     let lhs = parse_mul(mut p, depth + 1u64)?
     loop {
@@ -349,12 +516,12 @@ priv fn parse_add(mut p: CalcParser, depth: u64) -> Option<f64> {
             p.pos += 1u64
             p.saw_operator = true
             let rhs = parse_mul(mut p, depth + 1u64)?
-            lhs = normalize_finite(lhs + rhs)?
+            lhs = num_add(lhs, rhs)?
         } else if b == '-' {
             p.pos += 1u64
             p.saw_operator = true
             let rhs = parse_mul(mut p, depth + 1u64)?
-            lhs = normalize_finite(lhs - rhs)?
+            lhs = num_sub(lhs, rhs)?
         } else {
             break
         }
@@ -362,7 +529,7 @@ priv fn parse_add(mut p: CalcParser, depth: u64) -> Option<f64> {
     .Some(lhs)
 }
 
-priv fn parse_mul(mut p: CalcParser, depth: u64) -> Option<f64> {
+priv fn parse_mul(mut p: CalcParser, depth: u64) -> Option<NumberValue> {
     if depth > MAX_CALC_DEPTH { return .None }
     let lhs = parse_unary(mut p, depth + 1u64)?
     loop {
@@ -372,21 +539,17 @@ priv fn parse_mul(mut p: CalcParser, depth: u64) -> Option<f64> {
             p.pos += 1u64
             p.saw_operator = true
             let rhs = parse_unary(mut p, depth + 1u64)?
-            lhs = normalize_finite(lhs * rhs)?
+            lhs = num_mul(lhs, rhs)?
         } else if b == '/' {
             p.pos += 1u64
             p.saw_operator = true
             let rhs = parse_unary(mut p, depth + 1u64)?
-            if rhs == 0.0 { return .None }
-            lhs = normalize_finite(lhs / rhs)?
+            lhs = num_div(lhs, rhs)?
         } else if b == '%' {
             p.pos += 1u64
             p.saw_operator = true
             let rhs = parse_unary(mut p, depth + 1u64)?
-            if rhs == 0.0 { return .None }
-            let q = std.f64.trunc(lhs / rhs)
-            if !q.is_finite() { return .None }
-            lhs = normalize_finite(lhs - q * rhs)?
+            lhs = num_rem(lhs, rhs)?
         } else {
             break
         }
@@ -394,7 +557,7 @@ priv fn parse_mul(mut p: CalcParser, depth: u64) -> Option<f64> {
     .Some(lhs)
 }
 
-priv fn parse_unary(mut p: CalcParser, depth: u64) -> Option<f64> {
+priv fn parse_unary(mut p: CalcParser, depth: u64) -> Option<NumberValue> {
     if depth > MAX_CALC_DEPTH { return .None }
     cp_skip_ws(mut p)
     let .Some(b) = cp_peek(p) else { return .None }
@@ -402,7 +565,7 @@ priv fn parse_unary(mut p: CalcParser, depth: u64) -> Option<f64> {
         p.pos += 1u64
         p.saw_operator = true
         let v = parse_unary(mut p, depth + 1u64)?
-        return normalize_finite(-v)
+        return num_neg(v)
     }
     if b == '+' {
         p.pos += 1u64
@@ -412,7 +575,7 @@ priv fn parse_unary(mut p: CalcParser, depth: u64) -> Option<f64> {
     parse_pow(mut p, depth + 1u64)
 }
 
-priv fn parse_pow(mut p: CalcParser, depth: u64) -> Option<f64> {
+priv fn parse_pow(mut p: CalcParser, depth: u64) -> Option<NumberValue> {
     if depth > MAX_CALC_DEPTH { return .None }
     let base = parse_postfix(mut p, depth + 1u64)?
     cp_skip_ws(mut p)
@@ -420,10 +583,7 @@ priv fn parse_pow(mut p: CalcParser, depth: u64) -> Option<f64> {
         p.pos += 1u64
         p.saw_operator = true
         let exp = parse_unary(mut p, depth + 1u64)?
-        if base == 0.0 && exp < 0.0 { return .None }
-        if base < 0.0 && std.f64.trunc(exp) != exp { return .None }
-        let r = std.f64.pow(base, exp)
-        return normalize_finite(r)
+        return num_pow(base, exp)
     }
     .Some(base)
 }
@@ -448,7 +608,7 @@ priv fn next_starts_modulo_rhs(p: CalcParser, had_leading_space: bool) -> bool {
     false
 }
 
-priv fn parse_postfix(mut p: CalcParser, depth: u64) -> Option<f64> {
+priv fn parse_postfix(mut p: CalcParser, depth: u64) -> Option<NumberValue> {
     if depth > MAX_CALC_DEPTH { return .None }
     let val = parse_primary(mut p, depth + 1u64)?
     loop {
@@ -465,7 +625,7 @@ priv fn parse_postfix(mut p: CalcParser, depth: u64) -> Option<f64> {
                 break
             }
             p.saw_percent = true
-            val = normalize_finite(val * 0.01)?
+            val = num_float(num_to_f64(val)? * 0.01)?
         } else {
             break
         }
@@ -473,7 +633,7 @@ priv fn parse_postfix(mut p: CalcParser, depth: u64) -> Option<f64> {
     .Some(val)
 }
 
-priv fn parse_radix_literal(mut p: CalcParser, radix: u8) -> Option<f64> {
+priv fn parse_radix_literal(mut p: CalcParser, radix: u8) -> Option<NumberValue> {
     let n = p.src.len()
     let buf = std.bytes.Bytes.new()
     while p.pos < n {
@@ -499,10 +659,14 @@ priv fn parse_radix_literal(mut p: CalcParser, radix: u8) -> Option<f64> {
     }
     let u = parsed?
     p.saw_radix = true
-    normalize_finite(u.to_f64())
+    if u <= std.i64.MAX.to_u64() {
+        .Some(.Int(u.to_i64()))
+    } else {
+        num_float(u.to_f64())
+    }
 }
 
-priv fn parse_number(mut p: CalcParser) -> Option<f64> {
+priv fn parse_number(mut p: CalcParser) -> Option<NumberValue> {
     let n = p.src.len()
     if p.pos + 2u64 <= n && p.src.byte(p.pos) == '0' {
         let next = p.src.byte(p.pos + 1u64)
@@ -517,6 +681,8 @@ priv fn parse_number(mut p: CalcParser) -> Option<f64> {
     }
     let buf = std.bytes.Bytes.new()
     let saw_digit = false
+    let saw_dot = false
+    let saw_exp = false
     while p.pos < n {
         let b = p.src.byte(p.pos)
         if std.text.is_ascii_digit(b) {
@@ -530,6 +696,7 @@ priv fn parse_number(mut p: CalcParser) -> Option<f64> {
         }
     }
     if p.pos < n && p.src.byte(p.pos) == '.' {
+        saw_dot = true
         buf.push_byte('.')
         p.pos += 1u64
         while p.pos < n {
@@ -564,15 +731,27 @@ priv fn parse_number(mut p: CalcParser) -> Option<f64> {
         if !exp_digits {
             p.pos = saved
             buf.truncate(exp_start)
+        } else {
+            saw_exp = true
         }
     }
     let s = std.text.from_utf8_lossy(buf.view_of())
+    if !saw_dot && !saw_exp {
+        let int_parsed: Option<i64> = try {
+            .Some(std.num.parse_i64(s)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+        if int_parsed is .Some(i) {
+            return .Some(.Int(i))
+        }
+    }
     let parsed: Option<f64> = try {
         .Some(std.num.parse_f64(s)?)
     } catch {
         std.Malformed { .. } => .None
     }
-    normalize_finite(parsed?)
+    num_float(parsed?)
 }
 
 priv fn parse_ident(mut p: CalcParser) -> str {
@@ -590,10 +769,19 @@ priv fn parse_ident(mut p: CalcParser) -> str {
     slice.to_owned()
 }
 
-priv fn eval_func(name: str, args: [f64]) -> Option<f64> {
+priv fn eval_func(name: str, args: [NumberValue]) -> Option<NumberValue> {
     let lo = std.text.ascii_lower_str(name)
     if args.len() == 1u64 {
-        let x = args[0u64]
+        let arg = args[0u64]
+        if arg is .Int(i) {
+            if lo == "abs" {
+                return if i < 0i64 { num_neg(.Int(i)) } else { .Some(.Int(i)) }
+            }
+            if lo == "floor" || lo == "ceil" || lo == "round" {
+                return .Some(.Int(i))
+            }
+        }
+        let x = num_to_f64(arg)?
         let res: Option<f64> = match lo {
             "sqrt" => if x < 0.0 { .None } else { .Some(std.f64.sqrt(x)) },
             "abs" => .Some(std.f64.abs(x)),
@@ -607,28 +795,39 @@ priv fn eval_func(name: str, args: [f64]) -> Option<f64> {
             "round" => .Some(std.f64.round(x)),
             _ => .None,
         }
-        return normalize_finite(res?)
+        return num_float(res?)
     }
-    if args.len() >= 2u64 {
-        if lo == "min" {
-            let best = args[0u64]
-            for i in 1u64..args.len() {
-                if args[i] < best { best = args[i] }
+    if args.len() >= 2u64 && (lo == "min" || lo == "max") {
+        let all_ints = for a in args {
+            if !(a is .Int(_)) {
+                break false
             }
-            return normalize_finite(best)
+        } else {
+            true
         }
-        if lo == "max" {
-            let best = args[0u64]
+        if all_ints {
+            let best: i64 = match args[0u64] { .Int(v) => v, .Float(_) => 0i64 }
             for i in 1u64..args.len() {
-                if args[i] > best { best = args[i] }
+                let cur: i64 = match args[i] { .Int(v) => v, .Float(_) => 0i64 }
+                if (lo == "min" && cur < best) || (lo == "max" && cur > best) {
+                    best = cur
+                }
             }
-            return normalize_finite(best)
+            return .Some(.Int(best))
         }
+        let best_f = num_to_f64(args[0u64])?
+        for i in 1u64..args.len() {
+            let cur_f = num_to_f64(args[i])?
+            if (lo == "min" && cur_f < best_f) || (lo == "max" && cur_f > best_f) {
+                best_f = cur_f
+            }
+        }
+        return num_float(best_f)
     }
     .None
 }
 
-priv fn parse_primary(mut p: CalcParser, depth: u64) -> Option<f64> {
+priv fn parse_primary(mut p: CalcParser, depth: u64) -> Option<NumberValue> {
     if depth > MAX_CALC_DEPTH { return .None }
     cp_skip_ws(mut p)
     let .Some(b) = cp_peek(p) else { return .None }
@@ -650,7 +849,7 @@ priv fn parse_primary(mut p: CalcParser, depth: u64) -> Option<f64> {
         if cp_peek(p) == .Some('(') {
             p.pos += 1u64
             p.saw_call = true
-            let args: Vec<f64> = []
+            let args: Vec<NumberValue> = []
             cp_skip_ws(mut p)
             if cp_peek(p) == .Some(')') {
                 return .None
@@ -672,9 +871,9 @@ priv fn parse_primary(mut p: CalcParser, depth: u64) -> Option<f64> {
         }
         let lo = std.text.ascii_lower_str(ident)
         return match lo {
-            "pi" => .Some(std.f64.PI),
-            "e" => .Some(std.f64.E),
-            "tau" => .Some(std.f64.TAU),
+            "pi" => .Some(.Float(std.f64.PI)),
+            "e" => .Some(.Float(std.f64.E)),
+            "tau" => .Some(.Float(std.f64.TAU)),
             _ => .None,
         }
     }
@@ -804,7 +1003,7 @@ priv fn split_trailing_unit(lhs: str) -> Option<SplitSourceUnit> {
     .Some(SplitSourceUnit { expr: expr_clean, unit })
 }
 
-priv fn eval_expr_full(expr: str) -> Option<(f64, CalcParser)> {
+priv fn eval_expr_full(expr: str) -> Option<(NumberValue, CalcParser)> {
     let p = calc_parser_new(expr)
     let val = parse_expr(mut p, 0u64)?
     cp_skip_ws(mut p)
@@ -824,7 +1023,7 @@ priv fn try_eval_conversion(trimmed: str) -> Option<CalcResult> {
             .Bin => "binary",
             .Dec => "decimal",
         }
-        let val_dec = format_f64_clean(val)
+        let val_dec = format_num_clean(val)
         return .Some(CalcResult {
             formatted: formatted.clone(),
             copy_value: formatted,
@@ -834,9 +1033,10 @@ priv fn try_eval_conversion(trimmed: str) -> Option<CalcResult> {
     if parse_unit(split.rhs) is .Some(to_unit) {
         let src = split_trailing_unit(split.lhs)?
         let (val, _p) = eval_expr_full(src.expr)?
-        let converted = convert_unit(val, src.unit, to_unit)?
+        let val_f = num_to_f64(val)?
+        let converted = convert_unit(val_f, src.unit, to_unit)?
         let num_str = format_f64_clean(converted)
-        let in_str = format_f64_clean(val)
+        let in_str = format_num_clean(val)
         let from_lbl = unit_display(src.unit)
         let to_lbl = unit_display(to_unit)
         let formatted = "${num_str} ${to_lbl}"
@@ -869,7 +1069,7 @@ priv fn eval_calc_inner(input: str, explicit: bool) -> Option<CalcResult> {
             return .None
         }
     }
-    let formatted = format_f64_clean(val)
+    let formatted = format_num_clean(val)
     let subtitle = if p.saw_radix {
         if extract_exact_int_mag(val) is .Some((neg, mag)) {
             let hx = format_hex_u64_compact(mag)

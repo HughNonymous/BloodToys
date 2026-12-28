@@ -184,3 +184,27 @@ test "entry kind priority and labels are distinct and ordered" {
     assert EntryKind.SteamGame.label() == "Steam"
     assert EntryKind.Calculator.label() == "Calc"
 }
+
+test "catalog supports custom SipKey via SecureMap backing" {
+    let key = std.crypto.SipKey.from_bytes([
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ])
+    let cat = LauncherCatalog.with_key(key)
+    cat.upsert(LauncherEntry {
+        id: "app:secure",
+        title: "Secure Item",
+        subtitle: "Backed by SecureMap",
+        keywords: "siphash",
+        kind: .App,
+        target: .OpenPath("secure.exe"),
+    })
+    assert cat.contains("app:secure")
+    assert cat.record_launch("app:secure", 12345u64)
+    let .Some(item) = cat.get_cloned("app:secure") else {
+        assert false
+        return
+    }
+    assert item.use_count == 1u32
+    assert item.last_used_ms == 12345u64
+}

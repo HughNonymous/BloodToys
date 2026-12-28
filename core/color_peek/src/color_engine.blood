@@ -139,9 +139,13 @@ pub struct LoupeGrid {
     pub rgba: Vec<u8>
 }
 
-/// Computes the symmetric WCAG 2.1 contrast report between two sRGB colors.
+/// Computes the symmetric WCAG 2.1 contrast report between two sRGB colors using full `f64` math.
 pub fn contrast_between(a: Rgb8, b: Rgb8) -> ContrastReport {
-    let ratio = color.contrast_ratio(a.to_linear(), b.to_linear())
+    let la = wcag_relative_luminance(a)
+    let lb = wcag_relative_luminance(b)
+    let hi = if la >= lb { la } else { lb }
+    let lo = if la >= lb { lb } else { la }
+    let ratio = (hi + 0.05) / (lo + 0.05)
     ContrastReport {
         ratio,
         aa_normal: ratio >= 4.5,
@@ -185,7 +189,7 @@ pub fn analyze_color(c: Rgb8) -> ColorReadout {
     let aces = color.convert_space(lin_rgb, .LinearSrgb, .AcesCg)
     let acescg_css = "acescg(${fmt_fixed(aces.r.to_f64(), 3u64)}, ${fmt_fixed(aces.g.to_f64(), 3u64)}, ${fmt_fixed(aces.b.to_f64(), 3u64)})"
 
-    let relative_luminance = lin_rgb.relative_luminance()
+    let relative_luminance = wcag_relative_luminance(c)
     let wcag_on_oled_dark = contrast_between(c, OLED_DARK)
     let wcag_on_white = contrast_between(c, PURE_WHITE)
 
@@ -306,7 +310,7 @@ pub fn ColorHistory.push(mut h: ColorHistory, c: Rgb8) {
 pub fn import_powertoys_color_settings(json: str) -> ImportedColorSettings {
     let bytes = std.bytes.of_str(json)
     try {
-        let root = std.json.Cursor.new(bytes.view_of())
+        let root = std.json.Cursor.new(strip_utf8_bom(bytes.view_of()))
         // Validate root is an object by checking an optional field.
         let props_opt = root.opt_field("properties")?
         let scope = props_opt ?? root
@@ -317,25 +321,10 @@ pub fn import_powertoys_color_settings(json: str) -> ImportedColorSettings {
         let rep = read_str_setting(scope, "copiedcolorrepresentation", "HEX")?
         let copied_representation = if rep.trim().is_empty() { "HEX" } else { rep.trim() }
 
-        let parsed_colors: Vec<Rgb8> = []
+        let history = ColorHistory.with_capacity(clamped_limit)
         if scope.opt_field("colorhistory")? is .Some(hist_cur) {
             let arr_cur = unwrap_value_cursor(hist_cur)
-            loop {
-                let .Some(elem) = arr_cur.next_elem()? else { break }
-                if (try elem.as_str()).ok() is .Some(entry_str) {
-                    if Rgb8.parse(entry_str) is .Some(rgb) {
-                        parsed_colors.push(rgb)
-                    }
-                }
-            }
-        }
-
-        // PowerToys stores index 0 as the newest entry; push from oldest to newest so index 0 stays first.
-        let history = ColorHistory.with_capacity(clamped_limit)
-        let i = parsed_colors.len()
-        while i > 0u64 {
-            i -= 1u64
-            history.push(parsed_colors[i])
+            collect_history_from_array(mut arr_cur, mut history)?
         }
 
         ImportedColorSettings {
@@ -351,6 +340,26 @@ pub fn import_powertoys_color_settings(json: str) -> ImportedColorSettings {
             copied_representation: "HEX",
             valid: false,
         }
+    }
+}
+
+/// Parses PowerToys standalone `ColorPicker/colorHistory.json` (JSON array of `"#RRGGBB"`,
+/// `"A|R|G|B"`, `0xFFRRGGBB`, or CSS color strings) via `std.json.Cursor` (read-only).
+/// Preserves newest-first order (index 0 is most recent), deduplicates entries, and clamps
+/// `capacity` to `MAX_IMPORTED_HISTORY_CAPACITY`. Never traps on malformed or non-array JSON.
+pub fn import_powertoys_color_history_json(json: str, capacity: u64) -> ColorHistory {
+    let clamped_cap = std.num.min<u64>(capacity, MAX_IMPORTED_HISTORY_CAPACITY)
+    let bytes = std.bytes.of_str(json)
+    try {
+        let root = std.json.Cursor.new(strip_utf8_bom(bytes.view_of()))
+        if !(root.kind()? is std.json.Kind.Array) {
+            return ColorHistory.with_capacity(clamped_cap)
+        }
+        let history = ColorHistory.with_capacity(clamped_cap)
+        collect_history_from_array(mut root, mut history)?
+        history
+    } catch {
+        std.json.Bad { .. } => ColorHistory.with_capacity(clamped_cap)
     }
 }
 
@@ -421,16 +430,20 @@ pub fn build_default_loupe(
 }
 
 /// Draws a high-contrast 1px border around the center pixel cell of `grid` for UI overlay clarity.
+/// Overflow-safe even when called on manually constructed grids with malformed dimensions.
 pub fn LoupeGrid.overlay_center_reticle(mut grid: LoupeGrid) {
     if grid.cells_wide == 0u32 || grid.cells_high == 0u32 || grid.cell_scale < 3u32 { return }
-    let cx = (grid.cells_wide / 2u32).to_u64() * grid.cell_scale.to_u64()
-    let cy = (grid.cells_high / 2u32).to_u64() * grid.cell_scale.to_u64()
-    let s = grid.cell_scale.to_u64()
+    if grid.texture_width == 0u32 || grid.texture_height == 0u32 { return }
     let tw = grid.texture_width.to_u64()
     let th = grid.texture_height.to_u64()
-    if cx + s > tw || cy + s > th { return }
-    let need = tw * th * 4u64
-    if grid.rgba.len() < need { return }
+    let pixel_count = grid.rgba.len() / 4u64
+    if pixel_count == 0u64 || th > pixel_count / tw { return }
+
+    let s = grid.cell_scale.to_u64()
+    let cx = (grid.cells_wide / 2u32).to_u64() * s
+    let cy = (grid.cells_high / 2u32).to_u64() * s
+    if cx >= tw || s > tw - cx { return }
+    if cy >= th || s > th - cy { return }
 
     // Choose white or dark border for maximum WCAG contrast against the sampled center pixel.
     let on_white = contrast_between(grid.center_color, PURE_WHITE).ratio
@@ -438,34 +451,87 @@ pub fn LoupeGrid.overlay_center_reticle(mut grid: LoupeGrid) {
     let border = if on_white >= on_dark { PURE_WHITE } else { OLED_DARK }
 
     for i in 0u64..s {
-        put_rgba_px(mut grid.rgba, tw, cx + i, cy, border)
-        put_rgba_px(mut grid.rgba, tw, cx + i, cy + s - 1u64, border)
-        put_rgba_px(mut grid.rgba, tw, cx, cy + i, border)
-        put_rgba_px(mut grid.rgba, tw, cx + s - 1u64, cy + i, border)
+        put_rgba_px(mut grid.rgba, tw, th, cx + i, cy, border)
+        put_rgba_px(mut grid.rgba, tw, th, cx + i, cy + s - 1u64, border)
+        put_rgba_px(mut grid.rgba, tw, th, cx, cy + i, border)
+        put_rgba_px(mut grid.rgba, tw, th, cx + s - 1u64, cy + i, border)
     }
 }
 
 // --- Private color-space and parsing helpers ---
 
-priv fn put_rgba_px(mut rgba: Vec<u8>, width: u64, x: u64, y: u64, c: Rgb8) {
-    let off = (y * width + x) * 4u64
-    if off + 3u64 < rgba.len() {
-        rgba[off] = c.r
-        rgba[off + 1u64] = c.g
-        rgba[off + 2u64] = c.b
-        rgba[off + 3u64] = 255u8
+priv fn srgb_channel_to_linear_f64(c: u8) -> f64 {
+    let s = c.to_f64() / 255.0
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        std.f64.pow((s + 0.055) / 1.055, 2.4)
     }
 }
 
+priv fn wcag_relative_luminance(c: Rgb8) -> f64 {
+    0.2126 * srgb_channel_to_linear_f64(c.r)
+        + 0.7152 * srgb_channel_to_linear_f64(c.g)
+        + 0.0722 * srgb_channel_to_linear_f64(c.b)
+}
+
+priv fn strip_utf8_bom(bytes: [u8]) -> [u8] from { bytes } {
+    if bytes.len() >= 3u64
+        && bytes[0u64] == 0xEFu8
+        && bytes[1u64] == 0xBBu8
+        && bytes[2u64] == 0xBFu8
+    {
+        return bytes[3u64..bytes.len()]
+    }
+    bytes
+}
+
+priv fn collect_history_from_array(
+    mut arr_cur: std.json.Cursor,
+    mut history: ColorHistory,
+) fails { std.json.Bad } {
+    // PowerToys stores index 0 as the newest entry; keep first unique occurrence up to capacity.
+    loop {
+        let .Some(elem) = arr_cur.next_elem()? else { break }
+        if history.items.len() >= history.capacity {
+            continue
+        }
+        if (try elem.as_str()).ok() is .Some(entry_str) {
+            if Rgb8.parse(entry_str) is .Some(rgb) {
+                if !history.contains(rgb) {
+                    history.items.push(rgb)
+                }
+            }
+        }
+    }
+}
+
+priv fn put_rgba_px(mut rgba: Vec<u8>, width: u64, height: u64, x: u64, y: u64, c: Rgb8) {
+    if width == 0u64 || height == 0u64 || x >= width || y >= height { return }
+    let pixel_count = rgba.len() / 4u64
+    if pixel_count == 0u64 || y > pixel_count / width { return }
+    let row = y * width
+    if x >= pixel_count - row { return }
+    let off = (row + x) * 4u64
+    rgba[off] = c.r
+    rgba[off + 1u64] = c.g
+    rgba[off + 2u64] = c.b
+    rgba[off + 3u64] = 255u8
+}
+
 priv fn sample_bgra_pixel(bgra: [u8], src_width: u32, src_height: u32, sx: i64, sy: i64) -> Rgb8 {
+    if src_width == 0u32 || src_height == 0u32 { return OLED_DARK }
     if sx < 0i64 || sy < 0i64 { return OLED_DARK }
     let ux = sx.to_u64()
     let uy = sy.to_u64()
     let w = src_width.to_u64()
     let h = src_height.to_u64()
     if ux >= w || uy >= h { return OLED_DARK }
-    let off = (uy * w + ux) * 4u64
-    if off + 3u64 >= bgra.len() { return OLED_DARK }
+    let pixel_count = bgra.len() / 4u64
+    if pixel_count == 0u64 || uy > pixel_count / w { return OLED_DARK }
+    let row = uy * w
+    if ux >= pixel_count - row { return OLED_DARK }
+    let off = (row + ux) * 4u64
     Rgb8 {
         r: bgra[off + 2u64],
         g: bgra[off + 1u64],

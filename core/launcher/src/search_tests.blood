@@ -313,3 +313,36 @@ test "score_candidate preserves smoke API compatibility" {
     assert score_candidate("fz", "FancyZones Editor").is_some()
     assert score_candidate("zzz", "FancyZones Editor").is_none()
 }
+
+test "search ranks lightweight candidates and materializes exact top-K hits" {
+    let cat = LauncherCatalog.new()
+    for i in 0u64..150u64 {
+        let id = "app:item-${i}"
+        cat.upsert(LauncherEntry {
+            id,
+            title: "Tool Suite ${i}",
+            subtitle: "Utility entry ${i}",
+            keywords: "tool utility",
+            kind: .App,
+            target: .ExecPath { path: "tool-${i}.exe", args: "" },
+        })
+    }
+    assert cat.record_launch("app:item-142", 9_999_000u64)
+    assert cat.record_launch("app:item-142", 9_999_500u64)
+    assert cat.record_launch("app:item-7", 9_998_000u64)
+
+    let hits = search(cat, "Tool", 10_000_000u64, 5u64)
+    assert hits.len() == 5u64
+    assert hits[0u64].entry_id == "app:item-142"
+    assert hits[1u64].entry_id == "app:item-7"
+    assert hits[0u64].match_positions == [0u64, 1u64, 2u64, 3u64]
+    for i in 0u64..4u64 {
+        assert !(compare_hits(hits[i], hits[i + 1u64]) is Ordering.Greater)
+    }
+
+    // With limit == 1 and auto-calc winning, calculator hit is returned cleanly.
+    let calc_top = search(cat, "2 + 2", 10_000_000u64, 1u64)
+    assert calc_top.len() == 1u64
+    assert calc_top[0u64].kind == .Calculator
+    assert calc_top[0u64].title == "4"
+}

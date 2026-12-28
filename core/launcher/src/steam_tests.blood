@@ -144,10 +144,95 @@ test "parse_app_manifest_acf tags Proton and redistributable tools cleanly" {
     assert entries[0u64].target == .SteamAppId(620u64)
 }
 
-test "parse_app_manifest_acf rejects missing appid, zero appid, or missing name" {
+test "parse_library_folders_vdf ignores path keys outside numbered libraryfolders entries" {
+    let vdf = r#"
+    "OtherRoot"
+    {
+        "0"
+        {
+            "path"      "Z:\\WrongRoot"
+        }
+    }
+    "libraryfolders"
+    {
+        "path"          "Y:\\DirectUnderRoot"
+        "metadata"
+        {
+            "path"      "X:\\NonNumericSibling"
+        }
+        "0"
+        {
+            "path"      "C:\\Program Files (x86)\\Steam"
+            "apps"
+            {
+                "path"  "W:\\NestedInsideApps"
+                "nested"
+                {
+                    "path" "V:\\DeepNested"
+                }
+            }
+        }
+    }
+    "#
+    let paths = parse_library_folders_vdf(vdf)
+    assert paths.len() == 1u64
+    assert paths[0u64] == "C:\\Program Files (x86)\\Steam"
+}
+
+test "parse_app_manifest_acf rejects missing appid, zero appid, non-AppState root, or nested leaks" {
     assert parse_app_manifest_acf("").is_none()
     assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"0\" \"name\" \"Bad\" }").is_none()
     assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"abc\" \"name\" \"Bad\" }").is_none()
     assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"730\" }").is_none()
     assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"730\" \"name\" \"unterminated").is_some()
+
+    // Non-AppState root or rootless top-level fields must be rejected.
+    assert parse_app_manifest_acf("\"NotAppState\" { \"appid\" \"730\" \"name\" \"Fake\" }").is_none()
+    assert parse_app_manifest_acf("\"appid\" \"730\" \"name\" \"Rootless\"").is_none()
+    assert parse_app_manifest_acf("{ \"appid\" \"730\" \"name\" \"AnonymousRoot\" }").is_none()
+
+    // Required fields leaked from nested sections inside AppState must be rejected.
+    let nested_name = """
+    "AppState"
+    {
+        "appid" "730"
+        "UserConfig"
+        {
+            "name" "LeakedFromNested"
+        }
+    }
+    """
+    assert parse_app_manifest_acf(nested_name).is_none()
+
+    let nested_appid = """
+    "AppState"
+    {
+        "name" "Counter-Strike 2"
+        "InstalledDepots"
+        {
+            "appid" "730"
+        }
+    }
+    """
+    assert parse_app_manifest_acf(nested_appid).is_none()
+
+    // Trailing blocks after AppState closes must not override parsed AppState fields.
+    let trailing_block = """
+    "AppState"
+    {
+        "appid" "620"
+        "name" "Portal 2"
+    }
+    "ExtraBlock"
+    {
+        "appid" "999"
+        "name" "Hijacked"
+    }
+    """
+    let .Some(meta) = parse_app_manifest_acf(trailing_block) else {
+        assert false
+        return
+    }
+    assert meta.appid == 620u64
+    assert meta.name == "Portal 2"
 }

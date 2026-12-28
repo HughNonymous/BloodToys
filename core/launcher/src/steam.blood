@@ -195,32 +195,43 @@ priv fn vec_contains_path_ci(paths: [str], candidate: str) -> bool {
 }
 
 /// Extracts and normalizes all library folder paths from Valve's `libraryfolders.vdf` text.
-/// Handles both modern (`"path"` keys inside numbered blocks) and legacy numeric-key formats,
-/// converting `\\` escapes and `/` separators to `\` and deduplicating case-insensitively.
+/// Tracks the named VDF block stack so `"path"` is only accepted inside numbered library entries
+/// under `"libraryfolders"` / `"LibraryFolders"` (and legacy numeric-key entries directly under
+/// `"libraryfolders"`), ignoring unrelated nested blocks such as `"apps"`.
 pub fn parse_library_folders_vdf(text: str) -> Vec<str> {
     let pos: u64 = kv_start_pos(text)
     let paths: Vec<str> = []
-    let depth: u64 = 0u64
+    let block_stack: Vec<str> = []
     let pending_key: Option<str> = .None
     while kv_next_token(text, mut pos) is .Some(tok) {
         match move tok {
             .LBrace => {
+                let block_name = match move pending_key {
+                    .Some(k) => k,
+                    .None => "",
+                }
                 pending_key = .None
-                depth += 1u64
+                block_stack.push(move block_name)
             }
             .RBrace => {
                 pending_key = .None
-                if depth > 0u64 {
-                    depth -= 1u64
+                if !block_stack.is_empty() {
+                    block_stack.truncate(block_stack.len() - 1u64)
                 }
             }
             .Str(val) => {
                 if pending_key is .Some(key) {
-                    let is_path_key = std.text.eq_ignore_ascii_case(key, "path")
-                    let is_legacy_entry = depth == 1u64
+                    let in_lib_root = !block_stack.is_empty()
+                        && std.text.eq_ignore_ascii_case(block_stack[0u64], "libraryfolders")
+                    let is_modern_entry = in_lib_root
+                        && block_stack.len() == 2u64
+                        && is_ascii_digits(block_stack[1u64])
+                        && std.text.eq_ignore_ascii_case(key, "path")
+                    let is_legacy_entry = in_lib_root
+                        && block_stack.len() == 1u64
                         && is_ascii_digits(key)
                         && looks_like_library_path(val)
-                    if is_path_key || is_legacy_entry {
+                    if is_modern_entry || is_legacy_entry {
                         let norm = normalize_steam_path(val)
                         if !norm.is_empty() && !vec_contains_path_ci(paths.view_of(), norm) {
                             paths.push(move norm)
@@ -267,15 +278,19 @@ pub fn is_steam_runtime_tool(appid: u64, name: str) -> bool {
 }
 
 /// Parses a Valve `appmanifest_<appid>.acf` file into `SteamGameMeta`.
-/// Reads top-level `AppState` fields (`appid`, `name`, `installdir`, `SizeOnDisk`) while ignoring
-/// nested sections such as `InstalledDepots` or `UserConfig`. Tags Proton/runtime/redistributable
-/// packages via `SteamGameMeta.is_tool`. Returns `.None` if `appid` or `name` is missing/invalid.
+/// Requires a top-level `"AppState"` root block and only reads direct children of `"AppState"`
+/// (`appid`, `name`, `installdir`, `SizeOnDisk`), ignoring nested sections such as `InstalledDepots`
+/// or `UserConfig`. Tags Proton/runtime/redistributable packages via `SteamGameMeta.is_tool`.
+/// Returns `.None` if the root block is not `"AppState"` or if `appid` or `name` is missing/invalid.
 pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
     let pos: u64 = kv_start_pos(text)
-    let depth: u64 = 0u64
+    let block_stack: Vec<str> = []
     let pending_key: Option<str> = .None
+    let in_root_app_state = false
+    let finished_app_state = false
     let appid: u64 = 0u64
     let has_appid = false
+    let invalid_appid = false
     let name: str = ""
     let installdir: str = ""
     let size_on_disk: u64 = 0u64
@@ -283,18 +298,36 @@ pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
     while kv_next_token(text, mut pos) is .Some(tok) {
         match move tok {
             .LBrace => {
+                let block_name = match move pending_key {
+                    .Some(k) => k,
+                    .None => "",
+                }
                 pending_key = .None
-                depth += 1u64
+                if block_stack.is_empty() {
+                    if finished_app_state {
+                        break
+                    }
+                    if !std.text.eq_ignore_ascii_case(block_name, "AppState") {
+                        return .None
+                    }
+                    in_root_app_state = true
+                }
+                block_stack.push(move block_name)
             }
             .RBrace => {
                 pending_key = .None
-                if depth > 0u64 {
-                    depth -= 1u64
+                if block_stack.is_empty() {
+                    return .None
+                }
+                block_stack.truncate(block_stack.len() - 1u64)
+                if block_stack.is_empty() && in_root_app_state {
+                    in_root_app_state = false
+                    finished_app_state = true
                 }
             }
             .Str(val) => {
                 if pending_key is .Some(key) {
-                    if depth == 1u64 {
+                    if in_root_app_state && block_stack.len() == 1u64 {
                         if std.text.eq_ignore_ascii_case(key, "appid") {
                             let parsed: Option<u64> = try {
                                 .Some(std.num.parse_u64(val.trim())?)
@@ -304,6 +337,10 @@ pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
                             if parsed is .Some(id) && id > 0u64 {
                                 appid = id
                                 has_appid = true
+                                invalid_appid = false
+                            } else {
+                                has_appid = false
+                                invalid_appid = true
                             }
                         } else if std.text.eq_ignore_ascii_case(key, "name") {
                             name = val.trim()
@@ -324,13 +361,16 @@ pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
                     }
                     pending_key = .None
                 } else {
+                    if block_stack.is_empty() && finished_app_state {
+                        break
+                    }
                     pending_key = .Some(move val)
                 }
             }
         }
     }
 
-    if !has_appid || name.is_empty() {
+    if invalid_appid || !has_appid || name.is_empty() {
         return .None
     }
     let is_tool = is_steam_runtime_tool(appid, name)

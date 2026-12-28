@@ -79,9 +79,17 @@ pub struct LauncherEntry {
     pub last_used_ms: u64 = 0u64,
 }
 
-/// Indexed, pure in-memory store of launcher entries with frecency tracking.
+/// Indexed, pure in-memory store of launcher entries with SipHash-backed `id -> index` lookup
+/// and frecency tracking.
 pub struct LauncherCatalog {
-    priv entries: Map<str, LauncherEntry>,
+    priv entries: std.SecureMap<str, LauncherEntry>,
+}
+
+priv fn default_catalog_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x6Cu8, 0x6Fu8, 0x6Fu8, 0x64u8, 0x54u8, 0x6Fu8, 0x79u8,
+        0x73u8, 0x4Cu8, 0x61u8, 0x75u8, 0x6Eu8, 0x63u8, 0x68u8, 0x31u8,
+    ])
 }
 
 /// Saved usage statistics preserved across full-kind refreshes when incoming stats are zero.
@@ -209,9 +217,14 @@ pub fn default_actions() -> Vec<LauncherEntry> {
     ]
 }
 
-/// Creates an empty catalog.
+/// Creates an empty catalog backed by `std.SecureMap` using a pure default SipHash key.
 pub fn LauncherCatalog.new() -> LauncherCatalog {
-    LauncherCatalog { entries: Map.new() }
+    LauncherCatalog.with_key(default_catalog_sip_key())
+}
+
+/// Creates an empty catalog backed by `std.SecureMap` using a caller-supplied SipHash key.
+pub fn LauncherCatalog.with_key(key: std.crypto.SipKey) -> LauncherCatalog {
+    LauncherCatalog { entries: std.SecureMap.with_key<str, LauncherEntry>(key) }
 }
 
 /// Creates a catalog preloaded with default built-in BloodToys actions.
@@ -289,7 +302,9 @@ pub fn LauncherCatalog.replace_kind(
     kind: EntryKind,
     move entries: Vec<LauncherEntry>,
 ) {
-    let prior: Map<str, FrecencyRecord> = Map.new()
+    let prior: std.SecureMap<str, FrecencyRecord> = std.SecureMap.with_key<str, FrecencyRecord>(
+        default_catalog_sip_key(),
+    )
     for existing in cat.entries.values_view() {
         if existing.kind == kind && (existing.use_count > 0u32 || existing.last_used_ms > 0u64) {
             prior.insert(
@@ -323,12 +338,16 @@ pub fn LauncherCatalog.replace_kind(
 /// Records an invocation of `id` at `now_ms`, saturating `use_count` and updating `last_used_ms`.
 /// Returns `true` if `id` was found in the catalog.
 pub fn LauncherCatalog.record_launch(mut cat: LauncherCatalog, id: str, now_ms: u64) -> bool {
-    cat.entries.modify(id) { mut entry =>
+    let .Some(idx) = cat.entries.index_of_str_opt(id) else {
+        return false
+    }
+    cat.entries.with_value_mut(idx) { mut entry =>
         if entry.use_count < std.u32.MAX {
             entry.use_count += 1u32
         }
         entry.last_used_ms = now_ms
     }
+    true
 }
 
 /// Removes all entries from the catalog.

@@ -224,6 +224,92 @@ priv fn make_calc_hit(move calc: CalcResult) -> SearchHit {
     }
 }
 
+priv struct CandidateRank {
+    priv entry_idx: u64,
+    priv score: i64,
+    priv kind_prio: u8,
+    priv match_positions: Vec<u64>,
+}
+
+priv fn compare_candidate_ranks(
+    a: CandidateRank,
+    b: CandidateRank,
+    entries: [LauncherEntry],
+) -> Ordering {
+    if a.score > b.score { return Ordering.Less }
+    if a.score < b.score { return Ordering.Greater }
+    if a.kind_prio < b.kind_prio { return Ordering.Less }
+    if a.kind_prio > b.kind_prio { return Ordering.Greater }
+    let ea = entries[a.entry_idx]
+    let eb = entries[b.entry_idx]
+    let tc = std.text.cmp(ea.title, eb.title)
+    if !(tc is Ordering.Equal) { return tc }
+    std.text.cmp(ea.id, eb.id)
+}
+
+priv fn compare_hit_with_candidate(
+    hit: SearchHit,
+    cand: CandidateRank,
+    entry: LauncherEntry,
+) -> Ordering {
+    if hit.score > cand.score { return Ordering.Less }
+    if hit.score < cand.score { return Ordering.Greater }
+    let pa = hit.kind.priority()
+    if pa < cand.kind_prio { return Ordering.Less }
+    if pa > cand.kind_prio { return Ordering.Greater }
+    let tc = std.text.cmp(hit.title, entry.title)
+    if !(tc is Ordering.Equal) { return tc }
+    std.text.cmp(hit.entry_id, entry.id)
+}
+
+priv fn materialize_top_hits(
+    entries: [LauncherEntry],
+    move candidates: Vec<CandidateRank>,
+    move calc_hit: Option<SearchHit>,
+    limit: u64,
+) -> Vec<SearchHit> {
+    candidates.sort_by { a, b => compare_candidate_ranks(a, b, entries) }
+    if candidates.len() > limit {
+        candidates.truncate(limit)
+    }
+    let extra = if calc_hit.is_some() { 1u64 } else { 0u64 }
+    let hits: Vec<SearchHit> = Vec.with_capacity<SearchHit>(
+        std.num.min<u64>(limit, candidates.len() + extra),
+    )
+    let pending_calc = move calc_hit
+    for cand in move candidates {
+        if hits.len() >= limit { break }
+        let entry = entries[cand.entry_idx]
+        let place_calc_first = if pending_calc is .Some(ch) {
+            !(compare_hit_with_candidate(ch, cand, entry) is Ordering.Greater)
+        } else {
+            false
+        }
+        if place_calc_first {
+            let taken = std.mem.replace(mut pending_calc, .None)
+            if move taken is .Some(ch) {
+                hits.push(move ch)
+                if hits.len() >= limit { break }
+            }
+        }
+        hits.push(SearchHit {
+            entry_id: entry.id.clone(),
+            title: entry.title.clone(),
+            subtitle: entry.subtitle.clone(),
+            kind: entry.kind,
+            target: entry.target.clone(),
+            score: cand.score,
+            match_positions: move cand.match_positions,
+        })
+    }
+    if hits.len() < limit {
+        if move pending_calc is .Some(ch) {
+            hits.push(move ch)
+        }
+    }
+    hits
+}
+
 /// Searches `catalog` for `query` at timestamp `now_ms`, returning up to `limit` ranked hits.
 ///
 /// - `=` prefix runs the safe calculator exclusively.
@@ -248,12 +334,14 @@ pub fn search(
         return []
     }
 
-    let hits: Vec<SearchHit> = []
+    let entries = catalog.entries_view()
+    let candidates: Vec<CandidateRank> = []
 
     // Empty query behavior: show frecency items + quick BloodToys actions (for bare query),
     // or all matching entries sorted by frecency (for explicit scoped prefixes like `>`, `w:`, `g:`, `f:`).
     if parsed.term.is_empty() {
-        for entry in catalog.entries_view() {
+        for idx in 0u64..entries.len() {
+            let entry = entries[idx]
             if !scope_allows_kind(parsed.scope, entry.kind) {
                 continue
             }
@@ -274,35 +362,33 @@ pub fn search(
             } else {
                 fbonus
             }
-            hits.push(SearchHit {
-                entry_id: entry.id.clone(),
-                title: entry.title.clone(),
-                subtitle: entry.subtitle.clone(),
-                kind: entry.kind,
-                target: entry.target.clone(),
+            candidates.push(CandidateRank {
+                entry_idx: idx,
                 score,
+                kind_prio: entry.kind.priority(),
                 match_positions: [],
             })
         }
-        hits.sort_by(compare_hits)
-        if hits.len() > limit {
-            hits.truncate(limit)
-        }
-        return hits
+        return materialize_top_hits(entries, move candidates, .None, limit)
     }
 
     // Bare non-empty query: auto-trigger calculator if query looks like math/conversion/radix.
-    if parsed.scope is .All {
+    let calc_hit: Option<SearchHit> = if parsed.scope is .All {
         if try_auto_calc(parsed.term) is .Some(calc) {
-            hits.push(make_calc_hit(move calc))
+            .Some(make_calc_hit(move calc))
+        } else {
+            .None
         }
+    } else {
+        .None
     }
 
     let matcher = fuzzy.Matcher.new(.Smart)
     let fold = fuzzy.fold_of(.Smart, parsed.term)
     let raw_positions: Vec<u64> = []
 
-    for entry in catalog.entries_view() {
+    for idx in 0u64..entries.len() {
+        let entry = entries[idx]
         if !scope_allows_kind(parsed.scope, entry.kind) {
             continue
         }
@@ -361,20 +447,13 @@ pub fn search(
         }
 
         let total = text_score + frecency_bonus(entry.use_count, entry.last_used_ms, now_ms)
-        hits.push(SearchHit {
-            entry_id: entry.id.clone(),
-            title: entry.title.clone(),
-            subtitle: entry.subtitle.clone(),
-            kind: entry.kind,
-            target: entry.target.clone(),
+        candidates.push(CandidateRank {
+            entry_idx: idx,
             score: total,
+            kind_prio: entry.kind.priority(),
             match_positions,
         })
     }
 
-    hits.sort_by(compare_hits)
-    if hits.len() > limit {
-        hits.truncate(limit)
-    }
-    hits
+    materialize_top_hits(entries, move candidates, move calc_hit, limit)
 }
