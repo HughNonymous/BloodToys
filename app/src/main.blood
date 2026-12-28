@@ -145,6 +145,7 @@ pub fn main() -> u8 {
     provide { std.Unsafe } {
         provide {
             std.sys.Host,
+            std.sys.Threads.Live,
             std.os.Libc,
             ui.WindowHost,
             AppWinHostSys,
