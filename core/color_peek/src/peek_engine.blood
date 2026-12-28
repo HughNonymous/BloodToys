@@ -1,0 +1,1114 @@
+/// Pure Peek instant file classification and multi-format preview decoders
+/// (images, SVG, Markdown, syntax-highlighted code, FLAC audio, plain text, binary hex).
+namespace bloodtoys.color_peek
+
+/// Default maximum width or height for decoded image and SVG previews.
+pub const DEFAULT_MAX_PREVIEW_DIM: u32 = 1280u32
+
+/// Hard upper bound for preview texture width/height to keep memory bounded.
+pub const HARD_MAX_PREVIEW_DIM: u32 = 4096u32
+
+/// Maximum decoded source pixels permitted when peeking raster images (32 MP).
+pub const PEEK_MAX_IMAGE_PIXELS: u64 = 33_554_432u64
+
+/// Maximum raw SVG byte size accepted for raster preview (8 MiB).
+pub const PEEK_MAX_SVG_BYTES: u64 = 8_388_608u64
+
+/// Maximum text/code/markdown input bytes decoded for instant preview (2 MiB).
+pub const PEEK_MAX_TEXT_BYTES: u64 = 2_097_152u64
+
+/// Maximum lines rendered for code, markdown, and plain-text previews.
+pub const PEEK_MAX_PREVIEW_LINES: u64 = 400u64
+
+/// Maximum decoded PCM bytes allowed when building a FLAC waveform envelope (16 MiB).
+pub const PEEK_MAX_FLAC_PCM_BYTES: u64 = 16_777_216u64
+
+/// Number of bars in the normalized FLAC waveform preview.
+pub const FLAC_WAVEFORM_BARS: u64 = 96u64
+
+/// Detected file category for Peek routing.
+@derive(Eq, Show)
+pub enum PeekKind {
+    Image
+    Svg
+    Markdown
+    Code { lang: str }
+    FlacAudio
+    PlainText
+    BinaryInfo
+}
+
+/// Syntax token class decoupled from `pkg/syntax` internals for UI theming.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Plain
+    Space
+    Keyword
+    StringLit
+    Comment
+    Number
+    Type
+    Function
+    Property
+    Parameter
+    Variable
+    Constant
+    Operator
+    Punctuation
+    Addition
+    Deletion
+    Info
+}
+
+/// One syntax-highlighted text run within a line.
+@derive(Eq, Show)
+pub struct HighlightedSpan {
+    pub text: str
+    pub kind: TokenKind
+}
+
+/// One numbered line of syntax-highlighted spans.
+@derive(Eq, Show)
+pub struct HighlightedLine {
+    pub line_number: u32
+    pub spans: Vec<HighlightedSpan>
+}
+
+/// Pure UI-ready preview payload produced by `build_preview`.
+@derive(Eq, Show)
+pub enum PeekPreview {
+    ImagePreview {
+        rgba: Vec<u8>
+        width: u32
+        height: u32
+        orig_width: u32
+        orig_height: u32
+        format_label: str
+    }
+    SvgPreview {
+        rgba: Vec<u8>
+        width: u32
+        height: u32
+        viewbox_label: str
+    }
+    MarkdownPreview {
+        title: str
+        plain_lines: Vec<str>
+        heading_count: u32
+        word_count: u32
+    }
+    CodePreview {
+        language: str
+        lines: Vec<HighlightedLine>
+        total_lines: u32
+        truncated: bool
+    }
+    FlacPreview {
+        sample_rate: u32
+        channels: u8
+        bits_per_sample: u8
+        total_samples: u64
+        duration_ms: u64
+        title: str
+        artist: str
+        album: str
+        waveform_peaks: Vec<f32>
+    }
+    TextPreview {
+        lines: Vec<str>
+        total_lines: u32
+        truncated: bool
+    }
+    BinaryPreview {
+        byte_len: u64
+        hex_head: Vec<str>
+        magic_label: str
+    }
+}
+
+/// Classifies a file using magic-byte sniffing first, then filename extension, then UTF-8 text sniffing.
+/// Never traps on empty, truncated, or arbitrary binary headers.
+pub fn classify_file(filename: str, header_bytes: [u8]) -> PeekKind {
+    if is_image_magic(header_bytes) {
+        return .Image
+    }
+    if is_flac_magic(header_bytes) {
+        return .FlacAudio
+    }
+
+    let ext = lowercase_extension(filename)
+    if is_image_ext(ext) {
+        return .Image
+    }
+    if ext == "svg" {
+        return .Svg
+    }
+    if ext == "flac" {
+        return .FlacAudio
+    }
+    if ext == "md" || ext == "markdown" || ext == "mdx" || ext == "mkd" {
+        return .Markdown
+    }
+    if code_lang_for_ext(ext) is .Some(lang) {
+        return .Code { lang }
+    }
+    if looks_like_svg_header(header_bytes) {
+        return .Svg
+    }
+    if is_known_binary_ext(ext) {
+        return .BinaryInfo
+    }
+    if is_plain_text_ext(ext) {
+        if header_bytes.is_empty() || is_likely_utf8_text(header_bytes, true) {
+            return .PlainText
+        }
+        return .BinaryInfo
+    }
+    if header_bytes.is_empty() {
+        return .PlainText
+    }
+    if is_likely_utf8_text(header_bytes, true) {
+        return .PlainText
+    }
+    .BinaryInfo
+}
+
+/// Builds a bounded, UI-ready `PeekPreview` for `filename` and raw file `bytes`.
+/// Never traps on empty, corrupt, truncated, or oversized inputs; corrupt media degrades
+/// cleanly to `PeekPreview.BinaryPreview`.
+pub fn build_preview(filename: str, bytes: [u8], max_preview_dim: u32) -> PeekPreview {
+    let max_dim = normalize_preview_dim(max_preview_dim)
+    let sniff_len = std.num.min<u64>(bytes.len(), 4096u64)
+    let kind = classify_file(filename, bytes[0u64..sniff_len])
+    match move kind {
+        .Image => build_image_preview(bytes, max_dim),
+        .Svg => build_svg_preview(bytes, max_dim),
+        .Markdown => build_markdown_preview(filename, bytes),
+        .Code { lang } => build_code_preview(lang, bytes),
+        .FlacAudio => build_flac_preview(bytes),
+        .PlainText => build_text_preview(bytes),
+        .BinaryInfo => build_binary_preview(bytes, detect_binary_magic(bytes)),
+    }
+}
+
+// --- Per-format preview builders ---
+
+priv fn build_image_preview(bytes: [u8], max_dim: u32) -> PeekPreview {
+    if bytes.is_empty() {
+        return build_binary_preview(bytes, "Empty image file")
+    }
+    let caps = image.Caps { max_pixels: PEEK_MAX_IMAGE_PIXELS, max_chunks: 4096u64 }
+    let .Some(header) = image.probe(bytes, caps) else {
+        return build_binary_preview(bytes, "Corrupt or unsupported image")
+    }
+    let format_label = image_format_label(header.format)
+    try {
+        let decoded = image.decode(bytes, caps)?
+        let orig_w = decoded.w
+        let orig_h = decoded.h
+        if orig_w == 0u32 || orig_h == 0u32 {
+            return build_binary_preview(bytes, "Invalid image dimensions")
+        }
+        if orig_w > max_dim || orig_h > max_dim {
+            let (fit_w, fit_h) = fit_dimensions(orig_w, orig_h, max_dim)
+            let resized = image.resize(decoded, fit_w, fit_h)?
+            return PeekPreview.ImagePreview {
+                rgba: move resized.pixels,
+                width: resized.w,
+                height: resized.h,
+                orig_width: orig_w,
+                orig_height: orig_h,
+                format_label,
+            }
+        }
+        PeekPreview.ImagePreview {
+            rgba: move decoded.pixels,
+            width: orig_w,
+            height: orig_h,
+            orig_width: orig_w,
+            orig_height: orig_h,
+            format_label,
+        }
+    } catch {
+        image.Error.Malformed
+        | image.Error.Unsupported
+        | image.Error.PixelLimit { .. } => build_binary_preview(bytes, "Corrupt or unsupported image")
+    }
+}
+
+priv fn build_svg_preview(bytes: [u8], max_dim: u32) -> PeekPreview {
+    if bytes.is_empty() || bytes.len() > PEEK_MAX_SVG_BYTES {
+        return build_binary_preview(bytes, "Corrupt or oversized SVG")
+    }
+    if !looks_like_svg_header(bytes) {
+        return build_binary_preview(bytes, "Corrupt SVG")
+    }
+    try {
+        let natural = svg.probe_svg_viewport(bytes, 0u64, 0u64)?
+        if natural.width == 0u64 || natural.height == 0u64 {
+            return build_binary_preview(bytes, "Invalid SVG viewport")
+        }
+        let (target_w, target_h) = if natural.width > max_dim.to_u64() || natural.height > max_dim.to_u64() {
+            fit_dimensions_u64(natural.width, natural.height, max_dim)
+        } else {
+            (natural.width.to_u32(), natural.height.to_u32())
+        }
+        let surface = svg.render(bytes, target_w.to_u64(), target_h.to_u64())?
+        let vb_w = if natural.ref_w > 0.0 && std.f64.is_finite(natural.ref_w) {
+            std.f64.round(natural.ref_w).to_u64()
+        } else {
+            natural.width
+        }
+        let vb_h = if natural.ref_h > 0.0 && std.f64.is_finite(natural.ref_h) {
+            std.f64.round(natural.ref_h).to_u64()
+        } else {
+            natural.height
+        }
+        let viewbox_label = "0 0 ${vb_w} ${vb_h}"
+        PeekPreview.SvgPreview {
+            rgba: move surface.pixels,
+            width: surface.width.to_u32(),
+            height: surface.height.to_u32(),
+            viewbox_label,
+        }
+    } catch {
+        svg.Error.CanvasTooLarge { .. }
+        | svg.Error.InvalidDimension
+        | svg.Error.LimitExceeded => build_binary_preview(bytes, "Corrupt SVG")
+    }
+}
+
+priv fn build_markdown_preview(filename: str, bytes: [u8]) -> PeekPreview {
+    let .Some(src) = decode_preview_text(bytes) else {
+        return build_binary_preview(bytes, "Binary data in markdown file")
+    }
+    let plain_lines: Vec<str> = []
+    let first_heading = ""
+    let first_h1 = ""
+    let heading_count = 0u32
+    let word_count = 0u32
+    let pending_prefix = ""
+
+    md.parse_events(src, .Gfm) { batch, mut inlines =>
+        for event in batch.events {
+            match event {
+                .Heading { level, text } => {
+                    heading_count += 1u32
+                    let rendered = render_md_inline_text(mut inlines, text.slice(batch.text))
+                    let clean = rendered.trim()
+                    if !clean.is_empty() {
+                        if first_heading.is_empty() { first_heading = clean.clone() }
+                        if level == 1u64 && first_h1.is_empty() { first_h1 = clean.clone() }
+                        word_count += count_words(clean)
+                        if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
+                            plain_lines.push(clean)
+                        }
+                    }
+                    pending_prefix = ""
+                },
+                .Item { kind, position: _, task } => {
+                    let marker = match task {
+                        .Unchecked => "[ ] ",
+                        .Checked => "[x] ",
+                        .None => match kind {
+                            .Bullet => "- ",
+                            .Ordered { start } => "${start}. ",
+                        },
+                    }
+                    pending_prefix = marker
+                },
+                .Para { text, parent: _ } => {
+                    let rendered = render_md_inline_text(mut inlines, text.slice(batch.text))
+                    let clean = rendered.trim()
+                    if !clean.is_empty() {
+                        word_count += count_words(clean)
+                        let line = if pending_prefix.is_empty() {
+                            clean
+                        } else {
+                            "${pending_prefix}${clean}"
+                        }
+                        if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
+                            plain_lines.push(line)
+                        }
+                    }
+                    pending_prefix = ""
+                },
+                .Code { info: _, text } => {
+                    let code_str = std.text.from_utf8_lossy(text.slice(batch.text))
+                    let code_lines = split_lines_no_cr(code_str)
+                    for cl in code_lines {
+                        word_count += count_words(cl)
+                        if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
+                            plain_lines.push("    ${cl}")
+                        }
+                    }
+                    pending_prefix = ""
+                },
+                .Table { text, layout } => {
+                    let tbl = text.slice(batch.text)
+                    let header_row = std.text.Builder.new()
+                    let col_idx = layout.start
+                    while col_idx < layout.end && col_idx < batch.columns.len() {
+                        if col_idx > layout.start { header_row.push_str(" | ") }
+                        let cell_bytes = batch.columns[col_idx].cell.slice(tbl)
+                        let cell_txt = render_md_cell_text(mut inlines, cell_bytes)
+                        header_row.push_str(cell_txt.trim())
+                        col_idx += 1u64
+                    }
+                    let hdr = header_row.finish()
+                    if !hdr.is_empty() {
+                        word_count += count_words(hdr)
+                        if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
+                            plain_lines.push(hdr)
+                        }
+                    }
+                    if layout.body < tbl.len() {
+                        let body_slice = tbl[layout.body..tbl.len()]
+                        let body_text = std.text.from_utf8_lossy(body_slice)
+                        let raw_rows = split_lines_no_cr(body_text)
+                        for raw_row in raw_rows {
+                            let row_trim = raw_row.trim()
+                            if !row_trim.is_empty() {
+                                word_count += count_words(row_trim)
+                                if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
+                                    plain_lines.push(row_trim)
+                                }
+                            }
+                        }
+                    }
+                    pending_prefix = ""
+                },
+                .Rule => {
+                    if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
+                        plain_lines.push("---")
+                    }
+                    pending_prefix = ""
+                },
+                .Raw { text } => {
+                    let raw_txt = std.text.from_utf8_lossy(text.slice(batch.text)).trim()
+                    if !raw_txt.is_empty() {
+                        word_count += count_words(raw_txt)
+                        if plain_lines.len() < PEEK_MAX_PREVIEW_LINES {
+                            plain_lines.push(raw_txt)
+                        }
+                    }
+                    pending_prefix = ""
+                },
+                .Quote { .. } | .EndQuote { .. } | .EndList { .. } | .EndItem => {
+                    pending_prefix = ""
+                },
+            }
+        }
+    }
+
+    let title = if !first_h1.is_empty() {
+        first_h1
+    } else if !first_heading.is_empty() {
+        first_heading
+    } else {
+        basename_of(filename)
+    }
+
+    PeekPreview.MarkdownPreview {
+        title,
+        plain_lines,
+        heading_count,
+        word_count,
+    }
+}
+
+priv fn build_code_preview(language: str, bytes: [u8]) -> PeekPreview {
+    let .Some(src) = decode_preview_text(bytes) else {
+        return build_binary_preview(bytes, "Binary data")
+    }
+    let all_lines = split_lines_no_cr(src)
+    let total_lines = all_lines.len().to_u32()
+    let cap_lines = std.num.min<u64>(all_lines.len(), PEEK_MAX_PREVIEW_LINES)
+    let truncated = all_lines.len() > PEEK_MAX_PREVIEW_LINES || bytes.len() > PEEK_MAX_TEXT_BYTES
+
+    let lexer = syntax.start(language)
+    let raw_spans: Vec<syntax.Span> = Vec.with_capacity<syntax.Span>(32u64)
+    let lines: Vec<HighlightedLine> = Vec.with_capacity<HighlightedLine>(cap_lines)
+
+    for idx in 0u64..cap_lines {
+        let line = all_lines[idx]
+        syntax.lex_line(mut lexer, line, mut raw_spans)
+        let spans: Vec<HighlightedSpan> = Vec.with_capacity<HighlightedSpan>(raw_spans.len())
+        for sp in raw_spans {
+            let chunk = safe_str_slice(line, sp.start, sp.end)
+            spans.push(HighlightedSpan {
+                text: chunk,
+                kind: map_syntax_tone(sp.tone),
+            })
+        }
+        lines.push(HighlightedLine {
+            line_number: (idx + 1u64).to_u32(),
+            spans,
+        })
+    }
+
+    PeekPreview.CodePreview {
+        language: language.clone(),
+        lines,
+        total_lines,
+        truncated,
+    }
+}
+
+priv fn build_flac_preview(bytes: [u8]) -> PeekPreview {
+    let flac_bytes = strip_leading_id3v2(bytes)
+    if flac_bytes.len() < 42u64 {
+        return build_binary_preview(bytes, "Corrupt FLAC audio")
+    }
+    let info = try {
+        flac.probe(flac_bytes)?
+    } catch {
+        flac.Error.Truncated
+        | flac.Error.Malformed
+        | flac.Error.ChecksumMismatch
+        | flac.Error.Unsupported
+        | flac.Error.OutputTooLarge
+        | flac.Error.InvalidInput => return build_binary_preview(bytes, "Corrupt FLAC audio")
+    }
+
+    let (title, artist, album) = parse_flac_vorbis_tags(flac_bytes)
+    let total_samples = info.samples_per_channel
+    let waveform_peaks = Vec.filled<f32>(FLAC_WAVEFORM_BARS, 0.0f32)
+
+    let decode_res = try {
+        let audio = flac.decode(flac_bytes, PEEK_MAX_FLAC_PCM_BYTES)?
+        let frame_bytes = audio.format.frame_bytes()?
+        let decoded_frames = if frame_bytes > 0u64 { audio.pcm_le.len() / frame_bytes } else { 0u64 }
+        if total_samples == 0u64 {
+            total_samples = decoded_frames
+        }
+        waveform_peaks = compute_waveform_peaks(
+            audio.pcm_le.view_of(),
+            audio.format.channels,
+            audio.format.bits_per_sample,
+            FLAC_WAVEFORM_BARS,
+        )
+        true
+    } catch {
+        flac.Error.OutputTooLarge => true,
+        flac.Error.Truncated
+        | flac.Error.Malformed
+        | flac.Error.ChecksumMismatch
+        | flac.Error.Unsupported
+        | flac.Error.InvalidInput => false,
+    }
+    if !decode_res {
+        return build_binary_preview(bytes, "Corrupt FLAC audio")
+    }
+
+    let sr = info.format.sample_rate.to_u64()
+    let duration_ms = if sr > 0u64 {
+        (total_samples / sr) * 1000u64 + ((total_samples % sr) * 1000u64) / sr
+    } else {
+        0u64
+    }
+
+    PeekPreview.FlacPreview {
+        sample_rate: info.format.sample_rate,
+        channels: info.format.channels,
+        bits_per_sample: info.format.bits_per_sample,
+        total_samples,
+        duration_ms,
+        title,
+        artist,
+        album,
+        waveform_peaks,
+    }
+}
+
+priv fn build_text_preview(bytes: [u8]) -> PeekPreview {
+    let .Some(src) = decode_preview_text(bytes) else {
+        return build_binary_preview(bytes, detect_binary_magic(bytes))
+    }
+    let all_lines = split_lines_no_cr(src)
+    let total_lines = all_lines.len().to_u32()
+    let cap_lines = std.num.min<u64>(all_lines.len(), PEEK_MAX_PREVIEW_LINES)
+    let truncated = all_lines.len() > PEEK_MAX_PREVIEW_LINES || bytes.len() > PEEK_MAX_TEXT_BYTES
+    let lines: Vec<str> = Vec.with_capacity<str>(cap_lines)
+    for i in 0u64..cap_lines {
+        lines.push(all_lines[i].clone())
+    }
+    PeekPreview.TextPreview {
+        lines,
+        total_lines,
+        truncated,
+    }
+}
+
+priv fn build_binary_preview(bytes: [u8], magic_label: str) -> PeekPreview {
+    let hex_head = format_hex_head(bytes, 8u64)
+    PeekPreview.BinaryPreview {
+        byte_len: bytes.len(),
+        hex_head,
+        magic_label: magic_label.clone(),
+    }
+}
+
+// --- Private classification, decoding, and formatting helpers ---
+
+priv fn normalize_preview_dim(max_preview_dim: u32) -> u32 {
+    if max_preview_dim == 0u32 { return DEFAULT_MAX_PREVIEW_DIM }
+    if max_preview_dim > HARD_MAX_PREVIEW_DIM { return HARD_MAX_PREVIEW_DIM }
+    max_preview_dim
+}
+
+priv fn fit_dimensions(orig_w: u32, orig_h: u32, max_dim: u32) -> (u32, u32) {
+    fit_dimensions_u64(orig_w.to_u64(), orig_h.to_u64(), max_dim)
+}
+
+priv fn fit_dimensions_u64(orig_w: u64, orig_h: u64, max_dim: u32) -> (u32, u32) {
+    if orig_w == 0u64 || orig_h == 0u64 { return (1u32, 1u32) }
+    let md = max_dim.to_f64()
+    if orig_w >= orig_h {
+        let scaled_h = std.f64.round((orig_h.to_f64() / orig_w.to_f64()) * md).to_u32()
+        (max_dim, std.num.clamp<u32>(scaled_h, 1u32, max_dim))
+    } else {
+        let scaled_w = std.f64.round((orig_w.to_f64() / orig_h.to_f64()) * md).to_u32()
+        (std.num.clamp<u32>(scaled_w, 1u32, max_dim), max_dim)
+    }
+}
+
+priv fn image_format_label(fmt: image.Format) -> str {
+    match fmt {
+        .Png => "PNG",
+        .Jpeg => "JPEG",
+        .Gif => "GIF",
+        .Webp => "WebP",
+        .Bmp => "BMP",
+        .Qoi => "QOI",
+        .Ppm => "PPM",
+    }
+}
+
+priv fn map_syntax_tone(tone: syntax.Tone) -> TokenKind {
+    match tone {
+        .Plain => .Plain,
+        .Space => .Space,
+        .Keyword => .Keyword,
+        .StringLit => .StringLit,
+        .Comment => .Comment,
+        .Number => .Number,
+        .Type => .Type,
+        .Function => .Function,
+        .Property => .Property,
+        .Parameter => .Parameter,
+        .Variable => .Variable,
+        .Constant => .Constant,
+        .Operator => .Operator,
+        .Punctuation => .Punctuation,
+        .Addition => .Addition,
+        .Deletion => .Deletion,
+        .Info => .Info,
+    }
+}
+
+priv fn is_image_magic(b: [u8]) -> bool {
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if b.len() >= 8u64
+        && b[0u64] == 0x89u8 && b[1u64] == 0x50u8 && b[2u64] == 0x4Eu8 && b[3u64] == 0x47u8
+        && b[4u64] == 0x0Du8 && b[5u64] == 0x0Au8 && b[6u64] == 0x1Au8 && b[7u64] == 0x0Au8 {
+        return true
+    }
+    // JPEG: FF D8 FF
+    if b.len() >= 3u64 && b[0u64] == 0xFFu8 && b[1u64] == 0xD8u8 && b[2u64] == 0xFFu8 {
+        return true
+    }
+    // GIF87a / GIF89a
+    if b.len() >= 6u64
+        && (std.bytes.starts_with(b, b"GIF87a") || std.bytes.starts_with(b, b"GIF89a")) {
+        return true
+    }
+    // WebP: RIFF....WEBP
+    if b.len() >= 12u64
+        && std.bytes.starts_with(b, b"RIFF")
+        && std.bytes.eq(b[8u64..12u64], b"WEBP") {
+        return true
+    }
+    // BMP: 'BM' with valid DIB header size at offset 14
+    if b.len() >= 18u64 && b[0u64] == 'B' && b[1u64] == 'M' {
+        let dib = std.bytes.load_u32_le(b, 14u64)
+        if dib == 12u32 || dib == 40u32 || dib == 52u32 || dib == 56u32 || dib == 108u32 || dib == 124u32 {
+            return true
+        }
+    }
+    // QOI: 'qoif'
+    if b.len() >= 14u64 && std.bytes.starts_with(b, b"qoif") {
+        return true
+    }
+    false
+}
+
+priv fn is_flac_magic(b: [u8]) -> bool {
+    let trimmed = strip_leading_id3v2(b)
+    trimmed.len() >= 4u64 && std.bytes.starts_with(trimmed, b"fLaC")
+}
+
+priv fn strip_leading_id3v2(b: [u8]) -> [u8] from { b } {
+    if b.len() < 10u64 || !std.bytes.starts_with(b, b"ID3") {
+        return b
+    }
+    let s0 = b[6u64]
+    let s1 = b[7u64]
+    let s2 = b[8u64]
+    let s3 = b[9u64]
+    if (s0 & 0x80u8) != 0u8 || (s1 & 0x80u8) != 0u8 || (s2 & 0x80u8) != 0u8 || (s3 & 0x80u8) != 0u8 {
+        return b
+    }
+    let body_size = (s0.to_u64() << 21u64)
+        | (s1.to_u64() << 14u64)
+        | (s2.to_u64() << 7u64)
+        | s3.to_u64()
+    let footer = if (b[5u64] & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
+    let skip = 10u64 + body_size + footer
+    if skip >= b.len() { return b }
+    b[skip..b.len()]
+}
+
+priv fn looks_like_svg_header(b: [u8]) -> bool {
+    if b.is_empty() { return false }
+    let start = if b.len() >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let trimmed = std.bytes.trim_ascii_start(b[start..b.len()])
+    if trimmed.len() < 4u64 || trimmed[0u64] != '<' {
+        return false
+    }
+    let limit = std.num.min<u64>(trimmed.len(), 2048u64)
+    let head = trimmed[0u64..limit]
+    if !is_likely_utf8_text(head, true) { return false }
+    contains_ascii_ci(head, "<svg")
+}
+
+priv fn contains_ascii_ci(haystack: [u8], needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 || haystack.len() < nlen { return false }
+    let last = haystack.len() - nlen
+    for i in 0u64..(last + 1u64) {
+        if std.bytes.eq_ignore_ascii_case(haystack, i, i + nlen, needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn basename_of(filename: str) -> str {
+    let n = filename.len()
+    let cut = 0u64
+    for i in 0u64..n {
+        let b = filename.byte(i)
+        if b == '/' || b == '\\' {
+            cut = i + 1u64
+        }
+    }
+    if cut >= n { return filename.clone() }
+    safe_str_slice(filename, cut, n)
+}
+
+priv fn lowercase_extension(filename: str) -> str {
+    let base = basename_of(filename)
+    let n = base.len()
+    let dot_opt: Option<u64> = .None
+    for i in 0u64..n {
+        if base.byte(i) == '.' {
+            dot_opt = .Some(i)
+        }
+    }
+    let .Some(dot) = dot_opt else { return "" }
+    if dot == 0u64 || dot + 1u64 >= n { return "" }
+    std.text.ascii_lower_str(safe_str_slice(base, dot + 1u64, n))
+}
+
+priv fn is_image_ext(ext: str) -> bool {
+    ext == "png"
+        || ext == "jpg"
+        || ext == "jpeg"
+        || ext == "webp"
+        || ext == "gif"
+        || ext == "bmp"
+        || ext == "qoi"
+        || ext == "ppm"
+}
+
+priv fn is_plain_text_ext(ext: str) -> bool {
+    ext == "txt"
+        || ext == "log"
+        || ext == "csv"
+        || ext == "tsv"
+        || ext == "env"
+        || ext == "gitignore"
+        || ext == "editorconfig"
+}
+
+priv fn is_known_binary_ext(ext: str) -> bool {
+    ext == "exe"
+        || ext == "dll"
+        || ext == "so"
+        || ext == "dylib"
+        || ext == "bin"
+        || ext == "zip"
+        || ext == "gz"
+        || ext == "7z"
+        || ext == "tar"
+        || ext == "pdf"
+        || ext == "wasm"
+        || ext == "sqlite"
+        || ext == "db"
+        || ext == "mp3"
+        || ext == "mp4"
+        || ext == "wav"
+        || ext == "ogg"
+}
+
+priv fn code_lang_for_ext(ext: str) -> Option<str> {
+    if ext == "blood" { return .Some("blood") }
+    if ext == "rs" { return .Some("rust") }
+    if ext == "ts" || ext == "mts" || ext == "cts" { return .Some("ts") }
+    if ext == "tsx" { return .Some("tsx") }
+    if ext == "js" || ext == "mjs" || ext == "cjs" { return .Some("js") }
+    if ext == "jsx" { return .Some("jsx") }
+    if ext == "py" || ext == "pyw" || ext == "pyi" { return .Some("python") }
+    if ext == "c" || ext == "h" || ext == "m" { return .Some("c") }
+    if ext == "cpp" || ext == "cc" || ext == "cxx" || ext == "hpp" || ext == "hxx" || ext == "hh" || ext == "mm" {
+        return .Some("cpp")
+    }
+    if ext == "json" || ext == "jsonc" || ext == "json5" { return .Some("json") }
+    if ext == "toml" { return .Some("toml") }
+    if ext == "yaml" || ext == "yml" { return .Some("yaml") }
+    if ext == "sh" || ext == "bash" || ext == "zsh" || ext == "ksh" || ext == "fish" { return .Some("shell") }
+    if ext == "sql" { return .Some("sql") }
+    if ext == "swift" { return .Some("swift") }
+    if ext == "kt" || ext == "kts" { return .Some("kotlin") }
+    if ext == "diff" || ext == "patch" { return .Some("diff") }
+    if ext == "css" || ext == "html" || ext == "htm" || ext == "xml" || ext == "ps1" || ext == "ini" || ext == "cfg" {
+        return .Some("generic")
+    }
+    .None
+}
+
+priv fn is_likely_utf8_text(bytes: [u8], allow_truncated_tail: bool) -> bool {
+    if bytes.is_empty() { return true }
+    let check_len = if allow_truncated_tail {
+        std.bytes.utf8_rewind_incomplete(bytes, bytes.len())
+    } else {
+        bytes.len()
+    }
+    if check_len == 0u64 {
+        // Only incomplete trailing multi-byte sequence and nothing else -> not valid text.
+        return false
+    }
+    if !std.bytes.is_valid_utf8_range(bytes, 0u64, check_len) {
+        return false
+    }
+    for i in 0u64..check_len {
+        let b = bytes[i]
+        if b == 0u8 { return false }
+        if b < 0x20u8 && b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 && b != 0x0Cu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_preview_text(bytes: [u8]) -> Option<str> {
+    let cap = std.num.min<u64>(bytes.len(), PEEK_MAX_TEXT_BYTES)
+    let cut = if cap < bytes.len() {
+        std.bytes.utf8_rewind_incomplete(bytes, cap)
+    } else {
+        cap
+    }
+    let slice = bytes[0u64..cut]
+    if !is_likely_utf8_text(slice, false) {
+        return .None
+    }
+    let stripped = if slice.len() >= 3u64 && slice[0u64] == 0xEFu8 && slice[1u64] == 0xBBu8 && slice[2u64] == 0xBFu8 {
+        slice[3u64..slice.len()]
+    } else {
+        slice
+    }
+    try {
+        .Some(std.bytes.to_str(stripped)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn split_lines_no_cr(s: str) -> Vec<str> {
+    if s.is_empty() { return [] }
+    let raw = s.lines()
+    let out: Vec<str> = Vec.with_capacity<str>(raw.len())
+    for line in raw {
+        if line.ends_with("\r") {
+            let trimmed = try { line.strip_suffix("\r")? } catch { std.NotFound { .. } => line.clone() }
+            out.push(trimmed)
+        } else {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv fn safe_str_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let hi = std.num.min<u64>(end, s.len())
+    if !s.is_char_boundary(start) || !s.is_char_boundary(hi) {
+        return ""
+    }
+    let out = std.text.Builder.with_capacity(hi - start)
+    out.push_str_range(s, start, hi - start)
+    out.finish()
+}
+
+priv fn render_md_inline_text(mut inlines: md.Inlines, text: [u8]) -> str {
+    let out = std.text.Builder.with_capacity(text.len())
+    inlines.parse(text) { ev =>
+        match ev {
+            .Text { text: chunk } => out.push_utf8_lossy(chunk),
+            .Code { text: chunk } => out.push_utf8_lossy(chunk),
+            .Autolink { kind: _, text: chunk, safe: _ } => out.push_utf8_lossy(chunk),
+            .Break { kind: _ } => out.push_str(" "),
+            .Html { .. }
+            | .Open { .. }
+            | .Close { .. }
+            | .Link { .. }
+            | .EndLink
+            | .Image { .. }
+            | .EndImage => (),
+        }
+    }
+    out.finish()
+}
+
+priv fn render_md_cell_text(mut inlines: md.Inlines, cell: [u8]) -> str {
+    let out = std.text.Builder.with_capacity(cell.len())
+    inlines.parse_cell(cell) { ev =>
+        match ev {
+            .Text { text: chunk } => out.push_utf8_lossy(chunk),
+            .Code { text: chunk } => out.push_utf8_lossy(chunk),
+            .Autolink { kind: _, text: chunk, safe: _ } => out.push_utf8_lossy(chunk),
+            .Break { kind: _ } => out.push_str(" "),
+            .Html { .. }
+            | .Open { .. }
+            | .Close { .. }
+            | .Link { .. }
+            | .EndLink
+            | .Image { .. }
+            | .EndImage => (),
+        }
+    }
+    out.finish()
+}
+
+priv fn count_words(s: str) -> u32 {
+    let words = 0u32
+    let in_word = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ws = std.bytes.is_space(b)
+        if !ws && !in_word {
+            words += 1u32
+            in_word = true
+        } else if ws {
+            in_word = false
+        }
+    }
+    words
+}
+
+/// Scans native `fLaC` metadata blocks for VORBIS_COMMENT (type 4) and extracts TITLE/ARTIST/ALBUM.
+priv fn parse_flac_vorbis_tags(flac_bytes: [u8]) -> (str, str, str) {
+    let title = ""
+    let artist = ""
+    let album = ""
+    if flac_bytes.len() < 8u64 || !std.bytes.starts_with(flac_bytes, b"fLaC") {
+        return (title, artist, album)
+    }
+    let pos = 4u64
+    let is_last = false
+    let blocks_seen = 0u64
+    while !is_last && pos + 4u64 <= flac_bytes.len() && blocks_seen < 64u64 {
+        blocks_seen += 1u64
+        let hdr = flac_bytes[pos]
+        is_last = (hdr & 0x80u8) != 0u8
+        let kind = hdr & 0x7Fu8
+        let block_len = std.bytes.load_u24_be(flac_bytes, pos + 1u64).to_u64()
+        pos += 4u64
+        if block_len > flac_bytes.len() - pos { break }
+        if kind == 4u8 {
+            let block = flac_bytes[pos..pos + block_len]
+            return parse_vorbis_comment_block(block)
+        }
+        pos += block_len
+    }
+    (title, artist, album)
+}
+
+priv fn parse_vorbis_comment_block(block: [u8]) -> (str, str, str) {
+    let title = ""
+    let artist = ""
+    let album = ""
+    if block.len() < 8u64 { return (title, artist, album) }
+    let vendor_len = std.bytes.load_u32_le(block, 0u64).to_u64()
+    if vendor_len > block.len() - 4u64 { return (title, artist, album) }
+    let pos = 4u64 + vendor_len
+    if pos + 4u64 > block.len() { return (title, artist, album) }
+    let comment_count = std.num.min<u64>(std.bytes.load_u32_le(block, pos).to_u64(), 256u64)
+    pos += 4u64
+
+    for _idx in 0u64..comment_count {
+        if pos + 4u64 > block.len() { break }
+        let entry_len = std.bytes.load_u32_le(block, pos).to_u64()
+        pos += 4u64
+        if entry_len > block.len() - pos { break }
+        let entry = block[pos..pos + entry_len]
+        pos += entry_len
+        if std.bytes.find_byte_opt(entry, '=') is .Some(eq_pos) {
+            let val_slice = entry[eq_pos + 1u64..entry.len()]
+            if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq_pos, "TITLE") && title.is_empty() {
+                title = std.text.from_utf8_lossy(val_slice).trim()
+            } else if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq_pos, "ARTIST") && artist.is_empty() {
+                artist = std.text.from_utf8_lossy(val_slice).trim()
+            } else if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq_pos, "ALBUM") && album.is_empty() {
+                album = std.text.from_utf8_lossy(val_slice).trim()
+            }
+        }
+    }
+    (title, artist, album)
+}
+
+/// Computes a peak-normalized waveform envelope in `[0.0, 1.0]` with `bar_count` bars
+/// (all `0.0` for silence) from interleaved signed little-endian FLAC PCM bytes.
+priv fn compute_waveform_peaks(pcm_le: [u8], channels: u8, bits_per_sample: u8, bar_count: u64) -> Vec<f32> {
+    let peaks = Vec.filled<f32>(bar_count, 0.0f32)
+    if bar_count == 0u64 || channels == 0u8 || bits_per_sample == 0u8 || bits_per_sample > 32u8 {
+        return peaks
+    }
+    let ch = channels.to_u64()
+    let sample_bytes = ((bits_per_sample.to_u64() + 7u64) / 8u64)
+    let frame_bytes = ch * sample_bytes
+    if frame_bytes == 0u64 || pcm_le.len() < frame_bytes {
+        return peaks
+    }
+    let total_frames = pcm_le.len() / frame_bytes
+    let full_scale = (1u64 << (bits_per_sample.to_u64() - 1u64)).to_f64()
+    if full_scale <= 0.0 { return peaks }
+
+    let raw_peaks = Vec.filled<f64>(bar_count, 0.0)
+    let global_max = 0.0
+
+    for bar in 0u64..bar_count {
+        let f_start = (bar * total_frames) / bar_count
+        let f_end_raw = ((bar + 1u64) * total_frames) / bar_count
+        let f_end = if f_end_raw <= f_start {
+            std.num.min<u64>(f_start + 1u64, total_frames)
+        } else {
+            f_end_raw
+        }
+        // Stride-sample very long buckets so preview computation stays instant.
+        let span = f_end - f_start
+        let step = if span > 2048u64 { span / 2048u64 } else { 1u64 }
+        let bucket_max = 0.0
+        let f = f_start
+        while f < f_end {
+            let f_off = f * frame_bytes
+            for c in 0u64..ch {
+                let s_off = f_off + c * sample_bytes
+                let sample = read_signed_pcm_sample(pcm_le, s_off, sample_bytes)
+                let mag = (if sample < 0i64 { -sample } else { sample }).to_f64() / full_scale
+                if mag > bucket_max { bucket_max = mag }
+            }
+            f += step
+        }
+        let clamped = std.f64.clamp(bucket_max, 0.0, 1.0)
+        raw_peaks[bar] = clamped
+        if clamped > global_max { global_max = clamped }
+    }
+
+    if global_max > 0.0 {
+        for bar in 0u64..bar_count {
+            peaks[bar] = std.f64.clamp(raw_peaks[bar] / global_max, 0.0, 1.0).to_f32()
+        }
+    }
+    peaks
+}
+
+priv fn read_signed_pcm_sample(pcm_le: [u8], off: u64, sample_bytes: u64) -> i64 {
+    if sample_bytes == 1u64 && off < pcm_le.len() {
+        let u = pcm_le[off]
+        return if u >= 128u8 { u.to_i64() - 256i64 } else { u.to_i64() }
+    }
+    if sample_bytes == 2u64 && off + 2u64 <= pcm_le.len() {
+        return std.bytes.load_i16_le(pcm_le, off).to_i64()
+    }
+    if sample_bytes == 3u64 && off + 3u64 <= pcm_le.len() {
+        return std.bytes.load_i24_le(pcm_le, off).to_i64()
+    }
+    if sample_bytes == 4u64 && off + 4u64 <= pcm_le.len() {
+        return std.bytes.load_i32_le(pcm_le, off).to_i64()
+    }
+    0i64
+}
+
+priv fn detect_binary_magic(b: [u8]) -> str {
+    if b.is_empty() { return "Empty file" }
+    if b.len() >= 2u64 && b[0u64] == 'M' && b[1u64] == 'Z' { return "Windows PE/EXE" }
+    if b.len() >= 4u64 && b[0u64] == 0x7Fu8 && b[1u64] == 'E' && b[2u64] == 'L' && b[3u64] == 'F' {
+        return "ELF binary"
+    }
+    if b.len() >= 4u64 && b[0u64] == 'P' && b[1u64] == 'K' && b[2u64] == 0x03u8 && b[3u64] == 0x04u8 {
+        return "ZIP archive"
+    }
+    if b.len() >= 5u64 && std.bytes.starts_with(b, b"%PDF-") { return "PDF document" }
+    if b.len() >= 2u64 && b[0u64] == 0x1Fu8 && b[1u64] == 0x8Bu8 { return "GZIP archive" }
+    if b.len() >= 16u64 && std.bytes.starts_with(b, b"SQLite format 3") { return "SQLite database" }
+    if b.len() >= 4u64 && b[0u64] == 0x00u8 && b[1u64] == 'a' && b[2u64] == 's' && b[3u64] == 'm' {
+        return "WebAssembly module"
+    }
+    if b.len() >= 8u64 && b[0u64] == 0x89u8 && b[1u64] == 'P' && b[2u64] == 'N' && b[3u64] == 'G' {
+        return "PNG image"
+    }
+    if b.len() >= 3u64 && b[0u64] == 0xFFu8 && b[1u64] == 0xD8u8 && b[2u64] == 0xFFu8 { return "JPEG image" }
+    if b.len() >= 4u64 && std.bytes.starts_with(b, b"fLaC") { return "FLAC audio" }
+    "Binary data"
+}
+
+priv fn format_hex_head(bytes: [u8], max_rows: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if bytes.is_empty() || max_rows == 0u64 { return rows }
+    let limit = std.num.min<u64>(bytes.len(), max_rows * 16u64)
+    let row_off = 0u64
+    while row_off < limit {
+        let row_end = std.num.min<u64>(row_off + 16u64, limit)
+        let line = std.text.Builder.with_capacity(78u64)
+        line.push_str(std.text.fmt_hex_u64_upper(row_off, 4u64))
+        line.push_str(": ")
+        for col in 0u64..16u64 {
+            if col == 8u64 { line.push_str(" ") }
+            if row_off + col < row_end {
+                line.push_str(std.text.fmt_hex_u64_upper(bytes[row_off + col].to_u64(), 2u64))
+                line.push_str(" ")
+            } else {
+                line.push_str("   ")
+            }
+        }
+        line.push_str(" |")
+        for idx in row_off..row_end {
+            let b = bytes[idx]
+            if b >= 0x20u8 && b <= 0x7Eu8 {
+                line.push_byte(b)
+            } else {
+                line.push_str(".")
+            }
+        }
+        line.push_str("|")
+        rows.push(line.finish())
+        row_off += 16u64
+    }
+    rows
+}

@@ -1,0 +1,656 @@
+/// Pure ColorPicker color-space math, WCAG contrast, perceptual shade strips,
+/// bounded deduplicated history, PowerToys settings import, and loupe texture generation.
+namespace bloodtoys.color_peek
+
+/// Reference OLED dark canvas (`#090A0D`) used for contrast checks and out-of-bounds loupe fill.
+pub const OLED_DARK: Rgb8 = Rgb8 { r: 9u8, g: 10u8, b: 13u8 }
+
+/// Reference pure white (`#FFFFFF`) used for light-surface WCAG contrast checks.
+pub const PURE_WHITE: Rgb8 = Rgb8 { r: 255u8, g: 255u8, b: 255u8 }
+
+/// Default ColorPicker history ring capacity.
+pub const DEFAULT_HISTORY_CAPACITY: u64 = 20u64
+
+/// Maximum accepted history capacity when importing external settings.
+pub const MAX_IMPORTED_HISTORY_CAPACITY: u64 = 200u64
+
+/// Default loupe capture width and height in source screen pixels (odd for an exact center).
+pub const LOUPE_GRID_DIM: u32 = 15u32
+
+/// Default nearest-neighbor pixel magnification factor (`15 * 13 = 195`).
+pub const LOUPE_DEFAULT_SCALE: u32 = 13u32
+
+/// 8-bit sRGB color triple.
+@derive(Copy, Eq, Show)
+pub struct Rgb8 {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Constructs an `Rgb8` color from individual 8-bit sRGB channels.
+pub fn Rgb8.new(r: u8, g: u8, b: u8) -> Rgb8 {
+    Rgb8 { r, g, b }
+}
+
+/// Decodes an 8-bit sRGB sample to linear sRGB via `pkg/color`.
+pub fn Rgb8.to_linear(c: Rgb8) -> color.Rgb {
+    color.Rgb.from_srgb_u8(c.r, c.g, c.b)
+}
+
+/// Encodes a linear sRGB `color.Rgb` sample back into clamped 8-bit sRGB.
+pub fn Rgb8.from_linear(lin: color.Rgb) -> Rgb8 {
+    let bytes = lin.to_srgb_u8()
+    Rgb8 { r: bytes[0], g: bytes[1], b: bytes[2] }
+}
+
+/// Packs `c` as opaque `0xFFRRGGBB`.
+pub fn Rgb8.to_argb_u32(c: Rgb8) -> u32 {
+    0xFF00_0000u32 | (c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()
+}
+
+/// Converts `Rgb8` to the compact `Srgb8` wrapper.
+pub fn Rgb8.to_srgb8(c: Rgb8) -> Srgb8 {
+    Srgb8 { r: c.r, g: c.g, b: c.b }
+}
+
+/// Parses common hex, `0xFFRRGGBB`, `rgb(...)`, or PowerToys `A|R|G|B` color strings.
+pub fn Rgb8.parse(text: str) -> Option<Rgb8> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    if parse_pipe_argb(trimmed) is .Some(c) { return .Some(c) }
+    if parse_prefixed_hex_int(trimmed) is .Some(c) { return .Some(c) }
+    let bytes = std.bytes.of_str(trimmed)
+    if color.parse_hex(bytes.view_of()) is .Some(packed) {
+        return .Some(unpack_rgba_u32(packed))
+    }
+    if color.parse_rgb(bytes.view_of()) is .Some(packed) {
+        return .Some(unpack_rgba_u32(packed))
+    }
+    if color.parse_oklch(bytes.view_of()) is .Some(packed) {
+        return .Some(unpack_rgba_u32(packed))
+    }
+    // Support bare 6-digit hex without leading `#` (e.g. `4CC9F0`).
+    if trimmed.len() == 6u64 {
+        let with_hash = "#${trimmed}"
+        let hb = std.bytes.of_str(with_hash)
+        if color.parse_hex(hb.view_of()) is .Some(packed) {
+            return .Some(unpack_rgba_u32(packed))
+        }
+    }
+    .None
+}
+
+/// WCAG 2.1 contrast ratio and conformance thresholds between two colors.
+@derive(Copy, Eq, Show)
+pub struct ContrastReport {
+    pub ratio: f64
+    pub aa_normal: bool
+    pub aa_large: bool
+    pub aaa_normal: bool
+}
+
+/// Complete multi-space readout for a picked sRGB color.
+@derive(Eq, Show)
+pub struct ColorReadout {
+    pub rgb: Rgb8
+    pub hex_upper: str
+    pub hex_lower: str
+    pub hex_int: str
+    pub rgb_css: str
+    pub hsl_css: str
+    pub oklch_css: str
+    pub oklch_l: f64
+    pub oklch_c: f64
+    pub oklch_h: f64
+    pub linear_srgb_css: str
+    pub display_p3_css: str
+    pub acescg_css: str
+    pub relative_luminance: f64
+    pub wcag_on_oled_dark: ContrastReport
+    pub wcag_on_white: ContrastReport
+}
+
+/// Bounded deduplicated color history ring (index 0 is the most recently picked color).
+@derive(Eq, Show)
+pub struct ColorHistory {
+    pub items: Vec<Rgb8>
+    pub capacity: u64 = DEFAULT_HISTORY_CAPACITY
+}
+
+/// Result of importing Microsoft PowerToys `ColorPicker/settings.json`.
+@derive(Eq, Show)
+pub struct ImportedColorSettings {
+    pub history: ColorHistory
+    pub history_limit: u64
+    pub copied_representation: str
+    pub valid: bool
+}
+
+/// Zoomed nearest-neighbor RGBA8 pixel loupe ready for direct upload to `ui.ExternalSlot`.
+@derive(Eq, Show)
+pub struct LoupeGrid {
+    pub cells_wide: u32
+    pub cells_high: u32
+    pub cell_scale: u32
+    pub texture_width: u32
+    pub texture_height: u32
+    pub center_color: Rgb8
+    pub rgba: Vec<u8>
+}
+
+/// Computes the symmetric WCAG 2.1 contrast report between two sRGB colors.
+pub fn contrast_between(a: Rgb8, b: Rgb8) -> ContrastReport {
+    let ratio = color.contrast_ratio(a.to_linear(), b.to_linear())
+    ContrastReport {
+        ratio,
+        aa_normal: ratio >= 4.5,
+        aa_large: ratio >= 3.0,
+        aaa_normal: ratio >= 7.0,
+    }
+}
+
+/// Computes all color-space representations and WCAG contrast metrics for `c`.
+pub fn analyze_color(c: Rgb8) -> ColorReadout {
+    let r_hi = std.text.fmt_hex_u64_upper(c.r.to_u64(), 2u64)
+    let g_hi = std.text.fmt_hex_u64_upper(c.g.to_u64(), 2u64)
+    let b_hi = std.text.fmt_hex_u64_upper(c.b.to_u64(), 2u64)
+    let r_lo = std.text.fmt_hex_u64(c.r.to_u64(), 2u64)
+    let g_lo = std.text.fmt_hex_u64(c.g.to_u64(), 2u64)
+    let b_lo = std.text.fmt_hex_u64(c.b.to_u64(), 2u64)
+
+    let hex_upper = "#${r_hi}${g_hi}${b_hi}"
+    let hex_lower = "#${r_lo}${g_lo}${b_lo}"
+    let hex_int = "0xFF${r_hi}${g_hi}${b_hi}"
+    let rgb_css = "rgb(${c.r}, ${c.g}, ${c.b})"
+    let hsl_css = format_hsl_css(c)
+
+    // High-precision linear sRGB in f64 for OKLCH and CSS srgb-linear formatting.
+    let lr = color.Transfer.Srgb.decode(c.r.to_f64() / 255.0)
+    let lg = color.Transfer.Srgb.decode(c.g.to_f64() / 255.0)
+    let lb = color.Transfer.Srgb.decode(c.b.to_f64() / 255.0)
+    let linear_srgb_css = "color(srgb-linear ${fmt_fixed(lr, 3u64)} ${fmt_fixed(lg, 3u64)} ${fmt_fixed(lb, 3u64)})"
+
+    let (oklch_l, oklch_c, oklch_h) = linear_srgb_to_oklch(lr, lg, lb)
+    let oklch_css = "oklch(${fmt_fixed(oklch_l, 3u64)} ${fmt_fixed(oklch_c, 3u64)} ${fmt_fixed(oklch_h, 1u64)})"
+
+    // Use pkg/color primary conversions (D65 sRGB -> Display P3, and D65 sRGB -> AP1 D60 ACEScg with Bradford).
+    let lin_rgb = c.to_linear()
+    let lin_p3 = color.convert_space(lin_rgb, .LinearSrgb, .LinearDisplayP3)
+    let p3_r = color.Transfer.Srgb.encode(std.f64.clamp(lin_p3.r.to_f64(), 0.0, 1.0))
+    let p3_g = color.Transfer.Srgb.encode(std.f64.clamp(lin_p3.g.to_f64(), 0.0, 1.0))
+    let p3_b = color.Transfer.Srgb.encode(std.f64.clamp(lin_p3.b.to_f64(), 0.0, 1.0))
+    let display_p3_css = "color(display-p3 ${fmt_fixed(p3_r, 3u64)} ${fmt_fixed(p3_g, 3u64)} ${fmt_fixed(p3_b, 3u64)})"
+
+    let aces = color.convert_space(lin_rgb, .LinearSrgb, .AcesCg)
+    let acescg_css = "acescg(${fmt_fixed(aces.r.to_f64(), 3u64)}, ${fmt_fixed(aces.g.to_f64(), 3u64)}, ${fmt_fixed(aces.b.to_f64(), 3u64)})"
+
+    let relative_luminance = lin_rgb.relative_luminance()
+    let wcag_on_oled_dark = contrast_between(c, OLED_DARK)
+    let wcag_on_white = contrast_between(c, PURE_WHITE)
+
+    ColorReadout {
+        rgb: c,
+        hex_upper,
+        hex_lower,
+        hex_int,
+        rgb_css,
+        hsl_css,
+        oklch_css,
+        oklch_l,
+        oklch_c,
+        oklch_h,
+        linear_srgb_css,
+        display_p3_css,
+        acescg_css,
+        relative_luminance,
+        wcag_on_oled_dark,
+        wcag_on_white,
+    }
+}
+
+/// Alias method on `ColorReadout` for building a readout directly from an `Rgb8`.
+pub fn ColorReadout.from_rgb8(c: Rgb8) -> ColorReadout {
+    analyze_color(c)
+}
+
+/// Generates a 5-step perceptually uniform OKLCH lightness strip centered on `c`:
+/// 2 darker shades, the exact base color at index 2, and 2 lighter shades,
+/// using binary-search chroma reduction to stay inside sRGB without hue shift.
+pub fn shade_strip(c: Rgb8) -> Vec<Rgb8> {
+    let lr = color.Transfer.Srgb.decode(c.r.to_f64() / 255.0)
+    let lg = color.Transfer.Srgb.decode(c.g.to_f64() / 255.0)
+    let lb = color.Transfer.Srgb.decode(c.b.to_f64() / 255.0)
+    let (base_l, base_c, base_h) = linear_srgb_to_oklch(lr, lg, lb)
+
+    let offsets: [f64; 5] = [-0.20, -0.10, 0.0, 0.10, 0.20]
+    let out: Vec<Rgb8> = Vec.with_capacity<Rgb8>(5u64)
+    for i in 0u64..5u64 {
+        if i == 2u64 {
+            out.push(c)
+        } else {
+            let target_l = std.f64.clamp(base_l + offsets[i], 0.0, 1.0)
+            out.push(oklch_to_srgb_gamut_clamped(target_l, base_c, base_h))
+        }
+    }
+    out
+}
+
+/// Creates a default empty `ColorHistory` with capacity 20.
+pub fn ColorHistory.default() -> ColorHistory {
+    ColorHistory { items: [], capacity: DEFAULT_HISTORY_CAPACITY }
+}
+
+/// Creates an empty `ColorHistory` with a custom maximum capacity.
+pub fn ColorHistory.with_capacity(capacity: u64) -> ColorHistory {
+    ColorHistory { items: [], capacity }
+}
+
+/// Returns the number of stored colors.
+pub fn ColorHistory.len(h: ColorHistory) -> u64 {
+    h.items.len()
+}
+
+/// Returns true when no colors are stored.
+pub fn ColorHistory.is_empty(h: ColorHistory) -> bool {
+    h.items.is_empty()
+}
+
+/// Returns the most recently picked color, if any.
+pub fn ColorHistory.most_recent(h: ColorHistory) -> Option<Rgb8> {
+    if h.items.is_empty() { return .None }
+    .Some(h.items[0u64])
+}
+
+/// Returns true if `c` is currently stored in the history ring.
+pub fn ColorHistory.contains(h: ColorHistory, c: Rgb8) -> bool {
+    for item in h.items {
+        if item == c { return true }
+    }
+    false
+}
+
+/// Clears all entries while preserving capacity.
+pub fn ColorHistory.clear(mut h: ColorHistory) {
+    h.items.clear()
+}
+
+/// Updates capacity and drops oldest excess entries if needed.
+pub fn ColorHistory.set_capacity(mut h: ColorHistory, new_capacity: u64) {
+    h.capacity = new_capacity
+    if h.items.len() > new_capacity {
+        h.items.truncate(new_capacity)
+    }
+}
+
+/// Records `c` at the front of the ring, deduplicating any prior occurrence and enforcing capacity.
+pub fn ColorHistory.push(mut h: ColorHistory, c: Rgb8) {
+    if h.capacity == 0u64 {
+        h.items.clear()
+        return
+    }
+    let next: Vec<Rgb8> = Vec.with_capacity<Rgb8>(std.num.min<u64>(h.items.len() + 1u64, h.capacity))
+    next.push(c)
+    for existing in h.items {
+        if next.len() >= h.capacity { break }
+        if existing != c {
+            next.push(existing)
+        }
+    }
+    h.items = move next
+}
+
+/// Parses PowerToys `ColorPicker/settings.json` via `std.json.Cursor` (read-only).
+/// Supports both standard `properties`-nested and top-level layouts, plain or `{ "value": ... }`
+/// fields, and `A|R|G|B` or hex/CSS color history entries. Never traps on malformed JSON.
+pub fn import_powertoys_color_settings(json: str) -> ImportedColorSettings {
+    let bytes = std.bytes.of_str(json)
+    try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        // Validate root is an object by checking an optional field.
+        let props_opt = root.opt_field("properties")?
+        let scope = props_opt ?? root
+
+        let limit = read_u64_setting(scope, "colorhistorylimit", DEFAULT_HISTORY_CAPACITY)?
+        let clamped_limit = std.num.min<u64>(limit, MAX_IMPORTED_HISTORY_CAPACITY)
+
+        let rep = read_str_setting(scope, "copiedcolorrepresentation", "HEX")?
+        let copied_representation = if rep.trim().is_empty() { "HEX" } else { rep.trim() }
+
+        let parsed_colors: Vec<Rgb8> = []
+        if scope.opt_field("colorhistory")? is .Some(hist_cur) {
+            let arr_cur = unwrap_value_cursor(hist_cur)
+            loop {
+                let .Some(elem) = arr_cur.next_elem()? else { break }
+                if (try elem.as_str()).ok() is .Some(entry_str) {
+                    if Rgb8.parse(entry_str) is .Some(rgb) {
+                        parsed_colors.push(rgb)
+                    }
+                }
+            }
+        }
+
+        // PowerToys stores index 0 as the newest entry; push from oldest to newest so index 0 stays first.
+        let history = ColorHistory.with_capacity(clamped_limit)
+        let i = parsed_colors.len()
+        while i > 0u64 {
+            i -= 1u64
+            history.push(parsed_colors[i])
+        }
+
+        ImportedColorSettings {
+            history,
+            history_limit: clamped_limit,
+            copied_representation,
+            valid: true,
+        }
+    } catch {
+        std.json.Bad { .. } => ImportedColorSettings {
+            history: ColorHistory.default(),
+            history_limit: DEFAULT_HISTORY_CAPACITY,
+            copied_representation: "HEX",
+            valid: false,
+        }
+    }
+}
+
+/// Builds a zoomed nearest-neighbor RGBA8 loupe texture (`grid_dim * scale` square) and extracts
+/// the exact center pixel from a raw Windows BGRA8 capture buffer (`src_width * src_height * 4`).
+/// Out-of-bounds or truncated capture pixels safely fall back to `OLED_DARK`.
+pub fn build_loupe_grid(
+    bgra: [u8],
+    src_width: u32,
+    src_height: u32,
+    center_x: i32,
+    center_y: i32,
+    grid_dim: u32,
+    scale: u32,
+) -> LoupeGrid {
+    let dim = std.num.clamp<u32>(grid_dim, 1u32, 31u32)
+    let cell_scale = std.num.clamp<u32>(scale, 1u32, 32u32)
+    let tex_w = dim * cell_scale
+    let tex_h = dim * cell_scale
+    let half = (dim / 2u32).to_i32()
+    let total_bytes = tex_w.to_u64() * tex_h.to_u64() * 4u64
+    let rgba = Vec.filled<u8>(total_bytes, 255u8)
+    let center_color = OLED_DARK
+
+    for gy in 0u32..dim {
+        let sy = center_y.to_i64() + (gy.to_i64() - half.to_i64())
+        for gx in 0u32..dim {
+            let sx = center_x.to_i64() + (gx.to_i64() - half.to_i64())
+            let px = sample_bgra_pixel(bgra, src_width, src_height, sx, sy)
+            if gx == (dim / 2u32) && gy == (dim / 2u32) {
+                center_color = px
+            }
+            let base_y = gy.to_u64() * cell_scale.to_u64()
+            let base_x = gx.to_u64() * cell_scale.to_u64()
+            for dy in 0u64..cell_scale.to_u64() {
+                let row_off = (base_y + dy) * tex_w.to_u64()
+                for dx in 0u64..cell_scale.to_u64() {
+                    let dst = (row_off + base_x + dx) * 4u64
+                    rgba[dst] = px.r
+                    rgba[dst + 1u64] = px.g
+                    rgba[dst + 2u64] = px.b
+                    rgba[dst + 3u64] = 255u8
+                }
+            }
+        }
+    }
+
+    LoupeGrid {
+        cells_wide: dim,
+        cells_high: dim,
+        cell_scale,
+        texture_width: tex_w,
+        texture_height: tex_h,
+        center_color,
+        rgba,
+    }
+}
+
+/// Builds the default `15x15` @ `13x` (`195x195` RGBA8) ColorPicker loupe from raw BGRA screen bytes.
+pub fn build_default_loupe(
+    bgra: [u8],
+    src_width: u32,
+    src_height: u32,
+    center_x: i32,
+    center_y: i32,
+) -> LoupeGrid {
+    build_loupe_grid(bgra, src_width, src_height, center_x, center_y, LOUPE_GRID_DIM, LOUPE_DEFAULT_SCALE)
+}
+
+/// Draws a high-contrast 1px border around the center pixel cell of `grid` for UI overlay clarity.
+pub fn LoupeGrid.overlay_center_reticle(mut grid: LoupeGrid) {
+    if grid.cells_wide == 0u32 || grid.cells_high == 0u32 || grid.cell_scale < 3u32 { return }
+    let cx = (grid.cells_wide / 2u32).to_u64() * grid.cell_scale.to_u64()
+    let cy = (grid.cells_high / 2u32).to_u64() * grid.cell_scale.to_u64()
+    let s = grid.cell_scale.to_u64()
+    let tw = grid.texture_width.to_u64()
+    let th = grid.texture_height.to_u64()
+    if cx + s > tw || cy + s > th { return }
+    let need = tw * th * 4u64
+    if grid.rgba.len() < need { return }
+
+    // Choose white or dark border for maximum WCAG contrast against the sampled center pixel.
+    let on_white = contrast_between(grid.center_color, PURE_WHITE).ratio
+    let on_dark = contrast_between(grid.center_color, OLED_DARK).ratio
+    let border = if on_white >= on_dark { PURE_WHITE } else { OLED_DARK }
+
+    for i in 0u64..s {
+        put_rgba_px(mut grid.rgba, tw, cx + i, cy, border)
+        put_rgba_px(mut grid.rgba, tw, cx + i, cy + s - 1u64, border)
+        put_rgba_px(mut grid.rgba, tw, cx, cy + i, border)
+        put_rgba_px(mut grid.rgba, tw, cx + s - 1u64, cy + i, border)
+    }
+}
+
+// --- Private color-space and parsing helpers ---
+
+priv fn put_rgba_px(mut rgba: Vec<u8>, width: u64, x: u64, y: u64, c: Rgb8) {
+    let off = (y * width + x) * 4u64
+    if off + 3u64 < rgba.len() {
+        rgba[off] = c.r
+        rgba[off + 1u64] = c.g
+        rgba[off + 2u64] = c.b
+        rgba[off + 3u64] = 255u8
+    }
+}
+
+priv fn sample_bgra_pixel(bgra: [u8], src_width: u32, src_height: u32, sx: i64, sy: i64) -> Rgb8 {
+    if sx < 0i64 || sy < 0i64 { return OLED_DARK }
+    let ux = sx.to_u64()
+    let uy = sy.to_u64()
+    let w = src_width.to_u64()
+    let h = src_height.to_u64()
+    if ux >= w || uy >= h { return OLED_DARK }
+    let off = (uy * w + ux) * 4u64
+    if off + 3u64 >= bgra.len() { return OLED_DARK }
+    Rgb8 {
+        r: bgra[off + 2u64],
+        g: bgra[off + 1u64],
+        b: bgra[off],
+    }
+}
+
+priv fn unpack_rgba_u32(packed: u32) -> Rgb8 {
+    Rgb8 {
+        r: ((packed >> 24u32) & 0xFFu32).to_u8(),
+        g: ((packed >> 16u32) & 0xFFu32).to_u8(),
+        b: ((packed >> 8u32) & 0xFFu32).to_u8(),
+    }
+}
+
+priv fn parse_pipe_argb(s: str) -> Option<Rgb8> {
+    let parts = s.split("|")
+    if parts.len() != 4u64 && parts.len() != 3u64 { return .None }
+    let offset = if parts.len() == 4u64 { 1u64 } else { 0u64 }
+    let r = parse_u8_trimmed(parts[offset])?
+    let g = parse_u8_trimmed(parts[offset + 1u64])?
+    let b = parse_u8_trimmed(parts[offset + 2u64])?
+    .Some(Rgb8 { r, g, b })
+}
+
+priv fn parse_u8_trimmed(s: str) -> Option<u8> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let v = try { std.num.parse_u64(t)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if v > 255u64 { return .None }
+    .Some(v.to_u8())
+}
+
+priv fn parse_prefixed_hex_int(s: str) -> Option<Rgb8> {
+    let lo = std.text.ascii_lower_str(s)
+    if !lo.starts_with("0x") { return .None }
+    let digits_len = lo.len() - 2u64
+    if digits_len != 6u64 && digits_len != 8u64 { return .None }
+    let digits = try { lo.strip_prefix("0x")? } catch { std.NotFound { .. } => return .None }
+    let v = try { std.num.parse_u64_radix(digits, 16u8)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(Rgb8 {
+        r: ((v >> 16u64) & 0xFFu64).to_u8(),
+        g: ((v >> 8u64) & 0xFFu64).to_u8(),
+        b: (v & 0xFFu64).to_u8(),
+    })
+}
+
+priv fn fmt_fixed(x: f64, decimals: u64) -> str {
+    let finite = if std.f64.is_finite(x) { x } else { 0.0 }
+    let eps = if decimals == 1u64 { 0.05 } else if decimals == 3u64 { 0.0005 } else { 0.0000005 }
+    let clean = if finite.abs() < eps { 0.0 } else { finite }
+    std.text.fmt_f64_fixed(clean, decimals)
+}
+
+priv fn format_hsl_css(c: Rgb8) -> str {
+    let rf = c.r.to_f64() / 255.0
+    let gf = c.g.to_f64() / 255.0
+    let bf = c.b.to_f64() / 255.0
+    let cmax = std.f64.max(rf, std.f64.max(gf, bf))
+    let cmin = std.f64.min(rf, std.f64.min(gf, bf))
+    let delta = cmax - cmin
+    let l = (cmax + cmin) * 0.5
+    let h = 0.0
+    let s = 0.0
+    if delta > 0.0 {
+        let denom = 1.0 - (2.0 * l - 1.0).abs()
+        s = if denom > 0.0 { std.f64.clamp(delta / denom, 0.0, 1.0) } else { 0.0 }
+        let raw_h = if cmax == rf {
+            60.0 * ((gf - bf) / delta)
+        } else if cmax == gf {
+            60.0 * (((bf - rf) / delta) + 2.0)
+        } else {
+            60.0 * (((rf - gf) / delta) + 4.0)
+        }
+        h = std.f64.rem_euclid(raw_h, 360.0)
+    }
+    let h_deg = std.f64.round(h).to_u64() % 360u64
+    let s_pct = std.f64.round(s * 100.0).to_u64()
+    let l_pct = std.f64.round(std.f64.clamp(l, 0.0, 1.0) * 100.0).to_u64()
+    "hsl(${h_deg}, ${s_pct}%, ${l_pct}%)"
+}
+
+/// Converts linear sRGB `[0, 1]^3` to OKLCH `(L in [0, 1], C >= 0, H in [0, 360))`
+/// using Björn Ottosson's exact Oklab matrices matching `pkg/color`.
+priv fn linear_srgb_to_oklch(lr: f64, lg: f64, lb: f64) -> (f64, f64, f64) {
+    let l_ = std.f64.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb)
+    let m_ = std.f64.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb)
+    let s_ = std.f64.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb)
+    let okl = std.f64.clamp(0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_, 0.0, 1.0)
+    let oka = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    let okb = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    let okc = std.f64.hypot(oka, okb)
+    if okc < 1e-7 {
+        return (okl, 0.0, 0.0)
+    }
+    let deg = std.f64.atan2(okb, oka) * (180.0 / std.f64.PI)
+    let okh = std.f64.rem_euclid(deg, 360.0)
+    (okl, okc, okh)
+}
+
+priv fn oklab_to_linear_srgb(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let l_ = l + 0.3963377774 * a + 0.2158037573 * b
+    let m_ = l - 0.1055613458 * a - 0.0638541728 * b
+    let s_ = l - 0.0894841775 * a - 1.2914855480 * b
+    let x = l_ * l_ * l_
+    let y = m_ * m_ * m_
+    let z = s_ * s_ * s_
+    (
+        4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z,
+        -1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z,
+        -0.0041960863 * x - 0.7034186147 * y + 1.7076147010 * z,
+    )
+}
+
+priv fn in_srgb_gamut(r: f64, g: f64, b: f64) -> bool {
+    let eps = 1e-6
+    r >= -eps && r <= 1.0 + eps && g >= -eps && g <= 1.0 + eps && b >= -eps && b <= 1.0 + eps
+}
+
+/// Maps OKLCH `(l, chroma, hue_deg)` into sRGB by preserving `l` and `hue_deg` while binary-searching
+/// the largest in-gamut chroma when needed.
+priv fn oklch_to_srgb_gamut_clamped(l: f64, chroma: f64, hue_deg: f64) -> Rgb8 {
+    let clamped_l = std.f64.clamp(l, 0.0, 1.0)
+    if clamped_l <= 0.0 { return Rgb8 { r: 0u8, g: 0u8, b: 0u8 } }
+    if clamped_l >= 1.0 { return PURE_WHITE }
+    let rad = hue_deg * (std.f64.PI / 180.0)
+    let (sh, ch) = std.f64.sin_cos(rad)
+    let c = if chroma < 0.0 { 0.0 } else { chroma }
+
+    let (r0, g0, b0) = oklab_to_linear_srgb(clamped_l, c * ch, c * sh)
+    if in_srgb_gamut(r0, g0, b0) {
+        return Rgb8 {
+            r: color.to_srgb_u8_f64(r0),
+            g: color.to_srgb_u8_f64(g0),
+            b: color.to_srgb_u8_f64(b0),
+        }
+    }
+
+    let lo = 0.0
+    let hi = c
+    for _step in 0u64..16u64 {
+        let mid = (lo + hi) * 0.5
+        let (rm, gm, bm) = oklab_to_linear_srgb(clamped_l, mid * ch, mid * sh)
+        if in_srgb_gamut(rm, gm, bm) {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let (rf, gf, bf) = oklab_to_linear_srgb(clamped_l, lo * ch, lo * sh)
+    Rgb8 {
+        r: color.to_srgb_u8_f64(rf),
+        g: color.to_srgb_u8_f64(gf),
+        b: color.to_srgb_u8_f64(bf),
+    }
+}
+
+priv fn unwrap_value_cursor(cur: std.json.Cursor) -> std.json.Cursor {
+    try {
+        cur.field("value")?
+    } catch {
+        std.json.Bad { .. } => cur
+    }
+}
+
+priv fn read_u64_setting(scope: std.json.Cursor, key: str, fallback: u64) -> u64 fails { std.json.Bad } {
+    let .Some(cur) = scope.opt_field(key)? else { return fallback }
+    let inner = unwrap_value_cursor(cur)
+    try {
+        inner.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+priv fn read_str_setting(scope: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let .Some(cur) = scope.opt_field(key)? else { return fallback.clone() }
+    let inner = unwrap_value_cursor(cur)
+    try {
+        inner.as_str()?
+    } catch {
+        std.json.Bad { .. } => fallback.clone()
+    }
+}

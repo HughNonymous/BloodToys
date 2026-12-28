@@ -1,0 +1,469 @@
+/// Unit tests and `pkg/verify` property proofs for the Peek instant preview engine.
+namespace bloodtoys.color_peek
+
+priv fn make_synthetic_png(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let pixels = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 255u8)
+    for i in 0u64..(w.to_u64() * h.to_u64()) {
+        pixels[i * 4u64] = r
+        pixels[i * 4u64 + 1u64] = g
+        pixels[i * 4u64 + 2u64] = b
+        pixels[i * 4u64 + 3u64] = 255u8
+    }
+    let img = image.Image { w, h, pixels }
+    try { image.png_encode(img)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => []
+    }
+}
+
+priv fn make_synthetic_flac(sample_rate: u32, channels: u8, frames: u64, amplitude: i16) -> Vec<u8> {
+    let fmt = flac.Format { sample_rate, channels, bits_per_sample: 16u8 }
+    let pcm = std.bytes.Bytes.with_capacity(frames * channels.to_u64() * 2u64)
+    for f in 0u64..frames {
+        let phase = (f.to_f64() * 440.0 * std.f64.TAU) / sample_rate.to_f64()
+        let v = std.f64.round(std.f64.sin(phase) * amplitude.to_f64()).to_i16()
+        for _c in 0u8..channels {
+            pcm.push_u16_le(v.to_u16())
+        }
+    }
+    try { flac.encode(fmt, pcm.view_of())? } catch {
+        flac.Error.Truncated
+        | flac.Error.Malformed
+        | flac.Error.ChecksumMismatch
+        | flac.Error.Unsupported
+        | flac.Error.OutputTooLarge
+        | flac.Error.InvalidInput => []
+    }
+}
+
+/// Inserts a valid RFC 9639 VORBIS_COMMENT metadata block after STREAMINFO in a single-block FLAC stream.
+priv fn inject_vorbis_comments(raw_flac: [u8], title: str, artist: str, album: str) -> Vec<u8> {
+    if raw_flac.len() < 42u64 { return [] }
+    let vc = std.bytes.Bytes.new()
+    let vendor = "BloodToysTest"
+    vc.push_u32_le(vendor.len().to_u32())
+    vc.push_str(vendor)
+    vc.push_u32_le(3u32)
+    let t_line = "TITLE=${title}"
+    let a_line = "ARTIST=${artist}"
+    let al_line = "ALBUM=${album}"
+    vc.push_u32_le(t_line.len().to_u32())
+    vc.push_str(t_line)
+    vc.push_u32_le(a_line.len().to_u32())
+    vc.push_str(a_line)
+    vc.push_u32_le(al_line.len().to_u32())
+    vc.push_str(al_line)
+
+    let out = std.bytes.Bytes.with_capacity(raw_flac.len() + vc.len() + 4u64)
+    // Copy `fLaC` magic + STREAMINFO header with `is_last` bit cleared.
+    out.push_bytes(raw_flac[0u64..4u64])
+    out.push_byte(raw_flac[4u64] & 0x7Fu8)
+    out.push_bytes(raw_flac[5u64..42u64])
+    // Append final VORBIS_COMMENT block (0x80 | 4 = 0x84).
+    out.push_byte(0x84u8)
+    out.push_u24_be(vc.len().to_u32())
+    out.push_bytes(vc.view_of())
+    // Copy audio frames unchanged.
+    out.push_bytes(raw_flac[42u64..raw_flac.len()])
+    out.into_vec()
+}
+
+test "classify_file handles magic bytes, extensions, SVG sniffing, and binary fallback" {
+    let png = make_synthetic_png(4u32, 4u32, 76u8, 201u8, 240u8)
+    assert classify_file("renamed.bin", png.view_of()) == .Image
+    assert classify_file("photo.JPG", []) == .Image
+    assert classify_file("anim.webp", []) == .Image
+
+    // Text starting with "BM" must NOT false-trigger BMP magic.
+    assert classify_file("notes.txt", std.bytes.of_str("BMI report: 22.4").view_of()) == .PlainText
+
+    // SVG by extension and by XML sniffing without extension.
+    assert classify_file("icon.svg", []) == .Svg
+    let svg_raw = std.bytes.of_str("  <svg viewBox=\"0 0 16 16\"></svg>")
+    assert classify_file("snippet", svg_raw.view_of()) == .Svg
+
+    // Markdown, Code, FLAC, PlainText, BinaryInfo.
+    assert classify_file("README.md", []) == .Markdown
+    assert classify_file("src/main.blood", []) == .Code { lang: "blood" }
+    assert classify_file("lib.rs", []) == .Code { lang: "rust" }
+    assert classify_file("settings.JSON", []) == .Code { lang: "json" }
+    let flac_bytes = make_synthetic_flac(44100u32, 1u8, 256u64, 10000i16)
+    assert classify_file("audio.dat", flac_bytes.view_of()) == .FlacAudio
+    assert classify_file("plain.txt", std.bytes.of_str("hello world\n").view_of()) == .PlainText
+    assert classify_file("blob", [0x00u8, 0xFFu8, 0x10u8, 0x80u8]) == .BinaryInfo
+    assert classify_file("tool.exe", [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]) == .BinaryInfo
+}
+
+test "build_preview decodes and aspect-fits synthetic PNG images" {
+    let png = make_synthetic_png(64u32, 32u32, 76u8, 201u8, 240u8)
+    assert !png.is_empty()
+
+    // Within max_preview_dim: keeps original dimensions.
+    let full = build_preview("banner.png", png.view_of(), 1280u32)
+    match full {
+        .ImagePreview { rgba, width, height, orig_width, orig_height, format_label } => {
+            assert width == 64u32
+            assert height == 32u32
+            assert orig_width == 64u32
+            assert orig_height == 32u32
+            assert format_label == "PNG"
+            assert rgba.len() == 64u64 * 32u64 * 4u64
+            assert rgba[0u64] == 76u8
+            assert rgba[1u64] == 201u8
+            assert rgba[2u64] == 240u8
+            assert rgba[3u64] == 255u8
+        },
+        _ => assert false,
+    }
+
+    // Exceeds max_preview_dim: downscales preserving 2:1 aspect ratio.
+    let fit = build_preview("banner.png", png.view_of(), 16u32)
+    match fit {
+        .ImagePreview { rgba, width, height, orig_width, orig_height, format_label } => {
+            assert width == 16u32
+            assert height == 8u32
+            assert orig_width == 64u32
+            assert orig_height == 32u32
+            assert format_label == "PNG"
+            assert rgba.len() == 16u64 * 8u64 * 4u64
+        },
+        _ => assert false,
+    }
+
+    // Verify JPEG, GIF, and BMP formats decode cleanly as well.
+    let small_img = image.Image { w: 8u32, h: 8u32, pixels: Vec.filled<u8>(8u64 * 8u64 * 4u64, 255u8) }
+    let jpg = try { image.jpeg_encode(small_img, 90u32)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => []
+    }
+    assert !jpg.is_empty()
+    match build_preview("photo.jpg", jpg.view_of(), 1280u32) {
+        .ImagePreview { width, height, format_label, .. } => {
+            assert width == 8u32 && height == 8u32 && format_label == "JPEG"
+        },
+        _ => assert false,
+    }
+    let small_img2 = image.Image { w: 8u32, h: 6u32, pixels: Vec.filled<u8>(8u64 * 6u64 * 4u64, 255u8) }
+    let gif = try { image.gif_encode(small_img2)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => []
+    }
+    assert !gif.is_empty()
+    match build_preview("anim.gif", gif.view_of(), 1280u32) {
+        .ImagePreview { width, height, format_label, .. } => {
+            assert width == 8u32 && height == 6u32 && format_label == "GIF"
+        },
+        _ => assert false,
+    }
+    let bmp = try { image.bmp_encode(small_img2)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => []
+    }
+    assert !bmp.is_empty()
+    match build_preview("icon.bmp", bmp.view_of(), 1280u32) {
+        .ImagePreview { width, height, format_label, .. } => {
+            assert width == 8u32 && height == 6u32 && format_label == "BMP"
+        },
+        _ => assert false,
+    }
+}
+
+test "build_preview rasterizes SVG with aspect-fit and viewBox metadata" {
+    let svg_doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\" viewBox=\"0 0 100 50\"><rect x=\"0\" y=\"0\" width=\"100\" height=\"50\" fill=\"#4CC9F0\"/></svg>"
+    let bytes = std.bytes.of_str(svg_doc)
+    let preview = build_preview("badge.svg", bytes.view_of(), 40u32)
+    match preview {
+        .SvgPreview { rgba, width, height, viewbox_label } => {
+            assert width == 40u32
+            assert height == 20u32
+            assert viewbox_label == "0 0 100 50"
+            assert rgba.len() == 40u64 * 20u64 * 4u64
+            let center = (10u64 * 40u64 + 20u64) * 4u64
+            assert rgba[center] == 76u8
+            assert rgba[center + 1u64] == 201u8
+            assert rgba[center + 2u64] == 240u8
+            assert rgba[center + 3u64] == 255u8
+        },
+        _ => assert false,
+    }
+}
+
+test "build_preview extracts Markdown title, headings, plain lines, and word count" {
+    let doc = "# BloodToys Peek\n\nFast **native** file previews with `pkg/md`.\n\n## Features\n\n- [x] Images\n- [ ] Audio\n\n| Format | Engine |\n| --- | --- |\n| PNG | image |\n"
+    let bytes = std.bytes.of_str(doc)
+    let preview = build_preview("notes.md", bytes.view_of(), 1280u32)
+    match preview {
+        .MarkdownPreview { title, plain_lines, heading_count, word_count } => {
+            assert title == "BloodToys Peek"
+            assert heading_count == 2u32
+            assert word_count >= 12u32
+            assert !plain_lines.is_empty()
+            assert plain_lines[0u64] == "BloodToys Peek"
+        },
+        _ => assert false,
+    }
+}
+
+test "build_preview highlights Blood, Rust, and JSON code and caps long files" {
+    let blood_src = "pub fn main() -> u8 {\n    let x = 42\n    x.to_u8()\n}\n"
+    let blood_prev = build_preview("main.blood", std.bytes.of_str(blood_src).view_of(), 1280u32)
+    match blood_prev {
+        .CodePreview { language, lines, total_lines, truncated } => {
+            assert language == "blood"
+            assert total_lines == 4u32
+            assert !truncated
+            assert lines.len() == 4u64
+            assert lines[0u64].line_number == 1u32
+            let saw_keyword = false
+            let saw_number = false
+            for line in lines {
+                for sp in line.spans {
+                    if sp.kind == .Keyword { saw_keyword = true }
+                    if sp.kind == .Number { saw_number = true }
+                }
+            }
+            assert saw_keyword
+            assert saw_number
+        },
+        _ => assert false,
+    }
+
+    let rust_src = "fn double(n: i32) -> i32 { n * 2 }\n"
+    let rust_prev = build_preview("math.rs", std.bytes.of_str(rust_src).view_of(), 1280u32)
+    match rust_prev {
+        .CodePreview { language, lines, total_lines, truncated } => {
+            assert language == "rust"
+            assert total_lines == 1u32
+            assert !truncated
+            let rebuilt = std.text.Builder.new()
+            for sp in lines[0u64].spans {
+                rebuilt.push_str(sp.text)
+            }
+            assert rebuilt.finish() == "fn double(n: i32) -> i32 { n * 2 }"
+        },
+        _ => assert false,
+    }
+
+    let json_src = "{\"theme\": \"oled\", \"count\": 15}\n"
+    let json_prev = build_preview("config.json", std.bytes.of_str(json_src).view_of(), 1280u32)
+    match json_prev {
+        .CodePreview { language, lines, .. } => {
+            assert language == "json"
+            assert lines.len() == 1u64
+        },
+        _ => assert false,
+    }
+
+    // Verify 400-line truncation cap.
+    let big = std.text.Builder.new()
+    for i in 0u64..425u64 {
+        big.push_str("let v = ${i}\n")
+    }
+    let big_str = big.finish()
+    let capped = build_preview("big.blood", std.bytes.of_str(big_str).view_of(), 1280u32)
+    match capped {
+        .CodePreview { lines, total_lines, truncated, .. } => {
+            assert total_lines == 425u32
+            assert lines.len() == PEEK_MAX_PREVIEW_LINES
+            assert truncated
+        },
+        _ => assert false,
+    }
+}
+
+test "build_preview decodes synthetic FLAC audio, Vorbis tags, and 96-bar waveform" {
+    let raw_flac = make_synthetic_flac(44100u32, 2u8, 4410u64, 16000i16)
+    assert !raw_flac.is_empty()
+    let tagged = inject_vorbis_comments(raw_flac.view_of(), "OLED Pulse", "Synth Lab", "Night Suite")
+    assert !tagged.is_empty()
+
+    let preview = build_preview("track.flac", tagged.view_of(), 1280u32)
+    match preview {
+        .FlacPreview {
+            sample_rate,
+            channels,
+            bits_per_sample,
+            total_samples,
+            duration_ms,
+            title,
+            artist,
+            album,
+            waveform_peaks,
+        } => {
+            assert sample_rate == 44100u32
+            assert channels == 2u8
+            assert bits_per_sample == 16u8
+            assert total_samples == 4410u64
+            assert duration_ms == 100u64
+            assert title == "OLED Pulse"
+            assert artist == "Synth Lab"
+            assert album == "Night Suite"
+            assert waveform_peaks.len() == FLAC_WAVEFORM_BARS
+            let max_peak = 0.0f32
+            for p in waveform_peaks {
+                assert p >= 0.0f32 && p <= 1.0f32
+                if p > max_peak { max_peak = p }
+            }
+            assert max_peak >= 0.99f32
+        },
+        _ => assert false,
+    }
+
+    // Silent FLAC produces all-zero waveform bars without division-by-zero.
+    let silent = make_synthetic_flac(48000u32, 1u8, 480u64, 0i16)
+    let silent_prev = build_preview("silence.flac", silent.view_of(), 1280u32)
+    match silent_prev {
+        .FlacPreview { duration_ms, waveform_peaks, .. } => {
+            assert duration_ms == 10u64
+            assert waveform_peaks.len() == FLAC_WAVEFORM_BARS
+            for p in waveform_peaks {
+                assert p == 0.0f32
+            }
+        },
+        _ => assert false,
+    }
+
+    // ID3v2-prefixed FLAC stream strips header cleanly and decodes.
+    let id3_wrapped = std.bytes.Bytes.new()
+    id3_wrapped.push_bytes(b"ID3")
+    id3_wrapped.push_byte(3u8)
+    id3_wrapped.push_byte(0u8)
+    id3_wrapped.push_byte(0u8)
+    id3_wrapped.push_byte(0u8)
+    id3_wrapped.push_byte(0u8)
+    id3_wrapped.push_byte(0u8)
+    id3_wrapped.push_byte(4u8)
+    id3_wrapped.push_bytes(b"TEST")
+    id3_wrapped.push_bytes(tagged.view_of())
+    let id3_vec = id3_wrapped.into_vec()
+    assert classify_file("wrapped.bin", id3_vec.view_of()) == .FlacAudio
+    match build_preview("wrapped.flac", id3_vec.view_of(), 1280u32) {
+        .FlacPreview { title, artist, album, sample_rate, .. } => {
+            assert sample_rate == 44100u32
+            assert title == "OLED Pulse"
+            assert artist == "Synth Lab"
+            assert album == "Night Suite"
+        },
+        _ => assert false,
+    }
+}
+
+test "build_preview handles plain text and degrades corrupt or binary files gracefully" {
+    let txt = "line one\r\nline two\nline three"
+    let tp = build_preview("readme.txt", std.bytes.of_str(txt).view_of(), 1280u32)
+    match tp {
+        .TextPreview { lines, total_lines, truncated } => {
+            assert total_lines == 3u32
+            assert !truncated
+            assert lines[0u64] == "line one"
+            assert lines[1u64] == "line two"
+            assert lines[2u64] == "line three"
+        },
+        _ => assert false,
+    }
+
+    // Corrupt PNG, SVG, FLAC, and binary executable degrade to BinaryPreview.
+    let bad_png = build_preview("broken.png", [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0xFFu8], 512u32)
+    assert bad_png is .BinaryPreview { .. }
+
+    let bad_svg = build_preview("broken.svg", std.bytes.of_str("not actually svg data").view_of(), 512u32)
+    assert bad_svg is .BinaryPreview { .. }
+
+    let bad_flac = build_preview("broken.flac", [0x66u8, 0x4Cu8, 0x61u8, 0x43u8, 0xFFu8, 0x00u8], 512u32)
+    assert bad_flac is .BinaryPreview { .. }
+
+    let exe = build_preview("app.exe", [0x4Du8, 0x5Au8, 0x90u8, 0x00u8, 0x03u8, 0x00u8], 512u32)
+    match exe {
+        .BinaryPreview { byte_len, hex_head, magic_label } => {
+            assert byte_len == 6u64
+            assert magic_label == "Windows PE/EXE"
+            assert hex_head.len() == 1u64
+            assert hex_head[0u64].starts_with("0000: 4D 5A 90 00 03 00")
+        },
+        _ => assert false,
+    }
+}
+
+test "verify: classify_file and build_preview never trap on arbitrary or truncated bytes" {
+    let valid_png = make_synthetic_png(12u32, 10u32, 200u8, 80u8, 40u8)
+    let valid_svg = std.bytes.of_str("<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"10\" fill=\"#FF0000\"/></svg>")
+    let valid_flac = make_synthetic_flac(22050u32, 1u8, 256u64, 8000i16)
+    let names: [str; 8] = [
+        "sample.png",
+        "vector.svg",
+        "notes.md",
+        "code.blood",
+        "track.flac",
+        "plain.txt",
+        "blob.bin",
+        "noext",
+    ]
+
+    verify.property(verify.TrialOptions { trials: 350u64, name: "peek_no_trap_arbitrary_and_truncated" }) { mut t =>
+        let name = names[t.pick(8u64)]
+        let mode = t.pick(5u64)
+        let max_dim = t.uint_span(0u64, 64u64).to_u32()
+        let eff_max = if max_dim == 0u32 { DEFAULT_MAX_PREVIEW_DIM } else { max_dim }
+
+        let payload: Vec<u8> = if mode == 0u64 {
+            t.bytes(160u64)
+        } else if mode == 1u64 && !valid_png.is_empty() {
+            let cut = t.uint_span(0u64, valid_png.len())
+            let part: Vec<u8> = Vec.with_capacity<u8>(cut)
+            for i in 0u64..cut { part.push(valid_png[i]) }
+            part
+        } else if mode == 2u64 {
+            let cut = t.uint_span(0u64, valid_svg.len())
+            let part: Vec<u8> = Vec.with_capacity<u8>(cut)
+            for i in 0u64..cut { part.push(valid_svg[i]) }
+            part
+        } else if mode == 3u64 && !valid_flac.is_empty() {
+            let cut = t.uint_span(0u64, valid_flac.len())
+            let part: Vec<u8> = Vec.with_capacity<u8>(cut)
+            for i in 0u64..cut { part.push(valid_flac[i]) }
+            part
+        } else {
+            // Mutated valid header + random tail to exercise error paths inside decoders.
+            let raw = t.bytes(80u64)
+            let mut_buf: Vec<u8> = []
+            let prefix_pick = t.pick(4u64)
+            if prefix_pick == 0u64 {
+                for b in b"\x89PNG\r\n\x1a\n" { mut_buf.push(b) }
+            } else if prefix_pick == 1u64 {
+                for b in b"fLaC" { mut_buf.push(b) }
+            } else if prefix_pick == 2u64 {
+                for b in b"<svg viewBox=\"0 0 10 10\">" { mut_buf.push(b) }
+            } else {
+                for b in b"ID3\x03\x00\x00\x00\x00\x00\x04" { mut_buf.push(b) }
+            }
+            for b in raw { mut_buf.push(b) }
+            mut_buf
+        }
+
+        let _kind = classify_file(name, payload.view_of())
+        let preview = build_preview(name, payload.view_of(), max_dim)
+        match preview {
+            .ImagePreview { rgba, width, height, .. } => {
+                width >= 1u32
+                    && height >= 1u32
+                    && width <= eff_max
+                    && height <= eff_max
+                    && rgba.len() == width.to_u64() * height.to_u64() * 4u64
+            },
+            .SvgPreview { rgba, width, height, .. } => {
+                width >= 1u32
+                    && height >= 1u32
+                    && width <= eff_max
+                    && height <= eff_max
+                    && rgba.len() == width.to_u64() * height.to_u64() * 4u64
+            },
+            .MarkdownPreview { plain_lines, .. } => plain_lines.len() <= PEEK_MAX_PREVIEW_LINES,
+            .CodePreview { lines, .. } => lines.len() <= PEEK_MAX_PREVIEW_LINES,
+            .FlacPreview { waveform_peaks, .. } => {
+                if waveform_peaks.len() != FLAC_WAVEFORM_BARS { return false }
+                for p in waveform_peaks {
+                    if !(p >= 0.0f32 && p <= 1.0f32) { return false }
+                }
+                true
+            },
+            .TextPreview { lines, .. } => lines.len() <= PEEK_MAX_PREVIEW_LINES,
+            .BinaryPreview { byte_len, .. } => byte_len == payload.len(),
+        }
+    }
+}

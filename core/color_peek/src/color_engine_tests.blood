@@ -1,0 +1,308 @@
+/// Unit tests and `pkg/verify` property proofs for the ColorPicker engine.
+namespace bloodtoys.color_peek
+
+test "analyze_color matches reference white, black, red, cyan, and OLED dark" {
+    let white = analyze_color(PURE_WHITE)
+    assert white.hex_upper == "#FFFFFF"
+    assert white.hex_lower == "#ffffff"
+    assert white.hex_int == "0xFFFFFFFF"
+    assert white.rgb_css == "rgb(255, 255, 255)"
+    assert white.hsl_css == "hsl(0, 0%, 100%)"
+    assert white.linear_srgb_css == "color(srgb-linear 1.000 1.000 1.000)"
+    assert white.display_p3_css == "color(display-p3 1.000 1.000 1.000)"
+    assert white.acescg_css == "acescg(1.000, 1.000, 1.000)"
+    assert (white.oklch_l - 1.0).abs() < 1e-4
+    assert white.oklch_c == 0.0
+    assert white.oklch_h == 0.0
+    assert (white.relative_luminance - 1.0).abs() < 1e-5
+    assert (white.wcag_on_white.ratio - 1.0).abs() < 1e-5
+    assert !white.wcag_on_white.aa_large
+    assert white.wcag_on_oled_dark.ratio > 19.0
+    assert white.wcag_on_oled_dark.aaa_normal
+
+    let black = analyze_color(Rgb8.new(0u8, 0u8, 0u8))
+    assert black.hex_upper == "#000000"
+    assert black.hex_lower == "#000000"
+    assert black.hex_int == "0xFF000000"
+    assert black.rgb_css == "rgb(0, 0, 0)"
+    assert black.hsl_css == "hsl(0, 0%, 0%)"
+    assert black.linear_srgb_css == "color(srgb-linear 0.000 0.000 0.000)"
+    assert black.display_p3_css == "color(display-p3 0.000 0.000 0.000)"
+    assert black.acescg_css == "acescg(0.000, 0.000, 0.000)"
+    assert black.oklch_l == 0.0
+    assert black.oklch_c == 0.0
+    assert black.relative_luminance == 0.0
+    assert (black.wcag_on_white.ratio - 21.0).abs() < 1e-4
+    assert black.wcag_on_white.aaa_normal
+    assert !black.wcag_on_oled_dark.aa_large
+
+    let red = analyze_color(Rgb8.new(255u8, 0u8, 0u8))
+    assert red.hex_upper == "#FF0000"
+    assert red.hsl_css == "hsl(0, 100%, 50%)"
+    assert red.linear_srgb_css == "color(srgb-linear 1.000 0.000 0.000)"
+    assert (red.relative_luminance - 0.2126).abs() < 1e-4
+    assert red.oklch_l > 0.62 && red.oklch_l < 0.64
+    assert red.oklch_c > 0.25 && red.oklch_c < 0.27
+    assert red.oklch_h > 28.0 && red.oklch_h < 31.0
+    assert red.display_p3_css == "color(display-p3 0.917 0.200 0.139)"
+    assert red.acescg_css == "acescg(0.613, 0.070, 0.021)"
+
+    let cyan = analyze_color(Rgb8.new(76u8, 201u8, 240u8))
+    assert cyan.hex_upper == "#4CC9F0"
+    assert cyan.hex_lower == "#4cc9f0"
+    assert cyan.hex_int == "0xFF4CC9F0"
+    assert cyan.rgb_css == "rgb(76, 201, 240)"
+    assert cyan.hsl_css == "hsl(194, 85%, 62%)"
+    assert cyan.linear_srgb_css == "color(srgb-linear 0.072 0.584 0.871)"
+    assert cyan.oklch_css.starts_with("oklch(")
+    assert cyan.wcag_on_oled_dark.aa_normal
+    assert cyan.wcag_on_oled_dark.aaa_normal
+    assert !cyan.wcag_on_white.aa_normal
+
+    // Round-trip formatted oklch_css back through pkg/color's CSS parser.
+    let parsed_ok = color.parse_oklch(std.bytes.of_str(cyan.oklch_css).view_of())
+    assert parsed_ok is .Some(_)
+    if parsed_ok is .Some(packed) {
+        let rt_r = ((packed >> 24u32) & 0xFFu32).to_i64()
+        let rt_g = ((packed >> 16u32) & 0xFFu32).to_i64()
+        let rt_b = ((packed >> 8u32) & 0xFFu32).to_i64()
+        assert std.num.max<i64>(rt_r - 76i64, 76i64 - rt_r) <= 2i64
+        assert std.num.max<i64>(rt_g - 201i64, 201i64 - rt_g) <= 2i64
+        assert std.num.max<i64>(rt_b - 240i64, 240i64 - rt_b) <= 2i64
+    }
+
+    let oled = ColorReadout.from_rgb8(OLED_DARK)
+    assert oled.hex_upper == "#090A0D"
+    assert (oled.wcag_on_oled_dark.ratio - 1.0).abs() < 1e-9
+    assert oled.wcag_on_white.aaa_normal
+}
+
+test "shade_strip centers exact base color with monotonic perceptual lightness" {
+    let cyan = Rgb8.new(76u8, 201u8, 240u8)
+    let strip = shade_strip(cyan)
+    assert strip.len() == 5u64
+    assert strip[2u64] == cyan
+
+    let l0 = analyze_color(strip[0u64]).oklch_l
+    let l1 = analyze_color(strip[1u64]).oklch_l
+    let l2 = analyze_color(strip[2u64]).oklch_l
+    let l3 = analyze_color(strip[3u64]).oklch_l
+    let l4 = analyze_color(strip[4u64]).oklch_l
+    assert l0 < l1
+    assert l1 < l2
+    assert l2 < l3
+    assert l3 < l4
+
+    // Extremes remain valid and preserve exact center color.
+    let black = Rgb8.new(0u8, 0u8, 0u8)
+    let dark_strip = shade_strip(black)
+    assert dark_strip.len() == 5u64
+    assert dark_strip[2u64] == black
+    assert analyze_color(dark_strip[4u64]).oklch_l > analyze_color(dark_strip[2u64]).oklch_l
+
+    let white_strip = shade_strip(PURE_WHITE)
+    assert white_strip.len() == 5u64
+    assert white_strip[2u64] == PURE_WHITE
+    assert analyze_color(white_strip[0u64]).oklch_l < analyze_color(white_strip[2u64]).oklch_l
+}
+
+test "ColorHistory deduplicates, moves re-picked color to front, and enforces capacity" {
+    let h = ColorHistory.with_capacity(3u64)
+    let c1 = Rgb8.new(10u8, 20u8, 30u8)
+    let c2 = Rgb8.new(40u8, 50u8, 60u8)
+    let c3 = Rgb8.new(70u8, 80u8, 90u8)
+    let c4 = Rgb8.new(100u8, 110u8, 120u8)
+
+    h.push(c1)
+    h.push(c2)
+    h.push(c3)
+    assert h.len() == 3u64
+    assert h.most_recent() == .Some(c3)
+
+    // Re-pick oldest color -> moves to front, no duplicate added.
+    h.push(c1)
+    assert h.len() == 3u64
+    assert h.items[0u64] == c1
+    assert h.items[1u64] == c3
+    assert h.items[2u64] == c2
+
+    // Exceed capacity -> oldest (c2) evicted.
+    h.push(c4)
+    assert h.len() == 3u64
+    assert h.items[0u64] == c4
+    assert h.items[1u64] == c1
+    assert h.items[2u64] == c3
+    assert !h.contains(c2)
+
+    h.set_capacity(2u64)
+    assert h.len() == 2u64
+    assert h.items[0u64] == c4
+    assert h.items[1u64] == c1
+
+    h.clear()
+    assert h.is_empty()
+    assert h.most_recent() == .None
+}
+
+test "import_powertoys_color_settings parses nested, wrapped, and malformed JSON" {
+    let pt_json = r##"{
+        "name": "ColorPicker",
+        "version": "1.0",
+        "properties": {
+            "copiedcolorrepresentation": "HEX",
+            "colorhistorylimit": 5,
+            "colorhistory": [
+                "255|76|201|240",
+                "255|9|10|13",
+                "#4CC9F0",
+                "0xFFFF0000",
+                "invalid-entry"
+            ]
+        }
+    }"##
+    let imported = import_powertoys_color_settings(pt_json)
+    assert imported.valid
+    assert imported.history_limit == 5u64
+    assert imported.copied_representation == "HEX"
+    // Index 0 in PowerToys is newest; duplicate `#4CC9F0` collapses into index 0.
+    assert imported.history.len() == 3u64
+    assert imported.history.items[0u64] == Rgb8.new(76u8, 201u8, 240u8)
+    assert imported.history.items[1u64] == Rgb8.new(9u8, 10u8, 13u8)
+    assert imported.history.items[2u64] == Rgb8.new(255u8, 0u8, 0u8)
+
+    // Also support top-level fields with PowerToys `{ "value": ... }` wrappers.
+    let wrapped_json = r##"{
+        "copiedcolorrepresentation": { "value": "OKLCH" },
+        "colorhistorylimit": { "value": 2 },
+        "colorhistory": ["rgb(1, 2, 3)", "#040506", "070809"]
+    }"##
+    let wrapped = import_powertoys_color_settings(wrapped_json)
+    assert wrapped.valid
+    assert wrapped.history_limit == 2u64
+    assert wrapped.copied_representation == "OKLCH"
+    assert wrapped.history.len() == 2u64
+    assert wrapped.history.items[0u64] == Rgb8.new(1u8, 2u8, 3u8)
+    assert wrapped.history.items[1u64] == Rgb8.new(4u8, 5u8, 6u8)
+
+    // Malformed JSON degrades cleanly without trapping.
+    let broken = import_powertoys_color_settings("{not valid json")
+    assert !broken.valid
+    assert broken.history.is_empty()
+    assert broken.history_limit == DEFAULT_HISTORY_CAPACITY
+}
+
+test "LoupeGrid converts BGRA capture to 195x195 RGBA8 and handles edges safely" {
+    let w = 20u32
+    let h = 20u32
+    let bgra = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            // BGRA layout: B = 200 - y, G = 50 + x, R = 10 + x * 5, A = 128
+            bgra[off] = (200u32 - y).to_u8()
+            bgra[off + 1u64] = (50u32 + x).to_u8()
+            bgra[off + 2u64] = (10u32 + x * 5u32).to_u8()
+            bgra[off + 3u64] = 128u8
+        }
+    }
+
+    let grid = build_default_loupe(bgra.view_of(), w, h, 10i32, 10i32)
+    assert grid.cells_wide == 15u32
+    assert grid.cells_high == 15u32
+    assert grid.cell_scale == 13u32
+    assert grid.texture_width == 195u32
+    assert grid.texture_height == 195u32
+    assert grid.rgba.len() == 195u64 * 195u64 * 4u64
+    // Center pixel at (10, 10): R = 60, G = 60, B = 190
+    assert grid.center_color == Rgb8.new(60u8, 60u8, 190u8)
+
+    // Verify top-left cell (source 3, 3): R = 25, G = 53, B = 197, A = 255
+    assert grid.rgba[0u64] == 25u8
+    assert grid.rgba[1u64] == 53u8
+    assert grid.rgba[2u64] == 197u8
+    assert grid.rgba[3u64] == 255u8
+
+    // Verify reticle overlay writes high-contrast border around center cell without altering its interior.
+    grid.overlay_center_reticle()
+    let cx = 7u64 * 13u64
+    let cy = 7u64 * 13u64
+    let border_off = (cy * 195u64 + cx) * 4u64
+    let inner_off = ((cy + 6u64) * 195u64 + (cx + 6u64)) * 4u64
+    assert grid.rgba[border_off] != 60u8
+    assert grid.rgba[inner_off] == 60u8
+    assert grid.rgba[inner_off + 1u64] == 60u8
+    assert grid.rgba[inner_off + 2u64] == 190u8
+
+    // Out-of-bounds corner & empty capture fall back cleanly to OLED_DARK.
+    let corner = build_loupe_grid(bgra.view_of(), w, h, 0i32, 0i32, 5u32, 4u32)
+    assert corner.texture_width == 20u32
+    assert corner.rgba[0u64] == OLED_DARK.r
+    assert corner.rgba[1u64] == OLED_DARK.g
+    assert corner.rgba[2u64] == OLED_DARK.b
+    assert corner.center_color == Rgb8.new(10u8, 50u8, 200u8)
+
+    let empty_loupe = build_default_loupe([], 0u32, 0u32, -5i32, -5i32)
+    assert empty_loupe.center_color == OLED_DARK
+    assert empty_loupe.rgba.len() == 195u64 * 195u64 * 4u64
+}
+
+test "verify: WCAG contrast is symmetric and always within [1.0, 21.0]" {
+    verify.property(verify.TrialOptions { trials: 500u64, name: "wcag_contrast_bounds_symmetry" }) { mut t =>
+        let a = Rgb8.new(
+            t.uint_span(0u64, 255u64).to_u8(),
+            t.uint_span(0u64, 255u64).to_u8(),
+            t.uint_span(0u64, 255u64).to_u8(),
+        )
+        let b = Rgb8.new(
+            t.uint_span(0u64, 255u64).to_u8(),
+            t.uint_span(0u64, 255u64).to_u8(),
+            t.uint_span(0u64, 255u64).to_u8(),
+        )
+        let ab = contrast_between(a, b)
+        let ba = contrast_between(b, a)
+        let finite = std.f64.is_finite(ab.ratio)
+        let in_bounds = ab.ratio >= 1.0 && ab.ratio <= 21.000001
+        let symmetric = ab.ratio == ba.ratio
+            && ab.aa_normal == ba.aa_normal
+            && ab.aa_large == ba.aa_large
+            && ab.aaa_normal == ba.aaa_normal
+        let flags_ok = (ab.aa_large == (ab.ratio >= 3.0))
+            && (ab.aa_normal == (ab.ratio >= 4.5))
+            && (ab.aaa_normal == (ab.ratio >= 7.0))
+        finite && in_bounds && symmetric && flags_ok
+    }
+}
+
+test "verify: ColorHistory never exceeds capacity and has no duplicates" {
+    verify.property(verify.TrialOptions { trials: 300u64, name: "color_history_invariants" }) { mut t =>
+        let cap = t.uint_span(0u64, 24u64)
+        let h = ColorHistory.with_capacity(cap)
+        let ops = t.uint_span(1u64, 48u64)
+        for _step in 0u64..ops {
+            let action = t.pick(8u64)
+            if action == 0u64 {
+                cap = t.uint_span(0u64, 24u64)
+                h.set_capacity(cap)
+            } else {
+                // Draw from a small palette to exercise frequent re-picks and deduplication.
+                let c = Rgb8.new(
+                    (t.uint_span(0u64, 7u64) * 36u64).to_u8(),
+                    (t.uint_span(0u64, 7u64) * 36u64).to_u8(),
+                    (t.uint_span(0u64, 7u64) * 36u64).to_u8(),
+                )
+                h.push(c)
+                if cap > 0u64 && h.most_recent() != .Some(c) {
+                    return false
+                }
+            }
+            if h.len() > h.capacity { return false }
+            // Check pairwise uniqueness across the ring.
+            for i in 0u64..h.items.len() {
+                for j in (i + 1u64)..h.items.len() {
+                    if h.items[i] == h.items[j] { return false }
+                }
+            }
+        }
+        true
+    }
+}
