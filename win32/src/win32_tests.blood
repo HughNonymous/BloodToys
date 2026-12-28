@@ -51,6 +51,9 @@ test "repr(C) Win32 structs match Win64 x86_64 SDK sizes and alignments" {
 
     assert std.mem.size_of<WinU32Attr>() == 4u64
     assert std.mem.align_of<WinU32Attr>() == 4u64
+
+    assert std.mem.size_of<ProcessMemoryCounters>() == 72u64
+    assert std.mem.align_of<ProcessMemoryCounters>() == 8u64
 }
 
 test "UTF-16 wide string helpers round-trip ASCII, Unicode, and stop at NUL" {
@@ -167,6 +170,14 @@ test "read-only live Windows probes: monitors, cursor, WCA proc, screen capture,
                 assert monitors[0u64].work_area.h > 0
                 assert monitors[0u64].full_bounds.w >= monitors[0u64].work_area.w
                 assert monitors[0u64].full_bounds.h >= monitors[0u64].work_area.h
+                assert monitors[0u64].scale_milli >= 500u32 && monitors[0u64].scale_milli <= 4000u32
+
+                // Real process working set RAM probe via K32GetProcessMemoryInfo.
+                let ram_mb = try_current_process_working_set_mb()
+                assert ram_mb.is_some()
+                if ram_mb is .Some(mb) {
+                    assert mb >= 1u32
+                }
 
                 let opt_pt = try_get_cursor_pos()
                 assert opt_pt.is_some()
@@ -215,6 +226,10 @@ test "read-only live Windows probes: monitors, cursor, WCA proc, screen capture,
                 let _fs = is_fullscreen_game_active()
                 let _bs = is_battery_saver_active()
                 let _shift = is_shift_down()
+                let _lbtn = is_vk_down(VK_LBUTTON)
+                let _rbtn = is_vk_down(VK_RBUTTON)
+                let _ret = is_vk_down(VK_RETURN)
+                let _esc = is_vk_down(VK_ESCAPE)
                 let accent = get_system_accent_rgba()
                 assert (accent & 0xFFu32) != 0u32
             } else {
@@ -294,7 +309,7 @@ test "read-only live taskbar observation, PID identity guard, and dry-run safety
     }
 }
 
-test "non-blocking WinEventListener preserves WM_APP+1 and WM_QUIT, tracks Atomic drops, and tears down cleanly" {
+test "non-blocking WinEventListener uses bounded ring queue, tracks overflows, and tears down cleanly" {
     provide { Win32Sys } {
         if std.os.target() is .Windows {
             let listener = WinEventListener.install()
@@ -302,54 +317,42 @@ test "non-blocking WinEventListener preserves WM_APP+1 and WM_QUIT, tracks Atomi
             assert listener.is_active()
             assert listener.hook_count() == 2u64
             assert listener.owner_thread_id() == Win32Sys.get_current_thread_id()
-            assert listener.dropped_event_count() == 0u64
-            assert dropped_event_count() == 0u64
+            assert listener.overflow_event_count() == 0u64
+            assert !listener.take_overflow_flag()
 
-            let tid = Win32Sys.get_current_thread_id()
-            let ui_wake_msg: u32 = WM_APP + 1u32
-            // Queue WM_APP + 1 (Blood UI wake) AND WM_QUIT alongside our WM_APP_WINEVENT (0x8041).
-            assert Win32Sys.post_thread_message_w(tid, ui_wake_msg, 0xCAFEu64, 11i64) != 0
-            assert Win32Sys.post_thread_message_w(tid, WM_QUIT, 77u64, 0i64) != 0
-
+            // Dispatch filtered top-level window events directly into bounded ring queue.
             dispatch_win_event(EVENT_SYSTEM_FOREGROUND, 0x1234u64, OBJID_WINDOW, CHILDID_SELF)
             dispatch_win_event(EVENT_SYSTEM_FOREGROUND, 0x9999u64, 1i32, CHILDID_SELF)
 
-            // poll_events MUST dequeue ONLY WM_APP_WINEVENT (0x8041), leaving WM_APP+1 & WM_QUIT intact!
             let events = listener.poll_events(32u64)
             let saw_foreground = false
+            let saw_child = false
             for ev in events {
                 if ev == (DesktopEvent.WinEvent { kind: .ForegroundChanged, hwnd: 0x1234u64 }) {
                     saw_foreground = true
                 }
+                if ev == (DesktopEvent.WinEvent { kind: .ForegroundChanged, hwnd: 0x9999u64 }) {
+                    saw_child = true
+                }
             }
             assert saw_foreground
+            assert !saw_child
 
-            let wake_msg = WinMsg {}
-            assert Win32Sys.peek_message_w(mut wake_msg, HWND_THREAD_MESSAGES, ui_wake_msg, ui_wake_msg, PM_REMOVE) != 0
-            assert wake_msg.message == ui_wake_msg
-            assert wake_msg.w_param == 0xCAFEu64
+            // Overflow the 256-entry ring queue and verify explicit overflow counter & flag.
+            for i in 0u64..(WINEVENT_RING_CAP + 4u64) {
+                dispatch_win_event(EVENT_SYSTEM_FOREGROUND, 0x2000u64 + i, OBJID_WINDOW, CHILDID_SELF)
+            }
+            assert listener.overflow_event_count() >= 4u64
+            assert listener.take_overflow_flag()
+            assert !listener.take_overflow_flag()
+            let drained = listener.poll_events(WINEVENT_RING_CAP + 16u64)
+            assert drained.len() == WINEVENT_RING_CAP
 
-            let quit_msg = WinMsg {}
-            assert Win32Sys.peek_message_w(mut quit_msg, HWND_THREAD_MESSAGES, WM_QUIT, WM_QUIT, PM_REMOVE) != 0
-            assert quit_msg.message == WM_QUIT
-            assert quit_msg.w_param == 77u64
-
-            // Trigger a real PostThreadMessageW failure (invalid target TID) -> Atomic<u64> increments!
-            assert !dispatch_win_event_to_thread(
-                0xFFFF_FFFEu32,
-                EVENT_SYSTEM_FOREGROUND,
-                0x5678u64,
-                OBJID_WINDOW,
-                CHILDID_SELF,
-            )
-            assert listener.dropped_event_count() == 1u64
-            assert dropped_event_count() == 1u64
-
-            let removed = listener.uninstall()
+            let (removed, pub_ok) = listener.try_uninstall()
             assert removed == 2u64
+            assert pub_ok
+            assert listener.teardown_published()
             assert !listener.is_active()
-            assert listener.dropped_event_count() == 1u64
-            assert dropped_event_count() == 0u64
             assert listener.uninstall() == 0u64
         } else {
             let listener = WinEventListener.install()
@@ -444,6 +447,18 @@ test "execute_rename_plan swaps cycles safely, blocks overwrites, and rolls back
             let rep = execute_rename_steps(swap_steps.view_of())
             assert rep.succeeded
             assert rep.completed_steps == 3u64
+            assert rep.undo_steps_with_ids.len() == 3u64
+            assert std.sys.Fs.read(a_path)? == [66u8]
+            assert std.sys.Fs.read(b_path)? == [65u8]
+
+            // Identity-verified undo restores the cycle swap cleanly, then re-apply for subsequent steps.
+            let undo_rep = execute_undo_steps_with_ids(rep.undo_steps_with_ids.view_of())
+            assert undo_rep.succeeded
+            assert undo_rep.completed_steps == 3u64
+            assert std.sys.Fs.read(a_path)? == [65u8]
+            assert std.sys.Fs.read(b_path)? == [66u8]
+            let rep2 = execute_rename_steps(swap_steps.view_of())
+            assert rep2.succeeded
             assert std.sys.Fs.read(a_path)? == [66u8]
             assert std.sys.Fs.read(b_path)? == [65u8]
 
@@ -545,8 +560,10 @@ test "execute_rename_plan swaps cycles safely, blocks overwrites, and rolls back
             if captured_id != replaced_id {
                 let fake_exec: Vec<ExecutedRenameStep> = [
                     ExecutedRenameStep {
+                        dir: dir.clone()
                         from_name: "id_src.txt"
                         to_name: "id_dst.txt"
+                        is_staging: false
                         from_path: orig_src.clone()
                         to_path: moved_dst.clone()
                         file_id: captured_id
@@ -565,15 +582,19 @@ test "execute_rename_plan swaps cycles safely, blocks overwrites, and rolls back
     }
 }
 
-test "GlobalHotkeyRegistry initial state, owner thread binding, and safe empty teardown" {
+test "GlobalHotkeyRegistry refuses zero owner HWND, tracks owner thread, and tears down cleanly" {
     provide { Win32Sys } {
         let reg = GlobalHotkeyRegistry.new(0u64)
+        assert reg.owner_hwnd() == 0u64
         assert reg.active_count() == 0u64
         assert !reg.is_registered(HOTKEY_ID_LAUNCHER)
         assert !reg.unregister(HOTKEY_ID_LAUNCHER)
         assert reg.unregister_all() == 0u64
         if std.os.target() is .Windows {
             assert reg.owner_thread_id() == Win32Sys.get_current_thread_id()
+            let binding = bloodtoys.utilities.HotkeyConfig.for_preset(.SafeTest).launcher
+            assert reg.register(HOTKEY_ID_LAUNCHER, binding) == .Failed(ERROR_INVALID_WINDOW_HANDLE)
+            assert reg.active_count() == 0u64
         }
     }
 }
@@ -631,9 +652,8 @@ test "FolderWatch rejects zero roots, surfaces degraded partial roots, and close
 
 test "AlwaysOnTop identity checks, shell rejection, InvalidWindow, step_aot_toggle, and shutdown_unpin_registry" {
     provide { Win32Sys } {
-        assert !apply_aot_action_checked(.InvalidWindow, 1234u32, 0u64)
-        assert !apply_aot_action_checked(.Pin { hwnd: 0x1000u64 }, 0u32, 0u64)
         assert apply_aot_action_checked_status(.InvalidWindow, 1234u32, 0u64) == .Rejected
+        assert apply_aot_action_checked_status(.Pin { hwnd: 0x1000u64 }, 0u32, 0u64) == .Rejected
         assert apply_aot_action_checked_status(.Pin { hwnd: 0x1000u64 }, 0u32, 777u64) == .Rejected
         assert is_aot_protected_shell_class("Shell_TrayWnd")
         assert is_aot_protected_shell_class("Shell_SecondaryTrayWnd")
@@ -661,26 +681,31 @@ test "AlwaysOnTop identity checks, shell rejection, InvalidWindow, step_aot_togg
                 assert !tray_out.applied
                 assert tray_out.status == .Rejected
                 assert reg.is_empty()
-                assert !apply_aot_action_checked(.Pin { hwnd: tray.tray_hwnd }, tray.tray_pid, 0u64)
-                assert !apply_aot_action_checked(.Pin { hwnd: tray.tray_hwnd }, tray.tray_pid, 12345u64)
+                assert apply_aot_action_checked_status(.Pin { hwnd: tray.tray_hwnd }, tray.tray_pid, 0u64) == .Rejected
                 assert apply_aot_action_checked_status(
                     .Pin { hwnd: tray.tray_hwnd },
                     tray.tray_pid,
                     12345u64,
                 ) == .Rejected
-                assert !apply_aot_action_checked(
+                assert apply_aot_action_checked_status(
                     .Unpin { hwnd: tray.tray_hwnd, restore_notopmost: true },
                     tray.tray_pid,
                     0u64,
-                )
-                assert !apply_aot_action_checked(
+                ) == .Rejected
+                assert apply_aot_action_checked_status(
                     .Unpin { hwnd: tray.tray_hwnd, restore_notopmost: true },
                     tray.tray_pid,
                     12345u64,
-                )
+                ) == .Rejected
                 assert shutdown_unpin_identities([
                     WindowIdentity { hwnd: tray.tray_hwnd, pid: tray.tray_pid, generation: 0u64 },
                 ]) == 0u64
+                assert !snap_window_to_zone_checked(
+                    tray.tray_hwnd,
+                    tray.tray_pid,
+                    12345u64,
+                    bloodtoys.zones.Rect.new(0, 0, 800, 600),
+                )
             }
 
             // Per-HWND destruction epoch bumps monotonically, fails closed on null HWND, and evicts stale AoT entries.
@@ -1069,6 +1094,7 @@ priv struct MockAotState {
     set_pos_ok: bool = true
     set_pos_updates_style: bool = true
     hide_style_after_set_pos: bool = false
+    mark_pin_ok: bool = true
     pid: u32 = 500u32
     generation: u64 = 777u64
     identity_code: u32 = 0u32
@@ -1142,12 +1168,19 @@ priv layer MockAotOps(box_id: u64): AotWinOps {
             }
         })
     }
-    fn mark_hwnd_pinned(hwnd: u64) {
-        let ep_box = std.hot.with_box<MockAotState, u64>(box_id, |st| st.epoch_box_id)
+    fn mark_hwnd_pinned(hwnd: u64) -> bool {
+        let (ok, ep_box) = std.hot.with_box<MockAotState, (bool, u64)>(box_id, |st| {
+            (st.mark_pin_ok, st.epoch_box_id)
+        })
+        if !ok {
+            return false
+        }
         if ep_box != 0u64 {
-            let _ = std.hot.try_with_box_mut<Win32SharedRuntimeState, bool>(ep_box, |mut st| {
+            std.hot.try_with_box_mut<Win32SharedRuntimeState, bool>(ep_box, |mut st| {
                 mark_hwnd_pinned_in_state(mut st, hwnd)
-            })
+            }) ?? false
+        } else {
+            true
         }
     }
     fn unmark_hwnd_pinned(hwnd: u64) {
@@ -1197,12 +1230,12 @@ test "mocked AlwaysOnTop: shell guard on pin+unpin, no zero-gen bypass, uncertai
         std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.is_shell_class = true })
         let o_shell = step_aot_toggle_with_ops(mut reg, 0x2000u64, cfg)
         assert o_shell.action == .InvalidWindow && !o_shell.applied
-        assert !apply_aot_action_with_ops(.Pin { hwnd: 0x2000u64 }, 500u32, 777u64)
-        assert !apply_aot_action_with_ops(
+        assert apply_aot_action_status_with_ops(.Pin { hwnd: 0x2000u64 }, 500u32, 777u64) == .Rejected
+        assert apply_aot_action_status_with_ops(
             .Unpin { hwnd: 0x2000u64, restore_notopmost: true },
             500u32,
             777u64,
-        )
+        ) == .Rejected
         assert shutdown_unpin_identities_with_ops([
             WindowIdentity { hwnd: 0x2000u64, pid: 500u32, generation: 777u64 },
         ]) == 0u64
@@ -1217,24 +1250,24 @@ test "mocked AlwaysOnTop: shell guard on pin+unpin, no zero-gen bypass, uncertai
         std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.is_shell_class = false })
 
         // GetShellWindow() (0x9999) rejected on BOTH pin AND unpin!
-        assert !apply_aot_action_with_ops(.Pin { hwnd: 0x9999u64 }, 500u32, 777u64)
-        assert !apply_aot_action_with_ops(
+        assert apply_aot_action_status_with_ops(.Pin { hwnd: 0x9999u64 }, 500u32, 777u64) == .Rejected
+        assert apply_aot_action_status_with_ops(
             .Unpin { hwnd: 0x9999u64, restore_notopmost: true },
             500u32,
             777u64,
-        )
+        ) == .Rejected
         assert shutdown_unpin_identities_with_ops([
             WindowIdentity { hwnd: 0x9999u64, pid: 500u32, generation: 777u64 },
         ]) == 0u64
         assert std.hot.with_box<MockAotState, u64>(box_id, |st| st.set_pos_calls) == 0u64
 
         // 1b. Zero generation (`expected_generation == 0u64`) is NEVER allowed to bypass anywhere!
-        assert !apply_aot_action_with_ops(.Pin { hwnd: 0x2000u64 }, 500u32, 0u64)
-        assert !apply_aot_action_with_ops(
+        assert apply_aot_action_status_with_ops(.Pin { hwnd: 0x2000u64 }, 500u32, 0u64) == .Rejected
+        assert apply_aot_action_status_with_ops(
             .Unpin { hwnd: 0x2000u64, restore_notopmost: true },
             500u32,
             0u64,
-        )
+        ) == .Rejected
         assert shutdown_unpin_identities_with_ops([
             WindowIdentity { hwnd: 0x2000u64, pid: 500u32, generation: 0u64 },
         ]) == 0u64
@@ -1246,6 +1279,14 @@ test "mocked AlwaysOnTop: shell guard on pin+unpin, no zero-gen bypass, uncertai
         })
         assert shutdown_unpin_registry_with_ops(mut zero_gen_reg) == 0u64
         assert std.hot.with_box<MockAotState, u64>(box_id, |st| st.set_pos_calls) == 0u64
+
+        // 1c. If mark_hwnd_pinned fails, Pin MUST fail closed BEFORE calling SetWindowPos!
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.mark_pin_ok = false })
+        assert apply_aot_action_status_with_ops(.Pin { hwnd: 0x2000u64 }, 500u32, 777u64) == .Rejected
+        let o_mark_fail = step_aot_toggle_with_ops(mut reg, 0x2000u64, cfg)
+        assert !o_mark_fail.applied && o_mark_fail.status == .Rejected && reg.is_empty()
+        assert std.hot.with_box<MockAotState, u64>(box_id, |st| st.set_pos_calls) == 0u64
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.mark_pin_ok = true })
 
         // 2. Unobservable style (`try_is_topmost == None`) refuses to pin!
         std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.style_known = false })
@@ -1301,10 +1342,22 @@ test "mocked AlwaysOnTop: shell guard on pin+unpin, no zero-gen bypass, uncertai
         assert reg.is_empty()
         assert std.hot.with_box<MockAotState, u64>(box_id, |st| st.set_pos_calls) == before_shut
 
-        // 7. Pin again and verify clean synchronous shutdown unpin!
+        // 7. Pin again, verify generation-aware evict_destroyed_aot preserves matching gen and
+        //    evicts mismatched/destroyed gen, then clean synchronous shutdown unpin!
         std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.topmost = false })
         let o_pin2 = step_aot_toggle_with_ops(mut reg, 0x2000u64, cfg)
         assert o_pin2.applied && reg.is_pinned(0x2000u64)
+        // Live window with matching generation MUST NOT be evicted by a stale delayed destroy!
+        assert !evict_destroyed_aot_with_ops(mut reg, 0x2000u64)
+        assert reg.is_pinned(0x2000u64)
+        // Once generation diverges (recycled/destroyed), evict_destroyed_aot evicts cleanly!
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.generation = 999u64 })
+        assert evict_destroyed_aot_with_ops(mut reg, 0x2000u64)
+        assert reg.is_empty()
+        // Re-pin and verify clean shutdown unpin.
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.topmost = false })
+        let o_pin3 = step_aot_toggle_with_ops(mut reg, 0x2000u64, cfg)
+        assert o_pin3.applied && reg.is_pinned(0x2000u64)
         assert shutdown_unpin_registry_with_ops(mut reg) == 1u64
         assert reg.is_empty()
         assert !std.hot.with_box<MockAotState, bool>(box_id, |st| st.topmost)
@@ -1314,32 +1367,18 @@ test "mocked AlwaysOnTop: shell guard on pin+unpin, no zero-gen bypass, uncertai
 priv struct MockHookState {
     tid: u32 = 100u32
     fail_hook: u64 = 202u64
+    fail_all_hooks: bool = false
     next_hook: u64 = 101u64
-    active_drop_tid: u32 = 0u32
     guard_tid: u32 = 0u32
-    fail_drop_window: bool = false
+    fail_init_queue: bool = false
     fail_retained_load: bool = false
     fail_retained_add: bool = false
     fail_retained_sub: bool = false
     fail_release_guard: bool = false
-    fail_post: bool = false
-    fail_note_destroy: bool = false
-    use_posted_queue: bool = false
-    posted_pending: bool = false
-    last_posted_msg: u32 = 0u32
-    last_posted_w_param: u64 = 0u64
-    last_posted_l_param: i64 = 0i64
-    post_calls: u64 = 0u64
-    dropped_calls: u64 = 0u64
     retained_failed: u64 = 0u64
     set_hook_calls: u64 = 0u64
     unhook_calls: u64 = 0u64
-    destroy_calls: u64 = 0u64
-    peek_calls: u64 = 0u64
-    quit_posted: bool = false
-    quit_code: i32 = 0i32
-    noted_destroy_hwnd: u64 = 0u64
-    noted_destroy_count: u64 = 0u64
+    ring_state: Win32SharedRuntimeState = Win32SharedRuntimeState {}
 }
 
 priv layer MockWinEventOps(box_id: u64): WinEventOps {
@@ -1349,9 +1388,13 @@ priv layer MockWinEventOps(box_id: u64): WinEventOps {
     fn set_win_event_hook(_event_min: u32, _event_max: u32) -> u64 {
         std.hot.with_box_mut<MockHookState, u64>(box_id, |mut st| {
             st.set_hook_calls += 1u64
-            let h = st.next_hook
-            st.next_hook += 101u64
-            h
+            if st.fail_all_hooks {
+                0u64
+            } else {
+                let h = st.next_hook
+                st.next_hook += 101u64
+                h
+            }
         })
     }
     fn unhook_win_event(hook: u64) -> bool {
@@ -1360,26 +1403,34 @@ priv layer MockWinEventOps(box_id: u64): WinEventOps {
             hook != st.fail_hook
         })
     }
-    fn create_drop_window(tid: u32, _drop_box_id: u64) -> u64 {
-        std.hot.with_box_mut<MockHookState, u64>(box_id, |mut st| {
-            if st.fail_drop_window {
-                0u64
+    fn init_event_queue() -> bool {
+        std.hot.with_box_mut<MockHookState, bool>(box_id, |mut st| {
+            if st.fail_init_queue {
+                false
             } else {
-                st.active_drop_tid = tid
-                0xABCDu64
+                reset_ring_queue_in_state(mut st.ring_state)
+                true
             }
         })
     }
-    fn destroy_window(_hwnd: u64) -> bool {
+    fn enqueue_event(event: u32, hwnd: u64) -> bool {
         std.hot.with_box_mut<MockHookState, bool>(box_id, |mut st| {
-            st.destroy_calls += 1u64
-            st.active_drop_tid = 0u32
-            true
+            enqueue_win_event_in_state(mut st.ring_state, event, hwnd, WINEVENT_RING_CAP)
         })
     }
-    fn has_thread_drop_window(tid: u32) -> bool {
-        std.hot.with_box<MockHookState, bool>(box_id, |st| {
-            tid != 0u32 && st.active_drop_tid == tid
+    fn drain_events(max_events: u64) -> Vec<DesktopEvent> {
+        std.hot.with_box_mut<MockHookState, Vec<DesktopEvent>>(box_id, |mut st| {
+            drain_win_events_in_state(mut st.ring_state, max_events)
+        })
+    }
+    fn overflow_count() -> Option<u64> {
+        std.hot.with_box<MockHookState, Option<u64>>(box_id, |st| {
+            .Some(st.ring_state.ring_overflow_count)
+        })
+    }
+    fn take_overflow_flag() -> Option<bool> {
+        std.hot.with_box_mut<MockHookState, Option<bool>>(box_id, |mut st| {
+            .Some(take_overflow_flag_in_state(mut st.ring_state))
         })
     }
     fn acquire_thread_install_guard(tid: u32) -> bool {
@@ -1433,99 +1484,12 @@ priv layer MockWinEventOps(box_id: u64): WinEventOps {
             }
         })
     }
-    fn post_thread_message_w(_thread_id: u32, msg: u32, w_param: u64, l_param: i64) -> bool {
-        std.hot.with_box_mut<MockHookState, bool>(box_id, |mut st| {
-            st.post_calls += 1u64
-            if st.fail_post {
-                false
-            } else {
-                st.last_posted_msg = msg
-                st.last_posted_w_param = w_param
-                st.last_posted_l_param = l_param
-                st.posted_pending = true
-                true
-            }
-        })
-    }
-    fn record_dropped_win_event(_tid: u32) {
-        std.hot.with_box_mut<MockHookState, ()>(box_id, |mut st| {
-            st.dropped_calls += 1u64
-        })
-    }
-    fn peek_message_w(
-        mut msg: WinMsg,
-        _hwnd: u64,
-        _filter_min: u32,
-        _filter_max: u32,
-        _remove_msg: u32,
-    ) -> i32 {
-        std.hot.with_box_mut<MockHookState, i32>(box_id, |mut st| {
-            if st.use_posted_queue {
-                if st.posted_pending {
-                    st.posted_pending = false
-                    msg.message = st.last_posted_msg
-                    msg.w_param = st.last_posted_w_param
-                    msg.l_param = st.last_posted_l_param
-                    1i32
-                } else {
-                    0i32
-                }
-            } else {
-                let idx = st.peek_calls
-                st.peek_calls += 1u64
-                if idx == 0u64 {
-                    // Unexpected non-WM_APP_WINEVENT message MUST be skipped without decoding.
-                    msg.message = WM_APP + 1u32
-                    msg.w_param = EVENT_SYSTEM_FOREGROUND.to_u64()
-                    msg.l_param = 0x1111i64
-                    1i32
-                } else if idx == 1u64 {
-                    // Valid EVENT_OBJECT_DESTROY WinEvent MUST be decoded AND bump destroy epoch.
-                    msg.message = WM_APP_WINEVENT
-                    msg.w_param = EVENT_OBJECT_DESTROY.to_u64()
-                    msg.l_param = 0x4444i64
-                    1i32
-                } else if idx == 2u64 {
-                    // QS_QUIT bypasses PeekMessageW filter and delivers WM_QUIT(w_param = 7):
-                    // poll_events MUST call PostQuitMessage(7) and stop IMMEDIATELY!
-                    msg.message = WM_QUIT
-                    msg.w_param = 7u64
-                    msg.l_param = 0i64
-                    1i32
-                } else if idx == 3u64 {
-                    // Trailing WinEvent MUST NEVER be dequeued after WM_QUIT!
-                    msg.message = WM_APP_WINEVENT
-                    msg.w_param = EVENT_SYSTEM_FOREGROUND.to_u64()
-                    msg.l_param = 0x5555i64
-                    1i32
-                } else {
-                    0i32
-                }
-            }
-        })
-    }
-    fn post_quit_message(exit_code: i32) {
-        std.hot.with_box_mut<MockHookState, ()>(box_id, |mut st| {
-            st.quit_posted = true
-            st.quit_code = exit_code
-        })
-    }
-    fn note_window_destroyed(hwnd: u64) -> u64 {
-        std.hot.with_box_mut<MockHookState, u64>(box_id, |mut st| {
-            if st.fail_note_destroy {
-                0u64
-            } else {
-                st.noted_destroy_hwnd = hwnd
-                st.noted_destroy_count += 1u64
-                st.noted_destroy_count
-            }
-        })
-    }
 }
 
 @derive(Copy)
 priv struct MockHotkeyState {
     tid: u32 = 42u32
+    valid_owner_hwnd: u64 = 0x1234u64
     fail_unreg_id: i32 = HOTKEY_ID_LAUNCHER
     reg_calls: u64 = 0u64
     unreg_calls: u64 = 0u64
@@ -1534,6 +1498,11 @@ priv struct MockHotkeyState {
 priv layer MockHotkeyOps(box_id: u64): HotkeyOps {
     fn current_thread_id() -> u32 {
         std.hot.with_box<MockHotkeyState, u32>(box_id, |st| st.tid)
+    }
+    fn is_valid_owner_hwnd(hwnd: u64) -> bool {
+        std.hot.with_box<MockHotkeyState, bool>(box_id, |st| {
+            hwnd != 0u64 && hwnd == st.valid_owner_hwnd
+        })
     }
     fn register_hot_key(_hwnd: u64, _id: i32, _mods: u32, _vk: u32) -> bool {
         std.hot.with_box_mut<MockHotkeyState, bool>(box_id, |mut st| {
@@ -1550,8 +1519,8 @@ priv layer MockHotkeyOps(box_id: u64): HotkeyOps {
     fn last_error() -> u32 { 0u32 }
 }
 
-test "mocked hooks and hotkeys: owner thread enforcement, WM_QUIT preservation, and reinstallation guard" {
-    // 1. WinEventListener install guard, WM_QUIT re-posting, wrong-thread refusal, and retained-hook guard.
+test "mocked hooks and hotkeys: ring queue FIFO, single destroy epoch, zero-HWND refusal, and guard recovery" {
+    // 1. WinEventListener bounded ring queue, single destroy epoch, wrong-thread refusal, and retained-hook guard.
     let h_box = std.hot.box_new<MockHookState>(MockHookState {})
     defer std.hot.box_drop<MockHookState>(h_box)
     provide { WinEventOps = MockWinEventOps(h_box) } {
@@ -1566,34 +1535,39 @@ test "mocked hooks and hotkeys: owner thread enforcement, WM_QUIT preservation, 
         assert dup.hook_count() == 0u64
         assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.set_hook_calls) == 2u64
 
-        // Poll mocked queue: skips non-WM_APP_WINEVENT, notes EVENT_OBJECT_DESTROY, then hits
-        // WM_QUIT(w_param = 7) -> calls PostQuitMessage(7) and stops IMMEDIATELY!
+        // Dispatch EVENT_OBJECT_DESTROY into ring queue: bumps destruction epoch ONCE on enqueue,
+        // and draining via poll_win_events_with_ops MUST NOT double-bump it!
+        assert dispatch_win_event_with_ops(EVENT_OBJECT_DESTROY, 0x4444u64, OBJID_WINDOW, CHILDID_SELF)
+        assert !dispatch_win_event_with_ops(EVENT_SYSTEM_FOREGROUND, 0x5555u64, 1i32, CHILDID_SELF)
+        let ep_after_dispatch = std.hot.with_box<MockHookState, u64>(h_box, |st| {
+            read_destroy_epoch_in_state(st.ring_state, 0x4444u64)
+        })
+        assert ep_after_dispatch == 2u64
         let polled = poll_win_events_with_ops(listener, 16u64)
         assert polled == [DesktopEvent.WinEvent { kind: .WindowDestroyed, hwnd: 0x4444u64 }]
-        let (q_posted, q_code, p_calls, d_hwnd, d_cnt) =
-            std.hot.with_box<MockHookState, (bool, i32, u64, u64, u64)>(h_box, |st| {
-                (st.quit_posted, st.quit_code, st.peek_calls, st.noted_destroy_hwnd, st.noted_destroy_count)
-            })
-        assert q_posted
-        assert q_code == 7i32
-        assert p_calls == 3u64
-        assert d_hwnd == 0x4444u64
-        assert d_cnt == 1u64
+        let ep_after_poll = std.hot.with_box<MockHookState, u64>(h_box, |st| {
+            read_destroy_epoch_in_state(st.ring_state, 0x4444u64)
+        })
+        assert ep_after_poll == ep_after_dispatch
 
-        // Wrong thread refuses teardown completely.
+        // Wrong thread refuses polling and teardown completely.
         std.hot.with_box_mut<MockHookState, ()>(h_box, |mut st| { st.tid = 999u32 })
+        assert dispatch_win_event_with_ops(EVENT_SYSTEM_FOREGROUND, 0x6666u64, OBJID_WINDOW, CHILDID_SELF)
+        assert poll_win_events_with_ops(listener, 16u64).is_empty()
         let (rem_wrong, pub_wrong) = uninstall_win_event_listener_with_ops(mut listener)
         assert rem_wrong == 0u64 && !pub_wrong
         assert listener.hook_count() == 2u64
         assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.unhook_calls) == 0u64
 
-        // Owner thread unhooks 101 but retains failed 202 (does not destroy drop window yet!).
+        // Owner thread drains queued event, unhooks 101, and retains failed 202.
         std.hot.with_box_mut<MockHookState, ()>(h_box, |mut st| { st.tid = 100u32 })
+        assert poll_win_events_with_ops(listener, 16u64) == [
+            DesktopEvent.WinEvent { kind: .ForegroundChanged, hwnd: 0x6666u64 },
+        ]
         let (rem1, pub1) = uninstall_win_event_listener_with_ops(mut listener)
         assert rem1 == 1u64 && pub1 && listener.teardown_published()
         assert listener.is_active()
         assert listener.hook_count() == 1u64
-        assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.destroy_calls) == 0u64
         assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.retained_failed) == 1u64
 
         // Retrying a failing uninstall MUST NOT double-count retained failed hooks!
@@ -1617,7 +1591,6 @@ test "mocked hooks and hotkeys: owner thread enforcement, WM_QUIT preservation, 
         assert rem2 == 1u64 && pub2 && listener.teardown_published()
         assert !listener.is_active()
         assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.retained_failed) == 0u64
-        assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.destroy_calls) == 1u64
 
         // Fresh install succeeds cleanly once retained failed hooks return to 0.
         let fresh = install_win_event_listener_with_ops()
@@ -1629,12 +1602,18 @@ test "mocked hooks and hotkeys: owner thread enforcement, WM_QUIT preservation, 
         assert !fresh.is_active()
     }
 
-    // 2. GlobalHotkeyRegistry wrong-thread refusal & failed UnregisterHotKey retention + refused re-register.
+    // 2. GlobalHotkeyRegistry zero-HWND refusal, wrong-thread refusal & failed UnregisterHotKey retention.
     let k_box = std.hot.box_new<MockHotkeyState>(MockHotkeyState {})
     defer std.hot.box_drop<MockHotkeyState>(k_box)
-    let reg = GlobalHotkeyRegistry { owner_hwnd: 0u64, owner_thread_id: 42u32, active_ids: [] }
+    let zero_reg = GlobalHotkeyRegistry { owner_hwnd: 0u64, owner_thread_id: 42u32, active_ids: [] }
+    let reg = GlobalHotkeyRegistry { owner_hwnd: 0x1234u64, owner_thread_id: 42u32, active_ids: [] }
     let binding = bloodtoys.utilities.HotkeyConfig.for_preset(.SafeTest).launcher
     provide { HotkeyOps = MockHotkeyOps(k_box) } {
+        // Zero owner HWND MUST be refused with ERROR_INVALID_WINDOW_HANDLE and zero OS calls!
+        assert hotkey_register_with_ops(mut zero_reg, HOTKEY_ID_LAUNCHER, binding)
+            == .Failed(ERROR_INVALID_WINDOW_HANDLE)
+        assert std.hot.with_box<MockHotkeyState, u64>(k_box, |st| st.reg_calls) == 0u64
+
         assert hotkey_register_with_ops(mut reg, HOTKEY_ID_LAUNCHER, binding) == .Registered
         assert reg.is_registered(HOTKEY_ID_LAUNCHER)
 
@@ -1853,8 +1832,10 @@ test "mocked PowerRename: fail-closed pre-move identity requirement and strict r
         // (.None, .Some(_)) MUST refuse rollback and append to unrecovered_steps!
         let missing_expected: Vec<ExecutedRenameStep> = [
             ExecutedRenameStep {
+                dir: "C:\\SafeDir"
                 from_name: "a.txt"
                 to_name: "a_new.txt"
+                is_staging: false
                 from_path: "C:\\SafeDir\\a.txt"
                 to_path: "C:\\SafeDir\\a_new.txt"
                 file_id: .None
@@ -1868,8 +1849,10 @@ test "mocked PowerRename: fail-closed pre-move identity requirement and strict r
         std.hot.with_box_mut<MockRenameFsState, ()>(b3, |mut st| { st.id_a_moved_present = false })
         let has_expected: Vec<ExecutedRenameStep> = [
             ExecutedRenameStep {
+                dir: "C:\\SafeDir"
                 from_name: "a.txt"
                 to_name: "a_new.txt"
+                is_staging: false
                 from_path: "C:\\SafeDir\\a.txt"
                 to_path: "C:\\SafeDir\\a_new.txt"
                 file_id: .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 })
@@ -1879,7 +1862,7 @@ test "mocked PowerRename: fail-closed pre-move identity requirement and strict r
         assert ok_cur_none == 0u64
         assert unrec_cur_none == ["a_new.txt -> a.txt"]
 
-        // (.Some(expected), .Some(different)) MUST refuse rollback!
+        // (.Some(expected), .Some(different)) MUST refuse rollback AND refuse execute_undo_steps_with_ids!
         std.hot.with_box_mut<MockRenameFsState, ()>(b3, |mut st| {
             st.id_a_moved_present = true
             st.id_a_moved_matches = false
@@ -1887,14 +1870,39 @@ test "mocked PowerRename: fail-closed pre-move identity requirement and strict r
         let (ok_mismatch, unrec_mismatch) = rollback_executed_rename_steps_with_ops(has_expected.view_of())
         assert ok_mismatch == 0u64
         assert unrec_mismatch == ["a_new.txt -> a.txt"]
+        let undo_mismatch = execute_undo_steps_with_ids_with_ops([
+            UndoStepWithId {
+                step: bloodtoys.utilities.RenameStep {
+                    dir: "C:\\SafeDir"
+                    from_name: "a_new.txt"
+                    to_name: "a.txt"
+                    is_staging: false
+                }
+                expected_id: WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 }
+            },
+        ])
+        assert !undo_mismatch.succeeded
+        assert undo_mismatch.unrecovered_steps == ["a_new.txt -> a.txt"]
         assert std.hot.with_box<MockRenameFsState, u64>(b3, |st| st.move_calls) == 0u64
 
-        // Exact (.Some(expected), .Some(actual)) with expected == actual succeeds!
+        // Exact (.Some(expected), .Some(actual)) with expected == actual succeeds for BOTH rollback & undo!
         std.hot.with_box_mut<MockRenameFsState, ()>(b3, |mut st| { st.id_a_moved_matches = true })
         let (ok_match, unrec_match) = rollback_executed_rename_steps_with_ops(has_expected.view_of())
         assert ok_match == 1u64
         assert unrec_match.is_empty()
         assert std.hot.with_box<MockRenameFsState, u64>(b3, |st| st.rollback_move_calls) == 1u64
+        let undo_ok = execute_undo_steps_with_ids_with_ops([
+            UndoStepWithId {
+                step: bloodtoys.utilities.RenameStep {
+                    dir: "C:\\SafeDir"
+                    from_name: "a_new.txt"
+                    to_name: "a.txt"
+                    is_staging: false
+                }
+                expected_id: WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 }
+            },
+        ])
+        assert undo_ok.succeeded && undo_ok.completed_steps == 1u64 && undo_ok.unrecovered_steps.is_empty()
     }
 }
 
@@ -2008,56 +2016,120 @@ test "epoch compaction across >4096 HWNDs preserves live pinned HWND generation 
     }
 }
 
-test "WINEVENT_FLAG_DESTROY_NOTED is omitted when destruction recording fails so polling retries" {
-    let h_box = std.hot.box_new<MockHookState>(MockHookState {
-        use_posted_queue: true
-        fail_note_destroy: true
-    })
-    defer std.hot.box_drop<MockHookState>(h_box)
-    provide { WinEventOps = MockWinEventOps(h_box) } {
-        let listener = install_win_event_listener_with_ops()
-        assert listener.is_active()
+test "ring queue wrap-around, overflow flag, and single destroy-epoch recording" {
+    let st = Win32SharedRuntimeState {}
+    // Enqueue 4 events into cap=3: 4th overflows, sets flag, and increments overflow_count.
+    assert enqueue_win_event_in_state(mut st, EVENT_SYSTEM_FOREGROUND, 0x10u64, 3u64)
+    assert enqueue_win_event_in_state(mut st, EVENT_SYSTEM_MOVESIZESTART, 0x20u64, 3u64)
+    assert enqueue_win_event_in_state(mut st, EVENT_SYSTEM_MOVESIZEEND, 0x30u64, 3u64)
+    assert !enqueue_win_event_in_state(mut st, EVENT_OBJECT_DESTROY, 0x40u64, 3u64)
+    assert st.ring_overflow_count == 1u64
+    assert take_overflow_flag_in_state(mut st)
+    assert !take_overflow_flag_in_state(mut st)
+    // Even on ring overflow, EVENT_OBJECT_DESTROY STILL stamps destruction epoch once!
+    assert read_destroy_epoch_in_state(st, 0x40u64) > 0u64
 
-        // 1. Destruction recording returns 0 (failure) -> dispatch MUST NOT set WINEVENT_FLAG_DESTROY_NOTED!
-        assert dispatch_win_event_to_thread_with_ops(
-            100u32,
-            EVENT_OBJECT_DESTROY,
-            0x3333u64,
-            OBJID_WINDOW,
-            CHILDID_SELF,
-        )
-        let wp_fail = std.hot.with_box<MockHookState, u64>(h_box, |st| st.last_posted_w_param)
-        assert (wp_fail & 0xFFFF_FFFFu64) == EVENT_OBJECT_DESTROY.to_u64()
-        assert (wp_fail & WINEVENT_FLAG_DESTROY_NOTED) == 0u64
-        assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.noted_destroy_count) == 0u64
+    // Drain 2, enqueue 2 more (testing circular wrap-around), and drain remaining 3 in exact FIFO order.
+    let first2 = drain_win_events_in_state(mut st, 2u64)
+    assert first2 == [
+        DesktopEvent.WinEvent { kind: .ForegroundChanged, hwnd: 0x10u64 },
+        DesktopEvent.WinEvent { kind: .MoveSizeStart, hwnd: 0x20u64 },
+    ]
+    assert enqueue_win_event_in_state(mut st, EVENT_OBJECT_SHOW, 0x50u64, 3u64)
+    assert enqueue_win_event_in_state(mut st, EVENT_OBJECT_HIDE, 0x60u64, 3u64)
+    let rest3 = drain_win_events_in_state(mut st, 8u64)
+    assert rest3 == [
+        DesktopEvent.WinEvent { kind: .MoveSizeEnd, hwnd: 0x30u64 },
+        DesktopEvent.WinEvent { kind: .WindowShown, hwnd: 0x50u64 },
+        DesktopEvent.WinEvent { kind: .WindowHidden, hwnd: 0x60u64 },
+    ]
+}
 
-        // Once destruction recording recovers, polling drains the unflagged message and RETRIES!
-        std.hot.with_box_mut<MockHookState, ()>(h_box, |mut st| { st.fail_note_destroy = false })
-        let evs1 = poll_win_events_with_ops(listener, 8u64)
-        assert evs1 == [DesktopEvent.WinEvent { kind: .WindowDestroyed, hwnd: 0x3333u64 }]
-        assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.noted_destroy_hwnd) == 0x3333u64
-        assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.noted_destroy_count) == 1u64
+@derive(Copy)
+priv struct MockSnapState {
+    own_pid: u32 = 900u32
+    shell_hwnd: u64 = 0x9999u64
+    target_pid: u32 = 500u32
+    target_gen: u64 = 777u64
+    is_shell_class: bool = false
+    is_hung: bool = false
+    snap_calls: u64 = 0u64
+}
 
-        // 2. When destruction recording succeeds (> 0), dispatch SETS WINEVENT_FLAG_DESTROY_NOTED
-        //    and polling does NOT double-bump.
-        assert dispatch_win_event_to_thread_with_ops(
-            100u32,
-            EVENT_OBJECT_DESTROY,
-            0x4444u64,
-            OBJID_WINDOW,
-            CHILDID_SELF,
-        )
-        let wp_ok = std.hot.with_box<MockHookState, u64>(h_box, |st| st.last_posted_w_param)
-        assert (wp_ok & WINEVENT_FLAG_DESTROY_NOTED) == WINEVENT_FLAG_DESTROY_NOTED
-        assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.noted_destroy_count) == 2u64
+priv layer MockSnapOps(box_id: u64): SnapWinOps {
+    fn current_process_id() -> u32 {
+        std.hot.with_box<MockSnapState, u32>(box_id, |st| st.own_pid)
+    }
+    fn get_shell_window() -> u64 {
+        std.hot.with_box<MockSnapState, u64>(box_id, |st| st.shell_hwnd)
+    }
+    fn classify_identity(_hwnd: u64, expected_pid: u32) -> WindowIdentityState {
+        std.hot.with_box<MockSnapState, WindowIdentityState>(box_id, |st| {
+            if expected_pid == 0u32 {
+                .Unknown
+            } else if expected_pid == st.target_pid {
+                .Matches
+            } else {
+                .Recycled
+            }
+        })
+    }
+    fn get_window_class(_hwnd: u64) -> str {
+        let shell = std.hot.with_box<MockSnapState, bool>(box_id, |st| st.is_shell_class)
+        if shell { "Shell_TrayWnd" } else { "Notepad" }
+    }
+    fn try_observe_generation(_hwnd: u64, _expected_pid: u32) -> Option<u64> {
+        let g = std.hot.with_box<MockSnapState, u64>(box_id, |st| st.target_gen)
+        if g == 0u64 { .None } else { .Some(g) }
+    }
+    fn is_hung(_hwnd: u64) -> bool {
+        std.hot.with_box<MockSnapState, bool>(box_id, |st| st.is_hung)
+    }
+    fn apply_zone_snap_raw(_hwnd: u64, _target_zone: bloodtoys.zones.Rect) -> bool {
+        std.hot.with_box_mut<MockSnapState, bool>(box_id, |mut st| {
+            st.snap_calls += 1u64
+            true
+        })
+    }
+}
 
-        let evs2 = poll_win_events_with_ops(listener, 8u64)
-        assert evs2 == [DesktopEvent.WinEvent { kind: .WindowDestroyed, hwnd: 0x4444u64 }]
-        assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.noted_destroy_count) == 2u64
+test "centralized snap_window_to_zone_checked rejects shell, own-process, hung, and mismatched windows" {
+    let s_box = std.hot.box_new<MockSnapState>(MockSnapState {})
+    defer std.hot.box_drop<MockSnapState>(s_box)
+    let zone = bloodtoys.zones.Rect.new(0, 0, 960, 1080)
+    let empty_zone = bloodtoys.zones.Rect.new(0, 0, 0, 0)
 
-        std.hot.with_box_mut<MockHookState, ()>(h_box, |mut st| { st.fail_hook = 0u64 })
-        let (rem, pub_ok) = uninstall_win_event_listener_with_ops(mut listener)
-        assert rem == 2u64 && pub_ok
+    provide { SnapWinOps = MockSnapOps(s_box) } {
+        // Zero HWND, PID, gen, or empty zone rejected.
+        assert !snap_window_to_zone_checked_with_ops(0u64, 500u32, 777u64, zone)
+        assert !snap_window_to_zone_checked_with_ops(0x2000u64, 0u32, 777u64, zone)
+        assert !snap_window_to_zone_checked_with_ops(0x2000u64, 500u32, 0u64, zone)
+        assert !snap_window_to_zone_checked_with_ops(0x2000u64, 500u32, 777u64, empty_zone)
+
+        // Own-process PID rejected!
+        assert !snap_window_to_zone_checked_with_ops(0x2000u64, 900u32, 777u64, zone)
+
+        // GetShellWindow() rejected!
+        assert !snap_window_to_zone_checked_with_ops(0x9999u64, 500u32, 777u64, zone)
+
+        // Protected shell class rejected!
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_shell_class = true })
+        assert !snap_window_to_zone_checked_with_ops(0x2000u64, 500u32, 777u64, zone)
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_shell_class = false })
+
+        // Hung window rejected!
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_hung = true })
+        assert !snap_window_to_zone_checked_with_ops(0x2000u64, 500u32, 777u64, zone)
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_hung = false })
+
+        // PID or generation mismatch rejected!
+        assert !snap_window_to_zone_checked_with_ops(0x2000u64, 501u32, 777u64, zone)
+        assert !snap_window_to_zone_checked_with_ops(0x2000u64, 500u32, 778u64, zone)
+        assert std.hot.with_box<MockSnapState, u64>(s_box, |st| st.snap_calls) == 0u64
+
+        // Valid external window with exact (pid, gen) succeeds!
+        assert snap_window_to_zone_checked_with_ops(0x2000u64, 500u32, 777u64, zone)
+        assert std.hot.with_box<MockSnapState, u64>(s_box, |st| st.snap_calls) == 1u64
     }
 }
 
@@ -2107,7 +2179,7 @@ test "AotApplyStatus.AppliedUncertain is preserved in status API and step_aot_to
     }
 }
 
-test "fail-closed retained-hook counter, teardown publication failure, and drop-window failure in install" {
+test "fail-closed retained-hook counter, teardown publication failure, and install guard recovery" {
     // 1. Box-level fail-closed counter helpers NEVER return 0 on read failure and return false on failed publish.
     assert try_read_retained_hooks_from_box(.None).is_none()
     assert try_read_retained_hooks_from_box(.Some(0xDEAD_BEEFu64)).is_none()
@@ -2126,15 +2198,39 @@ test "fail-closed retained-hook counter, teardown publication failure, and drop-
         assert std.hot.with_box<MockHookState, u64>(b_load, |st| st.set_hook_calls) == 0u64
     }
 
-    // 3. Drop-window creation failure in install() when ALL hooks unhook cleanly -> releases guard and returns inactive.
+    // 2b. When BOTH hooks fail to install AND release_thread_install_guard fails, listener keeps
+    //     retryable guard state (`teardown_published() == false`) until retry succeeds!
+    let b_empty_guard = std.hot.box_new<MockHookState>(MockHookState {
+        fail_all_hooks: true
+        fail_release_guard: true
+    })
+    defer std.hot.box_drop<MockHookState>(b_empty_guard)
+    provide { WinEventOps = MockWinEventOps(b_empty_guard) } {
+        let stuck = install_win_event_listener_with_ops()
+        assert !stuck.is_active()
+        assert !stuck.teardown_published()
+        assert stuck.owner_thread_id() == 100u32
+        assert std.hot.with_box<MockHookState, u32>(b_empty_guard, |st| st.guard_tid) == 100u32
+
+        std.hot.with_box_mut<MockHookState, ()>(b_empty_guard, |mut st| { st.fail_release_guard = false })
+        let (rem_g, pub_g) = uninstall_win_event_listener_with_ops(mut stuck)
+        assert rem_g == 0u64 && pub_g && stuck.teardown_published()
+        assert std.hot.with_box<MockHookState, u32>(b_empty_guard, |st| st.guard_tid) == 0u32
+    }
+
+    // 3. Queue-init failure in install() when ALL hooks unhook cleanly:
+    //    - If release_thread_install_guard fails, keeps retryable state (`teardown_published == false`).
+    //    - Once release recovers, retry completes and fresh install succeeds cleanly!
     let b_clean = std.hot.box_new<MockHookState>(MockHookState {
-        fail_drop_window: true
+        fail_init_queue: true
         fail_hook: 0u64
+        fail_release_guard: true
     })
     defer std.hot.box_drop<MockHookState>(b_clean)
     provide { WinEventOps = MockWinEventOps(b_clean) } {
         let failed_install = install_win_event_listener_with_ops()
         assert !failed_install.is_active()
+        assert !failed_install.teardown_published()
         assert failed_install.hook_count() == 0u64
         let (sets, unhooks, ret, gtid) =
             std.hot.with_box<MockHookState, (u64, u64, u64, u32)>(b_clean, |st| {
@@ -2143,20 +2239,26 @@ test "fail-closed retained-hook counter, teardown publication failure, and drop-
         assert sets == 2u64
         assert unhooks == 2u64
         assert ret == 0u64
-        assert gtid == 0u32
+        assert gtid == 100u32
 
-        // Once drop-window creation recovers, install succeeds cleanly!
-        std.hot.with_box_mut<MockHookState, ()>(b_clean, |mut st| { st.fail_drop_window = false })
+        std.hot.with_box_mut<MockHookState, ()>(b_clean, |mut st| {
+            st.fail_release_guard = false
+            st.fail_init_queue = false
+        })
+        let (rem_r, pub_r) = uninstall_win_event_listener_with_ops(mut failed_install)
+        assert rem_r == 0u64 && pub_r && failed_install.teardown_published()
+        assert std.hot.with_box<MockHookState, u32>(b_clean, |st| st.guard_tid) == 0u32
+
         let ok_l = install_win_event_listener_with_ops()
         assert ok_l.is_active() && ok_l.hook_count() == 2u64
         let (rem, pub_ok) = uninstall_win_event_listener_with_ops(mut ok_l)
         assert rem == 2u64 && pub_ok
     }
 
-    // 4. Drop-window creation failure in install() when one hook FAILS to unhook ->
+    // 4. Queue-init failure in install() when one hook FAILS to unhook ->
     //    retains failed hook, increments retained_failed_hooks, AND keeps same-thread install guard locked!
     let b_retain = std.hot.box_new<MockHookState>(MockHookState {
-        fail_drop_window: true
+        fail_init_queue: true
         fail_hook: 202u64
     })
     defer std.hot.box_drop<MockHookState>(b_retain)
@@ -2173,7 +2275,7 @@ test "fail-closed retained-hook counter, teardown publication failure, and drop-
         assert gtid == 100u32
 
         // Same-thread reinstall is REFUSED (even if retained counter were cleared, guard stays locked!).
-        std.hot.with_box_mut<MockHookState, ()>(b_retain, |mut st| { st.fail_drop_window = false })
+        std.hot.with_box_mut<MockHookState, ()>(b_retain, |mut st| { st.fail_init_queue = false })
         let dup_same = install_win_event_listener_with_ops()
         assert !dup_same.is_active()
         assert std.hot.with_box<MockHookState, u64>(b_retain, |st| st.set_hook_calls) == 2u64
@@ -2214,10 +2316,10 @@ test "fail-closed retained-hook counter, teardown publication failure, and drop-
         assert rem_ok == 2u64 && pub_ok
     }
 
-    // 5. Even if retained-hook counter publication FAILS during drop-window failure recovery,
+    // 5. Even if retained-hook counter publication FAILS during queue-init failure recovery,
     //    the same-thread installation guard STILL stays locked so active hooks never exist unguarded!
     let b_guard = std.hot.box_new<MockHookState>(MockHookState {
-        fail_drop_window: true
+        fail_init_queue: true
         fail_hook: 202u64
         fail_retained_add: true
     })
@@ -2231,7 +2333,7 @@ test "fail-closed retained-hook counter, teardown publication failure, and drop-
         assert std.hot.with_box<MockHookState, u32>(b_guard, |st| st.guard_tid) == 100u32
 
         // Same-thread reinstall is STILL refused by the locked per-thread installation guard!
-        std.hot.with_box_mut<MockHookState, ()>(b_guard, |mut st| { st.fail_drop_window = false })
+        std.hot.with_box_mut<MockHookState, ()>(b_guard, |mut st| { st.fail_init_queue = false })
         let blocked_same = install_win_event_listener_with_ops()
         assert !blocked_same.is_active()
         assert std.hot.with_box<MockHookState, u64>(b_guard, |st| st.set_hook_calls) == 2u64

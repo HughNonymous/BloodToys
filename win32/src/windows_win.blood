@@ -1,13 +1,14 @@
 /// Monitor enumeration, window inspection, FancyZones snapping, AlwaysOnTop, and WinEvent listener.
 namespace bloodtoys.win32
 
-/// Physical-pixel geometry and primary flag for one Windows display monitor.
+/// Physical-pixel geometry, primary flag, and effective DPI scale for one Windows display monitor.
 @derive(Copy, Eq, Show)
 pub struct MonitorWorkArea {
     pub monitor_id: u64
     pub full_bounds: bloodtoys.zones.Rect
     pub work_area: bloodtoys.zones.Rect
     pub is_primary: bool
+    pub scale_milli: u32 = 1000u32
 }
 
 /// HWND paired with its owning Win32 process ID and observed lifetime generation token
@@ -67,17 +68,22 @@ pub enum DesktopEvent {
     Hotkey { id: i32, modifiers: u32, vk: u32 }
 }
 
-/// High-word flag bit packed into `WM_APP_WINEVENT`'s `w_param` when `dispatch_win_event_to_thread`
-/// already bumped the global destruction epoch for `EVENT_OBJECT_DESTROY` so `poll_events` does
-/// not double-bump it.
-priv const WINEVENT_FLAG_DESTROY_NOTED: u64 = 0x0000_0001_0000_0000u64
+/// Bounded capacity of the in-process WinEvent ring queue (no `PostThreadMessageW` dependency).
+pub const WINEVENT_RING_CAP: u64 = 256u64
 
 /// Upper bound on distinct HWNDs stored in `Win32SharedRuntimeState.destroy_epochs` before
 /// evicting the oldest non-pinned entry (never raising a global floor for live windows).
 priv const DESTROY_EPOCH_MAP_CAP: u64 = 4096u64
 
-/// Process-wide thread-safe runtime state shared across WinEvent callbacks, hook teardown,
-/// same-thread installation guards, and AlwaysOnTop generation observation via
+/// Raw WinEvent callback record stored directly inside `Win32SharedRuntimeState`'s bounded ring queue.
+@derive(Copy, Eq, Show)
+priv struct WinEventRecord {
+    event: u32 = 0u32
+    hwnd: u64 = 0u64
+}
+
+/// Process-wide thread-safe runtime state shared across WinEvent callbacks, bounded ring queue,
+/// hook teardown, same-thread installation guards, and AlwaysOnTop generation observation via
 /// `std.hot.try_box_new_shared`.
 priv struct Win32SharedRuntimeState {
     retained_failed_hooks: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -85,6 +91,11 @@ priv struct Win32SharedRuntimeState {
     global_destroy_seq: u64 = 1u64
     destroy_epochs: Map<u64, u64> = Map.new()
     pinned_hwnds: Set<u64> = Set.new()
+    ring_buf: Vec<WinEventRecord> = []
+    ring_head: u64 = 0u64
+    ring_len: u64 = 0u64
+    ring_overflow_count: u64 = 0u64
+    ring_overflow_flag: bool = false
 }
 
 /// Saturating atomic addition returning `.None` if CAS retries are exhausted.
@@ -203,6 +214,159 @@ priv fn read_destroy_epoch_in_state(st: Win32SharedRuntimeState, hwnd: u64) -> u
         return 0u64
     }
     st.destroy_epochs.lookup(hwnd) ?? 0u64
+}
+
+/// Resets the bounded WinEvent ring queue and overflow flags inside `st` for a fresh listener.
+priv fn reset_ring_queue_in_state(mut st: Win32SharedRuntimeState) {
+    st.ring_head = 0u64
+    st.ring_len = 0u64
+    st.ring_overflow_count = 0u64
+    st.ring_overflow_flag = false
+}
+
+/// Enqueues `(event, hwnd)` into `st`'s bounded FIFO ring queue (`cap` entries), recording
+/// `EVENT_OBJECT_DESTROY`'s destruction epoch ONCE inside the same state update even if the ring
+/// queue is full. Returns `false` and increments `ring_overflow_count` + `ring_overflow_flag`
+/// whenever the queue is full.
+priv fn enqueue_win_event_in_state(
+    mut st: Win32SharedRuntimeState,
+    event: u32,
+    hwnd: u64,
+    cap: u64,
+) -> bool {
+    if hwnd == 0u64 {
+        return false
+    }
+    if event == EVENT_OBJECT_DESTROY {
+        let _ = record_destroy_epoch_in_state(mut st, hwnd, DESTROY_EPOCH_MAP_CAP)
+    }
+    if cap == 0u64 || st.ring_len >= cap {
+        st.ring_overflow_count = st.ring_overflow_count.saturating_add(1u64)
+        st.ring_overflow_flag = true
+        return false
+    }
+    if st.ring_buf.len() < cap {
+        st.ring_buf.reserve(cap - st.ring_buf.len())
+        while st.ring_buf.len() < cap {
+            st.ring_buf.push(WinEventRecord {})
+        }
+    }
+    let buf_cap = st.ring_buf.len()
+    let tail = (st.ring_head + st.ring_len) % buf_cap
+    st.ring_buf[tail] = WinEventRecord { event, hwnd }
+    st.ring_len += 1u64
+    true
+}
+
+/// Drains up to `max_events` FIFO records from `st`'s bounded ring queue without double-recording
+/// destruction epochs.
+priv fn drain_win_events_in_state(
+    mut st: Win32SharedRuntimeState,
+    max_events: u64,
+) -> Vec<DesktopEvent> {
+    let out: Vec<DesktopEvent> = []
+    let buf_cap = st.ring_buf.len()
+    if max_events == 0u64 || st.ring_len == 0u64 || buf_cap == 0u64 {
+        return out
+    }
+    let take = std.num.min(max_events, st.ring_len)
+    out.reserve(take)
+    for _ in 0u64..take {
+        let rec = st.ring_buf[st.ring_head]
+        st.ring_head = (st.ring_head + 1u64) % buf_cap
+        st.ring_len -= 1u64
+        out.push(DesktopEvent.WinEvent {
+            kind: decode_win_event_kind(rec.event)
+            hwnd: rec.hwnd
+        })
+    }
+    out
+}
+
+/// Returns and clears the sticky ring-queue overflow flag inside `st`.
+priv fn take_overflow_flag_in_state(mut st: Win32SharedRuntimeState) -> bool {
+    let was = st.ring_overflow_flag
+    st.ring_overflow_flag = false
+    was
+}
+
+/// Enqueues a WinEvent into `box_id`'s bounded ring queue using bounded reentrancy-safe box access.
+priv fn try_enqueue_win_event_in_box(box_id: Option<u64>, event: u32, hwnd: u64) -> bool {
+    let .Some(raw) = box_id else { return false }
+    let tries: u64 = 0u64
+    while tries < 8u64 {
+        tries += 1u64
+        if std.hot.try_with_box_mut<Win32SharedRuntimeState, bool>(raw, |mut st| {
+            enqueue_win_event_in_state(mut st, event, hwnd, WINEVENT_RING_CAP)
+        }) is .Some(ok) {
+            return ok
+        }
+    }
+    false
+}
+
+/// Drains up to `max_events` WinEvent records from `box_id`'s bounded ring queue.
+priv fn try_drain_win_events_from_box(
+    box_id: Option<u64>,
+    max_events: u64,
+) -> Vec<DesktopEvent> {
+    let .Some(raw) = box_id else { return [] }
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box_mut<Win32SharedRuntimeState, Vec<DesktopEvent>>(raw, |mut st| {
+            drain_win_events_in_state(mut st, max_events)
+        }) is .Some(evs) {
+            return evs
+        }
+    }
+    []
+}
+
+/// Reads the cumulative ring-queue overflow count from `box_id`.
+priv fn try_read_overflow_count_from_box(box_id: Option<u64>) -> Option<u64> {
+    let raw = box_id?
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box<Win32SharedRuntimeState, u64>(raw, |st| {
+            st.ring_overflow_count
+        }) is .Some(cnt) {
+            return .Some(cnt)
+        }
+    }
+    .None
+}
+
+/// Atomically reads and clears the sticky overflow flag in `box_id`.
+priv fn try_take_overflow_flag_from_box(box_id: Option<u64>) -> Option<bool> {
+    let raw = box_id?
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box_mut<Win32SharedRuntimeState, bool>(raw, |mut st| {
+            take_overflow_flag_in_state(mut st)
+        }) is .Some(flag) {
+            return .Some(flag)
+        }
+    }
+    .None
+}
+
+/// Resets the bounded ring queue inside `box_id`, returning `false` on shared-state failure.
+priv fn try_reset_ring_queue_in_box(box_id: Option<u64>) -> bool {
+    let .Some(raw) = box_id else { return false }
+    let tries: u64 = 0u64
+    while tries < 64u64 {
+        tries += 1u64
+        if std.hot.try_with_box_mut<Win32SharedRuntimeState, bool>(raw, |mut st| {
+            reset_ring_queue_in_state(mut st)
+            true
+        }) is .Some(ok) {
+            return ok
+        }
+    }
+    false
 }
 
 /// Builds the per-process message-only window title anchoring `Win32SharedRuntimeState`.
@@ -604,6 +768,44 @@ pub fn try_window_destruction_epoch(hwnd: u64) -> Option<u64> needs { Win32Sys }
     try_read_destroy_epoch_from_box(try_get_runtime_state_box(), hwnd)
 }
 
+/// Creates a hidden own-process `HWND_MESSAGE` window on the calling thread (used by headless
+/// self-tests needing a real non-zero Win32 `HWND` without showing any UI on the desktop).
+pub fn create_hidden_message_window(title: str) -> u64 needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return 0u64
+    }
+    let cls_w = to_wide_nul("STATIC")
+    defer keep_buf(cls_w)
+    let title_w = to_wide_nul(title)
+    defer keep_buf(title_w)
+    Win32Sys.create_window_ex_w(
+        0u32,
+        cls_w.view_of(),
+        .Some(title_w.view_of()),
+        0u32,
+        0i32,
+        0i32,
+        0i32,
+        0i32,
+        HWND_MESSAGE,
+        0u64,
+        0u64,
+        0u64,
+    )
+}
+
+/// Destroys a hidden own-process window created by `create_hidden_message_window`.
+pub fn destroy_hidden_message_window(hwnd: u64) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return false
+    }
+    let own_pid = Win32Sys.get_current_process_id()
+    if own_pid == 0u32 || !is_window_valid(hwnd) || get_window_pid(hwnd) != own_pid {
+        return false
+    }
+    Win32Sys.destroy_window(hwnd) != 0
+}
+
 /// Records `hwnd` as destroyed (bumping its destruction epoch) and evicts any stale AlwaysOnTop
 /// entry for `hwnd` from `reg`.
 pub fn note_window_destroyed_and_evict_aot(
@@ -617,45 +819,32 @@ pub fn note_window_destroyed_and_evict_aot(
     ep
 }
 
-/// Non-blocking out-of-context `SetWinEventHook` listener owning hook handles and an atomic
-/// dropped-event counter bound to the installing Win32 thread for deterministic teardown.
+/// Non-blocking out-of-context `SetWinEventHook` listener owning hook handles and backed by the
+/// bounded ring queue inside `Win32SharedRuntimeState` (zero `PostThreadMessageW` usage).
 pub struct WinEventListener {
     priv hooks: Vec<u64> = []
     priv owner_thread_id: u32 = 0u32
-    priv drop_box_id: u64 = 0u64
-    priv drop_hwnd: u64 = 0u64
     priv retained_failed_count: u64 = 0u64
     priv install_guard_held: bool = false
     priv teardown_published: bool = true
-    priv dropped_snapshot: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 }
 
 /// Internal service isolating hook install/teardown, retained-hook guard, same-thread guard,
-/// thread-ID checks, `PostThreadMessageW`, `PeekMessageW` / `PostQuitMessage`, and destroy-epoch
-/// updates for deterministic unit testing.
+/// thread-ID checks, and bounded ring-queue operations for deterministic unit testing.
 priv service WinEventOps {
     fn current_thread_id() -> u32
     fn set_win_event_hook(event_min: u32, event_max: u32) -> u64
     fn unhook_win_event(hook: u64) -> bool
-    fn create_drop_window(tid: u32, drop_box_id: u64) -> u64
-    fn destroy_window(hwnd: u64) -> bool
-    fn has_thread_drop_window(tid: u32) -> bool
+    fn init_event_queue() -> bool
+    fn enqueue_event(event: u32, hwnd: u64) -> bool
+    fn drain_events(max_events: u64) -> Vec<DesktopEvent>
+    fn overflow_count() -> Option<u64>
+    fn take_overflow_flag() -> Option<bool>
     fn acquire_thread_install_guard(tid: u32) -> bool
     fn release_thread_install_guard(tid: u32) -> bool
     fn retained_failed_hooks_load() -> Option<u64>
     fn retained_failed_hooks_add(delta: u64) -> bool
     fn retained_failed_hooks_sub(delta: u64) -> bool
-    fn post_thread_message_w(thread_id: u32, msg: u32, w_param: u64, l_param: i64) -> bool
-    fn record_dropped_win_event(tid: u32)
-    fn peek_message_w(
-        mut msg: WinMsg,
-        hwnd: u64,
-        filter_min: u32,
-        filter_max: u32,
-        remove_msg: u32,
-    ) -> i32
-    fn post_quit_message(exit_code: i32)
-    fn note_window_destroyed(hwnd: u64) -> u64
 }
 
 priv layer LiveWinEventOps: WinEventOps needs { Win32Sys } {
@@ -673,18 +862,35 @@ priv layer LiveWinEventOps: WinEventOps needs { Win32Sys } {
     fn unhook_win_event(hook: u64) -> bool {
         std.os.target() is .Windows && Win32Sys.unhook_win_event(hook) != 0
     }
-    fn create_drop_window(tid: u32, drop_box_id: u64) -> u64 {
-        create_drop_counter_window(tid, drop_box_id)
-    }
-    fn destroy_window(hwnd: u64) -> bool {
-        std.os.target() is .Windows && Win32Sys.destroy_window(hwnd) != 0
-    }
-    fn has_thread_drop_window(tid: u32) -> bool {
-        if !(std.os.target() is .Windows) || tid == 0u32 {
+    fn init_event_queue() -> bool {
+        if !(std.os.target() is .Windows) {
             return false
         }
-        let pid = Win32Sys.get_current_process_id()
-        find_own_message_window(pid, drop_counter_window_title(pid, tid)) != 0u64
+        try_reset_ring_queue_in_box(try_get_runtime_state_box())
+    }
+    fn enqueue_event(event: u32, hwnd: u64) -> bool {
+        if !(std.os.target() is .Windows) {
+            return false
+        }
+        try_enqueue_win_event_in_box(try_get_runtime_state_box(), event, hwnd)
+    }
+    fn drain_events(max_events: u64) -> Vec<DesktopEvent> {
+        if !(std.os.target() is .Windows) {
+            return []
+        }
+        try_drain_win_events_from_box(try_get_runtime_state_box(), max_events)
+    }
+    fn overflow_count() -> Option<u64> {
+        if !(std.os.target() is .Windows) {
+            return .Some(0u64)
+        }
+        try_read_overflow_count_from_box(try_get_runtime_state_box())
+    }
+    fn take_overflow_flag() -> Option<bool> {
+        if !(std.os.target() is .Windows) {
+            return .Some(false)
+        }
+        try_take_overflow_flag_from_box(try_get_runtime_state_box())
     }
     fn acquire_thread_install_guard(tid: u32) -> bool {
         if !(std.os.target() is .Windows) || tid == 0u32 {
@@ -707,114 +913,24 @@ priv layer LiveWinEventOps: WinEventOps needs { Win32Sys } {
     fn retained_failed_hooks_sub(delta: u64) -> bool {
         try_sub_retained_failed_hooks(delta)
     }
-    fn post_thread_message_w(thread_id: u32, msg: u32, w_param: u64, l_param: i64) -> bool {
-        std.os.target() is .Windows
-            && Win32Sys.post_thread_message_w(thread_id, msg, w_param, l_param) != 0
-    }
-    fn record_dropped_win_event(tid: u32) {
-        record_dropped_win_event(tid)
-    }
-    fn peek_message_w(
-        mut msg: WinMsg,
-        hwnd: u64,
-        filter_min: u32,
-        filter_max: u32,
-        remove_msg: u32,
-    ) -> i32 {
-        if std.os.target() is .Windows {
-            Win32Sys.peek_message_w(mut msg, hwnd, filter_min, filter_max, remove_msg)
-        } else {
-            0i32
-        }
-    }
-    fn post_quit_message(exit_code: i32) {
-        if std.os.target() is .Windows {
-            Win32Sys.post_quit_message(exit_code)
-        }
-    }
-    fn note_window_destroyed(hwnd: u64) -> u64 {
-        note_window_destroyed(hwnd)
-    }
 }
 
-/// Builds the per-process, per-thread message-only window title holding the dropped-event `Atomic<u64>` box ID.
-priv fn drop_counter_window_title(pid: u32, tid: u32) -> str {
-    "bt_we_drop_${pid}_${tid}"
-}
-
-/// Creates a message-only `STATIC` window on the current thread storing `drop_box_id` in `GWLP_USERDATA`.
-/// Creating an `HWND_MESSAGE` window also ensures this thread's Win32 message queue is initialized.
-priv fn create_drop_counter_window(tid: u32, drop_box_id: u64) -> u64 needs { Win32Sys } {
-    if !(std.os.target() is .Windows) || tid == 0u32 || drop_box_id == 0u64 {
-        return 0u64
-    }
-    let pid = Win32Sys.get_current_process_id()
-    let cls_w = to_wide_nul("STATIC")
-    defer keep_buf(cls_w)
-    let title_w = to_wide_nul(drop_counter_window_title(pid, tid))
-    defer keep_buf(title_w)
-    let hwnd = Win32Sys.create_window_ex_w(
-        0u32,
-        cls_w.view_of(),
-        .Some(title_w.view_of()),
-        0u32,
-        0i32,
-        0i32,
-        0i32,
-        0i32,
-        HWND_MESSAGE,
-        0u64,
-        0u64,
-        0u64,
-    )
-    if hwnd != 0u64 {
-        Win32Sys.set_last_error(0u32)
-        let prev = Win32Sys.set_window_long_ptr_w(hwnd, GWLP_USERDATA, drop_box_id.to_i64())
-        if prev == 0i64 && Win32Sys.get_last_error() != 0u32 {
-            let _ = Win32Sys.destroy_window(hwnd)
-            return 0u64
-        }
-    }
-    hwnd
-}
-
-/// Looks up the active `Atomic<u64>` dropped-event box ID attached to `tid` on this process.
-priv fn find_drop_counter_box_for_thread(tid: u32) -> u64 needs { Win32Sys } {
-    if !(std.os.target() is .Windows) || tid == 0u32 {
-        return 0u64
-    }
-    let pid = Win32Sys.get_current_process_id()
-    let hwnd = find_own_message_window(pid, drop_counter_window_title(pid, tid))
-    if hwnd == 0u64 {
-        return 0u64
-    }
-    Win32Sys.get_window_long_ptr_w(hwnd, GWLP_USERDATA).to_u64()
-}
-
-/// Atomically increments the dropped `PostThreadMessageW` counter for `tid` if a listener is active.
-priv fn record_dropped_win_event(tid: u32) needs { Win32Sys } {
-    let box_id = find_drop_counter_box_for_thread(tid)
-    if box_id != 0u64 {
-        let _ = std.hot.try_with_box<std.sync.Atomic<u64>, u64>(box_id, |a| {
-            a.fetch_add(1u64, std.sync.Ordering.Relaxed)
-        })
-    }
-}
-
-/// Returns the number of WinEvent callbacks dropped because `PostThreadMessageW` failed on the
-/// calling thread's active `WinEventListener`.
-pub fn dropped_event_count() -> u64 needs { Win32Sys } {
+/// Returns the cumulative number of WinEvent callbacks dropped because the bounded ring queue
+/// was full (`cap = 256`).
+pub fn overflow_event_count() -> u64 needs { Win32Sys } {
     if !(std.os.target() is .Windows) {
         return 0u64
     }
-    let tid = Win32Sys.get_current_thread_id()
-    let box_id = find_drop_counter_box_for_thread(tid)
-    if box_id == 0u64 {
-        return 0u64
+    try_read_overflow_count_from_box(try_get_runtime_state_box()) ?? 0u64
+}
+
+/// Atomically reads and clears the sticky ring-queue overflow flag (`true` if any WinEvent was
+/// dropped since the previous check).
+pub fn take_overflow_flag() -> bool needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return false
     }
-    std.hot.try_with_box<std.sync.Atomic<u64>, u64>(box_id, |a| {
-        a.load(std.sync.Ordering.Acquire)
-    }) ?? 0u64
+    try_take_overflow_flag_from_box(try_get_runtime_state_box()) ?? false
 }
 
 /// Decodes a raw Win32 `EVENT_*` identifier into `DesktopEventKind`.
@@ -833,68 +949,33 @@ pub fn decode_win_event_kind(raw_event: u32) -> DesktopEventKind {
     }
 }
 
-/// Internal testable WinEvent dispatch forwarding filtered window-level events via `WinEventOps`.
-/// Sets `WINEVENT_FLAG_DESTROY_NOTED` ONLY when `note_window_destroyed(hwnd) > 0u64` so a failed
-/// destruction recording is retried when polling drains the message.
-priv fn dispatch_win_event_to_thread_with_ops(
-    target_tid: u32,
+/// Internal testable WinEvent dispatch storing filtered top-level window events directly into the
+/// bounded ring queue via `WinEventOps` (never calling `PostThreadMessageW`).
+priv fn dispatch_win_event_with_ops(
     event: u32,
     hwnd: u64,
     id_object: i32,
     id_child: i32,
 ) -> bool needs { WinEventOps } {
     if id_object == OBJID_WINDOW && id_child == CHILDID_SELF && hwnd != 0u64 {
-        let w_param = event.to_u64()
-        if event == EVENT_OBJECT_DESTROY && WinEventOps.note_window_destroyed(hwnd) > 0u64 {
-            w_param = w_param | WINEVENT_FLAG_DESTROY_NOTED
-        }
-        if target_tid == 0u32 {
-            WinEventOps.record_dropped_win_event(WinEventOps.current_thread_id())
-            return false
-        }
-        if !WinEventOps.post_thread_message_w(
-            target_tid,
-            WM_APP_WINEVENT,
-            w_param,
-            hwnd.to_i64(),
-        ) {
-            WinEventOps.record_dropped_win_event(WinEventOps.current_thread_id())
-            return false
-        }
-        return true
+        return WinEventOps.enqueue_event(event, hwnd)
     }
     false
 }
 
-/// Posts a filtered window-level WinEvent (`WM_APP_WINEVENT` = `WM_APP + 0x41`) to `target_tid`,
-/// immediately bumping the per-HWND destruction epoch on `EVENT_OBJECT_DESTROY` (setting
-/// `WINEVENT_FLAG_DESTROY_NOTED` only when recording succeeds) and recording any dropped
-/// `PostThreadMessageW` failure in the calling thread's `Atomic<u64>` counter.
-priv fn dispatch_win_event_to_thread(
-    target_tid: u32,
-    event: u32,
-    hwnd: u64,
-    id_object: i32,
-    id_child: i32,
-) -> bool needs { Win32Sys } {
-    if std.os.target() is .Windows {
-        provide { WinEventOps = LiveWinEventOps } {
-            dispatch_win_event_to_thread_with_ops(target_tid, event, hwnd, id_object, id_child)
-        }
-    } else {
-        false
-    }
-}
-
 /// Plain Blood dispatch body shared by `@c_fn("bt_win_event_proc")` and unit tests.
+/// Stores filtered window-level WinEvents directly into `Win32SharedRuntimeState`'s bounded
+/// 256-entry ring queue (recording `EVENT_OBJECT_DESTROY`'s destruction epoch ONCE inside the
+/// same shared-state update) with zero `PostThreadMessageW` usage.
 pub fn dispatch_win_event(event: u32, hwnd: u64, id_object: i32, id_child: i32) needs { Win32Sys } {
     if std.os.target() is .Windows {
-        let tid = Win32Sys.get_current_thread_id()
-        let _ = dispatch_win_event_to_thread(tid, event, hwnd, id_object, id_child)
+        provide { WinEventOps = LiveWinEventOps } {
+            let _ = dispatch_win_event_with_ops(event, hwnd, id_object, id_child)
+        }
     }
 }
 
-/// Out-of-context WinEvent callback forwarding window-level events onto the hook thread's message queue.
+/// Out-of-context WinEvent callback pushing window-level events directly into the bounded ring queue.
 @target(os: "windows")
 @c_fn("bt_win_event_proc")
 pub fn bt_win_event_proc(
@@ -911,16 +992,15 @@ pub fn bt_win_event_proc(
 
 /// Internal guarded WinEvent listener installer refusing installation while retained failed
 /// hooks exist (or cannot be read) or an active listener/guard is already registered on the
-/// calling thread. If drop-window creation fails after hooks are installed, immediately attempts
-/// `UnhookWinEvent` on every installed hook, retaining any failed hook with the global counter
-/// incremented and the same-thread installation guard kept locked.
+/// calling thread. If releasing the same-thread installation guard fails after an install error,
+/// preserves retryable state (`install_guard_held: true`, `teardown_published: false`).
 priv fn install_win_event_listener_with_ops() -> WinEventListener needs { WinEventOps } {
     let owner_thread_id = WinEventOps.current_thread_id()
     if owner_thread_id == 0u32 {
         return WinEventListener {}
     }
     let retained_now = retained_failed_hook_count_from_opt(WinEventOps.retained_failed_hooks_load())
-    if retained_now > 0u64 || WinEventOps.has_thread_drop_window(owner_thread_id) {
+    if retained_now > 0u64 {
         return WinEventListener {}
     }
     if !WinEventOps.acquire_thread_install_guard(owner_thread_id) {
@@ -942,24 +1022,18 @@ priv fn install_win_event_listener_with_ops() -> WinEventListener needs { WinEve
         hooks.push(h_obj)
     }
     if hooks.is_empty() {
-        let _ = WinEventOps.release_thread_install_guard(owner_thread_id)
-        return WinEventListener {}
-    }
-    let drop_box_id = match std.hot.try_box_new_shared<std.sync.Atomic<u64>>(
-        std.sync.Atomic.new(0u64),
-    ) {
-        .Ok(id) => id
-        .Err(_) => 0u64
-    }
-    let drop_hwnd = if drop_box_id != 0u64 {
-        WinEventOps.create_drop_window(owner_thread_id, drop_box_id)
-    } else {
-        0u64
-    }
-    if drop_hwnd == 0u64 {
-        if drop_box_id != 0u64 {
-            let _ = std.hot.try_box_drop<std.sync.Atomic<u64>>(drop_box_id)
+        if WinEventOps.release_thread_install_guard(owner_thread_id) {
+            return WinEventListener {}
         }
+        return WinEventListener {
+            hooks: []
+            owner_thread_id
+            retained_failed_count: 0u64
+            install_guard_held: true
+            teardown_published: false
+        }
+    }
+    if !WinEventOps.init_event_queue() {
         let retained: Vec<u64> = []
         for hook in hooks {
             if hook != 0u64 && !WinEventOps.unhook_win_event(hook) {
@@ -967,36 +1041,38 @@ priv fn install_win_event_listener_with_ops() -> WinEventListener needs { WinEve
             }
         }
         if retained.is_empty() {
-            let _ = WinEventOps.release_thread_install_guard(owner_thread_id)
-            return WinEventListener {}
+            if WinEventOps.release_thread_install_guard(owner_thread_id) {
+                return WinEventListener {}
+            }
+            return WinEventListener {
+                hooks: []
+                owner_thread_id
+                retained_failed_count: 0u64
+                install_guard_held: true
+                teardown_published: false
+            }
         }
         let retained_len = retained.len()
         let published = WinEventOps.retained_failed_hooks_add(retained_len)
         return WinEventListener {
             hooks: move retained
             owner_thread_id
-            drop_box_id: 0u64
-            drop_hwnd: 0u64
             retained_failed_count: if published { retained_len } else { 0u64 }
             install_guard_held: true
             teardown_published: published
-            dropped_snapshot: std.sync.Atomic.new(0u64)
         }
     }
     WinEventListener {
         hooks: move hooks
         owner_thread_id
-        drop_box_id
-        drop_hwnd
         retained_failed_count: 0u64
         install_guard_held: true
         teardown_published: true
-        dropped_snapshot: std.sync.Atomic.new(0u64)
     }
 }
 
 /// Installs non-blocking `WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS` listeners on the current
-/// thread, binding `owner_thread_id` and an `Atomic<u64>` dropped-event counter.
+/// thread backed by the bounded 256-entry ring queue in `Win32SharedRuntimeState`.
 /// Refuses installation (returning an inactive listener) if any retained failed hooks exist (or
 /// cannot be read) or this thread already has an active listener/guard. Never installs
 /// `WH_KEYBOARD_LL` or `WH_MOUSE_LL`.
@@ -1025,81 +1101,41 @@ pub fn WinEventListener.owner_thread_id(listener: WinEventListener) -> u32 {
     listener.owner_thread_id
 }
 
-/// Returns `true` when the latest teardown/retained-hook state publication succeeded.
+/// Returns `true` when the latest teardown/retained-hook/guard state publication succeeded.
 pub fn WinEventListener.teardown_published(listener: WinEventListener) -> bool {
     listener.teardown_published
 }
 
-/// Returns the number of dropped `PostThreadMessageW` callbacks observed by `listener`.
-pub fn WinEventListener.dropped_event_count(listener: WinEventListener) -> u64 {
-    if listener.drop_box_id != 0u64 {
-        std.hot.try_with_box<std.sync.Atomic<u64>, u64>(listener.drop_box_id, |a| {
-            a.load(std.sync.Ordering.Acquire)
-        }) ?? listener.dropped_snapshot.load(std.sync.Ordering.Acquire)
-    } else {
-        listener.dropped_snapshot.load(std.sync.Ordering.Acquire)
-    }
+/// Returns the cumulative count of ring-queue overflow events observed by `listener`.
+pub fn WinEventListener.overflow_event_count(_listener: WinEventListener) -> u64 needs { Win32Sys } {
+    overflow_event_count()
 }
 
-/// Internal testable poll loop draining `WM_APP_WINEVENT` messages via `WinEventOps`.
-/// Immediately re-posts `WM_QUIT` via `PostQuitMessage` and stops polling because `QS_QUIT`
-/// bypasses `PeekMessageW`'s filter range; ignores any unexpected non-`WM_APP_WINEVENT` message.
+/// Atomically reads and clears the sticky ring-queue overflow flag for `listener`.
+pub fn WinEventListener.take_overflow_flag(_listener: WinEventListener) -> bool needs { Win32Sys } {
+    take_overflow_flag()
+}
+
+/// Internal testable poll loop draining up to `max_events` FIFO records directly from the bounded
+/// ring queue via `WinEventOps` on `listener.owner_thread_id` (zero `PeekMessageW` / `PostThreadMessageW`).
 priv fn poll_win_events_with_ops(
     listener: WinEventListener,
     max_events: u64,
 ) -> Vec<DesktopEvent> needs { WinEventOps } {
-    let out: Vec<DesktopEvent> = []
     if max_events == 0u64 {
-        return out
+        return []
     }
     if listener.owner_thread_id != 0u32
         && WinEventOps.current_thread_id() != listener.owner_thread_id
     {
-        return out
+        return []
     }
-    let pumped: u64 = 0u64
-    let drained: u64 = 0u64
-    let max_drained = max_events.saturating_add(64u64)
-    let msg = WinMsg {}
-    while pumped < max_events
-        && drained < max_drained
-        && WinEventOps.peek_message_w(
-            mut msg,
-            HWND_THREAD_MESSAGES,
-            WM_APP_WINEVENT,
-            WM_APP_WINEVENT,
-            PM_REMOVE,
-        ) != 0
-    {
-        drained += 1u64
-        if msg.message == WM_QUIT {
-            WinEventOps.post_quit_message(msg.w_param.to_i32())
-            break
-        }
-        if msg.message != WM_APP_WINEVENT {
-            continue
-        }
-        pumped += 1u64
-        let ev_code = (msg.w_param & 0xFFFF_FFFFu64).to_u32()
-        let hwnd = msg.l_param.to_u64()
-        if ev_code == EVENT_OBJECT_DESTROY
-            && hwnd != 0u64
-            && (msg.w_param & WINEVENT_FLAG_DESTROY_NOTED) == 0u64
-        {
-            let _ = WinEventOps.note_window_destroyed(hwnd)
-        }
-        out.push(DesktopEvent.WinEvent {
-            kind: decode_win_event_kind(ev_code)
-            hwnd
-        })
-    }
-    out
+    WinEventOps.drain_events(max_events)
 }
 
-/// Non-blockingly drains up to `max_events` queued `WM_APP_WINEVENT` (`WM_APP + 0x41`) thread
-/// messages using `PeekMessageW(..., (HWND)-1, WM_APP_WINEVENT, WM_APP_WINEVENT, PM_REMOVE)`.
-/// Preserves `WM_QUIT` by re-posting it via `PostQuitMessage` and stopping immediately, ignores
-/// any non-`WM_APP_WINEVENT` messages, and never touches Blood UI's `WM_APP + 1`.
+/// Non-blockingly drains up to `max_events` queued WinEvents directly from the bounded ring queue
+/// inside `Win32SharedRuntimeState` on `listener.owner_thread_id` (never touches Win32 thread
+/// messages or Blood UI's message pump).
 pub fn WinEventListener.poll_events(
     listener: WinEventListener,
     max_events: u64,
@@ -1142,17 +1178,13 @@ priv fn publish_retained_failed_hooks_delta(
 }
 
 /// Internal thread-checked teardown retaining any hook whose `UnhookWinEvent` fails and
-/// publishing retained-hook counter changes fail-closed. Returns `(removed_hooks, published)`,
-/// where `published` is `false` whenever cross-thread teardown is refused or counter/guard
-/// teardown publication fails.
+/// publishing retained-hook counter and thread-guard release fail-closed.
 priv fn uninstall_win_event_listener_with_ops(
     mut listener: WinEventListener,
 ) -> (u64, bool) needs { WinEventOps } {
     if listener.hooks.is_empty()
         && listener.retained_failed_count == 0u64
         && !listener.install_guard_held
-        && listener.drop_hwnd == 0u64
-        && listener.drop_box_id == 0u64
     {
         listener.teardown_published = true
         return (0u64, true)
@@ -1178,19 +1210,6 @@ priv fn uninstall_win_event_listener_with_ops(
     let published = publish_retained_failed_hooks_delta(mut listener, new_retained)
     listener.hooks = move retained
     if listener.hooks.is_empty() && listener.retained_failed_count == 0u64 {
-        let final_drops = listener.dropped_event_count()
-        listener.dropped_snapshot.store(final_drops, std.sync.Ordering.Release)
-        if listener.drop_hwnd != 0u64 {
-            if WinEventOps.destroy_window(listener.drop_hwnd) {
-                listener.drop_hwnd = 0u64
-            } else {
-                published = false
-            }
-        }
-        if listener.drop_hwnd == 0u64 && listener.drop_box_id != 0u64 {
-            let _ = std.hot.try_box_drop<std.sync.Atomic<u64>>(listener.drop_box_id)
-            listener.drop_box_id = 0u64
-        }
         if published && listener.install_guard_held && listener.owner_thread_id != 0u32 {
             if WinEventOps.release_thread_install_guard(listener.owner_thread_id) {
                 listener.install_guard_held = false
@@ -1251,11 +1270,24 @@ pub fn list_monitors() -> Vec<MonitorWorkArea> needs { Win32Sys } {
             let info = WinMonitorInfo { cb_size: 40u32 }
             if Win32Sys.get_monitor_info_w(hmon, mut info) != 0 {
                 let is_primary = (info.dw_flags & MONITORINFOF_PRIMARY) != 0u32
+                let dpi_x: u32 = 96u32
+                let dpi_y: u32 = 96u32
+                let scale_milli: u32 = if Win32Sys.get_dpi_for_monitor(
+                    hmon,
+                    MDT_EFFECTIVE_DPI,
+                    mut dpi_x,
+                    mut dpi_y,
+                ) == 0 && dpi_x >= 48u32 && dpi_x <= 960u32 {
+                    (dpi_x * 1000u32 + 48u32) / 96u32
+                } else {
+                    1000u32
+                }
                 let area = MonitorWorkArea {
                     monitor_id: hmon
                     full_bounds: win_rect_to_zone_rect(info.rc_monitor)
                     work_area: win_rect_to_zone_rect(info.rc_work)
                     is_primary
+                    scale_milli
                 }
                 if is_primary {
                     primary.push(area)
@@ -1754,37 +1786,149 @@ pub fn window_summaries_to_launcher_entries(
     out
 }
 
-/// Snaps `hwnd` into `target_zone` with DWM invisible drop-shadow compensation.
-/// Restores maximized or minimized windows asynchronously (`ShowWindowAsync`) first so
-/// `SetWindowPos` applies exact bounds without blocking on a hung target window.
-pub fn snap_window_to_zone(hwnd: u64, target_zone: bloodtoys.zones.Rect) -> bool needs { Win32Sys } {
-    if hwnd == 0u64 || target_zone.is_empty() {
+/// Internal mockable Win32 boundary for centralized shell-safe FancyZones snapping.
+priv service SnapWinOps {
+    fn current_process_id() -> u32
+    fn get_shell_window() -> u64
+    fn classify_identity(hwnd: u64, expected_pid: u32) -> WindowIdentityState
+    fn get_window_class(hwnd: u64) -> str
+    fn try_observe_generation(hwnd: u64, expected_pid: u32) -> Option<u64>
+    fn is_hung(hwnd: u64) -> bool
+    fn apply_zone_snap_raw(hwnd: u64, target_zone: bloodtoys.zones.Rect) -> bool
+}
+
+/// Private raw DWM-compensated window placement helper — reachable ONLY through
+/// `snap_window_to_zone_checked` after full shell/own-process/hung/identity verification.
+priv fn apply_zone_snap_raw(hwnd: u64, target_zone: bloodtoys.zones.Rect) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 || target_zone.is_empty() || !(std.os.target() is .Windows) {
         return false
     }
-    if std.os.target() is .Windows {
-        if Win32Sys.is_window(hwnd) == 0 {
-            return false
+    if Win32Sys.is_window(hwnd) == 0 {
+        return false
+    }
+    if Win32Sys.is_zoomed(hwnd) != 0 || Win32Sys.is_iconic(hwnd) != 0 {
+        let _ = Win32Sys.show_window_async(hwnd, SW_RESTORE)
+    }
+    let insets = match (get_window_rect(hwnd), get_window_extended_bounds(hwnd)) {
+        (.Some(wr), .Some(ext)) => bloodtoys.zones.dwm_shadow_insets(wr, ext)
+        _ => bloodtoys.zones.Insets.zero()
+    }
+    let placement = bloodtoys.zones.compensate_dwm_frame(target_zone, insets)
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+    Win32Sys.set_window_pos(
+        hwnd,
+        0u64,
+        placement.x,
+        placement.y,
+        placement.w,
+        placement.h,
+        flags,
+    ) != 0
+}
+
+priv layer LiveSnapWinOps: SnapWinOps needs { Win32Sys } {
+    fn current_process_id() -> u32 {
+        if std.os.target() is .Windows { Win32Sys.get_current_process_id() } else { 0u32 }
+    }
+    fn get_shell_window() -> u64 {
+        if std.os.target() is .Windows { Win32Sys.get_shell_window() } else { 0u64 }
+    }
+    fn classify_identity(hwnd: u64, expected_pid: u32) -> WindowIdentityState {
+        classify_window_identity(hwnd, expected_pid)
+    }
+    fn get_window_class(hwnd: u64) -> str { get_window_class(hwnd) }
+    fn try_observe_generation(hwnd: u64, expected_pid: u32) -> Option<u64> {
+        try_observe_window_generation(hwnd, expected_pid)
+    }
+    fn is_hung(hwnd: u64) -> bool { is_hung_app_window(hwnd) }
+    fn apply_zone_snap_raw(hwnd: u64, target_zone: bloodtoys.zones.Rect) -> bool {
+        apply_zone_snap_raw(hwnd, target_zone)
+    }
+}
+
+/// Centralized snap authorization guard rejecting zero HWND/PID/generation, own-process PID,
+/// `GetShellWindow()`, protected shell classes, identity/generation mismatches, hung windows,
+/// and empty target zones.
+priv fn snap_window_to_zone_checked_with_ops(
+    hwnd: u64,
+    expected_pid: u32,
+    expected_gen: u64,
+    target_zone: bloodtoys.zones.Rect,
+) -> bool needs { SnapWinOps } {
+    if hwnd == 0u64 || expected_pid == 0u32 || expected_gen == 0u64 || target_zone.is_empty() {
+        return false
+    }
+    let own_pid = SnapWinOps.current_process_id()
+    if own_pid != 0u32 && expected_pid == own_pid {
+        return false
+    }
+    if !(SnapWinOps.classify_identity(hwnd, expected_pid) is .Matches) {
+        return false
+    }
+    if hwnd == SnapWinOps.get_shell_window() {
+        return false
+    }
+    let cls = SnapWinOps.get_window_class(hwnd)
+    if cls.is_empty() || is_shell_chrome_class(cls) {
+        return false
+    }
+    match SnapWinOps.try_observe_generation(hwnd, expected_pid) {
+        .Some(live_gen) => {
+            if live_gen == 0u64 || live_gen != expected_gen {
+                return false
+            }
         }
-        if Win32Sys.is_zoomed(hwnd) != 0 || Win32Sys.is_iconic(hwnd) != 0 {
-            let _ = Win32Sys.show_window_async(hwnd, SW_RESTORE)
-        }
-        let insets = match (get_window_rect(hwnd), get_window_extended_bounds(hwnd)) {
-            (.Some(wr), .Some(ext)) => bloodtoys.zones.dwm_shadow_insets(wr, ext)
-            _ => bloodtoys.zones.Insets.zero()
-        }
-        let placement = bloodtoys.zones.compensate_dwm_frame(target_zone, insets)
-        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-        Win32Sys.set_window_pos(
-            hwnd,
-            0u64,
-            placement.x,
-            placement.y,
-            placement.w,
-            placement.h,
-            flags,
-        ) != 0
-    } else {
-        false
+        .None => return false
+    }
+    if SnapWinOps.is_hung(hwnd) {
+        return false
+    }
+    SnapWinOps.apply_zone_snap_raw(hwnd, target_zone)
+}
+
+/// Captures a verified external user `WindowIdentity` (`hwnd`, non-zero `pid`, non-zero
+/// `generation`), rejecting own-process windows, `GetShellWindow()`, protected shell classes,
+/// invalid handles, and hung windows.
+pub fn capture_external_window_identity(hwnd: u64) -> Option<WindowIdentity> needs { Win32Sys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return .None
+    }
+    if !is_window_valid(hwnd) || hwnd == Win32Sys.get_shell_window() {
+        return .None
+    }
+    let pid = get_window_pid(hwnd)
+    let own_pid = Win32Sys.get_current_process_id()
+    if pid == 0u32 || (own_pid != 0u32 && pid == own_pid) {
+        return .None
+    }
+    let cls = get_window_class(hwnd)
+    if cls.is_empty() || is_shell_chrome_class(cls) {
+        return .None
+    }
+    if is_hung_app_window(hwnd) {
+        return .None
+    }
+    let gen = try_observe_window_generation(hwnd, pid)?
+    if gen == 0u64 {
+        return .None
+    }
+    .Some(WindowIdentity { hwnd, pid, generation: gen })
+}
+
+/// Centralized shell-safe, identity-verified FancyZones window snapper.
+/// Rejects `GetShellWindow()`, `is_aot_protected_shell_class` / shell chrome, own-process PID,
+/// hung windows (`IsHungAppWindow`), zero/invalid HWND/PID/generation, and identity mismatches.
+pub fn snap_window_to_zone_checked(
+    hwnd: u64,
+    expected_pid: u32,
+    expected_gen: u64,
+    target_zone: bloodtoys.zones.Rect,
+) -> bool needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    provide { SnapWinOps = LiveSnapWinOps } {
+        snap_window_to_zone_checked_with_ops(hwnd, expected_pid, expected_gen, target_zone)
     }
 }
 
@@ -1853,7 +1997,7 @@ priv service AotWinOps {
     fn is_hung(hwnd: u64) -> bool
     fn is_fullscreen_game() -> bool
     fn set_topmost_sync(hwnd: u64, topmost: bool) -> bool
-    fn mark_hwnd_pinned(hwnd: u64)
+    fn mark_hwnd_pinned(hwnd: u64) -> bool
     fn unmark_hwnd_pinned(hwnd: u64)
 }
 
@@ -1884,8 +2028,8 @@ priv layer LiveAotWinOps: AotWinOps needs { Win32Sys } {
         let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }
         Win32Sys.set_window_pos(hwnd, insert_after, 0i32, 0i32, 0i32, 0i32, swp_flags) != 0
     }
-    fn mark_hwnd_pinned(hwnd: u64) {
-        let _ = mark_hwnd_pinned(hwnd)
+    fn mark_hwnd_pinned(hwnd: u64) -> bool {
+        mark_hwnd_pinned(hwnd)
     }
     fn unmark_hwnd_pinned(hwnd: u64) {
         let _ = unmark_hwnd_pinned(hwnd)
@@ -1965,19 +2109,21 @@ priv fn apply_aot_action_status_with_ops(
             if !verify_aot_target_live(hwnd, expected_pid, expected_generation) {
                 return .Rejected
             }
+            // Fail closed BEFORE calling SetWindowPos if epoch pin protection fails!
+            if !AotWinOps.mark_hwnd_pinned(hwnd) {
+                return .Rejected
+            }
             if !AotWinOps.set_topmost_sync(hwnd, true) {
+                AotWinOps.unmark_hwnd_pinned(hwnd)
                 return .Rejected
             }
             match AotWinOps.try_is_topmost(hwnd) {
-                .Some(true) => {
-                    AotWinOps.mark_hwnd_pinned(hwnd)
-                    .Applied
+                .Some(true) => .Applied
+                .Some(false) => {
+                    AotWinOps.unmark_hwnd_pinned(hwnd)
+                    .Rejected
                 }
-                .Some(false) => .Rejected
-                .None => {
-                    AotWinOps.mark_hwnd_pinned(hwnd)
-                    .AppliedUncertain
-                }
+                .None => .AppliedUncertain
             }
         }
         .Unpin { hwnd, restore_notopmost } => {
@@ -2004,19 +2150,11 @@ priv fn apply_aot_action_status_with_ops(
     }
 }
 
-/// Boolean helper returning `true` only when `apply_aot_action_status_with_ops` reached `.Applied`.
-priv fn apply_aot_action_with_ops(
-    action: bloodtoys.utilities.AotAction,
-    expected_pid: u32,
-    expected_generation: u64,
-) -> bool needs { AotWinOps } {
-    apply_aot_action_status_with_ops(action, expected_pid, expected_generation) is .Applied
-}
-
 /// Applies an `AotAction` (`Pin` / `Unpin`) after strictly verifying non-zero `expected_pid`,
-/// non-zero `expected_generation`, non-shell/non-hung state on BOTH pin and unpin, synchronous
-/// `SetWindowPos`, and post-call `WS_EX_TOPMOST` observation, returning the tri-state
-/// `AotApplyStatus` so an uncertain successful pin (`.AppliedUncertain`) never collapses to `false`.
+/// non-zero `expected_generation`, non-shell/non-hung state on BOTH pin and unpin, pinned-HWND
+/// epoch registration (fail closed before `SetWindowPos`), synchronous `SetWindowPos`, and
+/// post-call `WS_EX_TOPMOST` observation, returning the tri-state `AotApplyStatus` so
+/// `.AppliedUncertain` never collapses to `false`.
 pub fn apply_aot_action_checked_status(
     action: bloodtoys.utilities.AotAction,
     expected_pid: u32,
@@ -2030,17 +2168,45 @@ pub fn apply_aot_action_checked_status(
     }
 }
 
-/// Applies an `AotAction` (`Pin` / `Unpin`) after strictly verifying non-zero `expected_pid`,
-/// non-zero `expected_generation`, non-shell/non-hung state on BOTH pin and unpin, synchronous
-/// `SetWindowPos`, and post-call `WS_EX_TOPMOST` verification. Never modifies foreign
-/// `DWMWA_BORDER_COLOR`. Callers needing to preserve `.AppliedUncertain` should call
-/// `apply_aot_action_checked_status`.
-pub fn apply_aot_action_checked(
-    action: bloodtoys.utilities.AotAction,
-    expected_pid: u32,
-    expected_generation: u64,
+/// Generation-aware AlwaysOnTop eviction on `EVENT_OBJECT_DESTROY` WITHOUT bumping the
+/// destruction epoch again (the WinEvent callback already recorded it once).
+/// Evicts `hwnd` ONLY when the tracked entry's `(pid, generation)` is confirmed gone/recycled
+/// (never evicting a freshly re-pinned window whose recorded generation already matches live state).
+priv fn evict_destroyed_aot_with_ops(
+    mut reg: bloodtoys.utilities.AotRegistry,
+    hwnd: u64,
+) -> bool needs { AotWinOps } {
+    if hwnd == 0u64 {
+        return false
+    }
+    let .Some(entry) = reg.get_cloned(hwnd) else {
+        return false
+    }
+    let confirmed_gone = if entry.pid == 0u32 || entry.generation == 0u64 {
+        !AotWinOps.is_window(hwnd)
+    } else {
+        is_aot_target_confirmed_gone(hwnd, entry.pid, entry.generation)
+    }
+    if confirmed_gone && reg.remove_closed(hwnd) {
+        AotWinOps.unmark_hwnd_pinned(hwnd)
+        true
+    } else {
+        false
+    }
+}
+
+/// Generation-aware AlwaysOnTop eviction for a destroyed HWND (does NOT double-record the
+/// destruction epoch already stamped by `bt_win_event_proc`).
+pub fn evict_destroyed_aot(
+    mut reg: bloodtoys.utilities.AotRegistry,
+    hwnd: u64,
 ) -> bool needs { Win32Sys } {
-    apply_aot_action_checked_status(action, expected_pid, expected_generation) is .Applied
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return false
+    }
+    provide { AotWinOps = LiveAotWinOps } {
+        evict_destroyed_aot_with_ops(mut reg, hwnd)
+    }
 }
 
 /// Internal testable AlwaysOnTop toggle step driving `plan_toggle`, identity/generation/style/hung
@@ -2316,13 +2482,19 @@ pub fn get_cursor_pos() -> (i32, i32) needs { Win32Sys } {
     }
 }
 
-/// Returns `true` if either Shift key is currently held down (`GetAsyncKeyState(VK_SHIFT)`).
-pub fn is_shift_down() -> bool needs { Win32Sys } {
+/// Non-blocking virtual-key / mouse-button state probe (`GetAsyncKeyState(vk) < 0`).
+/// Uses zero global hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`).
+pub fn is_vk_down(vk: i32) -> bool needs { Win32Sys } {
     if std.os.target() is .Windows {
-        Win32Sys.get_async_key_state(VK_SHIFT) < 0i16
+        Win32Sys.get_async_key_state(vk) < 0i16
     } else {
         false
     }
+}
+
+/// Returns `true` if either Shift key is currently held down (`GetAsyncKeyState(VK_SHIFT)`).
+pub fn is_shift_down() -> bool needs { Win32Sys } {
+    is_vk_down(VK_SHIFT)
 }
 
 /// Returns the foreground window HWND and its visible frame bounds (or outer rect fallback).

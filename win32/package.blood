@@ -23,6 +23,8 @@ Package {
             "EnumWindows",
             "EnumDisplayMonitors",
             "GetMonitorInfoW",
+            "GetDpiForMonitor",
+            "GetDpiForWindow",
             "MonitorFromWindow",
             "MonitorFromPoint",
             "IsWindow",
@@ -56,11 +58,6 @@ Package {
             "UnregisterHotKey",
             "SetWinEventHook",
             "UnhookWinEvent",
-            "PeekMessageW",
-            "TranslateMessage",
-            "DispatchMessageW",
-            "PostThreadMessageW",
-            "PostQuitMessage",
             "OpenClipboard",
             "EmptyClipboard",
             "SetClipboardData",
@@ -81,6 +78,8 @@ Package {
             "SetLastError",
             "GetCurrentThreadId",
             "GetCurrentProcessId",
+            "GetCurrentProcess",
+            "K32GetProcessMemoryInfo",
             "GetProcessHeap",
             "HeapAlloc",
             "HeapFree",
@@ -103,7 +102,7 @@ Package {
             "RegGetValueW",
         ]
         windows: Link {
-            libs: ["user32", "dwmapi", "gdi32", "shell32", "ole32", "advapi32"]
+            libs: ["user32", "dwmapi", "gdi32", "shell32", "ole32", "advapi32", "shcore"]
         }
     }
 }

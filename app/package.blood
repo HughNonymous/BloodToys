@@ -26,6 +26,7 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
+            "ui_win_hwnd_for_host",
             "blood_win_set_titlebar",
             "blood_win_system_appearance",
         ]

@@ -156,3 +156,207 @@ test "config diff updates taskbar rules and flags hotkey rebind" {
     assert s.hub.taskbar_style_idx == 4u64
     assert s.needs_hotkeys_rebind
 }
+
+test "live runtime starts PowerRename, Image Resizer, and RAM empty with zero showcase fixtures" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    assert s.power_rename.folder_display.is_empty()
+    assert s.power_rename.items.is_empty()
+    assert s.power_rename.existing_entries.is_empty()
+    assert s.power_rename.dry_run_only
+    assert s.power_rename.last_batch_undo_count == 0u64
+    assert s.rename_dir.is_empty()
+    assert !s.rename_inventory_valid
+    assert !s.power_rename.can_apply()
+
+    assert s.resizer.items.is_empty()
+    assert s.resizer_paths.is_empty()
+    assert s.resizer_job is .None
+    assert !start_resizer_job_snapshot(mut s)
+    assert s.hub.live_ram_mb == 0u32
+}
+
+test "handle_window_closed excludes OverlayHuds and quits cleanly when last user window or --peek closes" {
+    provide { std.Unsafe } {
+        provide { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys } {
+            // 1. Decorative overlays (AotFrame, ZonesOverlay, ColorLoupe) must NOT keep process alive!
+            let s = AppRuntime.new_offline(LaunchOptions {})
+            s.vis_aot_frame = true
+            s.vis_zones_overlay = true
+            s.vis_color_loupe = true
+            let cmds = ui.Cmds.new<AppMsg>()
+            handle_window_closed(mut s, .Hub, mut cmds)
+            assert !s.vis_hub
+            assert !any_user_window_visible(s)
+            assert s.quit_requested
+            assert s.shutdown_complete
+            assert !cmds.is_empty()
+
+            // 2. --peek <file> starts with Hub hidden; closing Peek quits cleanly!
+            let sp = AppRuntime.new_offline(LaunchOptions { peek_path: .Some("README.md") })
+            assert !sp.vis_hub && sp.vis_peek && !sp.background_mode
+            let cmds_p = ui.Cmds.new<AppMsg>()
+            handle_window_closed(mut sp, .Peek, mut cmds_p)
+            assert !sp.vis_peek
+            assert sp.quit_requested
+            assert sp.shutdown_complete
+
+            // 3. Explicit background mode (`start_hidden`) stays alive when last user window closes.
+            let sb = AppRuntime.new_offline(LaunchOptions {})
+            sb.background_mode = true
+            let cmds_b = ui.Cmds.new<AppMsg>()
+            handle_window_closed(mut sb, .Hub, mut cmds_b)
+            assert !sb.vis_hub
+            assert !sb.quit_requested
+            assert cmds_b.is_empty()
+        }
+    }
+}
+
+test "ColorPicker loupe rising-edge input detection and high-cadence activity flag" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    assert !is_high_cadence_active(s)
+    s.vis_color_loupe = true
+    assert is_high_cadence_active(s)
+
+    // Holding LButton on initial sample emits Commit once, then None while held.
+    assert poll_loupe_input_action(mut s, LoupeInputSample { lbutton: true }) == .Commit
+    assert poll_loupe_input_action(mut s, LoupeInputSample { lbutton: true }) == .None
+    assert poll_loupe_input_action(mut s, LoupeInputSample {}) == .None
+
+    // Enter commits on rising edge; Escape or RButton cancels (and Cancel takes priority).
+    assert poll_loupe_input_action(mut s, LoupeInputSample { enter: true }) == .Commit
+    assert poll_loupe_input_action(mut s, LoupeInputSample { enter: true }) == .None
+    assert poll_loupe_input_action(mut s, LoupeInputSample { lbutton: true, escape: true }) == .Cancel
+    assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: true }) == .Cancel
+    assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: true }) == .None
+
+    s.vis_color_loupe = false
+    s.dragging_target = .Some(bloodtoys.win32.WindowIdentity { hwnd: 0x10u64, pid: 10u32, generation: 1u64 })
+    assert is_high_cadence_active(s)
+    cancel_active_drag(mut s)
+    assert !is_high_cadence_active(s)
+}
+
+test "mixed-DPI monitor selection and per-monitor logical origin math" {
+    let primary = bloodtoys.win32.MonitorWorkArea {
+        monitor_id: 1u64
+        full_bounds: bloodtoys.zones.Rect.new(0, 0, 3840, 2160)
+        work_area: bloodtoys.zones.Rect.new(0, 0, 3840, 2100)
+        is_primary: true
+        scale_milli: 1500u32
+    }
+    let secondary = bloodtoys.win32.MonitorWorkArea {
+        monitor_id: 2u64
+        full_bounds: bloodtoys.zones.Rect.new(3840, 0, 1920, 1080)
+        work_area: bloodtoys.zones.Rect.new(3840, 0, 1920, 1040)
+        is_primary: false
+        scale_milli: 1000u32
+    }
+    let mons: [bloodtoys.win32.MonitorWorkArea; 2] = [primary, secondary]
+
+    assert find_monitor_for_point(mons, 500, 500) == .Some(primary)
+    assert find_monitor_for_point(mons, 4200, 300) == .Some(secondary)
+    assert find_monitor_for_rect(mons, bloodtoys.zones.Rect.new(4000, 100, 800, 600)) == .Some(secondary)
+
+    // Physical point (4240, 200) on 100% secondary starting at x=3840 maps to (4240.0, 200.0).
+    let pt_sec = phys_point_on_monitor_to_logical(secondary, 4240, 200)
+    assert pt_sec.x == 4240.0 && pt_sec.y == 200.0
+    // Physical point (1500, 300) on 150% primary starting at x=0 maps to (1000.0, 200.0).
+    let pt_pri = phys_point_on_monitor_to_logical(primary, 1500, 300)
+    assert pt_pri.x == 1000.0 && pt_pri.y == 200.0
+
+    // Loupe near right edge of secondary flips left while staying inside secondary bounds.
+    let loupe_pt = compute_loupe_origin_on_monitor(5750, 100, secondary)
+    assert loupe_pt.x >= 3840.0 && loupe_pt.x + COLOR_LOUPE_SIZE.w <= 5760.0
+}
+
+test "persisted config separation preserves CLI overrides and config-watch path detection" {
+    let s = AppRuntime.new_offline(LaunchOptions {
+        safe_test: true
+        live_taskbar: false
+        standard_hotkeys: false
+        peek_path: .None
+    })
+    let user_cfg = bloodtoys.utilities.BloodToysConfig.default()
+    user_cfg.hotkeys = bloodtoys.utilities.HotkeyConfig.for_preset(.Standard)
+    user_cfg.taskbar.default_style = "acrylic"
+    user_cfg.general.start_hidden = true
+
+    apply_persisted_config_with_launch_policy(mut s, user_cfg)
+    // Persisted config retains user's Standard hotkeys, while effective config enforces SafeTest CLI override.
+    assert s.persisted_config.hotkeys.preset == .Standard
+    assert s.config.hotkeys.preset == .SafeTest
+    assert s.config.taskbar.default_style == "acrylic"
+    assert !bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+
+    assert is_config_watch_change("C:\\Users\\Test\\AppData\\Local\\BloodToys\\config.toml", "c:\\users\\test\\appdata\\local\\bloodtoys\\CONFIG.TOML")
+    assert !is_config_watch_change("C:\\Users\\Test\\AppData\\Local\\BloodToys\\config.toml", "C:\\Users\\Test\\Desktop\\notes.txt")
+}
+
+test "reconcile_module_effects releases Taskbar, Zones, AlwaysOnTop, and Awake cleanly" {
+    provide { std.Unsafe } {
+        provide { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys } {
+            let s = AppRuntime.new_offline(LaunchOptions {
+                safe_test: false
+                live_taskbar: true
+                standard_hotkeys: false
+                peek_path: .None
+            })
+            s.dragging_target = .Some(bloodtoys.win32.WindowIdentity { hwnd: 0x42u64, pid: 100u32, generation: 9u64 })
+            s.drag_overlay_active = true
+            s.vis_zones_overlay = true
+            s.vis_aot_frame = true
+            s.aot_active_hwnd = 0x55u64
+            s.vis_color_loupe = true
+            s.loupe_capture_valid = true
+
+            s.config.modules.taskbar = false
+            s.config.modules.zones = false
+            s.config.modules.always_on_top = false
+            s.config.modules.color_picker = false
+            s.config.modules.awake = false
+            reconcile_module_effects(mut s)
+
+            assert !bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+            assert !s.hub.taskbar_live_mode
+            assert s.dragging_target is .None
+            assert !s.drag_overlay_active
+            assert !s.vis_zones_overlay
+            assert !s.vis_aot_frame
+            assert s.aot_active_hwnd == 0u64
+            assert !s.vis_color_loupe
+            assert !s.loupe_capture_valid
+        }
+    }
+}
+
+test "PowerRename inventory failure invalidates plan and Resizer avoids clobbering existing files" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        // 1. PowerRename refuses to fall back to stale cached entries when directory is missing.
+        let s = AppRuntime.new_offline(LaunchOptions {})
+        s.rename_dir = "${dir}\\missing_folder_999"
+        s.power_rename.items = [
+            bloodtoys.utilities.RenameItemInput { dir: s.rename_dir.clone(), original_name: "a.txt" },
+        ]
+        s.power_rename.opts.search = "a"
+        s.power_rename.opts.replace = "b"
+        s.power_rename.dry_run_only = false
+        replan_power_rename_live(mut s)
+        assert !s.rename_inventory_valid
+        assert !s.power_rename.can_apply()
+        assert s.power_rename.plan.previews.is_empty()
+        assert s.power_rename.status_note.is_some()
+
+        // 2. Resizer non-colliding output picker skips existing files cleanly.
+        let existing_out = "${dir}\\photo (Large).png"
+        std.sys.Fs.write(existing_out, [1u8, 2u8, 3u8])?
+        let src_file = "${dir}\\photo.png"
+        std.sys.Fs.write(src_file, [4u8, 5u8, 6u8])?
+        let picked = pick_non_colliding_output_path(dir, "photo (Large).png", src_file)
+        assert picked == .Some("${dir}\\photo (Large)_2.png")
+    }
+}

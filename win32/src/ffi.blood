@@ -38,6 +38,7 @@ pub const MONITORINFOF_PRIMARY: u32 = 1u32
 pub const MONITOR_DEFAULTTONULL: u32 = 0u32
 pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1u32
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2u32
+pub const MDT_EFFECTIVE_DPI: u32 = 0u32
 
 // --- DWM attributes & sentinels ---
 pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9u32
@@ -62,6 +63,7 @@ pub const WM_APP_WINEVENT: u32 = 0x8041u32
 pub const PM_REMOVE: u32 = 0x0001u32
 pub const QS_ALLINPUT: u32 = 0x1CFFu32
 pub const SMTO_ABORTIFHUNG: u32 = 0x0002u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400u32
 pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409u32
 pub const ERROR_INVALID_THREAD_ID: u32 = 1444u32
 pub const ERROR_MORE_DATA: i32 = 234i32
@@ -97,7 +99,11 @@ pub const SRCCOPY: u32 = 0x00CC_0020u32
 pub const CAPTUREBLT: u32 = 0x4000_0000u32
 
 // --- Input, Clipboard, Memory, Process, Power & Registry constants ---
+pub const VK_LBUTTON: i32 = 0x01i32
+pub const VK_RBUTTON: i32 = 0x02i32
+pub const VK_RETURN: i32 = 0x0Di32
 pub const VK_SHIFT: i32 = 0x10i32
+pub const VK_ESCAPE: i32 = 0x1Bi32
 pub const CF_UNICODETEXT: u32 = 13u32
 pub const GMEM_MOVEABLE: u32 = 0x0002u32
 pub const HEAP_ZERO_MEMORY: u32 = 0x0000_0008u32
@@ -258,6 +264,22 @@ pub struct WinU32Attr {
     pub value: u32 = 0u32
 }
 
+/// Win32 `PROCESS_MEMORY_COUNTERS` (72 bytes, align 8 on Win64).
+@repr(C)
+@derive(Eq, Show)
+pub struct ProcessMemoryCounters {
+    pub cb: u32 = 72u32
+    pub page_fault_count: u32 = 0u32
+    pub peak_working_set_size: u64 = 0u64
+    pub working_set_size: u64 = 0u64
+    pub quota_peak_paged_pool_usage: u64 = 0u64
+    pub quota_paged_pool_usage: u64 = 0u64
+    pub quota_peak_non_paged_pool_usage: u64 = 0u64
+    pub quota_non_paged_pool_usage: u64 = 0u64
+    pub pagefile_usage: u64 = 0u64
+    pub peak_pagefile_usage: u64 = 0u64
+}
+
 /// Dedicated dynamic-dispatch service for undocumented `user32.dll` exports.
 /// Kept separate from `Win32Sys` so `@c_fn` callbacks never depend on an `@indirect` service.
 @target(os: "windows")
@@ -286,6 +308,8 @@ pub shareable extern service Win32Sys {
         ctx: std.ffi.Ctx,
     ) -> i32 = "EnumDisplayMonitors"
     fn get_monitor_info_w(hmon: u64, mut info: WinMonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn get_dpi_for_monitor(hmon: u64, dpi_type: u32, mut dpi_x: u32, mut dpi_y: u32) -> i32 = "GetDpiForMonitor"
+    fn get_dpi_for_window(hwnd: u64) -> u32 = "GetDpiForWindow"
     fn monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
     fn monitor_from_point(move pt: WinPoint, flags: u32) -> u64 = "MonitorFromPoint"
     fn is_window(hwnd: u64) -> i32 = "IsWindow"
@@ -358,17 +382,6 @@ pub shareable extern service Win32Sys {
     @c_symbol("bt_win_event_proc")
     fn win_event_proc_sym() -> std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32)>
     fn unhook_win_event(hook: u64) -> i32 = "UnhookWinEvent"
-    fn peek_message_w(
-        mut msg: WinMsg,
-        hwnd: u64,
-        filter_min: u32,
-        filter_max: u32,
-        remove_msg: u32,
-    ) -> i32 = "PeekMessageW"
-    fn translate_message(msg: WinMsg) -> i32 = "TranslateMessage"
-    fn dispatch_message_w(msg: WinMsg) -> i64 = "DispatchMessageW"
-    fn post_thread_message_w(thread_id: u32, msg: u32, w_param: u64, l_param: i64) -> i32 = "PostThreadMessageW"
-    fn post_quit_message(exit_code: i32) = "PostQuitMessage"
     fn open_clipboard(hwnd_owner: u64) -> i32 = "OpenClipboard"
     fn empty_clipboard() -> i32 = "EmptyClipboard"
     fn set_clipboard_data(format: u32, hmem: u64) -> u64 = "SetClipboardData"
@@ -414,6 +427,12 @@ pub shareable extern service Win32Sys {
     fn set_last_error(err_code: u32) = "SetLastError"
     fn get_current_thread_id() -> u32 = "GetCurrentThreadId"
     fn get_current_process_id() -> u32 = "GetCurrentProcessId"
+    fn get_current_process() -> u64 = "GetCurrentProcess"
+    fn k32_get_process_memory_info(
+        process: u64,
+        mut counters: ProcessMemoryCounters,
+        cb: u32,
+    ) -> i32 = "K32GetProcessMemoryInfo"
     fn get_process_heap() -> u64 = "GetProcessHeap"
     fn heap_alloc(h_heap: u64, flags: u32, bytes: std.ffi.CSize) -> u64 = "HeapAlloc"
     fn heap_free(h_heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"

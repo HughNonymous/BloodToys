@@ -26,12 +26,30 @@ pub struct PowerToysImportSnapshot {
     pub translucent_tb_settings_json: Option<str> = .None
 }
 
-/// Execution report returned by `execute_rename_plan` and `execute_rename_steps`.
+/// Volume serial + 64-bit NTFS file index identifying one on-disk object across renames.
+@derive(Copy, Eq, Show)
+pub struct WinFileIdentity {
+    pub volume_serial: u32
+    pub file_index_high: u32
+    pub file_index_low: u32
+}
+
+/// One reverse undo rename step paired with the exact NTFS file identity captured before the
+/// forward rename so undo refuses to move externally replaced files.
+@derive(Eq, Show)
+pub struct UndoStepWithId {
+    pub step: bloodtoys.utilities.RenameStep
+    pub expected_id: WinFileIdentity
+}
+
+/// Execution report returned by `execute_rename_plan`, `execute_rename_steps`, and
+/// `execute_undo_steps_with_ids`.
 @derive(Eq, Show)
 pub struct RenameExecReport {
     pub completed_steps: u64 = 0u64
     pub rolled_back_steps: u64 = 0u64
     pub unrecovered_steps: Vec<str> = []
+    pub undo_steps_with_ids: Vec<UndoStepWithId> = []
     pub succeeded: bool = true
     pub error_message: Option<str> = .None
 }
@@ -55,10 +73,12 @@ pub struct HotkeyRegistration {
     pub outcome: HotkeyRegOutcome
 }
 
-/// Internal mockable Win32 boundary for global hotkeys so wrong-thread enforcement, failed
-/// `UnregisterHotKey` retention, and refused re-registration can be tested deterministically.
+/// Internal mockable Win32 boundary for global hotkeys so wrong-thread enforcement, zero/invalid
+/// owner-HWND refusal, failed `UnregisterHotKey` retention, and refused re-registration can be
+/// tested deterministically.
 priv service HotkeyOps {
     fn current_thread_id() -> u32
+    fn is_valid_owner_hwnd(hwnd: u64) -> bool
     fn register_hot_key(hwnd: u64, id: i32, modifiers: u32, vk: u32) -> bool
     fn unregister_hot_key(hwnd: u64, id: i32) -> bool
     fn last_error() -> u32
@@ -67,6 +87,16 @@ priv service HotkeyOps {
 priv layer LiveHotkeyOps: HotkeyOps needs { Win32Sys } {
     fn current_thread_id() -> u32 {
         if std.os.target() is .Windows { Win32Sys.get_current_thread_id() } else { 0u32 }
+    }
+    fn is_valid_owner_hwnd(hwnd: u64) -> bool {
+        if hwnd == 0u64 || !(std.os.target() is .Windows) {
+            return false
+        }
+        if !is_window_valid(hwnd) {
+            return false
+        }
+        let own_pid = Win32Sys.get_current_process_id()
+        own_pid != 0u32 && get_window_pid(hwnd) == own_pid
     }
     fn register_hot_key(hwnd: u64, id: i32, modifiers: u32, vk: u32) -> bool {
         std.os.target() is .Windows && Win32Sys.register_hot_key(hwnd, id, modifiers, vk) != 0
@@ -79,16 +109,17 @@ priv layer LiveHotkeyOps: HotkeyOps needs { Win32Sys } {
     }
 }
 
-/// Safe `RegisterHotKey` / `UnregisterHotKey` registry tracking `owner_thread_id` and all active
-/// IDs (retaining any ID whose `UnregisterHotKey` fails so re-registration is refused until removed).
+/// Safe `RegisterHotKey` / `UnregisterHotKey` registry tracking `owner_hwnd`, `owner_thread_id`,
+/// and all active IDs (refusing `owner_hwnd == 0` thread-queue registration and retaining any ID
+/// whose `UnregisterHotKey` fails so re-registration is refused until removed).
 pub struct GlobalHotkeyRegistry {
     priv owner_hwnd: u64 = 0u64
     priv owner_thread_id: u32 = 0u32
     priv active_ids: Vec<i32> = []
 }
 
-/// Creates a hotkey registry bound to the calling Win32 thread (`GetCurrentThreadId()`).
-/// `owner_hwnd == 0` binds hotkeys to the calling thread's message queue.
+/// Creates a hotkey registry bound to a real own-process `owner_hwnd` on the calling Win32 thread.
+/// Live registration refuses `owner_hwnd == 0` (never falls back to thread-queue hotkeys).
 pub fn GlobalHotkeyRegistry.new(owner_hwnd: u64) -> GlobalHotkeyRegistry needs { Win32Sys } {
     let tid = if std.os.target() is .Windows {
         Win32Sys.get_current_thread_id()
@@ -96,6 +127,11 @@ pub fn GlobalHotkeyRegistry.new(owner_hwnd: u64) -> GlobalHotkeyRegistry needs {
         0u32
     }
     GlobalHotkeyRegistry { owner_hwnd, owner_thread_id: tid, active_ids: [] }
+}
+
+/// Returns the Win32 `HWND` that owns `reg`.
+pub fn GlobalHotkeyRegistry.owner_hwnd(reg: GlobalHotkeyRegistry) -> u64 {
+    reg.owner_hwnd
 }
 
 /// Returns the Win32 thread ID that owns `reg` (`0` on non-Windows).
@@ -118,12 +154,16 @@ pub fn GlobalHotkeyRegistry.is_registered(reg: GlobalHotkeyRegistry, id: i32) ->
     false
 }
 
-/// Internal thread-checked hotkey registration retaining any ID whose prior removal failed.
+/// Internal thread-checked hotkey registration refusing zero/invalid `owner_hwnd` and retaining
+/// any ID whose prior removal failed.
 priv fn hotkey_register_with_ops(
     mut reg: GlobalHotkeyRegistry,
     id: i32,
     binding: bloodtoys.utilities.HotkeyBinding,
 ) -> HotkeyRegOutcome needs { HotkeyOps } {
+    if reg.owner_hwnd == 0u64 || !HotkeyOps.is_valid_owner_hwnd(reg.owner_hwnd) {
+        return .Failed(ERROR_INVALID_WINDOW_HANDLE)
+    }
     if reg.owner_thread_id != 0u32 && HotkeyOps.current_thread_id() != reg.owner_thread_id {
         return .Failed(ERROR_INVALID_THREAD_ID)
     }
@@ -946,17 +986,9 @@ pub fn plan_dir_rename(
     ))
 }
 
-/// Volume serial + 64-bit NTFS file index identifying one on-disk object across renames.
-@derive(Copy, Eq, Show)
-priv struct WinFileIdentity {
-    volume_serial: u32
-    file_index_high: u32
-    file_index_low: u32
-}
-
 /// Queries the NTFS `(volume_serial, file_index)` identity of `path` via `CreateFileW` (metadata
 /// access `0`, full share mode, backup semantics + no reparse follow) + `GetFileInformationByHandle`.
-priv fn query_file_identity(path: str) -> Option<WinFileIdentity> needs { Win32Sys } {
+pub fn query_file_identity(path: str) -> Option<WinFileIdentity> needs { Win32Sys } {
     if !(std.os.target() is .Windows) || path.is_empty() {
         return .None
     }
@@ -1116,8 +1148,10 @@ priv layer LiveRenameFsOps: RenameFsOps needs { Win32Sys } {
 
 /// Record of one completed forward rename step paired with its pre-move on-disk file identity.
 priv struct ExecutedRenameStep {
+    dir: str
     from_name: str
     to_name: str
+    is_staging: bool
     from_path: str
     to_path: str
     file_id: Option<WinFileIdentity>
@@ -1166,6 +1200,7 @@ priv fn rollback_executed_rename_steps(
 /// Executes an ordered sequence of `RenameStep`s through `RenameFsOps`, requiring pre-move
 /// NTFS identity capture (`query_file_identity(from_path) -> .Some(id)`) BEFORE every forward
 /// `MoveFileExW` step and strictly matching `(.Some(expected), .Some(actual))` during rollback.
+/// On success, populates `undo_steps_with_ids` in reverse order with exact captured file IDs.
 priv fn execute_rename_steps_with_ops(
     steps: [bloodtoys.utilities.RenameStep],
 ) -> RenameExecReport needs { RenameFsOps } {
@@ -1175,6 +1210,7 @@ priv fn execute_rename_steps_with_ops(
                 completed_steps: 0u64
                 rolled_back_steps: 0u64
                 unrecovered_steps: []
+                undo_steps_with_ids: []
                 succeeded: false
                 error_message: .Some("rename step contains unsafe or non-absolute directory path")
             }
@@ -1186,6 +1222,7 @@ priv fn execute_rename_steps_with_ops(
                 completed_steps: 0u64
                 rolled_back_steps: 0u64
                 unrecovered_steps: []
+                undo_steps_with_ids: []
                 succeeded: false
                 error_message: .Some("rename step contains unsafe filename or path separator")
             }
@@ -1201,6 +1238,7 @@ priv fn execute_rename_steps_with_ops(
                 completed_steps: executed.len()
                 rolled_back_steps: rolled
                 unrecovered_steps: move unrecovered
+                undo_steps_with_ids: []
                 succeeded: false
                 error_message: .Some(
                     "rename aborted (${step.from_name} -> ${step.to_name}): failed to capture source file identity",
@@ -1213,6 +1251,7 @@ priv fn execute_rename_steps_with_ops(
                 completed_steps: executed.len()
                 rolled_back_steps: rolled
                 unrecovered_steps: move unrecovered
+                undo_steps_with_ids: []
                 succeeded: false
                 error_message: .Some(
                     "rename failed (${step.from_name} -> ${step.to_name}): ${reason}",
@@ -1220,19 +1259,139 @@ priv fn execute_rename_steps_with_ops(
             }
         }
         executed.push(ExecutedRenameStep {
+            dir: step.dir.clone()
             from_name: step.from_name.clone()
             to_name: step.to_name.clone()
+            is_staging: step.is_staging
             from_path: move from_path
             to_path: move to_path
             file_id: .Some(src_id)
+        })
+    }
+    let undo_steps_with_ids: Vec<UndoStepWithId> = Vec.with_capacity(executed.len())
+    let rev = executed.len()
+    while rev > 0u64 {
+        rev -= 1u64
+        let done = executed[rev]
+        if done.file_id is .Some(fid) {
+            undo_steps_with_ids.push(UndoStepWithId {
+                step: bloodtoys.utilities.RenameStep {
+                    dir: done.dir.clone()
+                    from_name: done.to_name.clone()
+                    to_name: done.from_name.clone()
+                    is_staging: done.is_staging
+                }
+                expected_id: fid
+            })
+        }
+    }
+    RenameExecReport {
+        completed_steps: executed.len()
+        rolled_back_steps: 0u64
+        unrecovered_steps: []
+        undo_steps_with_ids: move undo_steps_with_ids
+        succeeded: true
+        error_message: .None
+    }
+}
+
+/// Executes identity-verified reverse undo steps through `RenameFsOps`.
+/// Every step MUST match `query_file_identity(from_path) == .Some(entry.expected_id)` before
+/// calling `MoveFileExW(..., 0)`. On identity mismatch or move failure, rolls back the already-
+/// undone prefix in reverse order with exact identity verification and surfaces every unrecovered
+/// step in `RenameExecReport.unrecovered_steps`.
+priv fn execute_undo_steps_with_ids_with_ops(
+    steps: [UndoStepWithId],
+) -> RenameExecReport needs { RenameFsOps } {
+    for entry in steps {
+        let step = entry.step
+        if !is_safe_rename_dir(step.dir) {
+            return RenameExecReport {
+                completed_steps: 0u64
+                rolled_back_steps: 0u64
+                unrecovered_steps: []
+                undo_steps_with_ids: []
+                succeeded: false
+                error_message: .Some("undo step contains unsafe or non-absolute directory path")
+            }
+        }
+        if bloodtoys.utilities.validate_windows_filename(step.from_name) is .Some(_)
+            || bloodtoys.utilities.validate_windows_filename(step.to_name) is .Some(_)
+        {
+            return RenameExecReport {
+                completed_steps: 0u64
+                rolled_back_steps: 0u64
+                unrecovered_steps: []
+                undo_steps_with_ids: []
+                succeeded: false
+                error_message: .Some("undo step contains unsafe filename or path separator")
+            }
+        }
+    }
+    let executed: Vec<ExecutedRenameStep> = Vec.with_capacity(steps.len())
+    for entry in steps {
+        let step = entry.step
+        let from_path = join_win_path(step.dir, step.from_name)
+        let to_path = join_win_path(step.dir, step.to_name)
+        let actual_id = RenameFsOps.query_file_identity(from_path)
+        let matches = match actual_id {
+            .Some(actual) => actual == entry.expected_id
+            .None => false
+        }
+        if !matches {
+            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
+            unrecovered.push("${step.from_name} -> ${step.to_name}")
+            return RenameExecReport {
+                completed_steps: executed.len()
+                rolled_back_steps: rolled
+                unrecovered_steps: move unrecovered
+                undo_steps_with_ids: []
+                succeeded: false
+                error_message: .Some(
+                    "undo aborted (${step.from_name} -> ${step.to_name}): file identity changed or missing on disk",
+                )
+            }
+        }
+        if RenameFsOps.move_no_replace(from_path, to_path) is .Some(reason) {
+            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
+            unrecovered.push("${step.from_name} -> ${step.to_name}")
+            return RenameExecReport {
+                completed_steps: executed.len()
+                rolled_back_steps: rolled
+                unrecovered_steps: move unrecovered
+                undo_steps_with_ids: []
+                succeeded: false
+                error_message: .Some(
+                    "undo failed (${step.from_name} -> ${step.to_name}): ${reason}",
+                )
+            }
+        }
+        executed.push(ExecutedRenameStep {
+            dir: step.dir.clone()
+            from_name: step.from_name.clone()
+            to_name: step.to_name.clone()
+            is_staging: step.is_staging
+            from_path: move from_path
+            to_path: move to_path
+            file_id: .Some(entry.expected_id)
         })
     }
     RenameExecReport {
         completed_steps: executed.len()
         rolled_back_steps: 0u64
         unrecovered_steps: []
+        undo_steps_with_ids: []
         succeeded: true
         error_message: .None
+    }
+}
+
+/// Executes identity-verified reverse PowerRename undo steps against the live Win32 filesystem.
+pub fn execute_undo_steps_with_ids(
+    steps: [UndoStepWithId],
+) -> RenameExecReport needs { Win32Sys } {
+    provide { RenameFsOps = LiveRenameFsOps } {
+        execute_undo_steps_with_ids_with_ops(steps)
     }
 }
 
@@ -1261,9 +1420,35 @@ pub fn execute_rename_plan(
             completed_steps: 0u64
             rolled_back_steps: 0u64
             unrecovered_steps: []
+            undo_steps_with_ids: []
             succeeded: false
             error_message: .Some("rename plan contains ${plan.error_count} error(s)")
         }
     }
     execute_rename_steps(plan.ordered_steps.view_of())
+}
+
+/// Queries the current process working set size in bytes via `K32GetProcessMemoryInfo`.
+pub fn try_current_process_working_set_bytes() -> Option<u64> needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    let hproc = Win32Sys.get_current_process()
+    if hproc == 0u64 {
+        return .None
+    }
+    let pmc = ProcessMemoryCounters { cb: 72u32 }
+    if Win32Sys.k32_get_process_memory_info(hproc, mut pmc, 72u32) == 0 {
+        return .None
+    }
+    .Some(pmc.working_set_size)
+}
+
+/// Queries the current process working set size rounded to whole megabytes via
+/// `K32GetProcessMemoryInfo`, returning `.None` on non-Windows or query failure.
+pub fn try_current_process_working_set_mb() -> Option<u32> needs { Win32Sys } {
+    let bytes = try_current_process_working_set_bytes()?
+    let mb = (bytes + 524_288u64) / 1_048_576u64
+    let clamped = std.num.min<u64>(mb, 4_294_967_295u64)
+    .Some(if clamped == 0u64 && bytes > 0u64 { 1u32 } else { clamped.to_u32() })
 }
