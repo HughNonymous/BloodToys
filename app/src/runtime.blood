@@ -1,0 +1,3158 @@
+/// Unified native Windows 11 multi-window runtime coordinating all BloodToys views and OS adapters.
+namespace bloodtoys.app
+
+// ---------------------------------------------------------------------------
+// Constants & Windows pkg/ui FFI bindings
+// ---------------------------------------------------------------------------
+
+/// External texture slots for zero-copy streaming uploads (ColorPicker Loupe and Peek).
+priv const LOUPE_EXTERNAL_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1u32 }
+priv const PEEK_EXTERNAL_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 2u32 }
+
+/// Windows appearance flag bits returned in `out_words[0]` by `blood_win_system_appearance`.
+priv const WIN_APPEARANCE_TRANSPARENCY: u32 = 0x04u32
+priv const WIN_APPEARANCE_REDUCE_MOTION: u32 = 0x10u32
+priv const WIN_APPEARANCE_HAS_ACCENT: u32 = 0x20u32
+
+/// Maximum bytes read from disk for Peek preview or config TOML.
+priv const MAX_PEEK_FILE_BYTES: u64 = 16_777_216u64
+priv const MAX_CONFIG_TOML_BYTES: u64 = 1_048_576u64
+
+/// Polling cadences (milliseconds) driven from the UI owner thread.
+priv const TASKBAR_POLL_MS: u64 = 250u64
+priv const WINDOW_INDEX_POLL_MS: u64 = 3_000u64
+priv const FOLDER_WATCH_POLL_MS: u64 = 500u64
+priv const DEFAULT_USER_FOLDER_LIMIT: u64 = 250u64
+
+/// Non-null Win32 handle pointer crossing `AppWinHostSys` as LLVM `ptr`.
+@derive(Copy)
+@repr(transparent)
+priv struct AppWinPtr {
+    priv addr: u64
+}
+
+/// Direct Windows `pkg/ui` host helpers for unified titlebar cutouts and live DWM appearance.
+priv extern service AppWinHostSys {
+    @target(os: "windows")
+    fn set_titlebar(
+        hwnd: Option<AppWinPtr>,
+        height_pt: f32,
+        flags: u32,
+        @ptr client_rects_xywh: Option<[f32]>,
+        rect_count: u32,
+    ) -> u32 = "blood_win_set_titlebar"
+    @target(os: "windows")
+    fn system_appearance(@ptr mut out_words: [u32], cap: u32) -> u32 = "blood_win_system_appearance"
+}
+
+/// Resolves the live Win32 `HWND` for an own-process BloodToys window by exact title,
+/// returning `0` if headless, not yet created, or non-Windows.
+priv fn find_own_window_hwnd(title: str) -> u64 needs { bloodtoys.win32.Win32Sys } {
+    if title.is_empty() || !(std.os.target() is .Windows) {
+        return 0u64
+    }
+    let pid = bloodtoys.win32.Win32Sys.get_current_process_id()
+    if pid == 0u32 {
+        return 0u64
+    }
+    let title_w = bloodtoys.win32.to_wide_nul(title)
+    let after: u64 = 0u64
+    let hops: u64 = 0u64
+    while hops < 64u64 {
+        hops += 1u64
+        let hwnd = bloodtoys.win32.Win32Sys.find_window_ex_w(
+            0u64,
+            after,
+            .None,
+            .Some(title_w.view_of()),
+        )
+        if hwnd == 0u64 {
+            return 0u64
+        }
+        if bloodtoys.win32.get_window_pid(hwnd) == pid {
+            return hwnd
+        }
+        after = hwnd
+    }
+    0u64
+}
+
+/// Configures the Windows unified titlebar height and clickable `HTCLIENT` cutout rect on `hwnd`.
+priv fn apply_hub_titlebar_cutouts(
+    hwnd: u64,
+    height_pt: f32,
+    cutout: Option<ui.Rect>,
+) -> bool needs { AppWinHostSys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return false
+    }
+    let ptr: Option<AppWinPtr> = .Some(AppWinPtr { addr: hwnd })
+    match cutout {
+        .Some(r) => {
+            if std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && r.w > 0.0 && r.h > 0.0 {
+                let rects: [f32; 4] = [r.x, r.y, r.w, r.h]
+                AppWinHostSys.set_titlebar(ptr, height_pt, 0u32, .Some(rects), 1u32) != 0u32
+            } else {
+                AppWinHostSys.set_titlebar(ptr, height_pt, 0u32, .None, 0u32) != 0u32
+            }
+        }
+        .None => AppWinHostSys.set_titlebar(ptr, height_pt, 0u32, .None, 0u32) != 0u32
+    }
+}
+
+/// Converts a DWM `0xAABBGGRR` accent word into opaque `0xRRGGBBFF`.
+@budget(max_heap_allocs: 0)
+priv fn abgr_to_opaque_rgba(abgr: u32) -> u32 {
+    let r = abgr & 0xFFu32
+    let g = (abgr >> 8u32) & 0xFFu32
+    let b = (abgr >> 16u32) & 0xFFu32
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | 0xFFu32
+}
+
+/// Queries live Windows transparency, reduce-motion, and DWM accent color preferences.
+priv fn query_windows_appearance() -> (bool, bool, Option<u32>) needs { AppWinHostSys } {
+    if !(std.os.target() is .Windows) {
+        return (true, false, .None)
+    }
+    let words: [u32; 10] = [0u32; 10]
+    let written = AppWinHostSys.system_appearance(mut words, 10u32)
+    if written == 0u32 {
+        return (true, false, .None)
+    }
+    let flags = words[0u64]
+    let acrylic = (flags & WIN_APPEARANCE_TRANSPARENCY) != 0u32
+    let reduce_motion = (flags & WIN_APPEARANCE_REDUCE_MOTION) != 0u32
+    let accent: Option<u32> = if written >= 2u32
+        && (flags & WIN_APPEARANCE_HAS_ACCENT) != 0u32
+        && words[1u64] != 0u32
+    {
+        .Some(abgr_to_opaque_rgba(words[1u64]))
+    } else {
+        .None
+    }
+    (acrylic, reduce_motion, accent)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-window identity, messages, and launch options
+// ---------------------------------------------------------------------------
+
+/// Every native top-level window managed by `ui.app.Runner<WinId, AppMsg>`.
+@derive(Copy, Eq, Show)
+pub enum WinId {
+    Hub
+    Palette
+    ZonesOverlay
+    ZoneEditor
+    AotFrame
+    ColorLoupe
+    ColorInspector
+    Peek
+    PowerRename
+    ImageResizer
+    Awake
+}
+
+/// All 11 window IDs in fixed slot order.
+priv const ALL_WIN_IDS: [WinId; 11] = [
+    WinId.Hub,
+    WinId.Palette,
+    WinId.ZonesOverlay,
+    WinId.ZoneEditor,
+    WinId.AotFrame,
+    WinId.ColorLoupe,
+    WinId.ColorInspector,
+    WinId.Peek,
+    WinId.PowerRename,
+    WinId.ImageResizer,
+    WinId.Awake,
+]
+
+/// Dense index `0..11` for per-window host tracking arrays.
+@budget(max_heap_allocs: 0)
+priv fn WinId.index(id: WinId) -> u64 {
+    match id {
+        .Hub => 0u64
+        .Palette => 1u64
+        .ZonesOverlay => 2u64
+        .ZoneEditor => 3u64
+        .AotFrame => 4u64
+        .ColorLoupe => 5u64
+        .ColorInspector => 6u64
+        .Peek => 7u64
+        .PowerRename => 8u64
+        .ImageResizer => 9u64
+        .Awake => 10u64
+    }
+}
+
+/// Stable `v.scope` key wrapping each window's child view inside `Runner<WinId, AppMsg>`.
+@budget(max_heap_allocs: 0)
+pub fn WinId.scope_key(id: WinId) -> str {
+    match id {
+        .Hub => "win_hub"
+        .Palette => "win_palette"
+        .ZonesOverlay => "win_zones_overlay"
+        .ZoneEditor => "win_zone_editor"
+        .AotFrame => "win_aot_frame"
+        .ColorLoupe => "win_color_loupe"
+        .ColorInspector => "win_color_inspector"
+        .Peek => "win_peek"
+        .PowerRename => "win_power_rename"
+        .ImageResizer => "win_image_resizer"
+        .Awake => "win_awake"
+    }
+}
+
+/// Native title string for each window.
+@budget(max_heap_allocs: 0)
+priv fn WinId.title(id: WinId) -> str {
+    match id {
+        .Hub => "BloodToys"
+        .Palette => "BloodToys Command Palette"
+        .ZonesOverlay => "BloodToys Window Zones"
+        .ZoneEditor => "BloodToys Window Zones Editor"
+        .AotFrame => "BloodToys Always on Top"
+        .ColorLoupe => "BloodToys Color Loupe"
+        .ColorInspector => "BloodToys Color Picker"
+        .Peek => "BloodToys Peek"
+        .PowerRename => "BloodToys PowerRename"
+        .ImageResizer => "BloodToys Image Resizer"
+        .Awake => "BloodToys Awake"
+    }
+}
+
+/// Returns `true` for interactive floating panels that receive Windows 11 Acrylic glass.
+@budget(max_heap_allocs: 0)
+priv fn WinId.wants_acrylic_glass(id: WinId) -> bool {
+    match id {
+        .Palette | .ZoneEditor | .ColorInspector | .Peek | .PowerRename | .ImageResizer | .Awake => true
+        .Hub | .ZonesOverlay | .AotFrame | .ColorLoupe => false
+    }
+}
+
+/// Search field `ui.Id` inside the scoped Command Palette window.
+pub fn scoped_palette_input_id() -> ui.Id {
+    ui.Id.root()
+        .child(WinId.Palette.scope_key())
+        .child("palette")
+        .child("body")
+        .child("search")
+        .child("field")
+        .child("line")
+        .child("input")
+}
+
+/// Titlebar search trigger `ui.Id` inside the scoped Control Hub window.
+pub fn scoped_hub_titlebar_search_id() -> ui.Id {
+    bloodtoys.ui_kit.titlebar_search_id(
+        ui.Id.root()
+            .child(WinId.Hub.scope_key())
+            .child("hub")
+            .child("top")
+            .child("titlebar"),
+    )
+}
+
+/// Unified message type routed across all 11 windows, global hotkeys, timers, and lifecycle events.
+@derive(Eq, Show)
+pub enum AppMsg {
+    Hub(HubMsg)
+    Palette(PaletteMsg)
+    ZonesOverlay(ZonesOverlayMsg)
+    ZoneEditor(ZoneEditorMsg)
+    AotFrame(AotFrameMsg)
+    ColorLoupe(ColorLoupeMsg)
+    ColorInspector(ColorInspectorMsg)
+    Peek(PeekMsg)
+    PowerRename(PowerRenameMsg)
+    Resizer(ResizerMsg)
+    Awake(AwakeMsg)
+    FocusPaletteInput
+    HotkeyPressed(i32)
+    Tick
+    WindowClosed(WinId)
+    WindowChanged(WinId, ui.WindowInfo)
+    EmergencyExit
+    Quit
+}
+
+/// Command-line launch configuration for the interactive desktop app.
+@derive(Eq, Show)
+pub struct LaunchOptions {
+    pub safe_test: bool = true
+    pub live_taskbar: bool = false
+    pub standard_hotkeys: bool = false
+    pub peek_path: Option<str> = .None
+}
+
+// ---------------------------------------------------------------------------
+// Path, style, and coordinate helpers
+// ---------------------------------------------------------------------------
+
+priv fn join_app_path(dir: str, leaf: str) -> str {
+    if dir.is_empty() {
+        return leaf.clone()
+    }
+    let last = dir.byte(dir.len() - 1u64)
+    if last == '\\' || last == '/' {
+        "${dir}${leaf}"
+    } else {
+        "${dir}\\${leaf}"
+    }
+}
+
+priv fn path_parent_and_leaf(full_path: str) -> (str, str) {
+    let n = full_path.len()
+    let sep: Option<u64> = .None
+    for i in 0u64..n {
+        let b = full_path.byte(i)
+        if b == '\\' || b == '/' {
+            sep = .Some(i)
+        }
+    }
+    match sep {
+        .None => ("", full_path.clone())
+        .Some(idx) => {
+            let parent: view str = full_path[0u64..idx]
+            let leaf: view str = if idx + 1u64 < n { full_path[idx + 1u64..n] } else { "" }
+            (parent.to_owned(), leaf.to_owned())
+        }
+    }
+}
+
+priv fn split_stem_ext(filename: str) -> (str, str) {
+    let n = filename.len()
+    let dot: Option<u64> = .None
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let b = filename.byte(i)
+        if b == '\\' || b == '/' {
+            break
+        }
+        if b == '.' && i > 0u64 {
+            dot = .Some(i)
+            break
+        }
+    }
+    match dot {
+        .None => (filename.clone(), "")
+        .Some(pos) => {
+            let stem: view str = filename[0u64..pos]
+            let ext: view str = if pos + 1u64 < n { filename[pos + 1u64..n] } else { "" }
+            (stem.to_owned(), ext.to_owned())
+        }
+    }
+}
+
+/// Resolves `%LOCALAPPDATA%\BloodToys\config.toml`, falling back to a display placeholder if unset.
+priv fn resolve_config_path() -> (str, str) needs { std.sys.Env } {
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) && !local_app.is_empty() {
+        let full = join_app_path(local_app, "BloodToys\\config.toml")
+        (move full, "%LOCALAPPDATA%\\BloodToys\\config.toml")
+    } else {
+        ("", "%LOCALAPPDATA%\\BloodToys\\config.toml")
+    }
+}
+
+/// Maps a taskbar preset style name (`"normal"`..`"acrylic"`) to its Hub segmented index `0..=4`.
+@budget(max_heap_allocs: 0)
+priv fn taskbar_style_to_index(name: str) -> u64 {
+    if std.text.eq_ignore_ascii_case(name, "normal") {
+        0u64
+    } else if std.text.eq_ignore_ascii_case(name, "opaque") {
+        1u64
+    } else if std.text.eq_ignore_ascii_case(name, "clear") {
+        2u64
+    } else if std.text.eq_ignore_ascii_case(name, "blur") {
+        3u64
+    } else if std.text.eq_ignore_ascii_case(name, "acrylic") {
+        4u64
+    } else {
+        2u64
+    }
+}
+
+/// Maps a Hub segmented taskbar index `0..=4` back to its canonical lowercase preset name.
+@budget(max_heap_allocs: 0)
+priv fn taskbar_index_to_style(ix: u64) -> str {
+    match ix {
+        0u64 => "normal"
+        1u64 => "opaque"
+        3u64 => "blur"
+        4u64 => "acrylic"
+        _ => "clear"
+    }
+}
+
+/// Builds `TaskbarRules` from `TaskbarConfig`.
+priv fn taskbar_rules_from_config(cfg: bloodtoys.utilities.TaskbarConfig) -> bloodtoys.taskbar.TaskbarRules {
+    let rules = bloodtoys.taskbar.preset_by_name(cfg.default_style) ?? bloodtoys.taskbar.TaskbarRules.default()
+    rules.maximized_window.enabled = cfg.dynamic_maximized
+    rules
+}
+
+/// Converts physical pixels to logical points at `scale_milli` (e.g. `1250` -> 125%).
+@budget(max_heap_allocs: 0)
+priv fn px_to_pt(px: i32, scale_milli: u32) -> f32 {
+    let sc = if scale_milli >= 500u32 { scale_milli.to_f32() / 1000.0 } else { 1.0 }
+    px.to_f32() / sc
+}
+
+/// Centers a floating panel of `(w_pt, h_pt)` on `work_area` (physical pixels) at `scale_milli`.
+@budget(max_heap_allocs: 0)
+priv fn center_panel_origin(
+    work_area: bloodtoys.zones.Rect,
+    scale_milli: u32,
+    w_pt: f32,
+    h_pt: f32,
+    y_fraction: f32,
+) -> ui.app.Point {
+    let left_pt = px_to_pt(work_area.x, scale_milli)
+    let top_pt = px_to_pt(work_area.y, scale_milli)
+    let area_w = px_to_pt(work_area.w, scale_milli)
+    let area_h = px_to_pt(work_area.h, scale_milli)
+    let x = left_pt + std.num.max<f32>(0.0, (area_w - w_pt) * 0.5)
+    let y = top_pt + std.num.max<f32>(16.0, (area_h - h_pt) * y_fraction)
+    ui.app.Point.new(x, y)
+}
+
+/// Computes smart-flipped ColorPicker loupe origin near `(cx, cy)` physical pixels within `work_area`.
+@budget(max_heap_allocs: 0)
+priv fn compute_loupe_origin(
+    cx: i32,
+    cy: i32,
+    work_area: bloodtoys.zones.Rect,
+    scale_milli: u32,
+) -> ui.app.Point {
+    let cur_x = px_to_pt(cx, scale_milli)
+    let cur_y = px_to_pt(cy, scale_milli)
+    let min_x = px_to_pt(work_area.x, scale_milli)
+    let min_y = px_to_pt(work_area.y, scale_milli)
+    let max_x = min_x + px_to_pt(work_area.w, scale_milli)
+    let max_y = min_y + px_to_pt(work_area.h, scale_milli)
+    let offset: f32 = 20.0
+    let x = if cur_x + offset + COLOR_LOUPE_SIZE.w <= max_x {
+        cur_x + offset
+    } else {
+        std.num.max<f32>(min_x, cur_x - offset - COLOR_LOUPE_SIZE.w)
+    }
+    let y = if cur_y + offset + COLOR_LOUPE_SIZE.h <= max_y {
+        cur_y + offset
+    } else {
+        std.num.max<f32>(min_y, cur_y - offset - COLOR_LOUPE_SIZE.h)
+    }
+    ui.app.Point.new(x, y)
+}
+
+/// Reads monotonic clock in milliseconds (`0` on failure).
+priv fn monotonic_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Reads wall-clock epoch milliseconds (`0` if negative).
+priv fn wall_epoch_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+/// Maps `ColorPickerConfig.default_format` to `ColorField`.
+@budget(max_heap_allocs: 0)
+priv fn default_color_field(format: str) -> ColorField {
+    if std.text.eq_ignore_ascii_case(format, "rgb") {
+        .Rgb
+    } else if std.text.eq_ignore_ascii_case(format, "hsl") {
+        .Hsl
+    } else if std.text.eq_ignore_ascii_case(format, "oklch") {
+        .Oklch
+    } else {
+        .Hex
+    }
+}
+
+/// Finds the preset index matching `name` (case-insensitive), falling back to `0`.
+priv fn find_layout_index(presets: [bloodtoys.zones.ZoneLayout], name: str) -> u64 {
+    for i in 0u64..presets.len() {
+        if std.text.eq_ignore_ascii_case(presets[i].name, name) {
+            return i
+        }
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Unified AppRuntime state
+// ---------------------------------------------------------------------------
+
+/// Complete live runtime state driving all 11 BloodToys windows and OS adapters.
+pub struct AppRuntime {
+    pub config: bloodtoys.utilities.BloodToysConfig
+    pub config_path: str
+    pub safety_mode: bloodtoys.win32.SafetyMode
+    pub shutdown_done: bool = false
+    pub quit_requested: bool = false
+
+    // Core & Win32 subsystems
+    pub taskbar_ctrl: bloodtoys.taskbar.TaskbarController
+    pub aot_reg: bloodtoys.utilities.AotRegistry
+    pub aot_active_hwnd: u64 = 0u64
+    pub aot_frame_origin: ui.app.Point = ui.app.Point.new(120.0, 120.0)
+    pub aot_frame_size: ui.Size = ui.Size { w: 480.0, h: 320.0 }
+    pub awake_state: bloodtoys.utilities.AwakeState
+    pub awake_session: bloodtoys.win32.AwakeSession
+    pub catalog: bloodtoys.launcher.LauncherCatalog
+    pub win_events: Option<bloodtoys.win32.WinEventListener> = .None
+    pub hotkeys: Option<bloodtoys.win32.GlobalHotkeyRegistry> = .None
+    pub folder_watch_degraded: bool = false
+
+    // Display & host appearance
+    pub monitors: Vec<bloodtoys.win32.MonitorWorkArea> = []
+    pub active_monitor_bounds: bloodtoys.zones.Rect
+    pub active_work_area: bloodtoys.zones.Rect
+    pub scale_milli: u32 = 1250u32
+    pub reduce_motion: bool = false
+    pub acrylic_enabled: bool = true
+    pub system_accent_rgba: u32 = 0x4CC9_F0FFu32
+
+    // Live desktop interaction tracking
+    pub hub_hwnd: u64 = 0u64
+    pub own_hwnds: Vec<u64> = []
+    pub last_foreground_hwnd: u64 = 0u64
+    pub dragging_hwnd: u64 = 0u64
+    pub drag_overlay_active: bool = false
+    pub last_snap_zone_idx: Option<u64> = .None
+
+    // ColorPicker live state
+    pub color_history: bloodtoys.color_peek.ColorHistory
+    pub loupe_origin: ui.app.Point = ui.app.Point.new(240.0, 240.0)
+    pub loupe_rgba: Vec<u8> = []
+    pub loupe_tex_w: u32 = 0u32
+    pub loupe_tex_h: u32 = 0u32
+    pub loupe_upload_dirty: bool = false
+    pub color_copy_clear_ticks: u32 = 0u32
+
+    // Peek live state
+    pub peek_siblings: Vec<str> = []
+    pub peek_sample_idx: u64 = 0u64
+    pub peek_upload_dirty: bool = false
+
+    // PowerRename & Image Resizer live state
+    pub rename_dir: str = ""
+    pub last_rename_undo_steps: Vec<bloodtoys.utilities.RenameStep> = []
+    pub resizer_paths: Vec<str> = []
+    pub resizer_cancel_requested: bool = false
+
+    // Tick & runner synchronization
+    pub last_tick_ms: u64 = 0u64
+    pub last_taskbar_ms: u64 = 0u64
+    pub last_window_index_ms: u64 = 0u64
+    pub last_folder_poll_ms: u64 = 0u64
+    pub tick_count: u64 = 0u64
+
+    // Per-window visibility flags
+    pub vis_hub: bool = true
+    pub vis_palette: bool = false
+    pub vis_zones_overlay: bool = false
+    pub vis_zone_editor: bool = false
+    pub vis_aot_frame: bool = false
+    pub vis_color_loupe: bool = false
+    pub vis_color_inspector: bool = false
+    pub vis_peek: bool = false
+    pub vis_power_rename: bool = false
+    pub vis_resizer: bool = false
+    pub vis_awake: bool = false
+
+    pub hub_w: f32 = 1180.0
+    pub hub_h: f32 = 760.0
+    pub glass_applied: [bool; 11] = [false; 11]
+    pub last_cutout_rect: ui.Rect = ui.Rect.zero()
+    pub titlebar_configured_hwnd: u64 = 0u64
+    pub needs_palette_focus: bool = false
+    pub needs_hotkeys_rebind: bool = true
+    pub hotkeys_bound_hwnd: u64 = 0u64
+
+    // All 11 view states
+    pub hub: HubViewState
+    pub palette: PaletteViewState
+    pub zones_overlay: ZonesOverlayState
+    pub zone_editor: ZoneEditorState
+    pub aot_frame: AotFrameState
+    pub color_loupe: ColorLoupeState
+    pub color_inspector: ColorInspectorState
+    pub peek: PeekViewState
+    pub power_rename: PowerRenameState
+    pub resizer: ResizerViewState
+    pub awake: AwakePanelState
+}
+
+/// Builds a pure offline `AppRuntime` with zero OS calls (used as startup base and in unit tests).
+pub fn AppRuntime.new_offline(opts: LaunchOptions) -> AppRuntime {
+    let config = bloodtoys.utilities.BloodToysConfig.default()
+    if opts.standard_hotkeys {
+        config.hotkeys = bloodtoys.utilities.HotkeyConfig.for_preset(.Standard)
+    }
+    let safety_mode: bloodtoys.win32.SafetyMode = if opts.live_taskbar {
+        .Live
+    } else if opts.safe_test {
+        .SafeTest
+    } else {
+        .DryRun
+    }
+
+    let tb_rules = taskbar_rules_from_config(config.taskbar)
+    let tb_exec: bloodtoys.taskbar.ExecutionMode = if bloodtoys.win32.allows_live_taskbar(safety_mode) {
+        .Live
+    } else {
+        .ObserveOnly
+    }
+    let taskbar_ctrl = bloodtoys.taskbar.TaskbarController.with_mode(move tb_rules, tb_exec)
+
+    let presets = bloodtoys.zones.builtin_presets()
+    let active_idx = find_layout_index(presets.view_of(), config.zones.active_layout_name)
+    let active_layout = if active_idx < presets.len() {
+        presets[active_idx].clone()
+    } else {
+        bloodtoys.zones.default_layout()
+    }
+    let default_monitor = bloodtoys.zones.Rect.new(0, 0, 3840, 2160)
+    let default_work = bloodtoys.zones.Rect.new(0, 0, 3840, 2100)
+    let scale_milli: u32 = 1250u32
+
+    let catalog = bloodtoys.launcher.LauncherCatalog.with_defaults()
+    let palette = PaletteViewState.from_catalog(catalog, "", 0u64)
+    palette.scale_milli = scale_milli
+
+    let awake_state = bloodtoys.utilities.AwakeState.new(config.awake.keep_screen_on)
+    let color_history = bloodtoys.color_peek.ColorHistory.with_capacity(config.color_picker.history_limit.to_u64())
+    let default_color = bloodtoys.color_peek.Rgb8.new(76u8, 201u8, 240u8)
+
+    let hub = HubViewState {
+        config: config.clone()
+        active_section: .Overview
+        scale_milli
+        taskbar_live_mode: bloodtoys.win32.allows_live_taskbar(safety_mode)
+        taskbar_style_idx: taskbar_style_to_index(config.taskbar.default_style)
+        taskbar_modified_count: 0u64
+        zone_presets: presets.clone()
+        active_layout_idx: active_idx
+        live_ram_mb: 36u32
+        active_hotkey_count: 0u32
+        hotkey_conflict_count: 0u32
+        indexed_item_count: catalog.len().to_u32()
+        pinned_count: 0u32
+        awake_mode_idx: 0u64
+        awake_keep_screen: config.awake.keep_screen_on
+        status_banner: .None
+        config_path_display: "%LOCALAPPDATA%\\BloodToys\\config.toml"
+        monitor_summary: "3840 × 2160 125%"
+        refresh_hz: 0u32
+    }
+
+    let zones_overlay = new_zones_overlay(active_layout, default_work, scale_milli)
+    let zone_editor = new_zone_editor([], default_monitor, default_work, scale_milli)
+    apply_zone_editor(mut zone_editor, .PickLayout { ix: active_idx })
+
+    let aot_frame = AotFrameState {
+        thickness_pt: px_to_pt(config.aot.frame_thickness_px, scale_milli)
+        round_corners: config.aot.round_corners
+        accent_rgba: if config.aot.use_accent_color { 0x4CC9_F0FFu32 } else { config.aot.custom_color_rgba }
+        window_title: ""
+        scale_milli
+        showcase_backdrop: false
+    }
+
+    let color_loupe = ColorLoupeState {
+        color: default_color
+        x: 0i32
+        y: 0i32
+        external_slot: .None
+        cells: []
+        scale_milli
+    }
+
+    let color_inspector = new_color_inspector(default_color, color_history, scale_milli)
+    let peek = PeekViewState.sample_code_showcase()
+    let power_rename = PowerRenameState.sample_showcase()
+    let resizer = ResizerViewState.sample_showcase()
+    let awake = AwakePanelState {
+        awake: awake_state
+        selected_mode: 0u64
+        now_epoch_ms: 0u64
+        scale_milli
+    }
+
+    AppRuntime {
+        config
+        config_path: ""
+        safety_mode
+        taskbar_ctrl
+        aot_reg: bloodtoys.utilities.AotRegistry.new()
+        awake_state
+        awake_session: bloodtoys.win32.AwakeSession { owner_thread_id: 0u32 }
+        catalog
+        active_monitor_bounds: default_monitor
+        active_work_area: default_work
+        scale_milli
+        color_history
+        vis_hub: !config.general.start_hidden && opts.peek_path.is_none()
+        vis_peek: opts.peek_path.is_some()
+        hub
+        palette
+        zones_overlay
+        zone_editor
+        aot_frame
+        color_loupe
+        color_inspector
+        peek
+        power_rename
+        resizer
+        awake
+    }
+}
+
+/// Propagates `s.scale_milli` into every view state so DPI changes stay synchronized.
+pub fn sync_scale_milli(mut s: AppRuntime, scale_milli: u32) {
+    let clamped = std.num.clamp<u32>(scale_milli, 750u32, 3000u32)
+    s.scale_milli = clamped
+    s.hub.scale_milli = clamped
+    s.palette.scale_milli = clamped
+    s.zones_overlay.scale_milli = clamped
+    s.zone_editor.scale_milli = clamped
+    s.aot_frame.scale_milli = clamped
+    s.aot_frame.thickness_pt = px_to_pt(s.config.aot.frame_thickness_px, clamped)
+    s.color_loupe.scale_milli = clamped
+    s.color_inspector.scale_milli = clamped
+    s.peek.scale_milli = clamped
+    s.power_rename.scale_milli = clamped
+    s.resizer.scale_milli = clamped
+    s.awake.scale_milli = clamped
+    let pct = clamped / 10u32
+    s.hub.monitor_summary = "${s.active_monitor_bounds.w} × ${s.active_monitor_bounds.h} ${pct}%"
+}
+
+/// Synchronizes `HubViewState` mirrors from the authoritative `AppRuntime` fields.
+priv fn sync_hub_mirrors(mut s: AppRuntime) {
+    s.hub.config = s.config.clone()
+    s.hub.taskbar_live_mode = bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+    s.hub.taskbar_style_idx = taskbar_style_to_index(s.config.taskbar.default_style)
+    s.hub.taskbar_modified_count = s.taskbar_ctrl.modified_count()
+    s.hub.indexed_item_count = s.catalog.len().to_u32()
+    s.hub.pinned_count = s.aot_reg.len().to_u32()
+    s.hub.awake_keep_screen = s.awake_state.keep_screen_on
+    s.hub.awake_mode_idx = match s.awake_state.mode {
+        .Off => 0u64
+        .Indefinite => 1u64
+        .Timed { .. } | .ExpireAt { .. } => 2u64
+    }
+    s.awake.awake = s.awake_state
+    s.aot_frame.thickness_pt = px_to_pt(s.config.aot.frame_thickness_px, s.scale_milli)
+    s.aot_frame.round_corners = s.config.aot.round_corners
+    s.aot_frame.accent_rgba = if s.config.aot.use_accent_color {
+        s.system_accent_rgba
+    } else {
+        s.config.aot.custom_color_rgba
+    }
+    s.palette.acrylic = s.acrylic_enabled
+}
+
+/// Refreshes `s.zones_overlay` from the currently selected preset and `s.active_work_area`.
+priv fn refresh_active_zones_overlay(mut s: AppRuntime) {
+    let layout = if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+        s.hub.zone_presets[s.hub.active_layout_idx].clone()
+    } else {
+        bloodtoys.zones.default_layout()
+    }
+    s.zones_overlay = new_zones_overlay(layout, s.active_work_area, s.scale_milli)
+}
+
+/// Applies `new_cfg` to `s` using `diff_configs`, updating only changed subsystems.
+pub fn apply_config_diff(mut s: AppRuntime, new_cfg: bloodtoys.utilities.BloodToysConfig) {
+    let diff = bloodtoys.utilities.diff_configs(s.config, new_cfg)
+    s.config = new_cfg.clone()
+    if diff.taskbar_changed {
+        s.taskbar_ctrl.set_rules(taskbar_rules_from_config(s.config.taskbar))
+    }
+    if diff.zones_changed {
+        let idx = find_layout_index(s.hub.zone_presets.view_of(), s.config.zones.active_layout_name)
+        s.hub.active_layout_idx = idx
+        refresh_active_zones_overlay(mut s)
+    }
+    if diff.awake_changed {
+        let cur_mode = s.awake_state.mode
+        let keep_on = s.config.awake.keep_screen_on
+        let _ = s.awake_state.set_mode(cur_mode, keep_on)
+    }
+    if diff.color_picker_changed {
+        s.color_history.set_capacity(s.config.color_picker.history_limit.to_u64())
+        s.color_inspector.history.set_capacity(s.config.color_picker.history_limit.to_u64())
+    }
+    if diff.hotkeys_changed {
+        s.needs_hotkeys_rebind = true
+    }
+    sync_hub_mirrors(mut s)
+}
+
+/// Initializes a live Windows runtime: reads `%LOCALAPPDATA%\BloodToys\config.toml` (never touching
+/// PowerToys/TranslucentTB files), enumerates monitors/windows, populates the launcher catalog,
+/// binds `AwakeSession` on the UI owner thread, and installs non-blocking WinEvent hooks.
+pub fn AppRuntime.init_live(opts: LaunchOptions) -> AppRuntime
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        bloodtoys.win32.Win32Sys,
+        bloodtoys.win32.WinUserDynSys,
+        AppWinHostSys,
+    }
+{
+    let s = AppRuntime.new_offline(opts)
+    let (cfg_path, cfg_display) = resolve_config_path()
+    s.config_path = move cfg_path
+    s.hub.config_path_display = move cfg_display
+
+    // Load user BloodToys TOML config if it exists; preserve CLI safety overrides.
+    if !s.config_path.is_empty() {
+        let raw_opt: Option<str> = try {
+            if std.sys.Fs.exists(s.config_path)? {
+                let bytes = std.sys.Fs.read_regular_bounded(s.config_path, MAX_CONFIG_TOML_BYTES)?
+                .Some(std.text.from_utf8_lossy(bytes.view_of()))
+            } else {
+                .None
+            }
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if raw_opt is .Some(toml_src) {
+            let parsed_res: Result<bloodtoys.utilities.BloodToysConfig, bloodtoys.utilities.ConfigError> =
+                try bloodtoys.utilities.parse_config_toml(toml_src)
+            match move parsed_res {
+                .Ok(loaded) => {
+                    let next_cfg = move loaded
+                    if opts.standard_hotkeys {
+                        next_cfg.hotkeys = bloodtoys.utilities.HotkeyConfig.for_preset(.Standard)
+                    } else if opts.safe_test {
+                        next_cfg.hotkeys = bloodtoys.utilities.HotkeyConfig.for_preset(.SafeTest)
+                    }
+                    apply_config_diff(mut s, next_cfg)
+                }
+                .Err(err) => {
+                    s.hub.status_banner = .Some("Using default config (could not parse config.toml: ${err})")
+                }
+            }
+        }
+    }
+
+    // Query live Windows appearance & accent color.
+    let (acrylic, reduce_motion, accent_opt) = query_windows_appearance()
+    s.acrylic_enabled = acrylic
+    s.reduce_motion = reduce_motion
+    s.system_accent_rgba = accent_opt ?? bloodtoys.win32.get_system_accent_rgba()
+
+    // Query live monitors (primary monitor is first).
+    let mons = bloodtoys.win32.list_monitors()
+    if !mons.is_empty() {
+        s.active_monitor_bounds = mons[0u64].full_bounds
+        s.active_work_area = mons[0u64].work_area
+        s.monitors = move mons
+        s.zone_editor.monitor = s.active_monitor_bounds
+        s.zone_editor.work_area = s.active_work_area
+        refresh_active_zones_overlay(mut s)
+    }
+
+    // Bind thread-affine Awake session on the UI owner thread.
+    s.awake_session = bloodtoys.win32.AwakeSession.new()
+
+    // Populate live launcher catalog (defaults + Start Menu + Steam + Windows + user folders).
+    populate_live_catalog(mut s)
+
+    // Install non-blocking out-of-context WinEvent listener on the UI owner thread.
+    let listener = bloodtoys.win32.WinEventListener.install()
+    if listener.is_active() {
+        s.win_events = .Some(move listener)
+    }
+
+    let now = monotonic_ms()
+    s.last_tick_ms = now
+    s.last_taskbar_ms = now
+    s.last_window_index_ms = now
+    s.last_folder_poll_ms = now
+    s.awake.now_epoch_ms = wall_epoch_ms()
+
+    // Open requested --peek <file> immediately if provided.
+    if opts.peek_path is .Some(p) {
+        open_peek_file(mut s, p)
+    }
+
+    sync_scale_milli(mut s, s.scale_milli)
+    sync_hub_mirrors(mut s)
+    s
+}
+
+/// Populates `s.catalog` from built-in actions, Start Menu apps, Steam games, open windows,
+/// and up to 250 user folder items.
+priv fn populate_live_catalog(mut s: AppRuntime)
+    needs { std.sys.Env, std.sys.Fs, bloodtoys.win32.Win32Sys }
+{
+    s.catalog.replace_kind(.Action, bloodtoys.launcher.default_actions())
+    s.catalog.replace_kind(.App, bloodtoys.win32.index_start_menu_apps())
+    s.catalog.replace_kind(.SteamGame, bloodtoys.win32.index_steam_games())
+    let wins = bloodtoys.win32.list_visible_windows()
+    s.catalog.replace_kind(.Window, bloodtoys.win32.window_summaries_to_launcher_entries(wins.view_of()))
+    s.catalog.replace_kind(.FileFolder, bloodtoys.win32.index_user_folders(DEFAULT_USER_FOLDER_LIMIT))
+    s.hub.indexed_item_count = s.catalog.len().to_u32()
+    refresh_palette_search(mut s, s.palette.query.clone(), 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard & HWND helpers
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `hwnd` belongs to one of BloodToys's own native windows.
+priv fn is_own_hwnd(s: AppRuntime, hwnd: u64) -> bool {
+    if hwnd == 0u64 {
+        return false
+    }
+    if hwnd == s.hub_hwnd {
+        return true
+    }
+    for own in s.own_hwnds {
+        if own == hwnd {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns a real non-zero BloodToys owner `HWND` for Win32 clipboard operations, or `0` if none is open.
+priv fn clipboard_owner_hwnd(s: AppRuntime) -> u64 {
+    if s.hub_hwnd != 0u64 {
+        return s.hub_hwnd
+    }
+    for own in s.own_hwnds {
+        if own != 0u64 {
+            return own
+        }
+    }
+    0u64
+}
+
+/// Writes `text` to the Windows clipboard using a verified non-zero BloodToys owner HWND.
+priv fn copy_to_clipboard_real(s: AppRuntime, text: str) -> bool needs { bloodtoys.win32.Win32Sys } {
+    let owner = clipboard_owner_hwnd(s)
+    if owner == 0u64 {
+        return false
+    }
+    bloodtoys.win32.copy_text_to_clipboard(owner, text)
+}
+
+/// Resolves the live target external user HWND for AlwaysOnTop or keyboard zone snapping.
+priv fn resolve_external_target_hwnd(s: AppRuntime) -> u64 needs { bloodtoys.win32.Win32Sys } {
+    if bloodtoys.win32.get_foreground_window_rect() is .Some((fg, _)) {
+        if fg != 0u64 && !is_own_hwnd(s, fg) && bloodtoys.win32.is_window_valid(fg) {
+            return fg
+        }
+    }
+    if s.last_foreground_hwnd != 0u64
+        && !is_own_hwnd(s, s.last_foreground_hwnd)
+        && bloodtoys.win32.is_window_valid(s.last_foreground_hwnd)
+    {
+        return s.last_foreground_hwnd
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Pure state reducers (tested directly in `runtime_tests.blood`)
+// ---------------------------------------------------------------------------
+
+/// Refreshes `s.palette` search hits for `query` while preserving `scale_milli` and `acrylic`.
+pub fn refresh_palette_search(mut s: AppRuntime, query: str, now_ms: u64) {
+    let next = PaletteViewState.from_catalog(s.catalog, query, now_ms)
+    next.scale_milli = s.scale_milli
+    next.acrylic = s.acrylic_enabled
+    s.palette = move next
+}
+
+/// Replaces only the scope prefix of `s.palette.query` and keeps its search term intact.
+pub fn apply_palette_set_prefix(mut s: AppRuntime, prefix: str, now_ms: u64) {
+    let parsed = bloodtoys.launcher.parse_query(s.palette.query)
+    let next_query = if prefix.is_empty() {
+        parsed.term
+    } else if parsed.term.is_empty() {
+        prefix.clone()
+    } else {
+        "${prefix}${parsed.term}"
+    }
+    refresh_palette_search(mut s, next_query, now_ms)
+}
+
+/// Applies a pure navigation/query `PaletteMsg` (excluding OS execution targets).
+pub fn apply_palette_msg_pure(mut s: AppRuntime, msg: PaletteMsg, now_ms: u64) {
+    match msg {
+        .QueryChanged(q) => refresh_palette_search(mut s, q, now_ms)
+        .ClearQuery => refresh_palette_search(mut s, "", now_ms)
+        .SelectIndex(ix) => {
+            if !s.palette.hits.is_empty() {
+                s.palette.selected = std.num.min<u64>(ix, s.palette.hits.len() - 1u64)
+            } else {
+                s.palette.selected = 0u64
+            }
+        }
+        .MoveUp => {
+            let n = s.palette.hits.len()
+            if n > 0u64 {
+                s.palette.selected = if s.palette.selected == 0u64 { n - 1u64 } else { s.palette.selected - 1u64 }
+            }
+        }
+        .MoveDown => {
+            let n = s.palette.hits.len()
+            if n > 0u64 {
+                s.palette.selected = (s.palette.selected + 1u64) % n
+            }
+        }
+        .SetPrefix(prefix) => apply_palette_set_prefix(mut s, prefix, now_ms)
+        .Close => {
+            s.vis_palette = false
+        }
+        .ExecuteSelected | .ExecuteIndex(_) => {}
+    }
+}
+
+/// Applies pure Hub configuration/clamping state updates (excluding OS side effects).
+pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
+    match msg {
+        .SelectSection(sec) => {
+            s.hub.active_section = sec
+        }
+        .OpenPalette => {
+            s.vis_palette = true
+            s.needs_palette_focus = true
+        }
+        .ToggleModule(sec) => {
+            match sec {
+                .Taskbar => { s.config.modules.taskbar = !s.config.modules.taskbar }
+                .Zones => { s.config.modules.zones = !s.config.modules.zones }
+                .Launcher => { s.config.modules.launcher = !s.config.modules.launcher }
+                .AlwaysOnTop => { s.config.modules.always_on_top = !s.config.modules.always_on_top }
+                .ColorPicker => { s.config.modules.color_picker = !s.config.modules.color_picker }
+                .Peek => { s.config.modules.peek = !s.config.modules.peek }
+                .Awake => { s.config.modules.awake = !s.config.modules.awake }
+                .PowerRename => { s.config.modules.power_rename = !s.config.modules.power_rename }
+                .ImageResizer => { s.config.modules.image_resizer = !s.config.modules.image_resizer }
+                .Overview | .Settings => {}
+            }
+            sync_hub_mirrors(mut s)
+        }
+        .TaskbarSelectStyle(ix) => {
+            let style = taskbar_index_to_style(ix)
+            s.config.taskbar.default_style = style
+            s.taskbar_ctrl.set_rules(taskbar_rules_from_config(s.config.taskbar))
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesSelectLayout(ix) => {
+            if ix < s.hub.zone_presets.len() {
+                s.hub.active_layout_idx = ix
+                s.config.zones.active_layout_name = s.hub.zone_presets[ix].name.clone()
+                refresh_active_zones_overlay(mut s)
+                sync_hub_mirrors(mut s)
+            }
+        }
+        .ZonesStepSpacing(delta) => {
+            let next = std.num.clamp<i32>(
+                s.config.zones.spacing + delta,
+                0i32,
+                bloodtoys.zones.MAX_ZONE_SPACING,
+            )
+            s.config.zones.spacing = next
+            if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+                let res = try bloodtoys.zones.set_spacing(mut s.hub.zone_presets[s.hub.active_layout_idx], next)
+                if res is .Ok(_) {
+                    refresh_active_zones_overlay(mut s)
+                }
+            }
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesStepSensitivity(delta) => {
+            let next = std.num.clamp<i32>(
+                s.config.zones.sensitivity_radius + delta,
+                0i32,
+                bloodtoys.zones.MAX_SENSITIVITY_RADIUS,
+            )
+            s.config.zones.sensitivity_radius = next
+            if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+                let res = try bloodtoys.zones.set_sensitivity(mut s.hub.zone_presets[s.hub.active_layout_idx], next)
+                if res is .Ok(_) {
+                    refresh_active_zones_overlay(mut s)
+                }
+            }
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesToggleShiftDrag => {
+            s.config.zones.shift_drag = !s.config.zones.shift_drag
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesToggleShowSpacing => {
+            if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+                let cur_shown = match s.hub.zone_presets[s.hub.active_layout_idx].kind {
+                    .Grid { show_spacing, .. } => show_spacing
+                    .Canvas { .. } => false
+                }
+                let res = try bloodtoys.zones.set_show_spacing(
+                    mut s.hub.zone_presets[s.hub.active_layout_idx],
+                    !cur_shown,
+                )
+                if res is .Ok(_) {
+                    refresh_active_zones_overlay(mut s)
+                }
+            }
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesOpenEditor => {
+            s.zone_editor.layouts = s.hub.zone_presets.clone()
+            apply_zone_editor(mut s.zone_editor, .PickLayout { ix: s.hub.active_layout_idx })
+            s.vis_zone_editor = true
+        }
+        .AotStepThickness(delta) => {
+            let next = std.num.clamp<i32>(
+                s.config.aot.frame_thickness_px + delta,
+                1i32,
+                AOT_MAX_THICKNESS,
+            )
+            s.config.aot.frame_thickness_px = next
+            sync_hub_mirrors(mut s)
+        }
+        .AotToggleRoundCorners => {
+            s.config.aot.round_corners = !s.config.aot.round_corners
+            sync_hub_mirrors(mut s)
+        }
+        .AotToggleAccentColor => {
+            s.config.aot.use_accent_color = !s.config.aot.use_accent_color
+            sync_hub_mirrors(mut s)
+        }
+        .AotToggleGameMode => {
+            s.config.aot.suppress_in_game_mode = !s.config.aot.suppress_in_game_mode
+            sync_hub_mirrors(mut s)
+        }
+        .DismissBanner => {
+            s.hub.status_banner = .None
+        }
+        .Close => {
+            s.vis_hub = false
+        }
+        _ => {}
+    }
+}
+
+/// Applies pure Image Resizer option edits, strictly ignoring option edits while a batch run is active.
+pub fn apply_resizer_msg_pure(mut s: AppRuntime, msg: ResizerMsg) {
+    let running = s.resizer.run is .Some(_)
+    match msg {
+        .SelectPreset(ix) => {
+            if running { return }
+            let (w, h) = match resizer_custom_preset(s.resizer.custom_width, s.resizer.custom_height) {
+                .Some(.Custom { w: cw, h: ch }) => (cw, ch)
+                _ => (1600u32, 1200u32)
+            }
+            s.resizer.opts.preset = resizer_preset_at(ix, w, h)
+        }
+        .CustomWidthChanged(text) => {
+            if running { return }
+            s.resizer.custom_width = text.clone()
+            if resizer_custom_preset(s.resizer.custom_width, s.resizer.custom_height) is .Some(preset) {
+                s.resizer.opts.preset = preset
+            }
+        }
+        .CustomHeightChanged(text) => {
+            if running { return }
+            s.resizer.custom_height = text.clone()
+            if resizer_custom_preset(s.resizer.custom_width, s.resizer.custom_height) is .Some(preset) {
+                s.resizer.opts.preset = preset
+            }
+        }
+        .SelectMode(ix) => {
+            if running { return }
+            s.resizer.opts.mode = resizer_mode_at(ix)
+        }
+        .SelectFormat(ix) => {
+            if running { return }
+            let quality: u8 = match s.resizer.opts.format {
+                .Jpeg { quality } => quality
+                _ => 90u8
+            }
+            s.resizer.opts.format = resizer_format_at(ix, quality)
+        }
+        .ToggleShrinkOnly => {
+            if running { return }
+            s.resizer.opts.shrink_only = !s.resizer.opts.shrink_only
+        }
+        .ToggleIgnoreOrientation => {
+            if running { return }
+            s.resizer.opts.ignore_orientation = !s.resizer.opts.ignore_orientation
+        }
+        .CancelResize => {
+            s.resizer_cancel_requested = true
+            s.resizer.run = .None
+        }
+        .Close => {
+            s.vis_resizer = false
+        }
+        .StartResize => {}
+    }
+}
+
+/// Applies pure PowerRename option edits and replans the preview table.
+pub fn apply_power_rename_msg_pure(mut s: AppRuntime, msg: PowerRenameMsg) {
+    let needs_replan = false
+    match msg {
+        .SearchChanged(text) => {
+            s.power_rename.opts.search = text.clone()
+            needs_replan = true
+        }
+        .ReplaceChanged(text) => {
+            s.power_rename.opts.replace = text.clone()
+            needs_replan = true
+        }
+        .ToggleRegex => {
+            s.power_rename.opts.use_regex = !s.power_rename.opts.use_regex
+            needs_replan = true
+        }
+        .ToggleCaseSensitive => {
+            s.power_rename.opts.case_sensitive = !s.power_rename.opts.case_sensitive
+            needs_replan = true
+        }
+        .ToggleMatchAll => {
+            s.power_rename.opts.match_all = !s.power_rename.opts.match_all
+            needs_replan = true
+        }
+        .ToggleEnumerate => {
+            s.power_rename.opts.enumerate_items = !s.power_rename.opts.enumerate_items
+            needs_replan = true
+        }
+        .SelectScope(ix) => {
+            s.power_rename.opts.scope = rename_scope_at(ix)
+            needs_replan = true
+        }
+        .SelectCaseMode(ix) => {
+            s.power_rename.opts.case_mode = rename_case_at(ix)
+            needs_replan = true
+        }
+        .ToggleDryRun => {
+            s.power_rename.dry_run_only = !s.power_rename.dry_run_only
+        }
+        .Close => {
+            s.vis_power_rename = false
+        }
+        .ApplyRenames | .UndoLastBatch => {}
+    }
+    if needs_replan {
+        s.power_rename.status_note = .None
+        s.power_rename.plan = bloodtoys.utilities.plan_batch_with_existing(
+            s.power_rename.items.view_of(),
+            s.power_rename.existing_entries.view_of(),
+            s.power_rename.opts,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live OS action executors
+// ---------------------------------------------------------------------------
+
+/// Saves `s.config` to `%LOCALAPPDATA%\BloodToys\config.toml`.
+priv fn save_config_toml_live(mut s: AppRuntime) needs { std.sys.Fs } {
+    if s.config_path.is_empty() {
+        s.hub.status_banner = .Some("Could not resolve %LOCALAPPDATA%\\BloodToys\\config.toml.")
+        return
+    }
+    let (parent, _) = path_parent_and_leaf(s.config_path)
+    let text = bloodtoys.utilities.serialize_config_toml(s.config)
+    let raw: [u8] = text
+    let bytes: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        bytes.push(raw[i])
+    }
+    let wrote = try {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.Fs.write(s.config_path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    s.hub.status_banner = if wrote {
+        .Some("Saved configuration to ${s.hub.config_path_display}.")
+    } else {
+        .Some("Could not write ${s.hub.config_path_display}.")
+    }
+}
+
+/// Reloads `%LOCALAPPDATA%\BloodToys\config.toml` and applies diffs live.
+priv fn reload_config_toml_live(mut s: AppRuntime) needs { std.sys.Fs } {
+    if s.config_path.is_empty() {
+        s.hub.status_banner = .Some("No configuration file path available.")
+        return
+    }
+    let text_res: Result<str, str> = try {
+        if !std.sys.Fs.exists(s.config_path)? {
+            .Err("Configuration file does not exist yet. Click Save TOML to create it.")
+        } else {
+            let bytes = std.sys.Fs.read_regular_bounded(s.config_path, MAX_CONFIG_TOML_BYTES)?
+            .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("Could not read config.toml: ${kind}")
+    }
+    match move text_res {
+        .Err(why) => {
+            s.hub.status_banner = .Some(move why)
+        }
+        .Ok(src) => {
+            let parsed: Result<bloodtoys.utilities.BloodToysConfig, bloodtoys.utilities.ConfigError> =
+                try bloodtoys.utilities.parse_config_toml(src)
+            match move parsed {
+                .Ok(next_cfg) => {
+                    apply_config_diff(mut s, next_cfg)
+                    s.hub.status_banner = .Some("Reloaded configuration from ${s.hub.config_path_display}.")
+                }
+                .Err(err) => {
+                    s.hub.status_banner = .Some("Invalid config.toml: ${err}")
+                }
+            }
+        }
+    }
+}
+
+/// Imports read-only TranslucentTB rules without modifying TranslucentTB's installation.
+priv fn import_translucent_tb_live(mut s: AppRuntime) needs { std.sys.Env, std.sys.Fs } {
+    let snap = bloodtoys.win32.discover_powertoys_imports()
+    let .Some(json) = snap.translucent_tb_settings_json else {
+        s.hub.status_banner = .Some("No TranslucentTB settings.json found on this PC.")
+        return
+    }
+    let imported: Result<bloodtoys.taskbar.TaskbarRules, bloodtoys.taskbar.ImportError> =
+        try bloodtoys.taskbar.import_translucent_tb_json(json)
+    match move imported {
+        .Ok(rules) => {
+            s.config.taskbar.default_style = match rules.desktop.style {
+                .Normal => "normal"
+                .Opaque => "opaque"
+                .Clear => "clear"
+                .Blur => "blur"
+                .Acrylic => "acrylic"
+            }
+            s.config.taskbar.dynamic_maximized = rules.maximized_window.enabled
+            s.taskbar_ctrl.set_rules(move rules)
+            sync_hub_mirrors(mut s)
+            s.hub.status_banner = .Some("Imported TranslucentTB rules (read-only).")
+        }
+        .Err(err) => {
+            s.hub.status_banner = .Some("Could not import TranslucentTB settings: ${err.detail}")
+        }
+    }
+}
+
+/// Imports read-only PowerToys FancyZones custom layouts without modifying PowerToys files.
+priv fn import_powertoys_zones_live(mut s: AppRuntime) needs { std.sys.Env, std.sys.Fs } {
+    let snap = bloodtoys.win32.discover_powertoys_imports()
+    let .Some(json) = snap.fancyzones_custom_layouts_json else {
+        s.hub.status_banner = .Some("No PowerToys FancyZones custom-layouts.json found on this PC.")
+        return
+    }
+    let parsed: Result<Vec<bloodtoys.zones.ZoneLayout>, bloodtoys.zones.ImportError> =
+        try bloodtoys.zones.import_custom_layouts_json(json)
+    match move parsed {
+        .Ok(layouts) => {
+            if layouts.is_empty() {
+                s.hub.status_banner = .Some("PowerToys custom-layouts.json contains no custom layouts.")
+                return
+            }
+            let added: u64 = 0u64
+            for layout in layouts {
+                let exists = for cur in s.hub.zone_presets {
+                    if cur.id == layout.id || std.text.eq_ignore_ascii_case(cur.name, layout.name) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !exists {
+                    s.hub.zone_presets.push(layout.clone())
+                    s.zone_editor.layouts.push(layout.clone())
+                    added += 1u64
+                }
+            }
+            if snap.aot_settings_json is .Some(aot_json) {
+                s.config.aot = bloodtoys.utilities.import_powertoys_aot_json(aot_json)
+            }
+            if snap.color_picker_settings_json is .Some(cp_json) {
+                let cp = bloodtoys.color_peek.import_powertoys_color_settings(cp_json)
+                if cp.valid {
+                    s.color_history = cp.history
+                    s.color_inspector.history = s.color_history.clone()
+                }
+            }
+            sync_hub_mirrors(mut s)
+            s.hub.status_banner = .Some("Imported ${added} FancyZones layout(s) from PowerToys (read-only).")
+        }
+        .Err(_) => {
+            s.hub.status_banner = .Some("Could not parse PowerToys custom-layouts.json.")
+        }
+    }
+}
+
+/// Refreshes the AlwaysOnTop accent frame bounds from the active pinned HWND.
+priv fn sync_aot_frame_geometry(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    if !s.config.modules.always_on_top || !s.config.aot.frame_enabled {
+        s.vis_aot_frame = false
+        return
+    }
+    if s.config.aot.suppress_in_game_mode && bloodtoys.win32.is_fullscreen_game_active() {
+        s.vis_aot_frame = false
+        return
+    }
+    // Keep tracking the active pinned HWND, or fall back to the newest tracked pin.
+    if s.aot_active_hwnd == 0u64 || !s.aot_reg.is_pinned(s.aot_active_hwnd) {
+        let entries = s.aot_reg.entries_view()
+        s.aot_active_hwnd = if entries.is_empty() { 0u64 } else { entries[entries.len() - 1u64].hwnd }
+    }
+    if s.aot_active_hwnd == 0u64 {
+        s.vis_aot_frame = false
+        return
+    }
+    let .Some(bounds) = bloodtoys.win32.get_window_extended_bounds(s.aot_active_hwnd) else {
+        s.vis_aot_frame = false
+        return
+    }
+    let (bx, by, bw, bh) = bloodtoys.utilities.compute_border_rect(
+        bounds.x,
+        bounds.y,
+        bounds.w,
+        bounds.h,
+        s.config.aot.frame_thickness_px,
+    )
+    if bw <= 0 || bh <= 0 {
+        s.vis_aot_frame = false
+        return
+    }
+    s.aot_frame_origin = ui.app.Point.new(px_to_pt(bx, s.scale_milli), px_to_pt(by, s.scale_milli))
+    s.aot_frame_size = ui.Size {
+        w: px_to_pt(bw, s.scale_milli)
+        h: px_to_pt(bh, s.scale_milli)
+    }
+    s.aot_frame.thickness_pt = px_to_pt(s.config.aot.frame_thickness_px, s.scale_milli)
+    s.aot_frame.round_corners = s.config.aot.round_corners
+    s.aot_frame.accent_rgba = if s.config.aot.use_accent_color {
+        s.system_accent_rgba
+    } else {
+        s.config.aot.custom_color_rgba
+    }
+    s.aot_frame.showcase_backdrop = false
+    s.vis_aot_frame = true
+}
+
+/// Toggles AlwaysOnTop on the active external user window via `step_aot_toggle` (`AotApplyStatus`).
+priv fn toggle_always_on_top_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    if !s.config.modules.always_on_top {
+        return
+    }
+    let target = resolve_external_target_hwnd(s)
+    if target == 0u64 {
+        s.hub.status_banner = .Some("Focus a window before toggling Always on Top.")
+        return
+    }
+    let outcome = bloodtoys.win32.step_aot_toggle(mut s.aot_reg, target, s.config.aot)
+    match outcome.status {
+        .Applied | .AppliedUncertain => {
+            match outcome.action {
+                .Pin { hwnd } => {
+                    s.aot_active_hwnd = hwnd
+                }
+                .Unpin { hwnd, .. } => {
+                    if s.aot_active_hwnd == hwnd {
+                        s.aot_active_hwnd = 0u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Rejected => {}
+    }
+    sync_aot_frame_geometry(mut s)
+    sync_hub_mirrors(mut s)
+}
+
+/// Captures a live 15×15 GDI screen patch around the cursor for the ColorPicker Loupe.
+priv fn refresh_color_loupe_capture(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    let (cx, cy) = bloodtoys.win32.get_cursor_pos()
+    s.color_loupe.x = cx
+    s.color_loupe.y = cy
+    s.loupe_origin = compute_loupe_origin(cx, cy, s.active_work_area, s.scale_milli)
+
+    let dim = bloodtoys.color_peek.LOUPE_GRID_DIM.to_i32()
+    if bloodtoys.win32.capture_screen_patch(cx, cy, dim, dim) is .Some(patch) {
+        let cell_px = loupe_cell_px(s.scale_milli)
+        let grid = patch.to_loupe(cell_px)
+        s.color_loupe.color = grid.center_color
+        s.loupe_rgba = move grid.rgba
+        s.loupe_tex_w = grid.texture_width
+        s.loupe_tex_h = grid.texture_height
+        s.loupe_upload_dirty = true
+        let cells: Vec<bloodtoys.color_peek.Rgb8> = Vec.with_capacity(LENS_CELLS * LENS_CELLS)
+        for py in 0i32..dim {
+            for px in 0i32..dim {
+                cells.push(patch.pixel_at(px, py) ?? bloodtoys.color_peek.OLED_DARK)
+            }
+        }
+        s.color_loupe.cells = move cells
+    }
+}
+
+/// Starts ColorPicker capture mode, opening the click-through loupe near the cursor.
+priv fn start_color_picker_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    if !s.config.modules.color_picker {
+        return
+    }
+    s.vis_color_inspector = false
+    s.vis_color_loupe = true
+    refresh_color_loupe_capture(mut s)
+}
+
+/// Commits the current ColorPicker loupe color into history, opens Inspector, and auto-copies if enabled.
+priv fn commit_color_pick_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    let picked = s.color_loupe.color
+    s.color_history.push(picked)
+    s.color_inspector = new_color_inspector(picked, s.color_history, s.scale_milli)
+    if s.config.color_picker.copy_on_pick {
+        let field = default_color_field(s.config.color_picker.default_format)
+        let text = color_field_value(field, s.color_inspector.readout).to_owned()
+        if copy_to_clipboard_real(s, text) {
+            apply_color_inspector(mut s.color_inspector, .Copy { field })
+            s.color_copy_clear_ticks = 90u32
+        }
+    }
+    s.vis_color_loupe = false
+    s.vis_color_inspector = true
+}
+
+/// Opens a file on disk inside Peek and builds sibling navigation list from its directory.
+pub fn open_peek_file(mut s: AppRuntime, full_path: str) needs { std.sys.Fs } {
+    let clean = full_path.trim()
+    if clean.is_empty() {
+        return
+    }
+    let (parent, filename) = path_parent_and_leaf(clean)
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(clean, MAX_PEEK_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => std.bytes.Bytes.new()
+    }
+    let byte_size: u64 = try {
+        std.sys.Fs.stat(clean)?.len
+    } catch {
+        std.sys.IoError { .. } => bytes.len()
+    }
+    let preview = bloodtoys.color_peek.build_preview(
+        filename,
+        bytes.view_of(),
+        bloodtoys.color_peek.DEFAULT_MAX_PREVIEW_DIM,
+    )
+
+    let siblings: Vec<str> = []
+    let sibling_idx: u64 = 0u64
+    if !parent.is_empty() {
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(parent)?
+        } catch {
+            std.sys.IoError { .. } => []
+        }
+        for entry in entries {
+            if entry.kind is std.sys.FileKind.File {
+                let sib_path = join_app_path(parent, entry.name)
+                if std.text.eq_ignore_ascii_case(sib_path, clean) {
+                    sibling_idx = siblings.len()
+                }
+                siblings.push(move sib_path)
+            }
+        }
+    }
+    if siblings.is_empty() {
+        siblings.push(clean.clone())
+        sibling_idx = 0u64
+    }
+
+    let has_pixels = match preview {
+        .ImagePreview { rgba, .. } => !rgba.is_empty()
+        .SvgPreview { rgba, .. } => !rgba.is_empty()
+        _ => false
+    }
+    s.peek_siblings = move siblings
+    s.peek = PeekViewState {
+        filename: move filename
+        full_path: clean
+        byte_size
+        sibling_index: sibling_idx
+        sibling_total: s.peek_siblings.len()
+        preview: move preview
+        image_slot: .None
+        scale_milli: s.scale_milli
+    }
+    s.peek_upload_dirty = has_pixels
+    s.vis_peek = true
+}
+
+/// Opens the next built-in Peek sample (Code -> FLAC -> Image) so every showcase path is reachable.
+priv fn open_peek_sample_cycle(mut s: AppRuntime) {
+    let idx = s.peek_sample_idx % 3u64
+    s.peek_sample_idx = (idx + 1u64) % 3u64
+    s.peek_siblings = []
+    s.peek = match idx {
+        1u64 => PeekViewState.sample_flac_showcase()
+        2u64 => PeekViewState.sample_image_showcase()
+        _ => PeekViewState.sample_code_showcase()
+    }
+    s.peek.scale_milli = s.scale_milli
+    s.peek_upload_dirty = s.peek.preview is .ImagePreview { .. } || s.peek.preview is .SvgPreview { .. }
+    s.vis_peek = true
+}
+
+/// Refreshes PowerRename from a real directory on disk via `plan_dir_rename` if `s.rename_dir` is set.
+priv fn replan_power_rename_live(mut s: AppRuntime) needs { std.sys.Fs } {
+    if !s.rename_dir.is_empty() && bloodtoys.win32.is_safe_rename_dir(s.rename_dir) {
+        let names: Vec<str> = Vec.with_capacity(s.power_rename.items.len())
+        for item in s.power_rename.items {
+            names.push(item.original_name.clone())
+        }
+        match bloodtoys.win32.plan_dir_rename(s.rename_dir, names.view_of(), s.power_rename.opts) {
+            .Ok(plan) => {
+                s.power_rename.plan = move plan
+                return
+            }
+            .Err(err) => {
+                s.power_rename.status_note = .Some(move err)
+            }
+        }
+    }
+    s.power_rename.plan = bloodtoys.utilities.plan_batch_with_existing(
+        s.power_rename.items.view_of(),
+        s.power_rename.existing_entries.view_of(),
+        s.power_rename.opts,
+    )
+}
+
+/// Applies a validated PowerRename plan via `execute_rename_plan` and records reverse undo steps.
+priv fn apply_power_rename_live(mut s: AppRuntime) needs { std.sys.Fs, bloodtoys.win32.Win32Sys } {
+    if !s.power_rename.can_apply() {
+        return
+    }
+    let report = bloodtoys.win32.execute_rename_plan(s.power_rename.plan)
+    if report.succeeded {
+        s.last_rename_undo_steps = s.power_rename.plan.undo_steps.clone()
+        s.power_rename.last_batch_undo_count = report.completed_steps
+        s.power_rename.status_note = .Some("Renamed ${report.completed_steps} file(s).")
+        if !s.rename_dir.is_empty() {
+            if bloodtoys.win32.try_list_dir_rename_inputs(s.rename_dir) is .Ok(fresh) {
+                s.power_rename.items = fresh.clone()
+                s.power_rename.existing_entries = move fresh
+            }
+            replan_power_rename_live(mut s)
+        }
+    } else {
+        s.power_rename.status_note = .Some(report.error_message ?? "PowerRename batch failed.")
+    }
+}
+
+/// Executes the recorded reverse PowerRename undo batch.
+priv fn undo_power_rename_live(mut s: AppRuntime) needs { std.sys.Fs, bloodtoys.win32.Win32Sys } {
+    if s.last_rename_undo_steps.is_empty() {
+        return
+    }
+    let report = bloodtoys.win32.execute_rename_steps(s.last_rename_undo_steps.view_of())
+    if report.succeeded {
+        s.last_rename_undo_steps.clear()
+        s.power_rename.last_batch_undo_count = 0u64
+        s.power_rename.status_note = .Some("Undid ${report.completed_steps} rename(s).")
+        if !s.rename_dir.is_empty() {
+            if bloodtoys.win32.try_list_dir_rename_inputs(s.rename_dir) is .Ok(fresh) {
+                s.power_rename.items = fresh.clone()
+                s.power_rename.existing_entries = move fresh
+            }
+            replan_power_rename_live(mut s)
+        }
+    } else {
+        s.power_rename.status_note = .Some(report.error_message ?? "Undo failed.")
+    }
+}
+
+/// Steps one queued Image Resizer file per tick via `resize_encoded_bytes`.
+priv fn step_resizer_run_live(mut s: AppRuntime) needs { std.sys.Fs } {
+    let .Some(run) = s.resizer.run else { return }
+    if s.resizer_cancel_requested || run.done >= run.total || run.done >= s.resizer.items.len() {
+        s.resizer.run = .None
+        s.resizer_cancel_requested = false
+        return
+    }
+    let idx = run.done
+    if idx < s.resizer_paths.len() && !s.resizer_paths[idx].is_empty() {
+        let src_path = s.resizer_paths[idx]
+        let (parent, _) = path_parent_and_leaf(src_path)
+        let bytes_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded(src_path, 67_108_864u64)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if bytes_opt is .Some(src_bytes) {
+            let resized: Result<Vec<u8>, bloodtoys.utilities.ResizeError> =
+                try bloodtoys.utilities.resize_encoded_bytes(src_bytes.view_of(), s.resizer.opts)
+            if move resized is .Ok(out_bytes) {
+                let (_, _, out_name) = s.resizer.items[idx].output(s.resizer.opts)
+                let out_path = join_app_path(parent, out_name)
+                let _ = try {
+                    std.sys.Fs.write(out_path, out_bytes)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+        }
+    }
+    let next_done = run.done + 1u64
+    if next_done >= run.total {
+        s.resizer.run = .None
+        s.hub.status_banner = .Some("Resized ${run.total} image(s).")
+    } else {
+        s.resizer.run = .Some(ResizerRun { done: next_done, total: run.total })
+    }
+}
+
+/// Snaps the active external user window using a FancyZones keyboard shortcut.
+priv fn snap_foreground_by_hotkey(mut s: AppRuntime, hk_id: i32) needs { bloodtoys.win32.Win32Sys } {
+    if !s.config.modules.zones || s.zones_overlay.zones.is_empty() {
+        return
+    }
+    let target = resolve_external_target_hwnd(s)
+    if target == 0u64 {
+        return
+    }
+    let zones = s.zones_overlay.zones.view_of()
+    let cur = s.last_snap_zone_idx
+    let next_idx: Option<u64> = if hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_NEXT {
+        bloodtoys.zones.next_zone(zones, cur)
+    } else if hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_PREV {
+        bloodtoys.zones.prev_zone(zones, cur)
+    } else if hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_LEFT {
+        match cur {
+            .Some(i) => match bloodtoys.zones.move_direction(zones, i, .Left) {
+                .Some(idx) => .Some(idx)
+                .None => bloodtoys.zones.prev_zone(zones, cur)
+            }
+            .None => .Some(0u64)
+        }
+    } else if hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_RIGHT {
+        match cur {
+            .Some(i) => match bloodtoys.zones.move_direction(zones, i, .Right) {
+                .Some(idx) => .Some(idx)
+                .None => bloodtoys.zones.next_zone(zones, cur)
+            }
+            .None => .Some(0u64)
+        }
+    } else {
+        .None
+    }
+    if next_idx is .Some(ix) && ix < zones.len() {
+        if bloodtoys.win32.snap_window_to_zone(target, zones[ix]) {
+            s.last_snap_zone_idx = .Some(ix)
+        }
+    }
+}
+
+/// Dispatches a built-in `bloodtoys.launcher.ActionId` invoked from the Command Palette.
+priv fn execute_launcher_action_live(
+    mut s: AppRuntime,
+    act: bloodtoys.launcher.ActionId,
+    mut cmds: ui.Cmds<AppMsg>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    bloodtoys.win32.Win32Sys,
+    bloodtoys.win32.WinUserDynSys,
+} {
+    match act {
+        .OpenSettings => {
+            s.hub.active_section = .Settings
+            s.vis_hub = true
+        }
+        .PickColor => start_color_picker_live(mut s)
+        .ToggleAlwaysOnTop => toggle_always_on_top_live(mut s)
+        .OpenZoneEditor => apply_hub_msg_pure(mut s, .ZonesOpenEditor)
+        .ToggleAwake => {
+            let next_mode: bloodtoys.utilities.AwakeMode = if s.awake_state.is_active() {
+                .Off
+            } else {
+                .Indefinite
+            }
+            let keep_on = s.awake_state.keep_screen_on
+            let _ = s.awake_state.set_mode(next_mode, keep_on)
+            let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, wall_epoch_ms())
+            s.awake.selected_mode = if s.awake_state.is_active() { 1u64 } else { 0u64 }
+            s.vis_awake = true
+            sync_hub_mirrors(mut s)
+        }
+        .OpenPowerRename => {
+            s.vis_power_rename = true
+        }
+        .OpenImageResizer => {
+            s.vis_resizer = true
+        }
+        .OpenPeek => {
+            open_peek_sample_cycle(mut s)
+        }
+        .ReloadConfig => reload_config_toml_live(mut s)
+        .TaskbarPreset(name) => {
+            apply_hub_msg_pure(mut s, .TaskbarSelectStyle(taskbar_style_to_index(name)))
+        }
+        .SafeExit => {
+            shutdown_runtime(mut s)
+            s.quit_requested = true
+            cmds.quit()
+        }
+    }
+}
+
+/// Executes the selected or indexed Command Palette search result.
+priv fn execute_palette_hit_live(
+    mut s: AppRuntime,
+    ix_opt: Option<u64>,
+    mut cmds: ui.Cmds<AppMsg>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    bloodtoys.win32.Win32Sys,
+    bloodtoys.win32.WinUserDynSys,
+} {
+    let now_ms = wall_epoch_ms()
+    if s.palette.hits.is_empty() {
+        if s.palette.calc_preview is .Some(calc) {
+            let _ = copy_to_clipboard_real(s, calc.formatted)
+            s.vis_palette = false
+        }
+        return
+    }
+    let ix = ix_opt ?? s.palette.selected
+    if ix >= s.palette.hits.len() {
+        return
+    }
+    let hit = s.palette.hits[ix].clone()
+    s.vis_palette = false
+    let _ = s.catalog.record_launch(hit.entry_id, now_ms)
+    match move hit.target {
+        .ExecPath { path, args } => {
+            let _ = bloodtoys.win32.launch_path(path, args)
+        }
+        .FocusWindow { hwnd } => {
+            let _ = bloodtoys.win32.focus_window(hwnd)
+        }
+        .SteamAppId(appid) => {
+            let _ = bloodtoys.win32.launch_steam_app(appid)
+        }
+        .OpenPath(path) => {
+            let _ = bloodtoys.win32.launch_path(path, "")
+        }
+        .CopyText(text) => {
+            let _ = copy_to_clipboard_real(s, text)
+        }
+        .BloodAction(act) => {
+            execute_launcher_action_live(mut s, act, mut cmds)
+        }
+    }
+}
+
+/// Handles a registered global hotkey ID routed from the Hub window's `WM_HOTKEY`.
+priv fn handle_global_hotkey_live(
+    mut s: AppRuntime,
+    hk_id: i32,
+    mut cmds: ui.Cmds<AppMsg>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    bloodtoys.win32.Win32Sys,
+    bloodtoys.win32.WinUserDynSys,
+} {
+    if hk_id == bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT {
+        shutdown_runtime(mut s)
+        s.quit_requested = true
+        cmds.quit()
+        return
+    }
+    if hk_id == bloodtoys.win32.HOTKEY_ID_LAUNCHER && s.config.modules.launcher {
+        s.vis_palette = !s.vis_palette
+        if s.vis_palette {
+            let wins = bloodtoys.win32.list_visible_windows()
+            s.catalog.replace_kind(.Window, bloodtoys.win32.window_summaries_to_launcher_entries(wins.view_of()))
+            refresh_palette_search(mut s, s.palette.query.clone(), wall_epoch_ms())
+            s.needs_palette_focus = true
+        }
+        return
+    }
+    if hk_id == bloodtoys.win32.HOTKEY_ID_HUB {
+        s.vis_hub = !s.vis_hub
+        return
+    }
+    if hk_id == bloodtoys.win32.HOTKEY_ID_COLOR_PICKER {
+        start_color_picker_live(mut s)
+        return
+    }
+    if hk_id == bloodtoys.win32.HOTKEY_ID_ALWAYS_ON_TOP {
+        toggle_always_on_top_live(mut s)
+        return
+    }
+    if hk_id == bloodtoys.win32.HOTKEY_ID_ZONE_EDITOR && s.config.modules.zones {
+        apply_hub_msg_pure(mut s, .ZonesOpenEditor)
+        return
+    }
+    if hk_id == bloodtoys.win32.HOTKEY_ID_AWAKE_TOGGLE && s.config.modules.awake {
+        execute_launcher_action_live(mut s, .ToggleAwake, mut cmds)
+        return
+    }
+    if hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_LEFT
+        || hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_RIGHT
+        || hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_NEXT
+        || hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_PREV
+    {
+        snap_foreground_by_hotkey(mut s, hk_id)
+    }
+}
+
+/// Polls non-blocking WinEvents, Shift+Drag zones, taskbar ticks, Awake ticks, ColorPicker loupe,
+/// and incremental Image Resizer progress.
+priv fn step_runtime_tick_live(mut s: AppRuntime)
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        bloodtoys.win32.Win32Sys,
+        bloodtoys.win32.WinUserDynSys,
+    }
+{
+    let now_mono = monotonic_ms()
+    let elapsed_ms = if now_mono >= s.last_tick_ms { now_mono - s.last_tick_ms } else { 0u64 }
+    s.last_tick_ms = now_mono
+    s.tick_count += 1u64
+    let now_epoch = wall_epoch_ms()
+    s.awake.now_epoch_ms = now_epoch
+
+    // 1. Drain non-blocking WinEvent queue on UI owner thread.
+    let events: Vec<bloodtoys.win32.DesktopEvent> =
+        if move std.mem.replace(mut s.win_events, .None) is .Some(we) {
+            let drained = we.poll_events(64u64)
+            s.win_events = .Some(move we)
+            move drained
+        } else {
+            []
+        }
+    let taskbar_dirty = false
+    for ev in events {
+        match ev {
+            .WinEvent { kind, hwnd } => {
+                match kind {
+                    .ForegroundChanged => {
+                        if hwnd != 0u64 && !is_own_hwnd(s, hwnd) {
+                            s.last_foreground_hwnd = hwnd
+                        }
+                        taskbar_dirty = true
+                    }
+                    .MoveSizeStart => {
+                        if hwnd != 0u64 && !is_own_hwnd(s, hwnd) {
+                            s.dragging_hwnd = hwnd
+                        }
+                    }
+                    .MoveSizeEnd => {
+                        if s.dragging_hwnd != 0u64 && s.drag_overlay_active {
+                            if s.zones_overlay.selection.target_rect() is .Some(target_rect) {
+                                let _ = bloodtoys.win32.snap_window_to_zone(s.dragging_hwnd, target_rect)
+                            }
+                        }
+                        s.dragging_hwnd = 0u64
+                        s.drag_overlay_active = false
+                        s.vis_zones_overlay = false
+                        s.zones_overlay.selection = .None
+                    }
+                    .WindowDestroyed => {
+                        let _ = bloodtoys.win32.note_window_destroyed_and_evict_aot(mut s.aot_reg, hwnd)
+                        if s.aot_active_hwnd == hwnd {
+                            s.aot_active_hwnd = 0u64
+                            sync_aot_frame_geometry(mut s)
+                        }
+                        if s.dragging_hwnd == hwnd {
+                            s.dragging_hwnd = 0u64
+                            s.drag_overlay_active = false
+                            s.vis_zones_overlay = false
+                        }
+                        taskbar_dirty = true
+                    }
+                    .WindowLocationChanged => {
+                        if hwnd != 0u64 && hwnd == s.aot_active_hwnd {
+                            sync_aot_frame_geometry(mut s)
+                        }
+                    }
+                    .WindowShown | .WindowHidden | .WindowCloaked | .WindowUncloaked => {
+                        taskbar_dirty = true
+                    }
+                    .Other(_) => {}
+                }
+            }
+            .Hotkey { .. } => {}
+        }
+    }
+
+    // 2. Drive FancyZones Shift+Drag live overlay while a window drag is active.
+    if s.dragging_hwnd != 0u64 && s.config.modules.zones {
+        let should_show = !s.config.zones.shift_drag || bloodtoys.win32.is_shift_down()
+        s.drag_overlay_active = should_show
+        s.vis_zones_overlay = should_show
+        if should_show {
+            if bloodtoys.win32.try_get_cursor_pos() is .Some(cursor) {
+                s.zones_overlay.selection = bloodtoys.zones.hit_test(
+                    s.zones_overlay.zones.view_of(),
+                    cursor,
+                    s.config.zones.sensitivity_radius,
+                    true,
+                )
+            }
+        } else {
+            s.zones_overlay.selection = .None
+        }
+    }
+
+    // 3. Drive ColorPicker Loupe live screen capture when active.
+    if s.vis_color_loupe {
+        refresh_color_loupe_capture(mut s)
+    }
+    if s.color_copy_clear_ticks > 0u32 {
+        s.color_copy_clear_ticks -= 1u32
+        if s.color_copy_clear_ticks == 0u32 {
+            s.color_inspector.copied_label = ""
+        }
+    }
+
+    // 4. Advance Awake session on the UI owner thread.
+    if s.config.modules.awake || s.awake_state.is_active() || s.awake_state.pending_flags().is_some() {
+        let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, elapsed_ms, now_epoch)
+    }
+
+    // 5. Step Taskbar controller (always observe-only unless SafetyMode.Live is explicitly active).
+    if s.config.modules.taskbar && (taskbar_dirty || now_mono - s.last_taskbar_ms >= TASKBAR_POLL_MS) {
+        s.last_taskbar_ms = now_mono
+        let _ = bloodtoys.win32.step_taskbar(mut s.taskbar_ctrl, s.safety_mode)
+    }
+
+    // 6. Keep AlwaysOnTop frame geometry aligned if pinned windows exist.
+    if !s.aot_reg.is_empty() {
+        sync_aot_frame_geometry(mut s)
+    }
+
+    // 7. Refresh open window list in the launcher catalog periodically.
+    if now_mono - s.last_window_index_ms >= WINDOW_INDEX_POLL_MS {
+        s.last_window_index_ms = now_mono
+        let wins = bloodtoys.win32.list_visible_windows()
+        s.catalog.replace_kind(.Window, bloodtoys.win32.window_summaries_to_launcher_entries(wins.view_of()))
+    }
+
+    // 8. Advance active Image Resizer batch one image per tick.
+    if s.resizer.run is .Some(_) {
+        step_resizer_run_live(mut s)
+    }
+
+    sync_hub_mirrors(mut s)
+}
+
+// ---------------------------------------------------------------------------
+// Guaranteed Idempotent Teardown
+// ---------------------------------------------------------------------------
+
+/// Restores all live-modified OS state and releases hooks/hotkeys/Awake.
+/// Strictly idempotent: safe to call from `defer`, normal exit, emergency hotkey, or signal exit.
+pub fn shutdown_runtime(mut s: AppRuntime)
+    needs { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys }
+{
+    if s.shutdown_done {
+        return
+    }
+    s.shutdown_done = true
+
+    // 1. Restore only taskbars that were confirmed live-modified.
+    let _ = bloodtoys.win32.shutdown_restore_taskbar(mut s.taskbar_ctrl)
+
+    // 2. Unpin every identity-verified AlwaysOnTop window tracked by BloodToys.
+    let _ = bloodtoys.win32.shutdown_unpin_registry(mut s.aot_reg)
+    s.aot_active_hwnd = 0u64
+    s.vis_aot_frame = false
+
+    // 3. Release Awake sleep locks on the UI owner thread.
+    let _ = bloodtoys.win32.shutdown_awake(s.awake_session, mut s.awake_state)
+
+    // 4. Uninstall non-blocking WinEvent hooks on the owner thread.
+    if move std.mem.replace(mut s.win_events, .None) is .Some(we_val) {
+        let we = move we_val
+        let _ = we.try_uninstall()
+        s.win_events = .Some(move we)
+    }
+
+    // 5. Unregister every active global hotkey on the owner thread.
+    if move std.mem.replace(mut s.hotkeys, .None) is .Some(hk_val) {
+        let hk = move hk_val
+        let _ = hk.unregister_all()
+        s.hotkeys = .Some(move hk)
+    }
+
+    sync_hub_mirrors(mut s)
+}
+
+// ---------------------------------------------------------------------------
+// Declarative Shell, Scoped Multi-Window Draw, and Unified Update
+// ---------------------------------------------------------------------------
+
+/// Converts `(w, h)` logical points into `ui.app.Size`.
+@budget(max_heap_allocs: 0)
+priv fn app_size(w: f32, h: f32) -> ui.app.Size {
+    ui.app.Size { w, h }
+}
+
+/// Converts a `ui.Size` into `ui.app.Size`.
+@budget(max_heap_allocs: 0)
+priv fn to_app_size(sz: ui.Size) -> ui.app.Size {
+    ui.app.Size { w: sz.w, h: sz.h }
+}
+
+/// Builds the declarative `ui.app.WindowSpec` for each `WinId`.
+pub fn window_spec_for(s: AppRuntime, id: WinId) -> ui.app.WindowSpec {
+    let motion: ui.MotionPref = if s.reduce_motion { .Reduced } else { .Full }
+    match id {
+        .Hub => ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: app_size(1180.0, 760.0)
+                min: .Some(app_size(720.0, 520.0))
+                toolbar: .Unified { sidebar_w: HUB_NAV_WIDTH }
+                close: .Ask
+                visible: s.vis_hub
+            }
+            theme: .Dark
+            motion
+            capacity: 2048u64
+        }
+        .Palette => ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: app_size(720.0, 480.0)
+                origin: .Some(center_panel_origin(s.active_work_area, s.scale_milli, 720.0, 480.0, 0.24))
+                min: .Some(app_size(560.0, 360.0))
+                focus: .Activating
+                ignores_mouse: false
+                close: .Hide
+                visible: s.vis_palette
+            }
+            theme: .Dark
+            motion
+            capacity: 1024u64
+        }
+        .ZonesOverlay => ui.app.WindowSpec {
+            kind: .OverlayHud {
+                size: app_size(
+                    px_to_pt(s.active_work_area.w, s.scale_milli),
+                    px_to_pt(s.active_work_area.h, s.scale_milli),
+                )
+                origin: .Some(ui.app.Point.new(
+                    px_to_pt(s.active_work_area.x, s.scale_milli),
+                    px_to_pt(s.active_work_area.y, s.scale_milli),
+                ))
+                ignores_mouse: true
+                level: .Status
+                close: .Hide
+                visible: s.vis_zones_overlay
+            }
+            theme: .Dark
+            motion
+            capacity: 512u64
+        }
+        .ZoneEditor => ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: to_app_size(ZONE_EDITOR_SIZE)
+                origin: .Some(center_panel_origin(s.active_work_area, s.scale_milli, ZONE_EDITOR_SIZE.w, ZONE_EDITOR_SIZE.h, 0.45))
+                min: .Some(app_size(760.0, 520.0))
+                focus: .Activating
+                ignores_mouse: false
+                close: .Hide
+                visible: s.vis_zone_editor
+            }
+            theme: .Dark
+            motion
+            capacity: 1024u64
+        }
+        .AotFrame => ui.app.WindowSpec {
+            kind: .OverlayHud {
+                size: to_app_size(s.aot_frame_size)
+                origin: .Some(s.aot_frame_origin)
+                ignores_mouse: true
+                level: .Status
+                close: .Hide
+                visible: s.vis_aot_frame
+            }
+            theme: .Dark
+            motion
+            capacity: 128u64
+        }
+        .ColorLoupe => ui.app.WindowSpec {
+            kind: .OverlayHud {
+                size: to_app_size(COLOR_LOUPE_SIZE)
+                origin: .Some(s.loupe_origin)
+                ignores_mouse: true
+                level: .PopUp
+                close: .Hide
+                visible: s.vis_color_loupe
+            }
+            theme: .Dark
+            motion
+            capacity: 512u64
+        }
+        .ColorInspector => ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: to_app_size(COLOR_INSPECTOR_SIZE)
+                origin: .Some(center_panel_origin(s.active_work_area, s.scale_milli, COLOR_INSPECTOR_SIZE.w, COLOR_INSPECTOR_SIZE.h, 0.42))
+                min: .Some(app_size(420.0, 540.0))
+                focus: .Activating
+                ignores_mouse: false
+                close: .Hide
+                visible: s.vis_color_inspector
+            }
+            theme: .Dark
+            motion
+            capacity: 1024u64
+        }
+        .Peek => ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: app_size(PEEK_PANEL_W, PEEK_PANEL_H)
+                origin: .Some(center_panel_origin(s.active_work_area, s.scale_milli, PEEK_PANEL_W, PEEK_PANEL_H, 0.42))
+                min: .Some(app_size(640.0, 480.0))
+                focus: .Activating
+                ignores_mouse: false
+                close: .Hide
+                visible: s.vis_peek
+            }
+            theme: .Dark
+            motion
+            capacity: 2048u64
+        }
+        .PowerRename => ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: app_size(POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H)
+                origin: .Some(center_panel_origin(s.active_work_area, s.scale_milli, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, 0.45))
+                min: .Some(app_size(760.0, 520.0))
+                focus: .Activating
+                ignores_mouse: false
+                close: .Hide
+                visible: s.vis_power_rename
+            }
+            theme: .Dark
+            motion
+            capacity: 2048u64
+        }
+        .ImageResizer => ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: app_size(RESIZER_PANEL_W, RESIZER_PANEL_H)
+                origin: .Some(center_panel_origin(s.active_work_area, s.scale_milli, RESIZER_PANEL_W, RESIZER_PANEL_H, 0.45))
+                min: .Some(app_size(560.0, 460.0))
+                focus: .Activating
+                ignores_mouse: false
+                close: .Hide
+                visible: s.vis_resizer
+            }
+            theme: .Dark
+            motion
+            capacity: 1024u64
+        }
+        .Awake => ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: app_size(AWAKE_PANEL_W, AWAKE_PANEL_H)
+                origin: .Some(center_panel_origin(s.active_work_area, s.scale_milli, AWAKE_PANEL_W, AWAKE_PANEL_H, 0.45))
+                min: .Some(app_size(400.0, 320.0))
+                focus: .Activating
+                ignores_mouse: false
+                close: .Hide
+                visible: s.vis_awake
+            }
+            theme: .Dark
+            motion
+            capacity: 512u64
+        }
+    }
+}
+
+/// Declares live windows, close/change handlers, quit hook, and the 30 Hz runtime tick.
+pub fn shell_app(s: AppRuntime, mut sh: ui.app.Shell<WinId, AppMsg>) {
+    // Hub stays declared so its persistent HWND hosts global hotkeys even when hidden.
+    sh.window_with(.Hub, WinId.Hub.title(), window_spec_for(s, .Hub))
+    sh.on_close(AppMsg.WindowClosed(.Hub))
+    sh.on_change(|info| AppMsg.WindowChanged(.Hub, info))
+
+    if s.vis_palette {
+        sh.window_with(.Palette, WinId.Palette.title(), window_spec_for(s, .Palette))
+        sh.on_close(AppMsg.WindowClosed(.Palette))
+    }
+    if s.vis_zones_overlay {
+        sh.window_with(.ZonesOverlay, WinId.ZonesOverlay.title(), window_spec_for(s, .ZonesOverlay))
+        sh.on_close(AppMsg.WindowClosed(.ZonesOverlay))
+    }
+    if s.vis_zone_editor {
+        sh.window_with(.ZoneEditor, WinId.ZoneEditor.title(), window_spec_for(s, .ZoneEditor))
+        sh.on_close(AppMsg.WindowClosed(.ZoneEditor))
+    }
+    if s.vis_aot_frame {
+        sh.window_with(.AotFrame, WinId.AotFrame.title(), window_spec_for(s, .AotFrame))
+        sh.on_close(AppMsg.WindowClosed(.AotFrame))
+    }
+    if s.vis_color_loupe {
+        sh.window_with(.ColorLoupe, WinId.ColorLoupe.title(), window_spec_for(s, .ColorLoupe))
+        sh.on_close(AppMsg.WindowClosed(.ColorLoupe))
+    }
+    if s.vis_color_inspector {
+        sh.window_with(.ColorInspector, WinId.ColorInspector.title(), window_spec_for(s, .ColorInspector))
+        sh.on_close(AppMsg.WindowClosed(.ColorInspector))
+    }
+    if s.vis_peek {
+        sh.window_with(.Peek, WinId.Peek.title(), window_spec_for(s, .Peek))
+        sh.on_close(AppMsg.WindowClosed(.Peek))
+    }
+    if s.vis_power_rename {
+        sh.window_with(.PowerRename, WinId.PowerRename.title(), window_spec_for(s, .PowerRename))
+        sh.on_close(AppMsg.WindowClosed(.PowerRename))
+    }
+    if s.vis_resizer {
+        sh.window_with(.ImageResizer, WinId.ImageResizer.title(), window_spec_for(s, .ImageResizer))
+        sh.on_close(AppMsg.WindowClosed(.ImageResizer))
+    }
+    if s.vis_awake {
+        sh.window_with(.Awake, WinId.Awake.title(), window_spec_for(s, .Awake))
+        sh.on_close(AppMsg.WindowClosed(.Awake))
+    }
+
+    sh.on_quit(AppMsg.Quit)
+    sh.every("tick", std.time.millis(33i64), AppMsg.Tick)
+}
+
+/// Binds all 11 Win32 `WM_HOTKEY` IDs delivered to the persistent Hub window.
+priv fn bind_hub_global_hotkey_keys(mut v: ui.View<AppMsg>) {
+    let ids: [i32; 11] = [
+        bloodtoys.win32.HOTKEY_ID_LAUNCHER,
+        bloodtoys.win32.HOTKEY_ID_COLOR_PICKER,
+        bloodtoys.win32.HOTKEY_ID_ALWAYS_ON_TOP,
+        bloodtoys.win32.HOTKEY_ID_ZONE_EDITOR,
+        bloodtoys.win32.HOTKEY_ID_SNAP_LEFT,
+        bloodtoys.win32.HOTKEY_ID_SNAP_RIGHT,
+        bloodtoys.win32.HOTKEY_ID_SNAP_NEXT,
+        bloodtoys.win32.HOTKEY_ID_SNAP_PREV,
+        bloodtoys.win32.HOTKEY_ID_AWAKE_TOGGLE,
+        bloodtoys.win32.HOTKEY_ID_HUB,
+        bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT,
+    ]
+    for id in ids {
+        let msg = if id == bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT {
+            AppMsg.EmergencyExit
+        } else {
+            AppMsg.HotkeyPressed(id)
+        }
+        v.key(ui.KeyIn.Hotkey { id: id.to_u32() }, ui.Mods {}, move msg)
+    }
+}
+
+/// Draws the declarative view for `wid` inside its scoped `ui.View<AppMsg>`.
+pub fn draw_app_window(wid: WinId, s: AppRuntime, mut v: ui.View<AppMsg>) {
+    match wid {
+        .Hub => {
+            v.scope(WinId.Hub.scope_key(), |move m: HubMsg| -> AppMsg { .Hub(move m) }, |mut cv| {
+                draw_hub_view(s.hub, mut cv)
+            })
+            bind_hub_global_hotkey_keys(mut v)
+        }
+        .Palette => {
+            v.scope(WinId.Palette.scope_key(), |move m: PaletteMsg| -> AppMsg { .Palette(move m) }, |mut cv| {
+                draw_palette_view(s.palette, mut cv)
+            })
+        }
+        .ZonesOverlay => {
+            v.scope(WinId.ZonesOverlay.scope_key(), |move m: ZonesOverlayMsg| -> AppMsg { .ZonesOverlay(move m) }, |mut cv| {
+                draw_zones_overlay(s.zones_overlay, mut cv)
+            })
+        }
+        .ZoneEditor => {
+            v.scope(WinId.ZoneEditor.scope_key(), |move m: ZoneEditorMsg| -> AppMsg { .ZoneEditor(move m) }, |mut cv| {
+                draw_zone_editor_view(s.zone_editor, mut cv)
+            })
+        }
+        .AotFrame => {
+            v.scope(WinId.AotFrame.scope_key(), |move m: AotFrameMsg| -> AppMsg { .AotFrame(move m) }, |mut cv| {
+                draw_aot_frame(s.aot_frame, mut cv)
+            })
+        }
+        .ColorLoupe => {
+            v.scope(WinId.ColorLoupe.scope_key(), |move m: ColorLoupeMsg| -> AppMsg { .ColorLoupe(move m) }, |mut cv| {
+                draw_color_loupe(s.color_loupe, mut cv)
+            })
+        }
+        .ColorInspector => {
+            v.scope(WinId.ColorInspector.scope_key(), |move m: ColorInspectorMsg| -> AppMsg { .ColorInspector(move m) }, |mut cv| {
+                draw_color_inspector_view(s.color_inspector, mut cv)
+            })
+        }
+        .Peek => {
+            v.scope(WinId.Peek.scope_key(), |move m: PeekMsg| -> AppMsg { .Peek(move m) }, |mut cv| {
+                draw_peek_view(s.peek, mut cv)
+            })
+        }
+        .PowerRename => {
+            v.scope(WinId.PowerRename.scope_key(), |move m: PowerRenameMsg| -> AppMsg { .PowerRename(move m) }, |mut cv| {
+                draw_power_rename_view(s.power_rename, mut cv)
+            })
+        }
+        .ImageResizer => {
+            v.scope(WinId.ImageResizer.scope_key(), |move m: ResizerMsg| -> AppMsg { .Resizer(move m) }, |mut cv| {
+                draw_resizer_view(s.resizer, mut cv)
+            })
+        }
+        .Awake => {
+            v.scope(WinId.Awake.scope_key(), |move m: AwakeMsg| -> AppMsg { .Awake(move m) }, |mut cv| {
+                draw_awake_view(s.awake, mut cv)
+            })
+        }
+    }
+}
+
+/// Returns `true` if any BloodToys window is currently visible.
+priv fn any_window_visible(s: AppRuntime) -> bool {
+    s.vis_hub
+        || s.vis_palette
+        || s.vis_zones_overlay
+        || s.vis_zone_editor
+        || s.vis_aot_frame
+        || s.vis_color_loupe
+        || s.vis_color_inspector
+        || s.vis_peek
+        || s.vis_power_rename
+        || s.vis_resizer
+        || s.vis_awake
+}
+
+/// Unified message reducer driving all views and live Windows subsystems.
+pub fn update_app(
+    mut s: AppRuntime,
+    move msg: AppMsg,
+    mut cmds: ui.Cmds<AppMsg>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    bloodtoys.win32.Win32Sys,
+    bloodtoys.win32.WinUserDynSys,
+} {
+    match move msg {
+        .FocusPaletteInput => {
+            s.needs_palette_focus = false
+            cmds.focus(scoped_palette_input_id())
+        }
+        .HotkeyPressed(hk_id) => {
+            handle_global_hotkey_live(mut s, hk_id, mut cmds)
+        }
+        .Tick => {
+            step_runtime_tick_live(mut s)
+        }
+        .EmergencyExit | .Quit => {
+            shutdown_runtime(mut s)
+            s.quit_requested = true
+            cmds.quit()
+        }
+        .WindowClosed(wid) => {
+            match wid {
+                .Hub => {
+                    s.vis_hub = false
+                    if !any_window_visible(s) {
+                        shutdown_runtime(mut s)
+                        s.quit_requested = true
+                        cmds.quit()
+                    }
+                }
+                .Palette => { s.vis_palette = false }
+                .ZonesOverlay => { s.vis_zones_overlay = false }
+                .ZoneEditor => { s.vis_zone_editor = false }
+                .AotFrame => { s.vis_aot_frame = false }
+                .ColorLoupe => { s.vis_color_loupe = false }
+                .ColorInspector => { s.vis_color_inspector = false }
+                .Peek => { s.vis_peek = false }
+                .PowerRename => { s.vis_power_rename = false }
+                .ImageResizer => { s.vis_resizer = false }
+                .Awake => { s.vis_awake = false }
+            }
+        }
+        .WindowChanged(wid, info) => {
+            if wid == .Hub {
+                s.hub_w = info.w
+                s.hub_h = info.h
+                if std.f32.is_finite(info.scale) && info.scale > 0.0 {
+                    let next_milli = std.f32.round(info.scale * 1000.0).to_u32()
+                    if next_milli != s.scale_milli {
+                        sync_scale_milli(mut s, next_milli)
+                    }
+                }
+            }
+        }
+        .Hub(hmsg) => {
+            match hmsg {
+                .TaskbarToggleLive => {
+                    if bloodtoys.win32.allows_live_taskbar(s.safety_mode) {
+                        s.safety_mode = .SafeTest
+                        s.taskbar_ctrl.set_mode(.ObserveOnly)
+                        let _ = bloodtoys.win32.shutdown_restore_taskbar(mut s.taskbar_ctrl)
+                        s.hub.status_banner = .Some("Returned to Safe test and restored the original taskbar.")
+                    } else {
+                        s.safety_mode = .Live
+                        s.taskbar_ctrl.set_mode(.Live)
+                        let _ = bloodtoys.win32.step_taskbar(mut s.taskbar_ctrl, s.safety_mode)
+                        s.hub.status_banner = .Some("Live taskbar enabled. Original style restores on exit.")
+                    }
+                    sync_hub_mirrors(mut s)
+                }
+                .TaskbarImportTtb => import_translucent_tb_live(mut s)
+                .TaskbarRestoreNow => {
+                    let _ = bloodtoys.win32.shutdown_restore_taskbar(mut s.taskbar_ctrl)
+                    sync_hub_mirrors(mut s)
+                    s.hub.status_banner = .Some("Restored native Windows taskbar appearance.")
+                }
+                .ZonesImportPowerToys => import_powertoys_zones_live(mut s)
+                .ColorPickerLaunch => start_color_picker_live(mut s)
+                .PeekOpenSample => open_peek_sample_cycle(mut s)
+                .PowerRenameOpen => {
+                    s.vis_power_rename = true
+                }
+                .ImageResizerOpen => {
+                    s.vis_resizer = true
+                }
+                .AwakeSelectMode(ix) => {
+                    let minutes = s.config.awake.default_duration_minutes.to_u64()
+                    let mode: bloodtoys.utilities.AwakeMode = match ix {
+                        1u64 => .Indefinite
+                        2u64 => .Timed { remaining_ms: minutes * 60_000u64 }
+                        _ => .Off
+                    }
+                    let keep_on = s.awake_state.keep_screen_on
+                    let _ = s.awake_state.set_mode(mode, keep_on)
+                    let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, wall_epoch_ms())
+                    s.awake.selected_mode = match ix {
+                        1u64 => 1u64
+                        2u64 => 2u64
+                        _ => 0u64
+                    }
+                    sync_hub_mirrors(mut s)
+                }
+                .AwakeToggleKeepScreen => {
+                    let next_keep = !s.awake_state.keep_screen_on
+                    let cur_mode = s.awake_state.mode
+                    s.config.awake.keep_screen_on = next_keep
+                    let _ = s.awake_state.set_mode(cur_mode, next_keep)
+                    let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, wall_epoch_ms())
+                    sync_hub_mirrors(mut s)
+                }
+                .ConfigReloadToml => reload_config_toml_live(mut s)
+                .ConfigSaveToml => save_config_toml_live(mut s)
+                .EmergencyRestoreAll => {
+                    let _ = bloodtoys.win32.shutdown_restore_taskbar(mut s.taskbar_ctrl)
+                    let _ = bloodtoys.win32.shutdown_unpin_registry(mut s.aot_reg)
+                    let _ = bloodtoys.win32.shutdown_awake(s.awake_session, mut s.awake_state)
+                    s.safety_mode = .SafeTest
+                    s.taskbar_ctrl.set_mode(.ObserveOnly)
+                    s.aot_active_hwnd = 0u64
+                    s.vis_aot_frame = false
+                    s.awake.selected_mode = 0u64
+                    sync_hub_mirrors(mut s)
+                    s.hub.status_banner = .Some("Restored taskbar, unpinned all windows, and released Awake.")
+                }
+                .Close => {
+                    s.vis_hub = false
+                    if !any_window_visible(s) {
+                        shutdown_runtime(mut s)
+                        s.quit_requested = true
+                        cmds.quit()
+                    }
+                }
+                other => {
+                    apply_hub_msg_pure(mut s, other)
+                    if other is .OpenPalette {
+                        let wins = bloodtoys.win32.list_visible_windows()
+                        s.catalog.replace_kind(.Window, bloodtoys.win32.window_summaries_to_launcher_entries(wins.view_of()))
+                        refresh_palette_search(mut s, s.palette.query.clone(), wall_epoch_ms())
+                    }
+                }
+            }
+        }
+        .Palette(pmsg) => {
+            match move pmsg {
+                .ExecuteSelected => execute_palette_hit_live(mut s, .None, mut cmds)
+                .ExecuteIndex(ix) => execute_palette_hit_live(mut s, .Some(ix), mut cmds)
+                other => apply_palette_msg_pure(mut s, other, wall_epoch_ms())
+            }
+        }
+        .ZonesOverlay(zmsg) => {
+            match zmsg {
+                .Cancel => {
+                    s.dragging_hwnd = 0u64
+                    s.drag_overlay_active = false
+                    s.vis_zones_overlay = false
+                    s.zones_overlay.selection = .None
+                }
+            }
+        }
+        .ZoneEditor(emsg) => {
+            match emsg {
+                .Import => import_powertoys_zones_live(mut s)
+                .Apply => {
+                    let applied = s.zone_editor.draft.clone()
+                    let ix = s.zone_editor.picked
+                    if ix < s.hub.zone_presets.len() {
+                        s.hub.zone_presets[ix] = applied.clone()
+                    } else {
+                        s.hub.zone_presets.push(applied.clone())
+                        ix = s.hub.zone_presets.len() - 1u64
+                    }
+                    s.hub.active_layout_idx = ix
+                    s.config.zones.active_layout_name = applied.name.clone()
+                    s.config.zones.sensitivity_radius = applied.sensitivity_radius
+                    if applied.kind is .Grid { spacing, .. } {
+                        s.config.zones.spacing = spacing
+                    }
+                    s.zone_editor.edited = false
+                    refresh_active_zones_overlay(mut s)
+                    sync_hub_mirrors(mut s)
+                    s.hub.status_banner = .Some("Applied layout \"${applied.name}\".")
+                }
+                .Close => {
+                    s.vis_zone_editor = false
+                }
+                other => apply_zone_editor(mut s.zone_editor, other)
+            }
+        }
+        .AotFrame(amsg) => {
+            match amsg {
+                .Unpin => toggle_always_on_top_live(mut s)
+            }
+        }
+        .ColorLoupe(lmsg) => {
+            match lmsg {
+                .Pick => commit_color_pick_live(mut s)
+                .Cancel => { s.vis_color_loupe = false }
+            }
+        }
+        .ColorInspector(cmsg) => {
+            match cmsg {
+                .PickAgain => start_color_picker_live(mut s)
+                .Copy { field } => {
+                    let text = color_field_value(field, s.color_inspector.readout).to_owned()
+                    if copy_to_clipboard_real(s, text) {
+                        apply_color_inspector(mut s.color_inspector, .Copy { field })
+                        s.color_copy_clear_ticks = 90u32
+                    }
+                }
+                .Close => { s.vis_color_inspector = false }
+                other => apply_color_inspector(mut s.color_inspector, other)
+            }
+        }
+        .Peek(pkmsg) => {
+            match pkmsg {
+                .PrevSibling => {
+                    if peek_has_prev(s.peek) && s.peek.sibling_index > 0u64 {
+                        let prev = s.peek.sibling_index - 1u64
+                        if prev < s.peek_siblings.len() {
+                            open_peek_file(mut s, s.peek_siblings[prev].clone())
+                        }
+                    }
+                }
+                .NextSibling => {
+                    let next = s.peek.sibling_index + 1u64
+                    if peek_has_next(s.peek) && next < s.peek_siblings.len() {
+                        open_peek_file(mut s, s.peek_siblings[next].clone())
+                    }
+                }
+                .OpenDefault => {
+                    let _ = bloodtoys.win32.launch_path(s.peek.full_path, "")
+                }
+                .RevealExplorer => {
+                    let _ = bloodtoys.win32.reveal_in_explorer(s.peek.full_path)
+                }
+                .CopyPath => {
+                    let _ = copy_to_clipboard_real(s, s.peek.full_path)
+                }
+                .Close => {
+                    s.vis_peek = false
+                }
+            }
+        }
+        .PowerRename(prmsg) => {
+            match prmsg {
+                .ApplyRenames => apply_power_rename_live(mut s)
+                .UndoLastBatch => undo_power_rename_live(mut s)
+                other => {
+                    apply_power_rename_msg_pure(mut s, other)
+                    if !s.rename_dir.is_empty() {
+                        replan_power_rename_live(mut s)
+                    }
+                }
+            }
+        }
+        .Resizer(rmsg) => {
+            match rmsg {
+                .StartResize => {
+                    if s.resizer.can_start() {
+                        s.resizer_cancel_requested = false
+                        s.resizer.run = .Some(ResizerRun { done: 0u64, total: s.resizer.items.len() })
+                    }
+                }
+                other => apply_resizer_msg_pure(mut s, other)
+            }
+        }
+        .Awake(awmsg) => {
+            match awmsg {
+                .SelectMode(ix) => {
+                    s.awake.selected_mode = ix
+                    let mode = awake_mode_at(ix)
+                    let keep_on = s.awake_state.keep_screen_on
+                    let _ = s.awake_state.set_mode(mode, keep_on)
+                    let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, wall_epoch_ms())
+                    sync_hub_mirrors(mut s)
+                }
+                .ToggleKeepScreenOn => {
+                    let next = !s.awake_state.keep_screen_on
+                    let cur_mode = s.awake_state.mode
+                    s.config.awake.keep_screen_on = next
+                    let _ = s.awake_state.set_mode(cur_mode, next)
+                    let _ = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, 0u64, wall_epoch_ms())
+                    sync_hub_mirrors(mut s)
+                }
+                .ReleaseNow => {
+                    s.awake.selected_mode = 0u64
+                    let _ = bloodtoys.win32.shutdown_awake(s.awake_session, mut s.awake_state)
+                    sync_hub_mirrors(mut s)
+                }
+                .Close => {
+                    s.vis_awake = false
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Post-turn Runner synchronization (HWNDs, Acrylic, Titlebar, Hotkeys, Textures)
+// ---------------------------------------------------------------------------
+
+/// Synchronizes native Win32 window state (HWNDs, Acrylic glass, unified titlebar cutouts,
+/// global hotkeys on Hub HWND, external textures, and Palette input focus) after each turn.
+priv fn sync_runner_post_turn(
+    mut r: ui.app.Runner<WinId, AppMsg>,
+    mut s: AppRuntime,
+) needs {
+    ui.WindowHost,
+    AppWinHostSys,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    bloodtoys.win32.Win32Sys,
+    bloodtoys.win32.WinUserDynSys,
+} {
+    // 1. Track all live BloodToys HWNDs and apply Windows 11 Acrylic glass to newly opened panels.
+    s.own_hwnds.clear()
+    for wid in ALL_WIN_IDS {
+        let idx = wid.index()
+        let h = r.window_handle(wid)
+        if h == 0u64 {
+            s.glass_applied[idx] = false
+            continue
+        }
+        let hwnd = find_own_window_hwnd(wid.title())
+        if hwnd != 0u64 {
+            s.own_hwnds.push(hwnd)
+            if wid == .Hub {
+                s.hub_hwnd = hwnd
+            }
+        }
+        if wid.wants_acrylic_glass() && !s.glass_applied[idx] {
+            let applied = false
+            let _ = r.with_window(wid, |mut sh| {
+                let knobs = ui.GlassKnobs.glass(ui.GlassStyle.Regular, 0.0)
+                let _ = sh.set_glass(knobs)
+                applied = true
+            })
+            s.glass_applied[idx] = applied
+        }
+    }
+
+    // 2. Sync Hub unified titlebar HTCLIENT search cutout from the live laid-out scene.
+    if s.hub_hwnd != 0u64 {
+        if r.find_slot(.Hub) is .Some(slot_ix) {
+            if move r.take_slot(slot_ix) is .Some(lw) {
+                defer r.restore_slot(slot_ix, move lw)
+                let cutout = lw.session.scene.rect_of(scoped_hub_titlebar_search_id())
+                let next_rect = cutout ?? ui.Rect.zero()
+                if s.titlebar_configured_hwnd != s.hub_hwnd || next_rect != s.last_cutout_rect {
+                    if apply_hub_titlebar_cutouts(s.hub_hwnd, bloodtoys.ui_kit.TITLEBAR_HEIGHT, cutout) {
+                        s.titlebar_configured_hwnd = s.hub_hwnd
+                        s.last_cutout_rect = next_rect
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Bind or rebind global hotkeys on the persistent Hub HWND (or thread queue fallback).
+    if s.needs_hotkeys_rebind || (s.hub_hwnd != 0u64 && s.hotkeys_bound_hwnd != s.hub_hwnd) {
+        if move std.mem.replace(mut s.hotkeys, .None) is .Some(prev_val) {
+            let prev_hk = move prev_val
+            let _ = prev_hk.unregister_all()
+        }
+        let reg = bloodtoys.win32.GlobalHotkeyRegistry.new(s.hub_hwnd)
+        let outcomes = reg.register_config(s.config.hotkeys)
+        let ok_count: u32 = 0u32
+        let conflicts: u32 = 0u32
+        for rec in outcomes {
+            match rec.outcome {
+                .Registered => { ok_count += 1u32 }
+                .AlreadyRegistered => { conflicts += 1u32 }
+                .Failed(_) | .UnsupportedPlatform => {}
+            }
+        }
+        s.hub.active_hotkey_count = ok_count
+        s.hub.hotkey_conflict_count = conflicts
+        s.hotkeys_bound_hwnd = s.hub_hwnd
+        s.needs_hotkeys_rebind = false
+        s.hotkeys = .Some(move reg)
+    }
+
+    // 4. Upload ColorPicker Loupe RGBA8 texture to its ExternalSlot when dirty.
+    if s.vis_color_loupe && s.loupe_upload_dirty && !s.loupe_rgba.is_empty() {
+        let uploaded = false
+        let _ = r.with_window(.ColorLoupe, |mut sh| {
+            uploaded = sh.upload_external(
+                LOUPE_EXTERNAL_SLOT,
+                s.loupe_rgba.view_of(),
+                s.loupe_tex_w.to_u64(),
+                s.loupe_tex_h.to_u64(),
+                .Rgba8,
+            )
+        })
+        if uploaded {
+            s.color_loupe.external_slot = .Some(LOUPE_EXTERNAL_SLOT)
+            s.loupe_upload_dirty = false
+            r.invalidate(.ColorLoupe)
+        }
+    }
+
+    // 5. Upload Peek decoded image/SVG RGBA8 texture to its ExternalSlot when dirty.
+    if s.vis_peek && s.peek_upload_dirty {
+        let uploaded = false
+        match s.peek.preview {
+            .ImagePreview { rgba, width, height, .. } => {
+                if !rgba.is_empty() && width > 0u32 && height > 0u32 {
+                    let _ = r.with_window(.Peek, |mut sh| {
+                        uploaded = sh.upload_external(
+                            PEEK_EXTERNAL_SLOT,
+                            rgba.view_of(),
+                            width.to_u64(),
+                            height.to_u64(),
+                            .Rgba8,
+                        )
+                    })
+                }
+            }
+            .SvgPreview { rgba, width, height, .. } => {
+                if !rgba.is_empty() && width > 0u32 && height > 0u32 {
+                    let _ = r.with_window(.Peek, |mut sh| {
+                        uploaded = sh.upload_external(
+                            PEEK_EXTERNAL_SLOT,
+                            rgba.view_of(),
+                            width.to_u64(),
+                            height.to_u64(),
+                            .Rgba8,
+                        )
+                    })
+                }
+            }
+            _ => {
+                s.peek_upload_dirty = false
+            }
+        }
+        if uploaded {
+            s.peek.image_slot = .Some(PEEK_EXTERNAL_SLOT)
+            s.peek_upload_dirty = false
+            r.invalidate(.Peek)
+        }
+    }
+
+    // 6. Focus the Command Palette search input when Palette opens.
+    if s.vis_palette && s.needs_palette_focus && r.is_open(.Palette) {
+        let _ = r.send(mut s, .Palette, AppMsg.FocusPaletteInput, update_app)
+    }
+}
+
+/// Collects existing user folders for live `FolderWatch` index updates.
+priv fn collect_watch_roots(config_path: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<str> = []
+    if !config_path.is_empty() {
+        let (cfg_dir, _) = path_parent_and_leaf(config_path)
+        if !cfg_dir.is_empty() {
+            let exists = try { std.sys.Fs.exists(cfg_dir)? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                roots.push(move cfg_dir)
+            }
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(profile) && !profile.is_empty() {
+        for sub in ["Desktop", "Documents", "Downloads"] {
+            let full = join_app_path(profile, sub)
+            let exists = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                roots.push(move full)
+            }
+        }
+    }
+    roots
+}
+
+/// Launches the unified native Windows 11 multi-window `ui.app.Runner<WinId, AppMsg>` loop
+/// with guaranteed idempotent teardown on every exit path (normal quit, window close, emergency
+/// hotkey, or `Int`/`Term` signal).
+pub fn run_desktop_app(opts: LaunchOptions) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Signals,
+        std.os.Libc,
+        ui.WindowHost,
+        AppWinHostSys,
+        bloodtoys.win32.Win32Sys,
+        bloodtoys.win32.WinUserDynSys,
+    }
+{
+    let state = AppRuntime.init_live(opts)
+    defer shutdown_runtime(mut state)
+
+    let watch_roots = collect_watch_roots(state.config_path)
+    let folder_watch: Option<bloodtoys.win32.FolderWatch> = if !watch_roots.is_empty() {
+        bloodtoys.win32.FolderWatch.open(watch_roots.view_of(), 250u64)
+    } else {
+        .None
+    }
+    defer {
+        match move folder_watch {
+            .Some(fw) => fw.close()
+            .None => {}
+        }
+    }
+
+    let sig_watcher: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    defer {
+        if move sig_watcher is .Some(sw) {
+            let _ = try {
+                sw.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+
+    let r = ui.app.Runner.open<WinId, AppMsg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(33u64)
+
+    while r.next(mut state, shell_app, draw_app_window, update_app) {
+        if state.quit_requested {
+            r.request_quit()
+            break
+        }
+
+        // Check OS signals (SIGINT / SIGTERM) cleanly on every turn.
+        if sig_watcher is .Some(sw) {
+            let got_sig = try {
+                std.sys.Signals.try_recv(sw)?.is_some()
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if got_sig {
+                shutdown_runtime(mut state)
+                state.quit_requested = true
+                r.request_quit()
+                break
+            }
+        }
+
+        // Poll FolderWatch non-blockingly every 500 ms to refresh user folder entries.
+        let now_ms = monotonic_ms()
+        if now_ms - state.last_folder_poll_ms >= FOLDER_WATCH_POLL_MS {
+            state.last_folder_poll_ms = now_ms
+            folder_watch = match move folder_watch {
+                .Some(fw_val) => {
+                    let fw = move fw_val
+                    let changes = fw.poll_changes(0u64)
+                    state.folder_watch_degraded = fw.is_degraded()
+                    if !changes.is_empty() {
+                        state.catalog.replace_kind(
+                            .FileFolder,
+                            bloodtoys.win32.index_user_folders(DEFAULT_USER_FOLDER_LIMIT),
+                        )
+                        state.hub.indexed_item_count = state.catalog.len().to_u32()
+                    }
+                    .Some(move fw)
+                }
+                .None => .None
+            }
+        }
+
+        sync_runner_post_turn(mut r, mut state)
+    }
+
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Safe Non-Colliding Startup & Teardown Smoke Self-Test (`--smoke`)
+// ---------------------------------------------------------------------------
+
+/// Executes a non-destructive end-to-end startup & guaranteed teardown self-test:
+/// verifies config TOML parse/serialize round-trip, monitor/window queries, SafeTest hotkey
+/// registration & clean unregister, WinEventListener install & uninstall, AwakeSession owner
+/// thread release, Taskbar observe-only dry-run (ZERO live desktop mutation), and `palette_input_id`.
+pub fn run_smoke_self_test() -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Stdio,
+        AppWinHostSys,
+        bloodtoys.win32.Win32Sys,
+        bloodtoys.win32.WinUserDynSys,
+    }
+{
+    // 1. Config TOML round-trip & validation.
+    let cfg = bloodtoys.utilities.BloodToysConfig.default()
+    if !bloodtoys.utilities.validate_config(cfg).is_empty() {
+        return 11u8
+    }
+    let toml_out = bloodtoys.utilities.serialize_config_toml(cfg)
+    let round_trip: Result<bloodtoys.utilities.BloodToysConfig, bloodtoys.utilities.ConfigError> =
+        try bloodtoys.utilities.parse_config_toml(toml_out)
+    let .Ok(parsed) = move round_trip else { return 12u8 }
+    if bloodtoys.utilities.diff_configs(cfg, parsed).any_changed() {
+        return 13u8
+    }
+
+    // 2. Initialize full runtime strictly in SafeTest mode (ZERO live taskbar mutation).
+    let state = AppRuntime.init_live(LaunchOptions {
+        safe_test: true
+        live_taskbar: false
+        standard_hotkeys: false
+        peek_path: .None
+    })
+    defer shutdown_runtime(mut state)
+
+    if bloodtoys.win32.allows_live_taskbar(state.safety_mode) {
+        return 14u8
+    }
+
+    // 3. Dry-run taskbar step must never modify any live tray.
+    let tb_rep = bloodtoys.win32.step_taskbar(mut state.taskbar_ctrl, state.safety_mode)
+    if tb_rep.applied != 0u64 || state.taskbar_ctrl.modified_count() != 0u64 {
+        return 15u8
+    }
+
+    // 4. Register SafeTest non-colliding hotkeys on thread queue and verify graceful outcomes.
+    let hk_reg = bloodtoys.win32.GlobalHotkeyRegistry.new(0u64)
+    let hk_results = hk_reg.register_config(state.config.hotkeys)
+    let hk_registered = hk_reg.active_count()
+    state.hotkeys = .Some(move hk_reg)
+    if hk_results.len() != 11u64 {
+        return 16u8
+    }
+
+    // 5. Verify AwakeSession owner thread & release on UI thread.
+    if std.os.target() is .Windows && !state.awake_session.is_owner_thread() {
+        return 17u8
+    }
+    if !bloodtoys.win32.shutdown_awake(state.awake_session, mut state.awake_state) {
+        return 18u8
+    }
+
+    // 6. Verify palette input focus IDs (standalone and multi-window scoped).
+    let standalone_scene = ui.Scene.open<PaletteMsg>(1024u64, 720.0, 480.0)
+    let fake = ui.FakeShell {}
+    let _ = standalone_scene.step_with(state.palette, mut fake, ui.OutlineText {}, draw_palette_view)
+    if standalone_scene.rect_of(palette_input_id()).is_none() {
+        return 19u8
+    }
+    let scoped_scene = ui.Scene.open<AppMsg>(1024u64, 720.0, 480.0)
+    let fake2 = ui.FakeShell {}
+    let _ = scoped_scene.step_with(
+        state,
+        mut fake2,
+        ui.OutlineText {},
+        |st, mut v| { draw_app_window(.Palette, st, mut v) },
+    )
+    if scoped_scene.rect_of(scoped_palette_input_id()).is_none() {
+        return 20u8
+    }
+
+    // 7. Guaranteed idempotent teardown (and verify second call is a clean no-op).
+    let monitors_n = state.monitors.len()
+    let catalog_n = state.catalog.len()
+    let hooks_n: u64 = if move std.mem.replace(mut state.win_events, .None) is .Some(we) {
+        let count = we.hook_count()
+        state.win_events = .Some(move we)
+        count
+    } else {
+        0u64
+    }
+    shutdown_runtime(mut state)
+    shutdown_runtime(mut state)
+
+    if state.taskbar_ctrl.modified_count() != 0u64 || !state.aot_reg.is_empty() {
+        return 21u8
+    }
+    let hk_remaining: u64 = if move std.mem.replace(mut state.hotkeys, .None) is .Some(hk) {
+        let rem = hk.active_count()
+        state.hotkeys = .Some(move hk)
+        rem
+    } else {
+        0u64
+    }
+    if hk_remaining != 0u64 {
+        return 22u8
+    }
+    let we_still_active = if move std.mem.replace(mut state.win_events, .None) is .Some(we) {
+        let active = we.is_active()
+        state.win_events = .Some(move we)
+        active
+    } else {
+        false
+    }
+    if we_still_active {
+        return 23u8
+    }
+
+    let summary = "ok: smoke (monitors=${monitors_n}, catalog=${catalog_n}, hotkeys=${hk_registered}/11, hooks=${hooks_n}, taskbar_modified=0, teardown=clean)\n"
+    let _ = try {
+        std.sys.Stdio.write_out(summary)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    0u8
+}

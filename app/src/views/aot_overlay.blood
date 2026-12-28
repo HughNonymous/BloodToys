@@ -6,7 +6,7 @@ namespace bloodtoys.app
 pub const AOT_SHOWCASE_SIZE: ui.Size = ui.Size { w: 960.0, h: 600.0 }
 
 /// Thickest frame drawn, in points.
-pub const AOT_MAX_THICKNESS: f32 = 32.0
+pub const AOT_FRAME_MAX_THICKNESS_PT: f32 = 32.0
 
 /// Clear space around the sample window. The badge sits in the top margin.
 const AOT_SHOWCASE_MARGIN: f32 = 64.0
@@ -39,11 +39,11 @@ priv fn aot_frame_showcase() -> AotFrameState {
     AotFrameState { window_title: "snap.blood", showcase_backdrop: true }
 }
 
-/// Stroke width in whole physical pixels, from one pixel up to `AOT_MAX_THICKNESS`.
+/// Stroke width in whole physical pixels, from one pixel up to `AOT_FRAME_MAX_THICKNESS_PT`.
 @budget(max_heap_allocs: 0)
 priv fn aot_stroke(th: bloodtoys.ui_kit.Theme, thickness_pt: f32) -> f32 {
     if !std.f32.is_finite(thickness_pt) { return th.hair }
-    std.num.max<f32>(th.hair, th.snap(std.f32.clamp(thickness_pt, 0.0, AOT_MAX_THICKNESS)))
+    std.num.max<f32>(th.hair, th.snap(std.f32.clamp(thickness_pt, 0.0, AOT_FRAME_MAX_THICKNESS_PT)))
 }
 
 /// Draws the frame. Live, that is only the stroke: everything inside it stays at alpha 0, so the

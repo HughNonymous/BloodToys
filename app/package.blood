@@ -4,6 +4,12 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "bloodtoys.app.main"
+    windows: Windows {
+        product: "BloodToys"
+        description: "Native Windows 11 desktop utility suite in Blood"
+        company: "BloodToys"
+        copyright: "Copyright (c) 2026 BloodToys"
+    }
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Stdio]
     deps: [
@@ -18,4 +24,10 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true },
         Dep { name: "motion", source: .Blood },
     ]
+    ffi: Ffi {
+        symbols: [
+            "blood_win_set_titlebar",
+            "blood_win_system_appearance",
+        ]
+    }
 }

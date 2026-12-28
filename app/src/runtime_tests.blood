@@ -1,0 +1,158 @@
+/// Pure unit tests for the multi-window AppRuntime state machine, CLI parser, clamping,
+/// prefix replacement, resizer run lock, window specs, and scoped draw/focus wiring.
+namespace bloodtoys.app
+
+test "CLI parser handles all flags and safe defaults" {
+    assert parse_cli_args([]) == .RunDesktop(LaunchOptions {})
+    assert parse_cli_args(["--version"]) == .PrintVersion
+    assert parse_cli_args(["--check-wiring"]) == .CheckWiring
+    assert parse_cli_args(["--smoke"]) == .SmokeSelfTest
+    assert parse_cli_args(["--headless-smoke", "out.png"]) == .HeadlessSmoke { out_path: "out.png" }
+    assert parse_cli_args(["--dump-shots", "shots"]) == .DumpShots { out_dir: "shots" }
+    assert parse_cli_args(["--live-taskbar", "--standard-hotkeys"]) == .RunDesktop(LaunchOptions {
+        safe_test: false
+        live_taskbar: true
+        standard_hotkeys: true
+        peek_path: .None
+    })
+    assert parse_cli_args(["--peek", "README.md"]) == .RunDesktop(LaunchOptions {
+        safe_test: true
+        live_taskbar: false
+        standard_hotkeys: false
+        peek_path: .Some("README.md")
+    })
+    assert parse_cli_args(["--dump-shots"]) is .BadArgs(_)
+    assert parse_cli_args(["--unknown-flag"]) is .BadArgs(_)
+}
+
+test "Hub spacing, sensitivity, and AoT thickness deltas clamp strictly to bounds" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+
+    apply_hub_msg_pure(mut s, .ZonesStepSpacing(-10_000))
+    assert s.config.zones.spacing == 0
+    apply_hub_msg_pure(mut s, .ZonesStepSpacing(10_000))
+    assert s.config.zones.spacing == bloodtoys.zones.MAX_ZONE_SPACING
+
+    apply_hub_msg_pure(mut s, .ZonesStepSensitivity(-10_000))
+    assert s.config.zones.sensitivity_radius == 0
+    apply_hub_msg_pure(mut s, .ZonesStepSensitivity(10_000))
+    assert s.config.zones.sensitivity_radius == bloodtoys.zones.MAX_SENSITIVITY_RADIUS
+
+    apply_hub_msg_pure(mut s, .AotStepThickness(-10_000))
+    assert s.config.aot.frame_thickness_px == 1
+    apply_hub_msg_pure(mut s, .AotStepThickness(10_000))
+    assert s.config.aot.frame_thickness_px == AOT_MAX_THICKNESS
+}
+
+test "PaletteMsg.SetPrefix replaces only the scope prefix and keeps the search term" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    apply_palette_msg_pure(mut s, .QueryChanged("w: terminal"), 1000u64)
+    assert s.palette.scope_label == "Windows"
+
+    apply_palette_msg_pure(mut s, .SetPrefix("> "), 1000u64)
+    assert s.palette.query == "> terminal"
+    assert s.palette.scope_label == "Commands"
+
+    apply_palette_msg_pure(mut s, .SetPrefix(""), 1000u64)
+    assert s.palette.query == "terminal"
+    assert s.palette.scope_label == "All"
+}
+
+test "Image Resizer ignores all option edits while a batch run is active" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.resizer.opts.preset = .Large
+    s.resizer.opts.mode = .Fit
+    s.resizer.opts.format = .Png
+    s.resizer.opts.shrink_only = true
+    s.resizer.opts.ignore_orientation = false
+    s.resizer.run = .Some(ResizerRun { done: 1u64, total: 4u64 })
+
+    apply_resizer_msg_pure(mut s, .SelectPreset(0u64))
+    apply_resizer_msg_pure(mut s, .CustomWidthChanged("800"))
+    apply_resizer_msg_pure(mut s, .CustomHeightChanged("600"))
+    apply_resizer_msg_pure(mut s, .SelectMode(2u64))
+    apply_resizer_msg_pure(mut s, .SelectFormat(2u64))
+    apply_resizer_msg_pure(mut s, .ToggleShrinkOnly)
+    apply_resizer_msg_pure(mut s, .ToggleIgnoreOrientation)
+
+    assert s.resizer.opts.preset == .Large
+    assert s.resizer.opts.mode == .Fit
+    assert s.resizer.opts.format == .Png
+    assert s.resizer.opts.shrink_only
+    assert !s.resizer.opts.ignore_orientation
+
+    apply_resizer_msg_pure(mut s, .CancelResize)
+    assert s.resizer.run is .None
+    apply_resizer_msg_pure(mut s, .SelectMode(1u64))
+    assert s.resizer.opts.mode == .Fill
+}
+
+test "WindowSpec enforces Activating floating panels and click-through overlays" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+
+    assert window_spec_for(s, .Hub).kind is .Standard { toolbar: .Unified { .. }, .. }
+
+    let interactive: [WinId; 7] = [
+        .Palette, .ZoneEditor, .ColorInspector, .Peek, .PowerRename, .ImageResizer, .Awake,
+    ]
+    for wid in interactive {
+        assert window_spec_for(s, wid).kind is .FloatingPanel {
+            focus: ui.PanelFocus.Activating
+            ignores_mouse: false
+            ..
+        }
+    }
+
+    let overlays: [WinId; 3] = [.ZonesOverlay, .AotFrame, .ColorLoupe]
+    for wid in overlays {
+        assert window_spec_for(s, wid).kind is .OverlayHud { ignores_mouse: true, .. }
+    }
+}
+
+test "scoped Hub and Palette windows resolve focus and titlebar cutout IDs cleanly" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+
+    let hub_scene = ui.Scene.open<AppMsg>(2048u64, 1180.0, 760.0)
+    let sh1 = ui.FakeShell {}
+    let k1 = hub_scene.step_with(s, mut sh1, ui.OutlineText {}, |st, mut v| {
+        draw_app_window(.Hub, st, mut v)
+    })
+    assert !(k1 is ui.engine.FrameKind.Idle)
+    assert hub_scene.rect_of(scoped_hub_titlebar_search_id()).is_some()
+
+    let pal_scene = ui.Scene.open<AppMsg>(1024u64, 720.0, 480.0)
+    let sh2 = ui.FakeShell {}
+    let k2 = pal_scene.step_with(s, mut sh2, ui.OutlineText {}, |st, mut v| {
+        draw_app_window(.Palette, st, mut v)
+    })
+    assert !(k2 is ui.engine.FrameKind.Idle)
+    assert pal_scene.rect_of(scoped_palette_input_id()).is_some()
+}
+
+test "sync_scale_milli propagates DPI changes across all view states" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    sync_scale_milli(mut s, 1500u32)
+    assert s.scale_milli == 1500u32
+    assert s.hub.scale_milli == 1500u32
+    assert s.palette.scale_milli == 1500u32
+    assert s.zones_overlay.scale_milli == 1500u32
+    assert s.zone_editor.scale_milli == 1500u32
+    assert s.aot_frame.scale_milli == 1500u32
+    assert s.color_loupe.scale_milli == 1500u32
+    assert s.color_inspector.scale_milli == 1500u32
+    assert s.peek.scale_milli == 1500u32
+    assert s.power_rename.scale_milli == 1500u32
+    assert s.resizer.scale_milli == 1500u32
+    assert s.awake.scale_milli == 1500u32
+}
+
+test "config diff updates taskbar rules and flags hotkey rebind" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.needs_hotkeys_rebind = false
+    let next = s.config.clone()
+    next.taskbar.default_style = "acrylic"
+    next.hotkeys = bloodtoys.utilities.HotkeyConfig.for_preset(.Standard)
+    apply_config_diff(mut s, next)
+    assert s.hub.taskbar_style_idx == 4u64
+    assert s.needs_hotkeys_rebind
+}

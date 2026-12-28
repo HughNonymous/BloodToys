@@ -5,10 +5,10 @@ test "app wires all workspace packages cleanly" {
     assert workspace_wired_ok()
 }
 
-test "app headless FakeShell frame renders cleanly" {
-    let state = AppState {}
-    let scene = ui.Scene.open<AppMsg>(64u64, 640.0, 360.0)
+test "app headless FakeShell smoke frame renders cleanly" {
+    let state = SmokeState {}
+    let scene = ui.Scene.open<SmokeMsg>(128u64, 640.0, 360.0)
     let sh = ui.FakeShell {}
-    let kind = scene.step_with(state, mut sh, ui.OutlineText {}, draw_app)
+    let kind = scene.step_with(state, mut sh, ui.OutlineText {}, draw_smoke_app)
     assert !(kind is ui.engine.FrameKind.Idle)
 }

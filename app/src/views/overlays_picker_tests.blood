@@ -22,14 +22,7 @@ priv fn view_lint<Msg>(scene: ui.Scene<Msg>, contrast: bool) -> str {
     report
 }
 
-/// Resolves `editor/body/#2/zone`, where `#2` is the third indexed child.
-priv fn view_id(path: str) -> ui.Id {
-    let id = ui.Id.root()
-    for part in path.split("/") {
-        id = if part.byte(0u64) == '#' { id.index((part.byte(1u64) - '0').to_u64()) } else { id.child(part) }
-    }
-    id
-}
+// Uses `view_id` from `hub_palette_tests.blood` (same package namespace).
 
 /// `text` the way `speak` reports it, with every byte outside ASCII as `?`.
 priv fn spoken(text: str) -> str {
@@ -294,7 +287,7 @@ test "the frame thickness is always a whole number of pixels" {
     assert aot_stroke(th, 0.0) == th.hair
     assert aot_stroke(th, -4.0) == th.hair
     assert aot_stroke(th, 0.0 / 0.0) == th.hair
-    assert near(aot_stroke(th, 500.0), AOT_MAX_THICKNESS)
+    assert near(aot_stroke(th, 500.0), AOT_FRAME_MAX_THICKNESS_PT)
     for pt in [1.0f32, 3.0, 7.0, 11.0] { assert on_pixel(aot_stroke(th, pt)) }
 }
 

@@ -1,0 +1,270 @@
+/// Offscreen D3D12 + DirectWrite screenshot exporter for all 15 BloodToys showcase views.
+namespace bloodtoys.app
+
+/// Slab node capacity used by the showcase renderer so complex views build without resizing.
+priv const SHOT_NODE_CAP: u64 = 2048u64
+
+/// Joins `dir` and `leaf` with a Windows path separator without duplicating trailing slashes.
+priv fn join_shot_path(dir: str, leaf: str) -> str {
+    if dir.is_empty() {
+        return leaf.clone()
+    }
+    let last = dir.byte(dir.len() - 1u64)
+    if last == '\\' || last == '/' {
+        "${dir}${leaf}"
+    } else {
+        "${dir}\\${leaf}"
+    }
+}
+
+/// Returns `true` when `path` exists on disk and has at least one byte.
+priv fn shot_file_nonempty(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            return false
+        }
+        let st = std.sys.Fs.stat(path)?
+        st.len > 0u64
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Renders one view offscreen at 125% DPI (`SCALE_125_PCT`) and verifies the PNG is non-empty.
+priv fn render_and_verify_shot<S, Msg: std.Storable>(
+    out_dir: str,
+    filename: str,
+    w: f32,
+    h: f32,
+    title: str,
+    state: S,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let path = join_shot_path(out_dir, filename)
+    let ok = bloodtoys.ui_kit.render_view_to_png_with_cap(
+        w,
+        h,
+        bloodtoys.ui_kit.SCALE_125_PCT,
+        SHOT_NODE_CAP,
+        title,
+        state,
+        draw,
+        path,
+    )
+    ok && shot_file_nonempty(path)
+}
+
+/// Builds a Hub showcase state focused on `section`.
+priv fn hub_showcase_for(section: HubSection) -> HubViewState {
+    let s = HubViewState.sample_showcase()
+    s.active_section = section
+    s
+}
+
+/// Builds the Command Palette calculator showcase with a live 4K@125% expression.
+priv fn palette_calc_showcase() -> PaletteViewState {
+    let s = PaletteViewState.from_catalog(sample_catalog(), "3840 / 1.25", SAMPLE_NOW_MS)
+    s.total_indexed = 1284u64
+    s.scale_milli = 1250u32
+    s
+}
+
+/// Verifies `palette_input_id()` resolves inside a standalone `draw_palette_view` scene.
+priv fn verify_palette_input_focus_target(s: PaletteViewState) -> bool {
+    let scene = ui.Scene.open<PaletteMsg>(SHOT_NODE_CAP, 720.0, 480.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_palette_view)
+    scene.rect_of(palette_input_id()).is_some()
+}
+
+/// Renders all 15 native Windows 11 D3D12 + DirectWrite showcase PNGs at 125% DPI into `out_dir`.
+/// Returns `0` only if every PNG rendered and wrote cleanly as a non-empty file.
+pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.WindowHost } {
+    if out_dir.trim().is_empty() {
+        return 2u8
+    }
+    let dir_ok = try {
+        std.sys.Fs.make_dir_all(out_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !dir_ok {
+        return 3u8
+    }
+
+    let ok = true
+
+    if !render_and_verify_shot(
+        out_dir,
+        "01_hub_overview.png",
+        1180.0,
+        760.0,
+        "BloodToys Hub Overview",
+        hub_showcase_for(.Overview),
+        draw_hub_view,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "02_hub_taskbar.png",
+        1180.0,
+        760.0,
+        "BloodToys Hub Taskbar",
+        hub_showcase_for(.Taskbar),
+        draw_hub_view,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "03_hub_zones.png",
+        1180.0,
+        760.0,
+        "BloodToys Hub Zones",
+        hub_showcase_for(.Zones),
+        draw_hub_view,
+    ) {
+        ok = false
+    }
+
+    let fuzzy_palette = PaletteViewState.sample_showcase()
+    if !verify_palette_input_focus_target(fuzzy_palette) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "04_palette_fuzzy.png",
+        720.0,
+        480.0,
+        "BloodToys Command Palette",
+        fuzzy_palette,
+        draw_palette_view,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "05_palette_calc.png",
+        720.0,
+        480.0,
+        "BloodToys Command Palette Calculator",
+        palette_calc_showcase(),
+        draw_palette_view,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "06_zones_overlay.png",
+        1280.0,
+        720.0,
+        "BloodToys Window Zones Overlay",
+        zones_overlay_showcase(),
+        draw_zones_overlay,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "07_zone_editor.png",
+        980.0,
+        640.0,
+        "BloodToys Window Zones Editor",
+        zone_editor_showcase(),
+        draw_zone_editor_view,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "08_aot_frame.png",
+        960.0,
+        640.0,
+        "BloodToys Always on Top Frame",
+        aot_frame_showcase(),
+        draw_aot_frame,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "09_color_loupe.png",
+        236.0,
+        280.0,
+        "BloodToys Color Loupe",
+        color_loupe_showcase(),
+        draw_color_loupe,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "10_color_inspector.png",
+        500.0,
+        700.0,
+        "BloodToys Color Inspector",
+        color_inspector_showcase(),
+        draw_color_inspector_view,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "11_peek_code.png",
+        960.0,
+        660.0,
+        "BloodToys Peek Code",
+        PeekViewState.sample_code_showcase(),
+        draw_peek_view,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "12_peek_flac.png",
+        960.0,
+        660.0,
+        "BloodToys Peek FLAC",
+        PeekViewState.sample_flac_showcase(),
+        draw_peek_view,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "13_power_rename.png",
+        960.0,
+        620.0,
+        "BloodToys PowerRename",
+        PowerRenameState.sample_showcase(),
+        draw_power_rename_view,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "14_image_resizer.png",
+        660.0,
+        580.0,
+        "BloodToys Image Resizer",
+        ResizerViewState.sample_showcase(),
+        draw_resizer_view,
+    ) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "15_awake.png",
+        440.0,
+        340.0,
+        "BloodToys Awake",
+        AwakePanelState.sample_showcase(),
+        draw_awake_view,
+    ) {
+        ok = false
+    }
+
+    if ok { 0u8 } else { 4u8 }
+}
