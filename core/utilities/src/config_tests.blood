@@ -229,3 +229,190 @@ test "config diff_configs flags only modified subsystems" {
     assert !d2.taskbar_changed
     assert !d2.awake_changed
 }
+
+test "config persists full taskbar state rules with legacy TOML compatibility" {
+    let cfg = BloodToysConfig.default()
+    cfg.taskbar.rules.desktop = TaskbarRuleConfig {
+        enabled: true
+        accent: "blur"
+        tint_rgba: 0x0A0B_0E99u32
+        show_line: false
+        use_system_accent: true
+    }
+    cfg.taskbar.rules.visible_window = TaskbarRuleConfig {
+        enabled: true
+        accent: "clear"
+        tint_rgba: 0x1014_1E44u32
+        show_line: false
+        use_system_accent: false
+    }
+    cfg.taskbar.rules.maximized_window = TaskbarRuleConfig {
+        enabled: true
+        accent: "acrylic"
+        tint_rgba: 0x090A_0DDDu32
+        show_line: true
+        use_system_accent: false
+    }
+    cfg.taskbar.rules.start_menu = TaskbarRuleConfig {
+        enabled: true
+        accent: "opaque"
+        tint_rgba: 0x1214_1AFFu32
+        show_line: true
+        use_system_accent: false
+    }
+    cfg.taskbar.rules.search = TaskbarRuleConfig {
+        enabled: false
+        accent: "normal"
+        tint_rgba: 0u32
+        show_line: false
+        use_system_accent: false
+    }
+    cfg.taskbar.rules.task_view = TaskbarRuleConfig {
+        enabled: true
+        accent: "blur"
+        tint_rgba: 0x181B_24BBu32
+        show_line: true
+        use_system_accent: false
+    }
+    cfg.taskbar.rules.battery_saver = TaskbarRuleConfig {
+        enabled: true
+        accent: "opaque"
+        tint_rgba: 0x0000_00FFu32
+        show_line: false
+        use_system_accent: false
+    }
+    cfg.taskbar.rules.fullscreen = TaskbarRuleConfig {
+        enabled: false
+        accent: "normal"
+        tint_rgba: 0u32
+        show_line: false
+        use_system_accent: false
+    }
+    cfg.taskbar.rules.ignored_processes = ["obs64.exe", "steam.exe"]
+    cfg.taskbar.rules.ignored_classes = ["ApplicationFrameWindow"]
+
+    assert validate_config(cfg).is_empty()
+    let encoded = serialize_config_toml(cfg)
+    let decoded = parse_config_toml(encoded)?
+    assert decoded == cfg
+
+    // Round-trip through pure bloodtoys.taskbar.TaskbarRules as well.
+    let pure_rules = decoded.taskbar.to_taskbar_rules()
+    assert pure_rules.desktop.style == .Blur
+    assert pure_rules.desktop.color_rgba == 0x0A0B_0E99u32
+    assert pure_rules.desktop.use_system_accent
+    assert pure_rules.visible_window.enabled
+    assert pure_rules.start_opened.appearance.style == .Opaque
+    assert !pure_rules.search_opened.enabled
+    assert pure_rules.task_view_opened.appearance.style == .Blur
+    assert !pure_rules.fullscreen.enabled
+    assert pure_rules.ignored_processes == ["obs64.exe", "steam.exe"]
+    assert pure_rules.ignored_classes == ["ApplicationFrameWindow"]
+
+    let cfg_applied = BloodToysConfig.default()
+    cfg_applied.taskbar.apply_taskbar_rules(pure_rules)
+    assert cfg_applied.taskbar.default_style == "blur"
+    assert cfg_applied.taskbar.tint_rgba == 0x0A0B_0E99u32
+    assert cfg_applied.taskbar.rules == cfg.taskbar.rules
+
+    // Legacy TOML file with NO `[taskbar.rules]` derives sensible preset defaults cleanly!
+    let legacy = parse_config_toml(
+        "[taskbar]\ndefault_style = \"acrylic\"\ntint_hex = \"#112233CC\"\ndynamic_maximized = false\n",
+    )?
+    assert legacy.taskbar.rules.desktop.accent == "acrylic"
+    assert legacy.taskbar.rules.desktop.tint_rgba == 0x1122_33CCu32
+    assert !legacy.taskbar.rules.maximized_window.enabled
+    assert legacy.taskbar.rules.battery_saver.enabled
+    assert legacy.taskbar.rules.start_menu.enabled
+
+    // Invalid rule accent is rejected in both TOML parsing and validate_config.
+    let bad_rule_toml = "[taskbar.rules.task_view]\naccent = \"neon\"\n"
+    assert (try parse_config_toml(bad_rule_toml)) is .Err(ConfigError.InvalidValue { .. })
+    let bad_rule_cfg = BloodToysConfig.default()
+    bad_rule_cfg.taskbar.rules.battery_saver.accent = "sparkle"
+    assert !validate_config(bad_rule_cfg).is_empty()
+}
+
+test "config persists custom Canvas and Grid ZoneLayouts across TOML round-trip" {
+    let custom_canvas = bloodtoys.zones.ZoneLayout {
+        id: "custom-oled-studio"
+        name: "OLED Studio \"Wide\""
+        kind: bloodtoys.zones.LayoutKind.Canvas {
+            ref_width: 3840
+            ref_height: 2160
+            zones: [
+                bloodtoys.zones.Rect { x: 24, y: 24, w: 2200, h: 2050 },
+                bloodtoys.zones.Rect { x: 2248, y: 24, w: 1568, h: 1012 },
+                bloodtoys.zones.Rect { x: 2248, y: 1060, w: 1568, h: 1014 },
+            ]
+        }
+        sensitivity_radius: 28
+    }
+
+    let custom_grid = bloodtoys.zones.ZoneLayout {
+        id: "custom-grid-merged"
+        name: "Editorial 2x3"
+        kind: bloodtoys.zones.LayoutKind.Grid {
+            rows: 2u32
+            cols: 3u32
+            row_pct: [6000u32, 4000u32]
+            col_pct: [2500u32, 5000u32, 2500u32]
+            cell_child_map: [
+                [0u32, 1u32, 2u32],
+                [0u32, 3u32, 2u32],
+            ]
+            show_spacing: true
+            spacing: 12
+        }
+        sensitivity_radius: 22
+    }
+
+    let cfg = BloodToysConfig.default()
+    cfg.zones.active_layout_name = "Editorial 2x3"
+    cfg.zones.custom_layouts = [custom_canvas.clone(), custom_grid.clone()]
+    assert validate_config(cfg).is_empty()
+
+    let encoded = serialize_config_toml(cfg)
+    let decoded = parse_config_toml(encoded)?
+    assert decoded == cfg
+    assert decoded.zones.custom_layouts.len() == 2u64
+    assert decoded.zones.custom_layouts[0u64] == custom_canvas
+    assert decoded.zones.custom_layouts[1u64] == custom_grid
+
+    // diff_configs flags zones_changed when custom_layouts changes.
+    let base = BloodToysConfig.default()
+    let diff = diff_configs(base, decoded)
+    assert diff.zones_changed
+    assert !diff.taskbar_changed
+
+    // Invalid custom layout (checkerboard non-rectangular grid) is rejected by TOML parser and validate_config!
+    let bad_grid_toml = """
+    [[zones.custom_layouts]]
+    id = "bad-checker"
+    name = "Checkerboard"
+    kind = "grid"
+    rows = 2
+    cols = 2
+    row_pct = [5000, 5000]
+    col_pct = [5000, 5000]
+    cell_child_map = [[0, 1], [1, 0]]
+    show_spacing = true
+    spacing = 8
+    """
+    assert (try parse_config_toml(bad_grid_toml)) is .Err(ConfigError.InvalidValue { .. })
+
+    let bad_cfg = BloodToysConfig.default()
+    bad_cfg.zones.custom_layouts = [
+        bloodtoys.zones.ZoneLayout {
+            id: "bad-canvas"
+            name: "Empty Canvas"
+            kind: bloodtoys.zones.LayoutKind.Canvas {
+                ref_width: 1920
+                ref_height: 1080
+                zones: []
+            }
+            sensitivity_radius: 20
+        },
+    ]
+    assert !validate_config(bad_cfg).is_empty()
+}

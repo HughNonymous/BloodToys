@@ -372,12 +372,12 @@ test "build_preview decodes synthetic FLAC audio, Vorbis tags, and 96-bar wavefo
         _ => assert false,
     }
 
-    // Long FLAC (>16 MiB decoded PCM) sets `waveform_available == false` and empty `waveform_peaks`
-    // rather than faking a flat silent 96-bar waveform.
+    // Ultra-long FLAC (>256 MiB streamed PCM cap) sets `waveform_available == false` and empty
+    // `waveform_peaks` while still extracting exact STREAMINFO duration and Vorbis tags!
     let long_flac: Vec<u8> = Vec.with_capacity<u8>(tagged.len())
     for b in tagged { long_flac.push(b) }
-    // Patch STREAMINFO 36-bit total_samples (bytes 21..26) to 5_000_000 frames (~113.4s @ 44.1kHz stereo).
-    let long_samples: u64 = 5_000_000u64
+    // Patch STREAMINFO 36-bit total_samples (bytes 21..26) to 100_000_000 frames (~37.8 min, 400 MiB PCM).
+    let long_samples: u64 = 100_000_000u64
     long_flac[21u64] = (long_flac[21u64] & 0xF0u8) | ((long_samples >> 32u64) & 0x0Fu64).to_u8()
     long_flac[22u64] = ((long_samples >> 24u64) & 0xFFu64).to_u8()
     long_flac[23u64] = ((long_samples >> 16u64) & 0xFFu64).to_u8()
@@ -400,7 +400,7 @@ test "build_preview decodes synthetic FLAC audio, Vorbis tags, and 96-bar wavefo
             assert channels == 2u8
             assert bits_per_sample == 16u8
             assert total_samples == long_samples
-            assert duration_ms == 113_378u64
+            assert duration_ms == 2_267_573u64
             assert title == "OLED Pulse"
             assert artist == "Synth Lab"
             assert album == "Night Suite"
@@ -440,6 +440,157 @@ test "build_preview decodes synthetic FLAC audio, Vorbis tags, and 96-bar wavefo
             assert title == "OLED Pulse"
             assert artist == "Synth Lab"
             assert album == "Night Suite"
+        },
+        _ => assert false,
+    }
+}
+
+/// Computes RFC 9639 FLAC frame CRC-16 (poly `0x8005`, MSB-first, init 0) for test stream synthesis.
+@overflow(wrap)
+priv fn test_flac_crc16(data: [u8]) -> u16 {
+    let crc: u16 = 0u16
+    for b in data {
+        crc ^= (b.to_u16() << 8u16)
+        for _ in 0u64..8u64 {
+            let tap = if crc >= 0x8000u16 { 0x8005u16 } else { 0u16 }
+            crc = (crc << 1u16) ^ tap
+        }
+    }
+    crc
+}
+
+/// Appends an RFC 9639 UTF-8-like coded frame number (`0..=2_097_151`) to `out`.
+priv fn push_test_flac_coded_num(mut out: std.bytes.Bytes, num: u64) {
+    if num < 0x80u64 {
+        out.push_byte(num.to_u8())
+    } else if num < 0x800u64 {
+        out.push_byte((0xC0u64 | (num >> 6u64)).to_u8())
+        out.push_byte((0x80u64 | (num & 0x3Fu64)).to_u8())
+    } else {
+        out.push_byte((0xE0u64 | (num >> 12u64)).to_u8())
+        out.push_byte((0x80u64 | ((num >> 6u64) & 0x3Fu64)).to_u8())
+        out.push_byte((0x80u64 | (num & 0x3Fu64)).to_u8())
+    }
+}
+
+/// Synthesizes a valid multi-frame RFC 9639 48 kHz 8-channel 32-bit FLAC stream using CONSTANT
+/// subframes (`block_size = 1024`, `size_code = 10`), optionally setting `STREAMINFO.total_samples`
+/// to `0` (unknown) to exercise both known-length and unknown-length streaming paths.
+priv fn make_streaming_multi_frame_flac(frame_count: u64, declare_total: bool) -> Vec<u8> {
+    let block_size: u64 = 1024u64
+    let total_samples = if declare_total { frame_count * block_size } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(64u64 + frame_count * 48u64)
+    out.push_bytes(b"fLaC")
+    // STREAMINFO header (is_last = 1, type = 0, len = 34).
+    out.push_byte(0x80u8)
+    out.push_u24_be(34u32)
+    // min_block = max_block = 1024 (fixed blocksize), min_frame = 0, max_frame = 0.
+    out.push_u16_be(block_size.to_u16())
+    out.push_u16_be(block_size.to_u16())
+    out.push_u24_be(0u32)
+    out.push_u24_be(0u32)
+    // 48000 Hz, 8 channels (7), 32 bits/sample (31), total_samples (36 bits).
+    let sr: u64 = 48_000u64
+    let ch_m1: u64 = 7u64
+    let bps_m1: u64 = 31u64
+    let word = (sr << 44u64) | (ch_m1 << 41u64) | (bps_m1 << 36u64) | (total_samples & ((1u64 << 36u64) - 1u64))
+    out.push_u64_be(word)
+    // MD5 = 0 (unset, valid per RFC 9639).
+    for _ in 0u64..16u64 {
+        out.push_byte(0u8)
+    }
+
+    // Emit `frame_count` fixed-blocksize 1024-sample frames (loud at start & end, quiet in middle).
+    for fi in 0u64..frame_count {
+        let f_start = out.len()
+        // Sync 0xFF 0xF8 (fixed blocksize).
+        out.push_byte(0xFFu8)
+        out.push_byte(0xF8u8)
+        // size_code = 10 (1024 = 1 << 10), rate_code = 10 (48000 Hz) -> 0xAA.
+        out.push_byte(0xAAu8)
+        // channel assignment = 7 (8ch independent), depth_code = 7 (32-bit), reserved = 0 -> 0x7E.
+        out.push_byte(0x7Eu8)
+        push_test_flac_coded_num(mut out, fi)
+        let hdr_crc = flac_crc8(out.view_of()[f_start..out.len()])
+        out.push_byte(hdr_crc)
+
+        // 8 CONSTANT subframes: 1 header byte `0x00` + 4-byte BE signed sample.
+        let sample_val: i32 = if fi == 0u64 || fi + 1u64 == frame_count {
+            2_000_000_000i32
+        } else {
+            400_000_000i32
+        }
+        for _c in 0u64..8u64 {
+            out.push_byte(0x00u8)
+            out.push_u32_be(sample_val.to_u32())
+        }
+        let crc16 = test_flac_crc16(out.view_of()[f_start..out.len()])
+        out.push_u16_be(crc16)
+    }
+    out.into_vec()
+}
+
+test "build_preview streams whole-track multi-frame FLAC waveform and raises media budget" {
+    // Verify raised streaming budgets: 64 MiB media file cap & 256 MiB streamed PCM (~25 min 44.1kHz stereo).
+    assert PEEK_MAX_MEDIA_FILE_BYTES == 67_108_864u64
+    assert PEEK_MAX_FLAC_PCM_BYTES == 268_435_456u64
+    assert PEEK_MAX_FLAC_PCM_BYTES > 16_777_216u64 * 10u64
+
+    // 1. Multi-frame stream with known STREAMINFO total_samples (20 frames * 1024 samples * 8ch * 4B = 655,360 B PCM,
+    //    streamed with only a single 32 KiB frame buffer!): verifies full-track peak distribution!
+    let raw = make_streaming_multi_frame_flac(20u64, true)
+    let tagged = inject_vorbis_comments(raw.view_of(), "Whole Track Stream", "BloodToys", "Suite")
+    assert !tagged.is_empty()
+
+    match build_preview("long_stream.flac", tagged.view_of(), 1280u32) {
+        .FlacPreview {
+            sample_rate,
+            channels,
+            bits_per_sample,
+            total_samples,
+            duration_ms,
+            title,
+            artist,
+            album,
+            waveform_available,
+            waveform_peaks,
+        } => {
+            assert sample_rate == 48_000u32
+            assert channels == 8u8
+            assert bits_per_sample == 32u8
+            assert total_samples == 20_480u64
+            assert duration_ms == 426u64
+            assert title == "Whole Track Stream"
+            assert artist == "BloodToys"
+            assert album == "Suite"
+            assert waveform_available
+            assert waveform_peaks.len() == FLAC_WAVEFORM_BARS
+            // Start (bar 0) AND final frame (bar 95) are loud; middle (bar 48) is ~0.2!
+            assert waveform_peaks[0u64] >= 0.95f32
+            assert waveform_peaks[48u64] >= 0.15f32 && waveform_peaks[48u64] <= 0.25f32
+            assert waveform_peaks[95u64] >= 0.95f32
+        },
+        _ => assert false,
+    }
+
+    // 2. Multi-frame stream with `STREAMINFO.total_samples == 0` (unknown duration in header):
+    //    streaming decoder counts exact samples and projects whole-track peaks cleanly!
+    let unknown_raw = make_streaming_multi_frame_flac(12u64, false)
+    match build_preview("unknown_len.flac", unknown_raw.view_of(), 1280u32) {
+        .FlacPreview {
+            total_samples,
+            duration_ms,
+            waveform_available,
+            waveform_peaks,
+            ..
+        } => {
+            assert total_samples == 12_288u64
+            assert duration_ms == 256u64
+            assert waveform_available
+            assert waveform_peaks.len() == FLAC_WAVEFORM_BARS
+            assert waveform_peaks[0u64] >= 0.95f32
+            assert waveform_peaks[48u64] >= 0.15f32 && waveform_peaks[48u64] <= 0.25f32
+            assert waveform_peaks[95u64] >= 0.95f32
         },
         _ => assert false,
     }

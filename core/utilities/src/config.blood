@@ -137,22 +137,236 @@ pub struct ModulesConfig {
     pub image_resizer: bool = true,
 }
 
-/// Taskbar appearance and safety settings.
+/// Persisted configuration for one dynamic taskbar state rule (TranslucentTB parity).
+@derive(Eq, Show)
+pub struct TaskbarRuleConfig {
+    pub enabled: bool = false,
+    pub accent: str = "clear",
+    pub tint_rgba: u32 = 0u32,
+    pub show_line: bool = false,
+    pub use_system_accent: bool = false,
+}
+
+/// Converts a pure `bloodtoys.taskbar.TaskbarAppearance` plus enabled flag into `TaskbarRuleConfig`.
+priv fn taskbar_rule_from_appearance(
+    enabled: bool,
+    app: bloodtoys.taskbar.TaskbarAppearance,
+) -> TaskbarRuleConfig {
+    TaskbarRuleConfig {
+        enabled
+        accent: app.style.as_name()
+        tint_rgba: app.color_rgba
+        show_line: app.show_line
+        use_system_accent: app.use_system_accent
+    }
+}
+
+/// Converts a `TaskbarRuleConfig` into a pure `bloodtoys.taskbar.TaskbarAppearance`.
+priv fn taskbar_rule_to_appearance(r: TaskbarRuleConfig) -> bloodtoys.taskbar.TaskbarAppearance {
+    let style = bloodtoys.taskbar.AccentStyle.from_name(r.accent) ?? .Clear
+    bloodtoys.taskbar.TaskbarAppearance {
+        style
+        color_rgba: r.tint_rgba
+        show_line: r.show_line
+        use_system_accent: r.use_system_accent
+    }
+}
+
+/// Persisted full taskbar dynamic state rules across all 8 Windows 11 shell/desktop states.
+@derive(Eq, Show)
+pub struct TaskbarRulesConfig {
+    pub desktop: TaskbarRuleConfig = TaskbarRuleConfig {
+        enabled: true
+        accent: "clear"
+        tint_rgba: 0u32
+        show_line: false
+        use_system_accent: false
+    },
+    pub visible_window: TaskbarRuleConfig = TaskbarRuleConfig {
+        enabled: false
+        accent: "clear"
+        tint_rgba: 0u32
+        show_line: false
+        use_system_accent: false
+    },
+    pub maximized_window: TaskbarRuleConfig = TaskbarRuleConfig {
+        enabled: true
+        accent: "acrylic"
+        tint_rgba: 0x090A_0DCCu32
+        show_line: true
+        use_system_accent: false
+    },
+    pub start_menu: TaskbarRuleConfig = TaskbarRuleConfig {
+        enabled: true
+        accent: "normal"
+        tint_rgba: 0u32
+        show_line: true
+        use_system_accent: false
+    },
+    pub search: TaskbarRuleConfig = TaskbarRuleConfig {
+        enabled: true
+        accent: "normal"
+        tint_rgba: 0u32
+        show_line: true
+        use_system_accent: false
+    },
+    pub task_view: TaskbarRuleConfig = TaskbarRuleConfig {
+        enabled: true
+        accent: "normal"
+        tint_rgba: 0u32
+        show_line: true
+        use_system_accent: false
+    },
+    pub battery_saver: TaskbarRuleConfig = TaskbarRuleConfig {
+        enabled: true
+        accent: "opaque"
+        tint_rgba: 0x090A_0DFFu32
+        show_line: true
+        use_system_accent: false
+    },
+    pub fullscreen: TaskbarRuleConfig = TaskbarRuleConfig {
+        enabled: true
+        accent: "normal"
+        tint_rgba: 0u32
+        show_line: false
+        use_system_accent: false
+    },
+    pub ignored_processes: Vec<str> = [],
+    pub ignored_classes: Vec<str> = [],
+}
+
+/// Converts a pure `bloodtoys.taskbar.TaskbarRules` value into its persistable `TaskbarRulesConfig`.
+pub fn TaskbarRulesConfig.from_taskbar_rules(
+    rules: bloodtoys.taskbar.TaskbarRules,
+) -> TaskbarRulesConfig {
+    TaskbarRulesConfig {
+        desktop: taskbar_rule_from_appearance(true, rules.desktop)
+        visible_window: taskbar_rule_from_appearance(
+            rules.visible_window.enabled,
+            rules.visible_window.appearance,
+        )
+        maximized_window: taskbar_rule_from_appearance(
+            rules.maximized_window.enabled,
+            rules.maximized_window.appearance,
+        )
+        start_menu: taskbar_rule_from_appearance(
+            rules.start_opened.enabled,
+            rules.start_opened.appearance,
+        )
+        search: taskbar_rule_from_appearance(
+            rules.search_opened.enabled,
+            rules.search_opened.appearance,
+        )
+        task_view: taskbar_rule_from_appearance(
+            rules.task_view_opened.enabled,
+            rules.task_view_opened.appearance,
+        )
+        battery_saver: taskbar_rule_from_appearance(
+            rules.battery_saver.enabled,
+            rules.battery_saver.appearance,
+        )
+        fullscreen: taskbar_rule_from_appearance(
+            rules.fullscreen.enabled,
+            rules.fullscreen.appearance,
+        )
+        ignored_processes: rules.ignored_processes.clone()
+        ignored_classes: rules.ignored_classes.clone()
+    }
+}
+
+/// Materializes a pure `bloodtoys.taskbar.TaskbarRules` state machine from `TaskbarRulesConfig`.
+pub fn TaskbarRulesConfig.to_taskbar_rules(
+    cfg: TaskbarRulesConfig,
+) -> bloodtoys.taskbar.TaskbarRules {
+    let base = bloodtoys.taskbar.TaskbarRules.default()
+    let desktop_app = if cfg.desktop.enabled {
+        taskbar_rule_to_appearance(cfg.desktop)
+    } else {
+        bloodtoys.taskbar.TaskbarAppearance.normal()
+    }
+    bloodtoys.taskbar.TaskbarRules {
+        desktop: desktop_app
+        visible_window: bloodtoys.taskbar.StateRule {
+            enabled: cfg.visible_window.enabled
+            appearance: taskbar_rule_to_appearance(cfg.visible_window)
+        }
+        maximized_window: bloodtoys.taskbar.StateRule {
+            enabled: cfg.maximized_window.enabled
+            appearance: taskbar_rule_to_appearance(cfg.maximized_window)
+        }
+        start_opened: bloodtoys.taskbar.StateRule {
+            enabled: cfg.start_menu.enabled
+            appearance: taskbar_rule_to_appearance(cfg.start_menu)
+        }
+        search_opened: bloodtoys.taskbar.StateRule {
+            enabled: cfg.search.enabled
+            appearance: taskbar_rule_to_appearance(cfg.search)
+        }
+        task_view_opened: bloodtoys.taskbar.StateRule {
+            enabled: cfg.task_view.enabled
+            appearance: taskbar_rule_to_appearance(cfg.task_view)
+        }
+        battery_saver: bloodtoys.taskbar.StateRule {
+            enabled: cfg.battery_saver.enabled
+            appearance: taskbar_rule_to_appearance(cfg.battery_saver)
+        }
+        fullscreen: bloodtoys.taskbar.StateRule {
+            enabled: cfg.fullscreen.enabled
+            appearance: taskbar_rule_to_appearance(cfg.fullscreen)
+        }
+        ignored_processes: cfg.ignored_processes.clone()
+        ignored_classes: cfg.ignored_classes.clone()
+        ..base
+    }
+}
+
+/// Taskbar appearance, dynamic per-state rules, and safety settings.
 @derive(Eq, Show)
 pub struct TaskbarConfig {
     pub live_apply_in_safe_test: bool = false,
     pub default_style: str = "clear",
     pub tint_rgba: u32 = 0u32,
     pub dynamic_maximized: bool = true,
+    pub rules: TaskbarRulesConfig = TaskbarRulesConfig {},
 }
 
-/// Window zones layout and drag behavior settings.
+/// Builds a `TaskbarRulesConfig` preset fallback for legacy TOML files that omit `[taskbar.rules]`.
+priv fn legacy_taskbar_rules_from_summary(cfg: TaskbarConfig) -> TaskbarRulesConfig {
+    let base = bloodtoys.taskbar.preset_by_name(cfg.default_style)
+        ?? bloodtoys.taskbar.TaskbarRules.default()
+    base.maximized_window.enabled = cfg.dynamic_maximized
+    if cfg.tint_rgba != 0u32 && !(base.desktop.style is .Normal) {
+        base.desktop.color_rgba = cfg.tint_rgba
+    }
+    TaskbarRulesConfig.from_taskbar_rules(base)
+}
+
+/// Materializes `bloodtoys.taskbar.TaskbarRules` directly from `TaskbarConfig.rules`.
+pub fn TaskbarConfig.to_taskbar_rules(cfg: TaskbarConfig) -> bloodtoys.taskbar.TaskbarRules {
+    cfg.rules.to_taskbar_rules()
+}
+
+/// Copies a full `bloodtoys.taskbar.TaskbarRules` (for example after TranslucentTB import or
+/// per-rule editing) into `cfg`, keeping `default_style`, `tint_rgba`, and `dynamic_maximized`
+/// synchronized with `cfg.rules`.
+pub fn TaskbarConfig.apply_taskbar_rules(
+    mut cfg: TaskbarConfig,
+    rules: bloodtoys.taskbar.TaskbarRules,
+) {
+    cfg.default_style = rules.desktop.style.as_name()
+    cfg.tint_rgba = rules.desktop.color_rgba
+    cfg.dynamic_maximized = rules.maximized_window.enabled
+    cfg.rules = TaskbarRulesConfig.from_taskbar_rules(rules)
+}
+
+/// Window zones layout, drag behavior, and persisted custom/edited/imported layouts.
 @derive(Eq, Show)
 pub struct ZonesConfig {
     pub active_layout_name: str = "1 Big + 2 Small",
     pub spacing: i32 = 16,
     pub sensitivity_radius: i32 = 20,
     pub shift_drag: bool = true,
+    pub custom_layouts: Vec<bloodtoys.zones.ZoneLayout> = [],
 }
 
 /// Awake keep-alive defaults.
@@ -270,10 +484,28 @@ priv fn collect_named_hotkeys(hk: HotkeyConfig) -> Vec<NamedHotkey> {
     ]
 }
 
+/// Returns `true` if `s` is one of the 5 supported taskbar accent names (ASCII case-insensitive).
+priv fn is_valid_taskbar_accent(s: str) -> bool {
+    let low = ascii_lower_str(s)
+    low == "normal" || low == "opaque" || low == "clear" || low == "blur" || low == "acrylic"
+}
+
+/// Appends a validation error if `rule.accent` is not a supported taskbar accent name.
+priv fn validate_taskbar_rule_accent(
+    mut errors: Vec<str>,
+    slot_name: str,
+    rule: TaskbarRuleConfig,
+) {
+    if !is_valid_taskbar_accent(rule.accent) {
+        errors.push("taskbar.rules.${slot_name}.accent must be normal, opaque, clear, blur, or acrylic")
+    }
+}
+
 /// Validates a `BloodToysConfig` and returns all semantic errors (empty when valid).
 ///
 /// Checks numeric bounds (including zones spacing `0..=512` and sensitivity `0..=256`),
-/// enum values, hex colors, Win32 hotkey modifier bitmasks (`<= 0x400F`), non-zero VK codes,
+/// enum values, full taskbar state rule accents, custom zone layout structural invariants,
+/// hex colors, Win32 hotkey modifier bitmasks (`<= 0x400F`), non-zero VK codes,
 /// and duplicate effective `(modifiers & 0x000F, vk)` hotkey collisions across all 12 bindings.
 pub fn validate_config(cfg: BloodToysConfig) -> Vec<str> {
     let errors: Vec<str> = []
@@ -282,16 +514,35 @@ pub fn validate_config(cfg: BloodToysConfig) -> Vec<str> {
         errors.push("general.accent_hex must be a valid #RRGGBB or #RRGGBBAA hex color")
     }
 
-    let tb_style = ascii_lower_str(cfg.taskbar.default_style)
-    if tb_style != "normal" && tb_style != "opaque" && tb_style != "clear" && tb_style != "blur" && tb_style != "acrylic" {
+    if !is_valid_taskbar_accent(cfg.taskbar.default_style) {
         errors.push("taskbar.default_style must be normal, opaque, clear, blur, or acrylic")
     }
+    validate_taskbar_rule_accent(mut errors, "desktop", cfg.taskbar.rules.desktop)
+    validate_taskbar_rule_accent(mut errors, "visible_window", cfg.taskbar.rules.visible_window)
+    validate_taskbar_rule_accent(mut errors, "maximized_window", cfg.taskbar.rules.maximized_window)
+    validate_taskbar_rule_accent(mut errors, "start_menu", cfg.taskbar.rules.start_menu)
+    validate_taskbar_rule_accent(mut errors, "search", cfg.taskbar.rules.search)
+    validate_taskbar_rule_accent(mut errors, "task_view", cfg.taskbar.rules.task_view)
+    validate_taskbar_rule_accent(mut errors, "battery_saver", cfg.taskbar.rules.battery_saver)
+    validate_taskbar_rule_accent(mut errors, "fullscreen", cfg.taskbar.rules.fullscreen)
 
     if cfg.zones.spacing < 0 || cfg.zones.spacing > MAX_ZONES_SPACING {
         errors.push("zones.spacing must be within 0..=512")
     }
     if cfg.zones.sensitivity_radius < 0 || cfg.zones.sensitivity_radius > MAX_ZONES_SENSITIVITY_RADIUS {
         errors.push("zones.sensitivity_radius must be within 0..=256")
+    }
+    for i in 0u64..cfg.zones.custom_layouts.len() {
+        let layout = cfg.zones.custom_layouts[i]
+        if layout.id.trim().is_empty() {
+            errors.push("zones.custom_layouts[${i}].id must be non-empty")
+        }
+        if layout.name.trim().is_empty() {
+            errors.push("zones.custom_layouts[${i}].name must be non-empty")
+        }
+        if (try bloodtoys.zones.validate_layout(layout)) is .Err(err) {
+            errors.push("zones.custom_layouts[${i}] is invalid: ${err}")
+        }
     }
     if cfg.aot.frame_thickness_px < 0 || cfg.aot.frame_thickness_px > 200 {
         errors.push("aot.frame_thickness_px must be within 0..=200")
@@ -403,6 +654,212 @@ priv fn read_opt_str_list(tbl: toml.Value, key: str, full_key: str) -> Option<Ve
     .Some(move out)
 }
 
+/// Parses an array of unsigned 32-bit integers from a TOML value.
+priv fn parse_toml_u32_vec(raw: toml.Value, full_key: str) -> Vec<u32> fails { ConfigError } {
+    let toml.Value.Array { items } = raw else {
+        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected array of integers" }
+    }
+    let out: Vec<u32> = Vec.with_capacity(items.len())
+    for elem in items {
+        let toml.Value.Int { v } = elem else {
+            fail ConfigError.InvalidValue { key: full_key.clone(), detail: "array elements must be non-negative integers" }
+        }
+        if v < 0i64 || v > 0xFFFF_FFFFi64 {
+            fail ConfigError.InvalidValue { key: full_key.clone(), detail: "integer element out of u32 range" }
+        }
+        out.push(v.to_u32())
+    }
+    out
+}
+
+/// Parses one `[taskbar.rules.<slot>]` sub-table layered over `base`.
+priv fn parse_taskbar_rule_subtable(
+    rules_tbl: toml.Value,
+    slot: str,
+    base: TaskbarRuleConfig,
+) -> TaskbarRuleConfig fails { ConfigError } {
+    let .Some(sub) = rules_tbl.get_table(slot) else { return base.clone() }
+    let out = base.clone()
+    let prefix = "taskbar.rules.${slot}"
+    if read_opt_bool(sub, "enabled", "${prefix}.enabled")? is .Some(v) {
+        out.enabled = v
+    }
+    if read_opt_str(sub, "accent", "${prefix}.accent")? is .Some(v) {
+        let low = ascii_lower_str(v)
+        if !is_valid_taskbar_accent(low) {
+            fail ConfigError.InvalidValue {
+                key: "${prefix}.accent",
+                detail: "expected normal, opaque, clear, blur, or acrylic",
+            }
+        }
+        out.accent = move low
+    }
+    if read_opt_str(sub, "tint_hex", "${prefix}.tint_hex")? is .Some(v) {
+        let .Some(rgba) = parse_hex_rgba(v, 255u8) else {
+            fail ConfigError.InvalidValue {
+                key: "${prefix}.tint_hex",
+                detail: "expected #RRGGBB or #RRGGBBAA hex color",
+            }
+        }
+        out.tint_rgba = rgba
+    } else if read_opt_u32(sub, "tint_rgba", "${prefix}.tint_rgba", 0i64, 0xFFFF_FFFFi64)? is .Some(v) {
+        out.tint_rgba = v
+    }
+    if read_opt_bool(sub, "show_line", "${prefix}.show_line")? is .Some(v) {
+        out.show_line = v
+    }
+    if read_opt_bool(sub, "use_system_accent", "${prefix}.use_system_accent")? is .Some(v) {
+        out.use_system_accent = v
+    }
+    out
+}
+
+/// Parses one Canvas rectangle from either `[x, y, w, h]` or `{ x, y, w, h }`.
+priv fn parse_toml_zone_rect(raw: toml.Value, full_key: str) -> bloodtoys.zones.Rect fails { ConfigError } {
+    match raw {
+        toml.Value.Array { items } => {
+            if items.len() != 4u64 {
+                fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected [x, y, w, h] 4-element array" }
+            }
+            let vals: [i32; 4] = [0i32; 4]
+            for i in 0u64..4u64 {
+                let toml.Value.Int { v } = items[i] else {
+                    fail ConfigError.InvalidValue { key: full_key.clone(), detail: "zone rect coordinates must be integers" }
+                }
+                if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+                    fail ConfigError.InvalidValue { key: full_key.clone(), detail: "zone rect coordinate out of i32 range" }
+                }
+                vals[i] = v.to_i32()
+            }
+            if vals[2u64] <= 0i32 || vals[3u64] <= 0i32 {
+                fail ConfigError.InvalidValue { key: full_key.clone(), detail: "zone rect width and height must be positive" }
+            }
+            bloodtoys.zones.Rect { x: vals[0u64], y: vals[1u64], w: vals[2u64], h: vals[3u64] }
+        }
+        toml.Value.Table { .. } => {
+            let .Some(x) = read_opt_i32(raw, "x", "${full_key}.x", -2_147_483_648i64, 2_147_483_647i64)? else {
+                fail ConfigError.InvalidValue { key: "${full_key}.x", detail: "missing integer field x" }
+            }
+            let .Some(y) = read_opt_i32(raw, "y", "${full_key}.y", -2_147_483_648i64, 2_147_483_647i64)? else {
+                fail ConfigError.InvalidValue { key: "${full_key}.y", detail: "missing integer field y" }
+            }
+            let .Some(w) = read_opt_i32(raw, "w", "${full_key}.w", 1i64, 2_147_483_647i64)? else {
+                fail ConfigError.InvalidValue { key: "${full_key}.w", detail: "missing positive integer field w" }
+            }
+            let .Some(h) = read_opt_i32(raw, "h", "${full_key}.h", 1i64, 2_147_483_647i64)? else {
+                fail ConfigError.InvalidValue { key: "${full_key}.h", detail: "missing positive integer field h" }
+            }
+            bloodtoys.zones.Rect { x, y, w, h }
+        }
+        _ => fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected [x, y, w, h] array or { x, y, w, h } table" },
+    }
+}
+
+/// Parses one `[[zones.custom_layouts]]` TOML table into a validated `bloodtoys.zones.ZoneLayout`.
+priv fn parse_custom_zone_layout(
+    tbl: toml.Value,
+    idx: u64,
+    default_spacing: i32,
+    default_sens: i32,
+) -> bloodtoys.zones.ZoneLayout fails { ConfigError } {
+    let prefix = "zones.custom_layouts[${idx}]"
+    let .Some(id) = read_opt_str(tbl, "id", "${prefix}.id")? else {
+        fail ConfigError.InvalidValue { key: "${prefix}.id", detail: "missing layout id" }
+    }
+    if id.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "${prefix}.id", detail: "layout id must be non-empty" }
+    }
+    let .Some(name) = read_opt_str(tbl, "name", "${prefix}.name")? else {
+        fail ConfigError.InvalidValue { key: "${prefix}.name", detail: "missing layout name" }
+    }
+    if name.trim().is_empty() {
+        fail ConfigError.InvalidValue { key: "${prefix}.name", detail: "layout name must be non-empty" }
+    }
+    let .Some(raw_kind) = read_opt_str(tbl, "kind", "${prefix}.kind")? else {
+        fail ConfigError.InvalidValue { key: "${prefix}.kind", detail: "missing layout kind (canvas or grid)" }
+    }
+    let kind_low = ascii_lower_str(raw_kind)
+    let sensitivity_radius = read_opt_i32(
+        tbl,
+        "sensitivity_radius",
+        "${prefix}.sensitivity_radius",
+        0i64,
+        MAX_ZONES_SENSITIVITY_RADIUS.to_i64(),
+    )? ?? default_sens
+
+    let kind: bloodtoys.zones.LayoutKind = if kind_low == "canvas" {
+        let .Some(ref_width) = read_opt_i32(tbl, "ref_width", "${prefix}.ref_width", 1i64, 2_147_483_647i64)? else {
+            fail ConfigError.InvalidValue { key: "${prefix}.ref_width", detail: "missing positive ref_width" }
+        }
+        let .Some(ref_height) = read_opt_i32(tbl, "ref_height", "${prefix}.ref_height", 1i64, 2_147_483_647i64)? else {
+            fail ConfigError.InvalidValue { key: "${prefix}.ref_height", detail: "missing positive ref_height" }
+        }
+        let .Some(raw_zones) = tbl.get("zones") else {
+            fail ConfigError.InvalidValue { key: "${prefix}.zones", detail: "missing canvas zones array" }
+        }
+        let toml.Value.Array { items } = raw_zones else {
+            fail ConfigError.InvalidValue { key: "${prefix}.zones", detail: "expected array of zone rects" }
+        }
+        if items.is_empty() {
+            fail ConfigError.InvalidValue { key: "${prefix}.zones", detail: "canvas layout must contain at least one zone" }
+        }
+        let zones: Vec<bloodtoys.zones.Rect> = Vec.with_capacity(items.len())
+        for z_i in 0u64..items.len() {
+            zones.push(parse_toml_zone_rect(items[z_i], "${prefix}.zones[${z_i}]")?)
+        }
+        bloodtoys.zones.LayoutKind.Canvas { ref_width, ref_height, zones }
+    } else if kind_low == "grid" {
+        let .Some(rows) = read_opt_u32(tbl, "rows", "${prefix}.rows", 1i64, bloodtoys.zones.MAX_GRID_TRACKS.to_i64())? else {
+            fail ConfigError.InvalidValue { key: "${prefix}.rows", detail: "missing grid rows" }
+        }
+        let .Some(cols) = read_opt_u32(tbl, "cols", "${prefix}.cols", 1i64, bloodtoys.zones.MAX_GRID_TRACKS.to_i64())? else {
+            fail ConfigError.InvalidValue { key: "${prefix}.cols", detail: "missing grid cols" }
+        }
+        let .Some(rp_raw) = tbl.get("row_pct") else {
+            fail ConfigError.InvalidValue { key: "${prefix}.row_pct", detail: "missing grid row_pct" }
+        }
+        let row_pct = parse_toml_u32_vec(rp_raw, "${prefix}.row_pct")?
+        let .Some(cp_raw) = tbl.get("col_pct") else {
+            fail ConfigError.InvalidValue { key: "${prefix}.col_pct", detail: "missing grid col_pct" }
+        }
+        let col_pct = parse_toml_u32_vec(cp_raw, "${prefix}.col_pct")?
+        let .Some(cm_raw) = tbl.get("cell_child_map") else {
+            fail ConfigError.InvalidValue { key: "${prefix}.cell_child_map", detail: "missing grid cell_child_map" }
+        }
+        let toml.Value.Array { items: row_items } = cm_raw else {
+            fail ConfigError.InvalidValue { key: "${prefix}.cell_child_map", detail: "expected 2D array of zone IDs" }
+        }
+        let cell_child_map: Vec<Vec<u32>> = Vec.with_capacity(row_items.len())
+        for r_i in 0u64..row_items.len() {
+            cell_child_map.push(parse_toml_u32_vec(row_items[r_i], "${prefix}.cell_child_map[${r_i}]")?)
+        }
+        let spacing = read_opt_i32(tbl, "spacing", "${prefix}.spacing", 0i64, MAX_ZONES_SPACING.to_i64())? ?? default_spacing
+        let show_spacing = read_opt_bool(tbl, "show_spacing", "${prefix}.show_spacing")? ?? (spacing > 0)
+        bloodtoys.zones.LayoutKind.Grid {
+            rows
+            cols
+            row_pct
+            col_pct
+            cell_child_map
+            show_spacing
+            spacing
+        }
+    } else {
+        fail ConfigError.InvalidValue { key: "${prefix}.kind", detail: "expected canvas or grid" }
+    }
+
+    let layout = bloodtoys.zones.ZoneLayout {
+        id
+        name
+        kind
+        sensitivity_radius
+    }
+    if (try bloodtoys.zones.validate_layout(layout)) is .Err(err) {
+        fail ConfigError.InvalidValue { key: prefix, detail: "${err}" }
+    }
+    layout
+}
+
 /// Parses a `HotkeyBinding` override table on top of a default binding.
 priv fn parse_hotkey_binding(
     hk_tbl: toml.Value,
@@ -480,7 +937,7 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
         }
         if read_opt_str(t, "default_style", "taskbar.default_style")? is .Some(v) {
             let low = ascii_lower_str(v)
-            if low != "normal" && low != "opaque" && low != "clear" && low != "blur" && low != "acrylic" {
+            if !is_valid_taskbar_accent(low) {
                 fail ConfigError.InvalidValue {
                     key: "taskbar.default_style",
                     detail: "expected normal, opaque, clear, blur, or acrylic",
@@ -502,6 +959,26 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
         if read_opt_bool(t, "dynamic_maximized", "taskbar.dynamic_maximized")? is .Some(v) {
             cfg.taskbar.dynamic_maximized = v
         }
+        // Populate sensible defaults from summary keys for older TOML files without `[taskbar.rules]`,
+        // then layer any explicit `[taskbar.rules.*]` sub-tables on top.
+        let base_rules = legacy_taskbar_rules_from_summary(cfg.taskbar)
+        if t.get_table("rules") is .Some(rt) {
+            base_rules.desktop = parse_taskbar_rule_subtable(rt, "desktop", base_rules.desktop)?
+            base_rules.visible_window = parse_taskbar_rule_subtable(rt, "visible_window", base_rules.visible_window)?
+            base_rules.maximized_window = parse_taskbar_rule_subtable(rt, "maximized_window", base_rules.maximized_window)?
+            base_rules.start_menu = parse_taskbar_rule_subtable(rt, "start_menu", base_rules.start_menu)?
+            base_rules.search = parse_taskbar_rule_subtable(rt, "search", base_rules.search)?
+            base_rules.task_view = parse_taskbar_rule_subtable(rt, "task_view", base_rules.task_view)?
+            base_rules.battery_saver = parse_taskbar_rule_subtable(rt, "battery_saver", base_rules.battery_saver)?
+            base_rules.fullscreen = parse_taskbar_rule_subtable(rt, "fullscreen", base_rules.fullscreen)?
+            if read_opt_str_list(rt, "ignored_processes", "taskbar.rules.ignored_processes")? is .Some(v) {
+                base_rules.ignored_processes = move v
+            }
+            if read_opt_str_list(rt, "ignored_classes", "taskbar.rules.ignored_classes")? is .Some(v) {
+                base_rules.ignored_classes = move v
+            }
+        }
+        cfg.taskbar.rules = move base_rules
     }
 
     if doc.get_table("zones") is .Some(t) {
@@ -522,6 +999,31 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
         }
         if read_opt_bool(t, "shift_drag", "zones.shift_drag")? is .Some(v) {
             cfg.zones.shift_drag = v
+        }
+        if t.get("custom_layouts") is .Some(raw_layouts) {
+            let toml.Value.Array { items } = raw_layouts else {
+                fail ConfigError.InvalidValue {
+                    key: "zones.custom_layouts",
+                    detail: "expected array of layout tables ([[zones.custom_layouts]])",
+                }
+            }
+            let parsed_layouts: Vec<bloodtoys.zones.ZoneLayout> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                let item = items[i]
+                if !(item is toml.Value.Table { .. }) {
+                    fail ConfigError.InvalidValue {
+                        key: "zones.custom_layouts[${i}]",
+                        detail: "expected layout table",
+                    }
+                }
+                parsed_layouts.push(parse_custom_zone_layout(
+                    item,
+                    i,
+                    cfg.zones.spacing,
+                    cfg.zones.sensitivity_radius,
+                )?)
+            }
+            cfg.zones.custom_layouts = move parsed_layouts
         }
     }
 
@@ -679,6 +1181,92 @@ priv fn push_toml_u64_kv(mut out: std.bytes.Bytes, key: str, val: u64) {
     out.push_byte(10u8)
 }
 
+/// Appends a TOML string array `key = ["a", "b"]\n` into `out`.
+priv fn push_toml_str_array_kv(mut out: std.bytes.Bytes, key: str, items: [str]) {
+    out.push_str(key)
+    out.push_str(" = [")
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        toml.write_toml_basic_str(mut out, items[i])
+    }
+    out.push_str("]\n")
+}
+
+/// Appends a TOML unsigned integer array `[1, 2, 3]` (without key or newline) into `out`.
+priv fn push_toml_u32_array_inline(mut out: std.bytes.Bytes, items: [u32]) {
+    out.push_str("[")
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_u64(items[i].to_u64())
+    }
+    out.push_str("]")
+}
+
+/// Appends one `[taskbar.rules.<slot>]` table block into `out`.
+priv fn push_taskbar_rule_table(mut out: std.bytes.Bytes, slot: str, r: TaskbarRuleConfig) {
+    out.push_str("\n[taskbar.rules.")
+    out.push_str(slot)
+    out.push_str("]\n")
+    push_toml_bool_kv(mut out, "enabled", r.enabled)
+    push_toml_str_kv(mut out, "accent", r.accent)
+    push_toml_str_kv(mut out, "tint_hex", format_hex_rgba(r.tint_rgba))
+    push_toml_bool_kv(mut out, "show_line", r.show_line)
+    push_toml_bool_kv(mut out, "use_system_accent", r.use_system_accent)
+}
+
+/// Appends one `[[zones.custom_layouts]]` table block into `out`.
+priv fn push_custom_zone_layout_toml(mut out: std.bytes.Bytes, layout: bloodtoys.zones.ZoneLayout) {
+    out.push_str("\n[[zones.custom_layouts]]\n")
+    push_toml_str_kv(mut out, "id", layout.id)
+    push_toml_str_kv(mut out, "name", layout.name)
+    match layout.kind {
+        bloodtoys.zones.LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            push_toml_str_kv(mut out, "kind", "canvas")
+            push_toml_i64_kv(mut out, "sensitivity_radius", layout.sensitivity_radius.to_i64())
+            push_toml_i64_kv(mut out, "ref_width", ref_width.to_i64())
+            push_toml_i64_kv(mut out, "ref_height", ref_height.to_i64())
+            out.push_str("zones = [\n")
+            for z in zones {
+                out.push_str("  [")
+                out.push_i64(z.x.to_i64())
+                out.push_str(", ")
+                out.push_i64(z.y.to_i64())
+                out.push_str(", ")
+                out.push_i64(z.w.to_i64())
+                out.push_str(", ")
+                out.push_i64(z.h.to_i64())
+                out.push_str("],\n")
+            }
+            out.push_str("]\n")
+        }
+        bloodtoys.zones.LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
+            push_toml_str_kv(mut out, "kind", "grid")
+            push_toml_i64_kv(mut out, "sensitivity_radius", layout.sensitivity_radius.to_i64())
+            push_toml_u64_kv(mut out, "rows", rows.to_u64())
+            push_toml_u64_kv(mut out, "cols", cols.to_u64())
+            out.push_str("row_pct = ")
+            push_toml_u32_array_inline(mut out, row_pct.view_of())
+            out.push_byte(10u8)
+            out.push_str("col_pct = ")
+            push_toml_u32_array_inline(mut out, col_pct.view_of())
+            out.push_byte(10u8)
+            out.push_str("cell_child_map = [\n")
+            for row in cell_child_map {
+                out.push_str("  ")
+                push_toml_u32_array_inline(mut out, row.view_of())
+                out.push_str(",\n")
+            }
+            out.push_str("]\n")
+            push_toml_bool_kv(mut out, "show_spacing", show_spacing)
+            push_toml_i64_kv(mut out, "spacing", spacing.to_i64())
+        }
+    }
+}
+
 /// Appends a `[hotkeys.<name>]` table block into `out`.
 priv fn push_hotkey_table(mut out: std.bytes.Bytes, name: str, b: HotkeyBinding) {
     out.push_str("\n[hotkeys.")
@@ -716,11 +1304,26 @@ pub fn serialize_config_toml(cfg: BloodToysConfig) -> str {
     push_toml_str_kv(mut out, "tint_hex", format_hex_rgba(cfg.taskbar.tint_rgba))
     push_toml_bool_kv(mut out, "dynamic_maximized", cfg.taskbar.dynamic_maximized)
 
+    out.push_str("\n[taskbar.rules]\n")
+    push_toml_str_array_kv(mut out, "ignored_processes", cfg.taskbar.rules.ignored_processes.view_of())
+    push_toml_str_array_kv(mut out, "ignored_classes", cfg.taskbar.rules.ignored_classes.view_of())
+    push_taskbar_rule_table(mut out, "desktop", cfg.taskbar.rules.desktop)
+    push_taskbar_rule_table(mut out, "visible_window", cfg.taskbar.rules.visible_window)
+    push_taskbar_rule_table(mut out, "maximized_window", cfg.taskbar.rules.maximized_window)
+    push_taskbar_rule_table(mut out, "start_menu", cfg.taskbar.rules.start_menu)
+    push_taskbar_rule_table(mut out, "search", cfg.taskbar.rules.search)
+    push_taskbar_rule_table(mut out, "task_view", cfg.taskbar.rules.task_view)
+    push_taskbar_rule_table(mut out, "battery_saver", cfg.taskbar.rules.battery_saver)
+    push_taskbar_rule_table(mut out, "fullscreen", cfg.taskbar.rules.fullscreen)
+
     out.push_str("\n[zones]\n")
     push_toml_str_kv(mut out, "active_layout_name", cfg.zones.active_layout_name)
     push_toml_i64_kv(mut out, "spacing", cfg.zones.spacing.to_i64())
     push_toml_i64_kv(mut out, "sensitivity_radius", cfg.zones.sensitivity_radius.to_i64())
     push_toml_bool_kv(mut out, "shift_drag", cfg.zones.shift_drag)
+    for layout in cfg.zones.custom_layouts {
+        push_custom_zone_layout_toml(mut out, layout)
+    }
 
     out.push_str("\n[aot]\n")
     push_toml_bool_kv(mut out, "frame_enabled", cfg.aot.frame_enabled)

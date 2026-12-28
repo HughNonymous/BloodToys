@@ -5,6 +5,8 @@ Package {
     src: "src"
     caps: []
     deps: [
+        Dep { name: "bloodtoys.taskbar", caps: [] },
+        Dep { name: "bloodtoys.zones", caps: [] },
         Dep { name: "toml", source: .Blood },
         Dep { name: "regex", source: .Blood },
         Dep { name: "image", source: .Blood },
