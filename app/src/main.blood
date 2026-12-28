@@ -10,6 +10,7 @@ pub enum CliAction {
     DumpShots { out_dir: str }
     SmokeSelfTest
     NativeSelfTest
+    RunWinBench
     RunDesktop(LaunchOptions)
     BadArgs(str)
 }
@@ -33,6 +34,9 @@ pub fn parse_cli_args(args: [str]) -> CliAction {
         }
         if a == "--self-test" {
             return .NativeSelfTest
+        }
+        if a == "--bench" {
+            return .RunWinBench
         }
     }
     if args[0u64] == "--headless-smoke" {
@@ -573,6 +577,241 @@ priv fn run_native_self_test() -> u8
     }
 }
 
+/// Executes real Windows 11 read-only micro-benchmarks (`--bench`) with zero taskbar mutation
+/// and guaranteed temp-directory cleanup via `defer`.
+priv fn run_win_bench() -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Stdio,
+        ui.WindowHost,
+        AppWinHostSys,
+        bloodtoys.win32.Win32Sys,
+        bloodtoys.win32.WinUserDynSys,
+    }
+{
+    if !(std.os.target() is .Windows) {
+        write_stderr_line("error: --bench requires Windows")
+        return 8u8
+    }
+
+    let base_tmp = match std.sys.Env.var("TEMP") {
+        .Some(t) => if !t.trim().is_empty() { move t } else { "" }
+        .None => ""
+    }
+    if base_tmp.is_empty() {
+        base_tmp = match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(la) => if !la.trim().is_empty() { join_app_path(la, "Temp") } else { "" }
+            .None => ""
+        }
+    }
+    if base_tmp.is_empty() {
+        write_stderr_line("error: bench could not resolve TEMP directory")
+        return 8u8
+    }
+    let pid = bloodtoys.win32.Win32Sys.get_current_process_id()
+    let stamp = std.sys.Clock.now()
+    let tmp_dir = join_app_path(base_tmp, "bloodtoys-bench-${pid}-${stamp}")
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok {
+        write_stderr_line("error: bench could not create temp directory")
+        return 8u8
+    }
+    defer {
+        let _ = try {
+            std.sys.Fs.remove_tree(tmp_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    // 1. Cold `AppRuntime.init_live` UI-ready time (ms), SafeTest read-only (0 taskbar mutations).
+    let t_init0 = std.sys.Clock.now()
+    let state = AppRuntime.init_live(LaunchOptions {
+        safe_test: true
+        live_taskbar: false
+        standard_hotkeys: false
+        peek_path: .None
+    })
+    let init_ns = std.sys.Clock.now() - t_init0
+    defer { let _ = shutdown_runtime(mut state) }
+    if bloodtoys.win32.allows_live_taskbar(state.safety_mode) || state.taskbar_ctrl.modified_count() != 0u64 {
+        write_stderr_line("error: bench violated read-only SafeTest invariant")
+        return 8u8
+    }
+    let init_ms_str = std.text.fmt_f64_fixed(init_ns.to_f64() / 1_000_000.0, 2u64)
+
+    // 2. Persistent `LoupeCaptureSession` 200x captures + `build_loupe_grid_into` (us/frame).
+    let loupe_us_str = "n/a"
+    let loupe_iters: u64 = 200u64
+    if bloodtoys.win32.LoupeCaptureSession.open(
+        bloodtoys.color_peek.LOUPE_GRID_DIM,
+        bloodtoys.color_peek.LOUPE_GRID_DIM,
+    ) is .Some(sess) {
+        defer sess.close()
+        let bgra: Vec<u8> = []
+        let rgba: Vec<u8> = []
+        let dim = bloodtoys.color_peek.LOUPE_GRID_DIM
+        let half = (dim / 2u32).to_i32()
+        // Warmup 1 frame so buffers are pre-sized (0 steady-state allocs).
+        let _ = sess.capture_into(100i32, 100i32, mut bgra)
+        let _ = bloodtoys.color_peek.build_loupe_grid_into(
+            bgra.view_of(),
+            dim,
+            dim,
+            half,
+            half,
+            dim,
+            17u32,
+            mut rgba,
+        )
+        let sink: u64 = 0u64
+        let t0 = std.sys.Clock.now()
+        for _ in 0u64..loupe_iters {
+            if sess.capture_into(100i32, 100i32, mut bgra) {
+                let meta = bloodtoys.color_peek.build_loupe_grid_into(
+                    bgra.view_of(),
+                    dim,
+                    dim,
+                    half,
+                    half,
+                    dim,
+                    17u32,
+                    mut rgba,
+                )
+                sink = sink.wrapping_add(meta.center_color.r.to_u64() + rgba.len())
+            }
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        let _ = std.u64.black_box(sink)
+        loupe_us_str = std.text.fmt_f64_fixed(elapsed_ns.to_f64() / (loupe_iters.to_f64() * 1000.0), 1u64)
+    }
+
+    // 3. `poll_events_and_overflow` empty ring 10,000x (ns/call).
+    let poll_ns_str = "n/a"
+    let poll_iters: u64 = 10_000u64
+    if move std.mem.replace(mut state.win_events, .None) is .Some(we) {
+        let scratch: Vec<bloodtoys.win32.DesktopEvent> = []
+        let _ = bloodtoys.win32.poll_events_and_overflow(mut we, mut scratch)
+        let sink: u64 = 0u64
+        let t0 = std.sys.Clock.now()
+        for _ in 0u64..poll_iters {
+            let ov = bloodtoys.win32.poll_events_and_overflow(mut we, mut scratch)
+            if ov || !scratch.is_empty() {
+                sink += 1u64
+            }
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        let _ = std.u64.black_box(sink)
+        state.win_events = .Some(move we)
+        poll_ns_str = std.text.fmt_f64_fixed(elapsed_ns.to_f64() / poll_iters.to_f64(), 1u64)
+    }
+
+    // 4. `probe_desktop_heartbeat` 100x (us/call).
+    let hb_iters: u64 = 100u64
+    let hb_sink: u64 = 0u64
+    let t_hb0 = std.sys.Clock.now()
+    for _ in 0u64..hb_iters {
+        let hb = bloodtoys.win32.probe_desktop_heartbeat()
+        hb_sink = hb_sink.wrapping_add(hb.fg_hwnd ^ hb.colorization.to_u64() ^ hb.notif_state.to_u64())
+    }
+    let hb_ns = std.sys.Clock.now() - t_hb0
+    let _ = std.u64.black_box(hb_sink)
+    let hb_us_str = std.text.fmt_f64_fixed(hb_ns.to_f64() / (hb_iters.to_f64() * 1000.0), 1u64)
+
+    // 5. `probe_image_header` vs full `build_preview(..., 64)` on a synthetic 1280x720 PNG.
+    let png_path = join_app_path(tmp_dir, "bench_synth.png")
+    let png_ok = bloodtoys.ui_kit.render_view_to_png_with_cap(
+        640.0,
+        360.0,
+        bloodtoys.ui_kit.SCALE_200_PCT,
+        128u64,
+        "Bench Synth PNG",
+        SmokeState {},
+        draw_smoke_app,
+        png_path,
+    )
+    let probe_us_str = "n/a"
+    let preview_us_str = "n/a"
+    let speedup_str = "n/a"
+    if png_ok {
+        let png_bytes_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded(png_path, bloodtoys.color_peek.PEEK_MAX_MEDIA_FILE_BYTES)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if png_bytes_opt is .Some(png_bytes) {
+            let probe_iters: u64 = 200u64
+            let p_sink: u64 = 0u64
+            let t_p0 = std.sys.Clock.now()
+            for _ in 0u64..probe_iters {
+                if bloodtoys.color_peek.probe_image_header(png_bytes.view_of()) is .Some(info) {
+                    p_sink = p_sink.wrapping_add(info.width.to_u64() + info.height.to_u64())
+                }
+            }
+            let probe_ns = std.sys.Clock.now() - t_p0
+            let _ = std.u64.black_box(p_sink)
+
+            let full_iters: u64 = 10u64
+            let f_sink: u64 = 0u64
+            let t_f0 = std.sys.Clock.now()
+            for _ in 0u64..full_iters {
+                let pv = bloodtoys.color_peek.build_preview("bench_synth.png", png_bytes.view_of(), 64u32)
+                if pv is .ImagePreview { orig_width, orig_height, .. } {
+                    f_sink = f_sink.wrapping_add(orig_width.to_u64() + orig_height.to_u64())
+                }
+            }
+            let full_ns = std.sys.Clock.now() - t_f0
+            let _ = std.u64.black_box(f_sink)
+
+            let probe_us = probe_ns.to_f64() / (probe_iters.to_f64() * 1000.0)
+            let full_us = full_ns.to_f64() / (full_iters.to_f64() * 1000.0)
+            let ratio = if probe_us > 0.001 { full_us / probe_us } else { 0.0 }
+            probe_us_str = std.text.fmt_f64_fixed(probe_us, 2u64)
+            preview_us_str = std.text.fmt_f64_fixed(full_us, 1u64)
+            speedup_str = std.text.fmt_f64_fixed(ratio, 1u64)
+        }
+    }
+
+    // 6. `search_with_scratch` on live catalog (us/query).
+    populate_live_catalog(mut state)
+    let cat_len = state.catalog.len()
+    let queries: [str; 5] = ["term", "code", "g: counter", "> awake", "3840 / 1.25"]
+    let search_iters: u64 = 500u64
+    let s_sink: u64 = 0u64
+    let t_s0 = std.sys.Clock.now()
+    for i in 0u64..search_iters {
+        let q = queries[i % 5u64]
+        let hits = bloodtoys.launcher.search_with_scratch(
+            state.catalog,
+            q,
+            1_800_000_000_000u64,
+            PALETTE_MAX_HITS,
+            mut state.search_scratch,
+        )
+        s_sink = s_sink.wrapping_add(hits.len())
+    }
+    let search_ns = std.sys.Clock.now() - t_s0
+    let _ = std.u64.black_box(s_sink)
+    let search_us_str = std.text.fmt_f64_fixed(search_ns.to_f64() / (search_iters.to_f64() * 1000.0), 1u64)
+
+    let shut_ok = shutdown_runtime(mut state)
+    if !shut_ok || state.taskbar_ctrl.modified_count() != 0u64 {
+        write_stderr_line("error: bench teardown failed")
+        return 8u8
+    }
+
+    let _ = write_stdout_line("ok: bench (cold_init_live_ms=${init_ms_str}, loupe_us_per_frame=${loupe_us_str}, poll_empty_ns=${poll_ns_str}, heartbeat_us=${hb_us_str}, probe_header_us=${probe_us_str}, full_preview_us=${preview_us_str}, header_speedup=${speedup_str}x, search_us_per_query=${search_us_str}, catalog=${cat_len}, taskbar_modified=0)")
+    0u8
+}
+
 /// Main executable entry point (`blood build bloodtoys.app.main -o bloodtoys.exe`).
 pub fn main() -> u8 {
     provide { std.Unsafe } {
@@ -615,6 +854,7 @@ pub fn main() -> u8 {
                 }
                 .SmokeSelfTest => run_smoke_self_test()
                 .NativeSelfTest => run_native_self_test()
+                .RunWinBench => run_win_bench()
                 .RunDesktop(opts) => run_desktop_app(opts)
                 .BadArgs(msg) => {
                     write_stderr_line(msg)

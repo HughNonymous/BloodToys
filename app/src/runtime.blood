@@ -20,12 +20,28 @@ priv const MAX_CONFIG_TOML_BYTES: u64 = 1_048_576u64
 /// Polling cadences (milliseconds) driven from the UI owner thread.
 priv const IDLE_TICK_MS: u64 = 33u64
 priv const ACTIVE_TICK_MS: u64 = 8u64
-priv const TASKBAR_POLL_MS: u64 = 250u64
+priv const TASKBAR_HEARTBEAT_MS: u64 = 1_500u64
 priv const WINDOW_INDEX_POLL_MS: u64 = 3_000u64
+priv const RAM_POLL_MS: u64 = 4_000u64
+priv const AOT_FALLBACK_POLL_MS: u64 = 750u64
+priv const LOUPE_STATIONARY_CAPTURE_MS: u64 = 80u64
 priv const FOLDER_WATCH_POLL_MS: u64 = 500u64
 priv const HOTKEY_RETRY_POLL_MS: u64 = 1_000u64
 priv const MAX_HOTKEY_RETRY_ATTEMPTS: u32 = 12u32
 priv const DEFAULT_USER_FOLDER_LIMIT: u64 = 250u64
+priv const RESIZER_HEADER_PROBE_BYTES: u64 = 65_536u64
+priv const RESIZER_MAX_WORKERS: u64 = 8u64
+
+/// Pure deterministic SipHash key for O(N) runtime `SecureMap` lookups (HashDoS defense).
+@budget(max_heap_allocs: 0)
+priv fn app_runtime_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x6Cu8, 0x6Fu8, 0x6Fu8,
+        0x64u8, 0x54u8, 0x6Fu8, 0x79u8,
+        0x73u8, 0x41u8, 0x70u8, 0x70u8,
+        0x52u8, 0x74u8, 0x30u8, 0x31u8,
+    ])
+}
 
 /// Minimum height (logical pt) allowed for the Command Palette window so compact calculator
 /// answers (`220 pt`) resize cleanly without clipping or extra dead space.
@@ -57,9 +73,10 @@ priv extern service AppWinHostSys {
     fn system_appearance(@ptr mut out_words: [u32], cap: u32) -> u32 = "blood_win_system_appearance"
 }
 
-/// Resolves and ownership-validates the real Win32 `HWND` for a live `ui.app.Runner` host handle.
+/// Resolves and ownership-validates the real Win32 `HWND` for a live `ui.app.Runner` host handle
+/// using a caller-cached `own_pid` (avoiding repeated `GetCurrentProcessId` calls).
 /// Returns `0` when headless, closed, invalid, or owned by another process.
-priv fn resolve_host_hwnd(host: u64) -> u64
+priv fn resolve_host_hwnd_with_pid(host: u64, own_pid: u32) -> u64
     needs { AppWinHostSys, bloodtoys.win32.Win32Sys }
 {
     if host == 0u64 || !(std.os.target() is .Windows) {
@@ -72,8 +89,8 @@ priv fn resolve_host_hwnd(host: u64) -> u64
     if hwnd == 0u64 || !bloodtoys.win32.is_window_valid(hwnd) {
         return 0u64
     }
-    let own_pid = bloodtoys.win32.Win32Sys.get_current_process_id()
-    if own_pid == 0u32 || bloodtoys.win32.get_window_pid(hwnd) != own_pid {
+    let pid = if own_pid != 0u32 { own_pid } else { bloodtoys.win32.Win32Sys.get_current_process_id() }
+    if pid == 0u32 || bloodtoys.win32.get_window_pid(hwnd) != pid {
         return 0u64
     }
     hwnd
@@ -594,19 +611,17 @@ priv fn cmp_str_ascii_ci(a: str, b: str) -> i32 {
     }
 }
 
-/// Sorts `paths` in deterministic ASCII case-insensitive order (shell sort, zero recursion).
+/// Sorts `paths` in deterministic ASCII case-insensitive order (zero-clone in-place shell sort).
 pub fn sort_paths_case_insensitive(mut paths: Vec<str>) {
     let n = paths.len()
     let gap = n / 2u64
     while gap > 0u64 {
         for i in gap..n {
-            let cur = paths[i].clone()
             let j = i
-            while j >= gap && cmp_str_ascii_ci(paths[j - gap], cur) > 0i32 {
-                paths[j] = paths[j - gap].clone()
+            while j >= gap && cmp_str_ascii_ci(paths[j - gap], paths[j]) > 0i32 {
+                paths.swap(j, j - gap)
                 j -= gap
             }
-            paths[j] = move cur
         }
         gap = gap / 2u64
     }
@@ -929,7 +944,174 @@ pub fn effective_hotkey_config(s: AppRuntime) -> bloodtoys.utilities.HotkeyConfi
     }
 }
 
-/// Complete live runtime state driving all 12 BloodToys windows and OS adapters.
+/// Decision for ColorPicker loupe capture cadence on each tick.
+@derive(Copy, Eq, Show)
+pub enum LoupeCaptureDecision {
+    SkipThrottled
+    CaptureNeeded
+}
+
+/// Snapshot of shell-affecting geometry/visibility state to detect `shell_changed` with 0 allocs.
+@derive(Copy, Eq)
+priv struct ShellSnapshot {
+    vis_bits: u32 = 0u32
+    reduce_motion: bool = false
+    zones_origin: ui.app.Point = ui.app.Point.new(0.0, 0.0)
+    zones_size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    aot_origin: ui.app.Point = ui.app.Point.new(0.0, 0.0)
+    aot_size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    loupe_origin: ui.app.Point = ui.app.Point.new(0.0, 0.0)
+    backdrop_count: u64 = 0u64
+}
+
+/// Result produced off-thread by the startup background launcher catalog indexer.
+priv struct CatalogIndexResult {
+    apps: Vec<bloodtoys.launcher.LauncherEntry> = []
+    steam_games: Vec<bloodtoys.launcher.LauncherEntry> = []
+    user_folders: Vec<bloodtoys.launcher.LauncherEntry> = []
+    cancelled: bool = false
+}
+
+/// Shared cancellation flag for the startup background catalog indexer.
+priv struct CatalogCancelFlag {
+    cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+/// Plain immutable snapshot of the 3 Windows directory env vars captured on the UI thread
+/// before spawning the background catalog indexer (avoiding non-Shareable `std.sys.Env` capture).
+priv struct CatalogEnvSnapshot {
+    appdata: Option<str> = .None
+    program_data: Option<str> = .None
+    user_profile: Option<str> = .None
+}
+
+/// Pure in-memory `std.sys.Env` layer serving only the pre-captured directory snapshot on the
+/// background catalog indexer thread.
+priv layer StaticCatalogEnv(snap: CatalogEnvSnapshot): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if std.text.eq_ignore_ascii_case(name, "APPDATA") {
+            snap.appdata.clone()
+        } else if std.text.eq_ignore_ascii_case(name, "ProgramData") {
+            snap.program_data.clone()
+        } else if std.text.eq_ignore_ascii_case(name, "USERPROFILE") {
+            snap.user_profile.clone()
+        } else {
+            .None
+        }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if std.text.eq_ignore_ascii_case(name, "APPDATA") {
+            match snap.appdata {
+                .Some(s) => .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(s)))
+                .None => .None
+            }
+        } else if std.text.eq_ignore_ascii_case(name, "ProgramData") {
+            match snap.program_data {
+                .Some(s) => .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(s)))
+                .None => .None
+            }
+        } else if std.text.eq_ignore_ascii_case(name, "USERPROFILE") {
+            match snap.user_profile {
+                .Some(s) => .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(s)))
+                .None => .None
+            }
+        } else {
+            .None
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "")
+    }
+}
+
+/// Portable payload moved into the startup background catalog indexer worker thread.
+priv linear struct CatalogWorkerArgs {
+    cancel: std.sync.Shared<CatalogCancelFlag>
+    env: CatalogEnvSnapshot
+}
+
+/// Linear thread slot stored inside `std.hot` for the startup background catalog indexer.
+priv linear enum CatalogIndexerSlot {
+    Empty
+    Active {
+        thread: std.sys.Thread<CatalogIndexResult>
+        cancel: std.sync.Shared<CatalogCancelFlag>
+    }
+}
+
+/// Non-linear handle to an in-flight background catalog indexer thread (`std.hot` slot).
+@derive(Copy, Eq, Show)
+pub struct CatalogIndexerHandle {
+    priv box_id: u64 = 0u64
+}
+
+/// Shared lock-free atomic work queue and progress counters for the parallel Image Resizer pool.
+priv struct ResizerSharedState {
+    next_idx: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    completed: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    succeeded: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    failed: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    paths: Vec<str> = []
+    out_names: Vec<str> = []
+    opts: bloodtoys.utilities.ResizeJobOptions = bloodtoys.utilities.ResizeJobOptions {}
+}
+
+/// Linear worker-pool slot stored inside `std.hot` for bounded multi-core Image Resizer jobs.
+priv linear enum ResizerPoolSlot {
+    Empty
+    Active {
+        workers: Vec<std.sys.Thread<()>>
+        shared: std.sync.Shared<ResizerSharedState>
+    }
+}
+
+/// Non-linear handle to an active parallel Image Resizer worker pool (`std.hot` slot).
+@derive(Copy, Eq, Show)
+pub struct ResizerPoolHandle {
+    priv box_id: u64 = 0u64
+    pub total: u64 = 0u64
+}
+
+/// Non-blocking poll result for an active parallel Image Resizer worker pool.
+@derive(Copy, Eq, Show)
+pub enum ResizerPoolPoll {
+    Running { completed: u64, succeeded: u64, failed: u64 }
+    Done { completed: u64, succeeded: u64, failed: u64, cancelled: bool }
+}
+
+/// Returns the effective Peek shortcut label without cloning `HotkeyConfig`.
+priv fn effective_peek_shortcut_label(s: AppRuntime) -> str {
+    if effective_hotkey_safe_test(s) && !(s.config.hotkeys.preset is .SafeTest) {
+        "Ctrl+Alt+Shift+P"
+    } else {
+        s.config.hotkeys.peek.label.clone()
+    }
+}
+
+/// Returns effective `(modifiers, vk)` for Emergency Exit without cloning `HotkeyConfig`.
+@budget(max_heap_allocs: 0)
+priv fn effective_emergency_exit_mods_vk(s: AppRuntime) -> (u32, u32) {
+    if effective_hotkey_safe_test(s) && !(s.config.hotkeys.preset is .SafeTest) {
+        (bloodtoys.utilities.MOD_SAFE_TEST, bloodtoys.utilities.VK_BACKSPACE)
+    } else {
+        (s.config.hotkeys.emergency_exit.modifiers, s.config.hotkeys.emergency_exit.vk)
+    }
+}
+
+/// Returns effective Emergency Exit label without cloning `HotkeyConfig`.
+priv fn effective_emergency_exit_label(s: AppRuntime) -> str {
+    if effective_hotkey_safe_test(s) && !(s.config.hotkeys.preset is .SafeTest) {
+        "Ctrl+Alt+Shift+Backspace"
+    } else {
+        s.config.hotkeys.emergency_exit.label.clone()
+    }
+}
+
+/// Complete live runtime state driving all 15 BloodToys windows and OS adapters.
 pub struct AppRuntime {
     pub launch_opts: LaunchOptions
     pub persisted_config: bloodtoys.utilities.BloodToysConfig
@@ -947,15 +1129,23 @@ pub struct AppRuntime {
 
     // Core & Win32 subsystems
     pub taskbar_ctrl: bloodtoys.taskbar.TaskbarController
+    pub taskbar_dirty: bool = false
+    pub last_taskbar_heartbeat: bloodtoys.win32.DesktopProbeHeartbeat = bloodtoys.win32.DesktopProbeHeartbeat {}
+    pub has_taskbar_heartbeat: bool = false
     pub aot_reg: bloodtoys.utilities.AotRegistry
     pub aot_active_hwnd: u64 = 0u64
+    priv tracked_aot_hwnd_synced: u64 = 0u64
+    priv aot_geom_dirty: bool = false
     pub aot_frame_origin: ui.app.Point = ui.app.Point.new(120.0, 120.0)
     pub aot_frame_size: ui.Size = ui.Size { w: 480.0, h: 320.0 }
     pub awake_state: bloodtoys.utilities.AwakeState
     pub awake_session: bloodtoys.win32.AwakeSession
     pub awake_session_custom_minutes: u32 = 0u32
     pub catalog: bloodtoys.launcher.LauncherCatalog
+    pub search_scratch: bloodtoys.launcher.SearchScratch
+    pub catalog_indexer: Option<CatalogIndexerHandle> = .None
     pub win_events: Option<bloodtoys.win32.WinEventListener> = .None
+    pub win_event_scratch: Vec<bloodtoys.win32.DesktopEvent> = []
     pub hotkeys: Option<bloodtoys.win32.GlobalHotkeyRegistry> = .None
     pub emergency_exit_missing: bool = false
     pub last_hotkey_retry_ms: u64 = 0u64
@@ -988,6 +1178,16 @@ pub struct AppRuntime {
     pub dragging_target: Option<bloodtoys.win32.WindowIdentity> = .None
     pub drag_overlay_active: bool = false
     pub last_snap_zone_idx: Option<u64> = .None
+    priv last_drag_cursor_x: i32 = 0i32
+    priv last_drag_cursor_y: i32 = 0i32
+    priv last_drag_ctrl: bool = false
+    priv last_drag_shift: bool = false
+    priv last_drag_valid: bool = false
+    priv last_drag_hit_mask: bloodtoys.zones.HitMask = bloodtoys.zones.HitMask {
+        mask: 0u64
+        count: 0u8
+        rect: bloodtoys.zones.Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
 
     // ColorPicker live state (per-monitor single-DPI backdrops, up to 4 displays)
     pub color_history: bloodtoys.color_peek.ColorHistory
@@ -1019,6 +1219,14 @@ pub struct AppRuntime {
     pub color_backdrop_excluded_hwnds: [u64; 4] = [0u64; 4]
     pub color_backdrop_verified_hwnds: [u64; 4] = [0u64; 4]
     pub loupe_excluded_hwnd: u64 = 0u64
+    pub loupe_session: Option<bloodtoys.win32.LoupeCaptureSession> = .None
+    pub loupe_bgra: Vec<u8> = []
+    pub prev_loupe_bgra: Vec<u8> = []
+    pub loupe_has_prev: bool = false
+    pub loupe_prev_cursor_x: i32 = 0i32
+    pub loupe_prev_cursor_y: i32 = 0i32
+    pub loupe_prev_cell_px: u32 = 0u32
+    pub loupe_last_capture_ms: u64 = 0u64
     pub loupe_rgba: Vec<u8> = []
     pub loupe_tex_w: u32 = 0u32
     pub loupe_tex_h: u32 = 0u32
@@ -1030,6 +1238,7 @@ pub struct AppRuntime {
     pub loupe_prev_enter: bool = false
     pub loupe_prev_escape: bool = false
     pub color_copy_clear_ticks: u32 = 0u32
+    priv color_copy_clear_accum_ms: u64 = 0u64
 
     // Peek live state
     pub peek_siblings: Vec<str> = []
@@ -1044,13 +1253,28 @@ pub struct AppRuntime {
     pub last_rename_undo_dir: str = ""
     pub resizer_paths: Vec<str> = []
     pub resizer_job: Option<ResizerJobSnapshot> = .None
+    pub resizer_pool: Option<ResizerPoolHandle> = .None
+    pub resizer_pool_cancelling: bool = false
     pub resizer_cancel_requested: bool = false
     pub active_picker: Option<ActivePickerState> = .None
 
-    // Tick & runner synchronization
+    // Tick, dirty-invalidation, generation gates, and runner synchronization
+    pub dirty_windows_mask: u32 = 0u32
+    pub shell_changed: bool = false
+    pub hub_mirror_dirty: bool = false
+    priv config_gen: u64 = 1u64
+    priv synced_config_gen: u64 = 1u64
+    priv taskbar_rules_gen: u64 = 1u64
+    priv synced_taskbar_rules_gen: u64 = 1u64
+    priv hotkeys_gen: u64 = 1u64
+    priv synced_hotkeys_gen: u64 = 1u64
+    priv synced_acrylic_mask: u32 = 0xFFFF_FFFFu32
+    priv last_shell_snapshot: ShellSnapshot = ShellSnapshot {}
     pub last_tick_ms: u64 = 0u64
     pub last_taskbar_ms: u64 = 0u64
     pub last_window_index_ms: u64 = 0u64
+    pub last_ram_poll_ms: u64 = 0u64
+    pub last_aot_sync_ms: u64 = 0u64
     pub last_folder_poll_ms: u64 = 0u64
     pub tick_count: u64 = 0u64
 
@@ -1070,6 +1294,11 @@ pub struct AppRuntime {
     pub hub_w: f32 = 1180.0
     pub hub_h: f32 = 760.0
     pub last_palette_h: f32 = 0.0
+    priv cached_own_pid: u32 = 0u32
+    priv cached_host_handles: [u64; 15] = [0u64; 15]
+    priv cached_win_hwnds: [u64; 15] = [0u64; 15]
+    priv titlebar_dirty_mask: u32 = 0x7FFFu32
+    priv hub_titlebar_search_id: ui.Id
     pub glass_attempted: [bool; 15] = [false; 15]
     pub glass_applied: [bool; 15] = [false; 15]
     pub window_vp_w: [f32; 15] = [0.0; 15]
@@ -1197,7 +1426,7 @@ pub fn AppRuntime.new_offline(opts: LaunchOptions) -> AppRuntime {
         scale_milli
     }
 
-    AppRuntime {
+    let rt = AppRuntime {
         launch_opts: opts.clone()
         persisted_config
         config
@@ -1209,6 +1438,7 @@ pub fn AppRuntime.new_offline(opts: LaunchOptions) -> AppRuntime {
         awake_state
         awake_session: bloodtoys.win32.AwakeSession { owner_thread_id: 0u32 }
         catalog
+        search_scratch: bloodtoys.launcher.SearchScratch.new()
         active_monitor_bounds: default_monitor
         active_work_area: default_work
         zones_overlay_origin: ui.app.Point.new(0.0, 0.0)
@@ -1220,6 +1450,7 @@ pub fn AppRuntime.new_offline(opts: LaunchOptions) -> AppRuntime {
         color_history
         vis_hub: !background_mode && opts.peek_path.is_none()
         vis_peek: opts.peek_path.is_some()
+        hub_titlebar_search_id: scoped_hub_titlebar_search_id()
         window_vp_w: [
             1180.0,
             PALETTE_PANEL_W,
@@ -1248,6 +1479,102 @@ pub fn AppRuntime.new_offline(opts: LaunchOptions) -> AppRuntime {
         power_rename
         resizer
         awake
+    }
+    rt.last_shell_snapshot = current_shell_snapshot(rt)
+    rt
+}
+
+/// Marks a single window dirty so the outer runner loop calls `r.invalidate(wid)` ONLY for
+/// mutated windows (0 redraws/s while idle).
+@budget(max_heap_allocs: 0)
+pub fn mark_window_dirty(mut s: AppRuntime, wid: WinId) {
+    s.dirty_windows_mask = s.dirty_windows_mask | (1u32 << wid.index().to_u32())
+}
+
+/// Returns `true` when `wid`'s dirty bit is currently set in `s.dirty_windows_mask`.
+@budget(max_heap_allocs: 0)
+pub fn is_window_dirty(s: AppRuntime, wid: WinId) -> bool {
+    (s.dirty_windows_mask & (1u32 << wid.index().to_u32())) != 0u32
+}
+
+/// Atomically takes and clears `s.dirty_windows_mask`.
+@budget(max_heap_allocs: 0)
+pub fn take_dirty_windows_mask(mut s: AppRuntime) -> u32 {
+    let m = s.dirty_windows_mask
+    s.dirty_windows_mask = 0u32
+    m
+}
+
+/// Marks shell layout/visibility changed so the outer runner loop wakes immediately.
+@budget(max_heap_allocs: 0)
+pub fn mark_shell_changed(mut s: AppRuntime) {
+    s.shell_changed = true
+}
+
+/// Marks persisted/active configuration changed so generation-gated Hub mirrors refresh once.
+@budget(max_heap_allocs: 0)
+priv fn bump_config_gen(mut s: AppRuntime) {
+    s.config_gen = s.config_gen.wrapping_add(1u64)
+    s.hub_mirror_dirty = true
+}
+
+/// Marks taskbar rules changed so generation-gated Hub rule rows refresh once and Live ticks run.
+@budget(max_heap_allocs: 0)
+priv fn bump_taskbar_rules_gen(mut s: AppRuntime) {
+    s.taskbar_rules_gen = s.taskbar_rules_gen.wrapping_add(1u64)
+    s.taskbar_dirty = true
+    s.hub_mirror_dirty = true
+}
+
+/// Marks hotkeys changed so generation-gated Hub shortcut mirrors refresh once.
+@budget(max_heap_allocs: 0)
+priv fn bump_hotkeys_gen(mut s: AppRuntime) {
+    s.hotkeys_gen = s.hotkeys_gen.wrapping_add(1u64)
+    s.hub_mirror_dirty = true
+}
+
+/// Captures a 0-alloc snapshot of all shell-visible window flags and overlay bounds.
+@budget(max_heap_allocs: 0)
+priv fn current_shell_snapshot(s: AppRuntime) -> ShellSnapshot {
+    let bits: u32 = 0u32
+    if s.vis_hub { bits = bits | (1u32 << 0u32) }
+    if s.vis_palette { bits = bits | (1u32 << 1u32) }
+    if s.vis_zones_overlay { bits = bits | (1u32 << 2u32) }
+    if s.vis_zone_editor { bits = bits | (1u32 << 3u32) }
+    if s.vis_aot_frame { bits = bits | (1u32 << 4u32) }
+    if s.vis_color_loupe { bits = bits | (1u32 << 5u32) }
+    if s.vis_color_inspector { bits = bits | (1u32 << 6u32) }
+    if s.vis_peek { bits = bits | (1u32 << 7u32) }
+    if s.vis_power_rename { bits = bits | (1u32 << 8u32) }
+    if s.vis_resizer { bits = bits | (1u32 << 9u32) }
+    if s.vis_awake { bits = bits | (1u32 << 10u32) }
+    if s.vis_color_backdrops[0u64] { bits = bits | (1u32 << 11u32) }
+    if s.vis_color_backdrops[1u64] { bits = bits | (1u32 << 12u32) }
+    if s.vis_color_backdrops[2u64] { bits = bits | (1u32 << 13u32) }
+    if s.vis_color_backdrops[3u64] { bits = bits | (1u32 << 14u32) }
+    ShellSnapshot {
+        vis_bits: bits
+        reduce_motion: s.reduce_motion
+        zones_origin: s.zones_overlay_origin
+        zones_size: s.zones_overlay_size
+        aot_origin: s.aot_frame_origin
+        aot_size: s.aot_frame_size
+        loupe_origin: s.loupe_origin
+        backdrop_count: s.color_backdrop_count
+    }
+}
+
+/// Checks whether shell visibility or overlay geometry changed since the previous turn,
+/// updating `s.last_shell_snapshot` and `s.shell_changed`.
+@budget(max_heap_allocs: 0)
+pub fn detect_shell_changes(mut s: AppRuntime) -> bool {
+    let next = current_shell_snapshot(s)
+    if next != s.last_shell_snapshot {
+        s.last_shell_snapshot = next
+        s.shell_changed = true
+        true
+    } else {
+        s.shell_changed
     }
 }
 
@@ -1365,29 +1692,91 @@ pub fn hit_test_active_zones_overlay(
     )
 }
 
-/// Synchronizes `HubViewState` mirrors from the authoritative `AppRuntime` fields without
-/// clobbering monitor-specific AlwaysOnTop DPI scaling or losing Awake expiry segment resets.
-/// Mirrors the active layout's own `spacing`, `show_spacing`, and `sensitivity_radius` into
-/// `s.hub.config.zones` for Hub display without mutating persisted global defaults.
-priv fn sync_hub_mirrors(mut s: AppRuntime) {
-    s.hub.config = s.config.clone()
-    s.hub.config.zones.spacing = active_zone_spacing(s)
-    s.hub.config.zones.show_spacing = active_zone_show_spacing(s)
-    s.hub.config.zones.sensitivity_radius = active_zone_sensitivity_radius(s)
-    s.hub.taskbar_live_mode = !s.quitting && bloodtoys.win32.allows_live_taskbar(s.safety_mode)
-    s.hub.taskbar_style_idx = taskbar_style_to_index(s.config.taskbar.default_style)
-    s.hub.taskbar_modified_count = s.taskbar_ctrl.modified_count()
-    s.hub.taskbar_rule_rows = taskbar_rule_displays(s.taskbar_ctrl.rules)
-    s.hub.close_action_label = if should_quit_on_hub_close(s) { "Quit" } else { "Hide" }
-    let eff_hk = effective_hotkey_config(s)
-    s.hub.peek_shortcut = eff_hk.peek.label.clone()
-    s.hub.indexed_item_count = s.catalog.len().to_u32()
-    s.hub.pinned_count = s.aot_reg.len().to_u32()
-    s.hub.awake_keep_screen = s.awake_state.keep_screen_on
-    s.hub.awake_mode_idx = match s.awake_state.mode {
+/// Generation-gated mirror synchronization used on periodic background ticks:
+/// does ZERO `config`, `HotkeyConfig`, or `taskbar_rule_rows` clones when idle and sets
+/// `dirty_windows_mask` ONLY for windows whose displayed state actually changed!
+priv fn sync_hub_mirrors_incremental(mut s: AppRuntime, force_full: bool) {
+    let hub_dirty = false
+    let awake_dirty = false
+    let aot_dirty = false
+
+    if force_full || s.synced_config_gen != s.config_gen {
+        s.hub.config = s.config.clone()
+        s.synced_config_gen = s.config_gen
+        hub_dirty = true
+    }
+
+    let z_spacing = active_zone_spacing(s)
+    if s.hub.config.zones.spacing != z_spacing {
+        s.hub.config.zones.spacing = z_spacing
+        hub_dirty = true
+    }
+    let z_show = active_zone_show_spacing(s)
+    if s.hub.config.zones.show_spacing != z_show {
+        s.hub.config.zones.show_spacing = z_show
+        hub_dirty = true
+    }
+    let z_sens = active_zone_sensitivity_radius(s)
+    if s.hub.config.zones.sensitivity_radius != z_sens {
+        s.hub.config.zones.sensitivity_radius = z_sens
+        hub_dirty = true
+    }
+
+    let next_live = !s.quitting && bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+    if s.hub.taskbar_live_mode != next_live {
+        s.hub.taskbar_live_mode = next_live
+        hub_dirty = true
+    }
+    let next_style_idx = taskbar_style_to_index(s.config.taskbar.default_style)
+    if s.hub.taskbar_style_idx != next_style_idx {
+        s.hub.taskbar_style_idx = next_style_idx
+        hub_dirty = true
+    }
+    let next_mod_count = s.taskbar_ctrl.modified_count()
+    if s.hub.taskbar_modified_count != next_mod_count {
+        s.hub.taskbar_modified_count = next_mod_count
+        hub_dirty = true
+    }
+    if force_full || s.synced_taskbar_rules_gen != s.taskbar_rules_gen {
+        s.hub.taskbar_rule_rows = taskbar_rule_displays(s.taskbar_ctrl.rules)
+        s.synced_taskbar_rules_gen = s.taskbar_rules_gen
+        hub_dirty = true
+    }
+    let next_close_lbl = if should_quit_on_hub_close(s) { "Quit" } else { "Hide" }
+    if s.hub.close_action_label != next_close_lbl {
+        s.hub.close_action_label = next_close_lbl
+        hub_dirty = true
+    }
+    if force_full || s.synced_hotkeys_gen != s.hotkeys_gen {
+        let next_peek_sc = effective_peek_shortcut_label(s)
+        if s.hub.peek_shortcut != next_peek_sc {
+            s.hub.peek_shortcut = move next_peek_sc
+            hub_dirty = true
+        }
+        s.synced_hotkeys_gen = s.hotkeys_gen
+    }
+    let next_idx_cnt = s.catalog.len().to_u32()
+    if s.hub.indexed_item_count != next_idx_cnt {
+        s.hub.indexed_item_count = next_idx_cnt
+        hub_dirty = true
+    }
+    let next_pinned = s.aot_reg.len().to_u32()
+    if s.hub.pinned_count != next_pinned {
+        s.hub.pinned_count = next_pinned
+        hub_dirty = true
+    }
+    if s.hub.awake_keep_screen != s.awake_state.keep_screen_on {
+        s.hub.awake_keep_screen = s.awake_state.keep_screen_on
+        hub_dirty = true
+    }
+    let next_awake_mode_idx = match s.awake_state.mode {
         .Off => 0u64
         .Indefinite => 1u64
         .Timed { .. } | .ExpireAt { .. } => 2u64
+    }
+    if s.hub.awake_mode_idx != next_awake_mode_idx {
+        s.hub.awake_mode_idx = next_awake_mode_idx
+        hub_dirty = true
     }
     if !s.awake_state.is_active() || !(s.awake_state.mode is .Timed { .. } | .ExpireAt { .. }) {
         s.awake_session_custom_minutes = 0u32
@@ -1397,26 +1786,71 @@ priv fn sync_hub_mirrors(mut s: AppRuntime) {
     } else {
         0u32
     }
-    s.hub.awake_custom_minutes = custom_mins
-    s.awake.custom_minutes = custom_mins
-    if !s.awake_state.is_active() {
-        s.awake.selected_mode = 0u64
+    if s.hub.awake_custom_minutes != custom_mins {
+        s.hub.awake_custom_minutes = custom_mins
+        hub_dirty = true
+    }
+    if s.awake.custom_minutes != custom_mins {
+        s.awake.custom_minutes = custom_mins
+        awake_dirty = true
+    }
+    let next_awake_sel = if !s.awake_state.is_active() {
+        0u64
     } else if custom_mins > 0u32 {
-        s.awake.selected_mode = AWAKE_CUSTOM_MODE
+        AWAKE_CUSTOM_MODE
+    } else {
+        s.awake.selected_mode
     }
-    if s.awake_state.remaining_ms(s.awake.now_epoch_ms).is_none() {
+    if s.awake.selected_mode != next_awake_sel {
+        s.awake.selected_mode = next_awake_sel
+        awake_dirty = true
+    }
+    if s.awake_state.remaining_ms(s.awake.now_epoch_ms).is_none() && !s.awake.until_display.is_empty() {
         s.awake.until_display = ""
+        awake_dirty = true
     }
-    s.awake.awake = s.awake_state
+    if s.awake.awake != s.awake_state {
+        s.awake.awake = s.awake_state
+        awake_dirty = true
+    }
     let aot_scale = if s.aot_frame.scale_milli >= 500u32 { s.aot_frame.scale_milli } else { s.scale_milli }
-    s.aot_frame.thickness_pt = px_to_pt(s.config.aot.frame_thickness_px, aot_scale)
-    s.aot_frame.round_corners = s.config.aot.round_corners
-    s.aot_frame.accent_rgba = if s.config.aot.use_accent_color {
+    let next_aot_thick = px_to_pt(s.config.aot.frame_thickness_px, aot_scale)
+    if s.aot_frame.thickness_pt != next_aot_thick {
+        s.aot_frame.thickness_pt = next_aot_thick
+        aot_dirty = true
+    }
+    if s.aot_frame.round_corners != s.config.aot.round_corners {
+        s.aot_frame.round_corners = s.config.aot.round_corners
+        aot_dirty = true
+    }
+    let next_aot_accent = if s.config.aot.use_accent_color {
         s.system_accent_rgba
     } else {
         s.config.aot.custom_color_rgba
     }
+    if s.aot_frame.accent_rgba != next_aot_accent {
+        s.aot_frame.accent_rgba = next_aot_accent
+        aot_dirty = true
+    }
     sync_panel_acrylic(mut s)
+    s.hub_mirror_dirty = false
+    if hub_dirty && s.vis_hub {
+        mark_window_dirty(mut s, .Hub)
+    }
+    if awake_dirty && s.vis_awake {
+        mark_window_dirty(mut s, .Awake)
+    }
+    if aot_dirty && s.vis_aot_frame {
+        mark_window_dirty(mut s, .AotFrame)
+    }
+}
+
+/// Synchronizes `HubViewState` mirrors from the authoritative `AppRuntime` fields without
+/// clobbering monitor-specific AlwaysOnTop DPI scaling or losing Awake expiry segment resets.
+/// Mirrors the active layout's own `spacing`, `show_spacing`, and `sensitivity_radius` into
+/// `s.hub.config.zones` for Hub display without mutating persisted global defaults.
+priv fn sync_hub_mirrors(mut s: AppRuntime) {
+    sync_hub_mirrors_incremental(mut s, true)
 }
 
 /// Whether the panel in window `id` may let its backdrop through. A window that has not asked for
@@ -1427,16 +1861,41 @@ priv fn panel_acrylic(s: AppRuntime, id: WinId) -> bool {
     s.acrylic_enabled && (!s.glass_attempted[idx] || s.glass_applied[idx])
 }
 
-/// Mirrors `panel_acrylic` into every glass panel. Without a backdrop a panel fills itself in, so
-/// its text never sits on the bare desktop.
+/// Computes a bitmask of the effective acrylic state for all 7 glass panels (0 allocs).
+@budget(max_heap_allocs: 0)
+priv fn current_panel_acrylic_mask(s: AppRuntime) -> u32 {
+    let m: u32 = 0u32
+    if panel_acrylic(s, .Palette) { m = m | (1u32 << 0u32) }
+    if panel_acrylic(s, .ZoneEditor) { m = m | (1u32 << 1u32) }
+    if panel_acrylic(s, .ColorInspector) { m = m | (1u32 << 2u32) }
+    if panel_acrylic(s, .Peek) { m = m | (1u32 << 3u32) }
+    if panel_acrylic(s, .PowerRename) { m = m | (1u32 << 4u32) }
+    if panel_acrylic(s, .ImageResizer) { m = m | (1u32 << 5u32) }
+    if panel_acrylic(s, .Awake) { m = m | (1u32 << 6u32) }
+    m
+}
+
+/// Mirrors `panel_acrylic` into every glass panel only when the acrylic bitmask actually changed.
 priv fn sync_panel_acrylic(mut s: AppRuntime) {
-    s.palette.acrylic = panel_acrylic(s, .Palette)
-    s.zone_editor.acrylic = panel_acrylic(s, .ZoneEditor)
-    s.color_inspector.acrylic = panel_acrylic(s, .ColorInspector)
-    s.peek.acrylic = panel_acrylic(s, .Peek)
-    s.power_rename.acrylic = panel_acrylic(s, .PowerRename)
-    s.resizer.acrylic = panel_acrylic(s, .ImageResizer)
-    s.awake.acrylic = panel_acrylic(s, .Awake)
+    let next_mask = current_panel_acrylic_mask(s)
+    if next_mask == s.synced_acrylic_mask {
+        return
+    }
+    s.synced_acrylic_mask = next_mask
+    let pal = (next_mask & (1u32 << 0u32)) != 0u32
+    if s.palette.acrylic != pal { s.palette.acrylic = pal; if s.vis_palette { mark_window_dirty(mut s, .Palette) } }
+    let ze = (next_mask & (1u32 << 1u32)) != 0u32
+    if s.zone_editor.acrylic != ze { s.zone_editor.acrylic = ze; if s.vis_zone_editor { mark_window_dirty(mut s, .ZoneEditor) } }
+    let ci = (next_mask & (1u32 << 2u32)) != 0u32
+    if s.color_inspector.acrylic != ci { s.color_inspector.acrylic = ci; if s.vis_color_inspector { mark_window_dirty(mut s, .ColorInspector) } }
+    let pk = (next_mask & (1u32 << 3u32)) != 0u32
+    if s.peek.acrylic != pk { s.peek.acrylic = pk; if s.vis_peek { mark_window_dirty(mut s, .Peek) } }
+    let pr = (next_mask & (1u32 << 4u32)) != 0u32
+    if s.power_rename.acrylic != pr { s.power_rename.acrylic = pr; if s.vis_power_rename { mark_window_dirty(mut s, .PowerRename) } }
+    let rs = (next_mask & (1u32 << 5u32)) != 0u32
+    if s.resizer.acrylic != rs { s.resizer.acrylic = rs; if s.vis_resizer { mark_window_dirty(mut s, .ImageResizer) } }
+    let aw = (next_mask & (1u32 << 6u32)) != 0u32
+    if s.awake.acrylic != aw { s.awake.acrylic = aw; if s.vis_awake { mark_window_dirty(mut s, .Awake) } }
 }
 
 /// Pure updater for `s.awake.until_display` from the active Awake countdown and local `(h, m, s)`.
@@ -1445,17 +1904,21 @@ pub fn sync_awake_until_display_with(
     mut s: AppRuntime,
     local_hms: Option<(u32, u32, u32)>,
 ) {
-    match s.awake_state.remaining_ms(s.awake.now_epoch_ms) {
+    let next_until: str = match s.awake_state.remaining_ms(s.awake.now_epoch_ms) {
         .Some(rem_ms) => {
             if local_hms is .Some((h, m, sec)) {
                 let rem_secs = if rem_ms == 0u64 { 0u64 } else { (rem_ms + 999u64) / 1000u64 }
-                s.awake.until_display = bloodtoys.utilities.format_awake_until_local(rem_secs, h, m, sec)
+                bloodtoys.utilities.format_awake_until_local(rem_secs, h, m, sec)
             } else {
-                s.awake.until_display = ""
+                ""
             }
         }
-        .None => {
-            s.awake.until_display = ""
+        .None => ""
+    }
+    if s.awake.until_display != next_until {
+        s.awake.until_display = move next_until
+        if s.vis_awake {
+            mark_window_dirty(mut s, .Awake)
         }
     }
 }
@@ -1463,9 +1926,17 @@ pub fn sync_awake_until_display_with(
 /// Refreshes `s.awake.until_display` from Windows `GetLocalTime` when Awake is counting down,
 /// and clears it when Awake is Off or Indefinite.
 priv fn sync_awake_until_display_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
-    let local_hms: Option<(u32, u32, u32)> = if (std.os.target() is .Windows)
-        && s.awake_state.remaining_ms(s.awake.now_epoch_ms).is_some()
-    {
+    let has_rem = s.awake_state.remaining_ms(s.awake.now_epoch_ms).is_some()
+    if !has_rem {
+        if !s.awake.until_display.is_empty() {
+            s.awake.until_display = ""
+            if s.vis_awake {
+                mark_window_dirty(mut s, .Awake)
+            }
+        }
+        return
+    }
+    let local_hms: Option<(u32, u32, u32)> = if std.os.target() is .Windows {
         .Some(bloodtoys.win32.get_local_time_hms())
     } else {
         .None
@@ -1473,7 +1944,8 @@ priv fn sync_awake_until_display_live(mut s: AppRuntime) needs { bloodtoys.win32
     sync_awake_until_display_with(mut s, local_hms)
 }
 
-/// Refreshes `s.zones_overlay` for `mon` (mixed-DPI work area, logical origin, and scale).
+/// Refreshes `s.zones_overlay` for `mon` (mixed-DPI work area, logical origin, and scale)
+/// reusing `s.zones_overlay.zones` via `resolve_zones_into` (0 allocs on monitor switch).
 priv fn refresh_zones_overlay_for_monitor(
     mut s: AppRuntime,
     mon: bloodtoys.win32.MonitorWorkArea,
@@ -1483,10 +1955,26 @@ priv fn refresh_zones_overlay_for_monitor(
     } else {
         bloodtoys.zones.default_layout()
     }
-    s.zones_overlay = new_zones_overlay(layout, mon.work_area, mon.scale_milli)
+    bloodtoys.zones.resolve_zones_into(layout, mon.work_area, mut s.zones_overlay.zones)
+    if s.zones_overlay.layout_name != layout.name {
+        s.zones_overlay.layout_name = layout.name.clone()
+    }
+    s.zones_overlay.work_area = mon.work_area
+    s.zones_overlay.scale_milli = mon.scale_milli
+    s.zones_overlay.selection = .None
     s.zones_overlay_origin = phys_point_on_monitor_to_logical(mon, mon.work_area.x, mon.work_area.y)
     s.zones_overlay_size = phys_size_on_monitor_to_logical(mon, mon.work_area.w, mon.work_area.h)
     s.zones_overlay_monitor_id = mon.monitor_id
+    s.last_drag_hit_mask = bloodtoys.zones.HitMask {
+        mask: 0u64
+        count: 0u8
+        rect: bloodtoys.zones.Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
+    s.last_drag_valid = false
+    if s.vis_zones_overlay {
+        mark_window_dirty(mut s, .ZonesOverlay)
+        mark_shell_changed(mut s)
+    }
 }
 
 /// Refreshes `s.zones_overlay` from the currently selected preset and primary/active monitor.
@@ -1497,10 +1985,20 @@ priv fn refresh_active_zones_overlay(mut s: AppRuntime) {
 
 /// Cancels any active window drag and hides the FancyZones overlay cleanly.
 pub fn cancel_active_drag(mut s: AppRuntime) {
+    let was_vis = s.vis_zones_overlay
     s.dragging_target = .None
     s.drag_overlay_active = false
     s.vis_zones_overlay = false
     s.zones_overlay.selection = .None
+    s.last_drag_valid = false
+    s.last_drag_hit_mask = bloodtoys.zones.HitMask {
+        mask: 0u64
+        count: 0u8
+        rect: bloodtoys.zones.Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
+    if was_vis {
+        mark_shell_changed(mut s)
+    }
 }
 
 /// Synchronizes user-editable non-CLI-overridden sections from `s.config` into `s.persisted_config`
@@ -1570,10 +2068,12 @@ priv fn apply_zones_config_to_presets(mut s: AppRuntime) {
 pub fn apply_config_diff(mut s: AppRuntime, new_cfg: bloodtoys.utilities.BloodToysConfig) {
     let diff = bloodtoys.utilities.diff_configs(s.config, new_cfg)
     s.config = new_cfg.clone()
+    bump_config_gen(mut s)
     if diff.taskbar_changed {
         let rules = taskbar_rules_from_config(s.config.taskbar)
         s.config.taskbar.apply_taskbar_rules(rules)
         s.taskbar_ctrl.set_rules(move rules)
+        bump_taskbar_rules_gen(mut s)
     }
     if diff.zones_changed {
         apply_zones_config_to_presets(mut s)
@@ -1588,10 +2088,12 @@ pub fn apply_config_diff(mut s: AppRuntime, new_cfg: bloodtoys.utilities.BloodTo
         s.color_inspector.history.set_capacity(s.config.color_picker.history_limit.to_u64())
         if s.color_picker_active {
             s.vis_color_loupe = s.config.color_picker.show_loupe
+            mark_shell_changed(mut s)
         }
     }
     if diff.hotkeys_changed || diff.modules_changed {
         s.needs_hotkeys_rebind = true
+        bump_hotkeys_gen(mut s)
     }
     sync_hub_mirrors(mut s)
 }
@@ -1969,6 +2471,7 @@ pub fn reconcile_module_effects(mut s: AppRuntime) -> bool
         }
         if s.aot_reg.is_empty() {
             s.aot_active_hwnd = 0u64
+            sync_tracked_aot_hwnd_if_changed(mut s)
         }
         s.vis_aot_frame = false
     }
@@ -1983,6 +2486,7 @@ pub fn reconcile_module_effects(mut s: AppRuntime) -> bool
         s.vis_color_loupe = false
         reset_color_backdrops(mut s)
         s.loupe_capture_valid = false
+        close_loupe_session_live(mut s)
         s.vis_color_inspector = false
     }
     if !s.config.modules.launcher {
@@ -1997,6 +2501,9 @@ pub fn reconcile_module_effects(mut s: AppRuntime) -> bool
     }
     if !s.config.modules.image_resizer {
         s.vis_resizer = false
+        if s.resizer_pool.is_some() {
+            cancel_resizer_pool_live(mut s)
+        }
         if s.resizer.run is .Some(_) || s.resizer_job is .Some(_) {
             apply_resizer_msg_pure(mut s, .CancelResize)
         }
@@ -2025,9 +2532,11 @@ pub fn should_retain_win_event_listener(status: WinEventRetentionStatus) -> bool
     status.is_active || !status.teardown_published
 }
 
-/// Initializes a live Windows runtime: reads `%LOCALAPPDATA%\BloodToys\config.toml` (never touching
-/// PowerToys/TranslucentTB files), enumerates monitors/windows, populates the launcher catalog,
-/// binds `AwakeSession` on the UI owner thread, and installs non-blocking WinEvent hooks.
+/// Initializes a live Windows runtime for instant (<15 ms) time-to-first-Hub-frame:
+/// reads `%LOCALAPPDATA%\BloodToys\config.toml` (never touching PowerToys/TranslucentTB files),
+/// queries appearance/monitors/Hz/RAM, binds `AwakeSession`, reconciles disabled modules,
+/// installs non-blocking WinEvent hooks, and leaves `catalog` seeded with `default_actions()`
+/// while Start Menu / Steam / user folders load asynchronously via `spawn_catalog_indexer_live`.
 pub fn AppRuntime.init_live(opts: LaunchOptions) -> AppRuntime
     needs {
         std.sys.Env,
@@ -2039,20 +2548,19 @@ pub fn AppRuntime.init_live(opts: LaunchOptions) -> AppRuntime
     }
 {
     let s = AppRuntime.new_offline(opts)
+    if std.os.target() is .Windows {
+        s.cached_own_pid = bloodtoys.win32.Win32Sys.get_current_process_id()
+    }
     let (cfg_path, cfg_display) = resolve_config_path()
     s.config_path = move cfg_path
     s.hub.config_path_display = move cfg_display
 
-    // Load user BloodToys TOML config if it exists; preserve CLI launch overrides separately
-    // from `persisted_config` so Save TOML never clobbers saved hotkeys.
+    // Load user BloodToys TOML config directly without a redundant Fs.exists probe; preserve
+    // CLI launch overrides separately from `persisted_config` so Save TOML never clobbers hotkeys.
     if !s.config_path.is_empty() {
         let raw_opt: Option<str> = try {
-            if std.sys.Fs.exists(s.config_path)? {
-                let bytes = std.sys.Fs.read_regular_bounded(s.config_path, MAX_CONFIG_TOML_BYTES)?
-                .Some(std.text.from_utf8_lossy(bytes.view_of()))
-            } else {
-                .None
-            }
+            let bytes = std.sys.Fs.read_regular_bounded(s.config_path, MAX_CONFIG_TOML_BYTES)?
+            .Some(std.text.from_utf8_lossy(bytes.view_of()))
         } catch {
             std.sys.IoError { .. } => .None
         }
@@ -2111,9 +2619,6 @@ pub fn AppRuntime.init_live(opts: LaunchOptions) -> AppRuntime
     // Enforce module disablement immediately (e.g. if TOML disabled Taskbar while --live-taskbar was passed).
     let _ = reconcile_module_effects(mut s)
 
-    // Populate live launcher catalog (defaults + Start Menu + Steam + Windows + user folders).
-    populate_live_catalog(mut s)
-
     // Install non-blocking out-of-context WinEvent listener on the UI owner thread.
     // Retain whenever active OR teardown/guard publication has not yet succeeded so shutdown retries!
     let listener = bloodtoys.win32.WinEventListener.install()
@@ -2128,8 +2633,11 @@ pub fn AppRuntime.init_live(opts: LaunchOptions) -> AppRuntime
     s.last_tick_ms = now
     s.last_taskbar_ms = now
     s.last_window_index_ms = now
+    s.last_ram_poll_ms = now
+    s.last_aot_sync_ms = now
     s.last_folder_poll_ms = now
     s.awake.now_epoch_ms = wall_epoch_ms()
+    s.taskbar_dirty = bloodtoys.win32.allows_live_taskbar(s.safety_mode)
 
     // Open requested --peek <file> immediately if provided (Peek always opens with a clean error
     // state when reading fails, unless Peek itself is disabled in config.toml).
@@ -2146,11 +2654,14 @@ pub fn AppRuntime.init_live(opts: LaunchOptions) -> AppRuntime
     sync_scale_milli(mut s, s.scale_milli)
     sync_awake_until_display_live(mut s)
     sync_hub_mirrors(mut s)
+    s.last_shell_snapshot = current_shell_snapshot(s)
+    s.dirty_windows_mask = 0u32
+    s.shell_changed = false
     s
 }
 
-/// Populates `s.catalog` from built-in actions, Start Menu apps, Steam games, open windows,
-/// and up to 250 user folder items.
+/// Synchronously populates `s.catalog` from built-in actions, Start Menu apps, Steam games,
+/// open windows, and up to 250 user folder items (used by `--smoke`, `--bench`, and fallback).
 priv fn populate_live_catalog(mut s: AppRuntime)
     needs { std.sys.Env, std.sys.Fs, bloodtoys.win32.Win32Sys }
 {
@@ -2161,7 +2672,224 @@ priv fn populate_live_catalog(mut s: AppRuntime)
     s.catalog.replace_kind(.Window, bloodtoys.win32.window_summaries_to_launcher_entries(wins.view_of()))
     s.catalog.replace_kind(.FileFolder, bloodtoys.win32.index_user_folders(DEFAULT_USER_FOLDER_LIMIT))
     s.hub.indexed_item_count = s.catalog.len().to_u32()
-    refresh_palette_search(mut s, s.palette.query.clone(), 0u64)
+    if s.vis_hub {
+        mark_window_dirty(mut s, .Hub)
+    }
+    if s.vis_palette {
+        refresh_palette_search(mut s, s.palette.query.clone(), 0u64)
+    }
+}
+
+/// Worker entry point running Start Menu, Steam manifest, and user folder indexing off the UI thread.
+/// Uses `StaticCatalogEnv` over the UI-thread-captured snapshot so no non-Shareable `Env` is captured.
+priv fn run_catalog_indexer_worker(move args: CatalogWorkerArgs) -> CatalogIndexResult
+    needs { std.sys.Fs, bloodtoys.win32.Win32Sys }
+{
+    let CatalogWorkerArgs { cancel, env } = move args
+    defer std.sync.Shared.release(move cancel)
+    if std.sync.Shared.with(cancel, |f| f.cancelled.load(std.sync.Ordering.Acquire)) {
+        return CatalogIndexResult { cancelled: true }
+    }
+    provide { std.sys.Env = StaticCatalogEnv(env) } {
+        let apps = bloodtoys.win32.index_start_menu_apps()
+        if std.sync.Shared.with(cancel, |f| f.cancelled.load(std.sync.Ordering.Acquire)) {
+            return CatalogIndexResult { cancelled: true }
+        }
+        let steam_games = bloodtoys.win32.index_steam_games()
+        if std.sync.Shared.with(cancel, |f| f.cancelled.load(std.sync.Ordering.Acquire)) {
+            return CatalogIndexResult { cancelled: true }
+        }
+        let user_folders = bloodtoys.win32.index_user_folders(DEFAULT_USER_FOLDER_LIMIT)
+        CatalogIndexResult {
+            apps: move apps
+            steam_games: move steam_games
+            user_folders: move user_folders
+            cancelled: false
+        }
+    }
+}
+
+/// Spawns the startup background catalog indexer thread inside a `std.hot` slot (following the
+/// `dialogs_win.blood` pattern). Falls back cleanly to `populate_live_catalog` on spawn failure.
+priv fn spawn_catalog_indexer_live(mut s: AppRuntime)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Threads, bloodtoys.win32.Win32Sys }
+{
+    if s.catalog_indexer.is_some() || s.quitting || s.quit_requested {
+        return
+    }
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    let env_snap = CatalogEnvSnapshot {
+        appdata: std.sys.Env.var("APPDATA")
+        program_data: std.sys.Env.var("ProgramData")
+        user_profile: std.sys.Env.var("USERPROFILE")
+    }
+    let key = std.hot.box_key<CatalogIndexerSlot>()
+    let box_id = match std.hot.try_box_new_shared_with_key<CatalogIndexerSlot>(CatalogIndexerSlot.Empty, key) {
+        .Ok(id) => id
+        .Err(slot) => {
+            match move slot {
+                .Empty => {}
+                .Active { thread, cancel } => {
+                    std.sync.Shared.with(cancel, |f| f.cancelled.store(true, std.sync.Ordering.Release))
+                    let _ = std.sys.Thread.join<CatalogIndexResult>(move thread)
+                    std.sync.Shared.release(move cancel)
+                }
+            }
+            populate_live_catalog(mut s)
+            return
+        }
+    }
+    let lease = match std.hot.try_box_lease<CatalogIndexerSlot>(box_id, key) {
+        .Claimed { value: (claimed_lease, empty_slot) } => {
+            match move empty_slot {
+                .Empty => {}
+                .Active { thread, cancel } => {
+                    std.sync.Shared.with(cancel, |f| f.cancelled.store(true, std.sync.Ordering.Release))
+                    let _ = std.sys.Thread.join<CatalogIndexResult>(move thread)
+                    std.sync.Shared.release(move cancel)
+                }
+            }
+            move claimed_lease
+        }
+        .Busy | .Invalid => {
+            populate_live_catalog(mut s)
+            return
+        }
+    }
+    let cancel = std.sync.Shared.new<CatalogCancelFlag>(CatalogCancelFlag {})
+    let worker_args = CatalogWorkerArgs {
+        cancel: std.sync.Shared.share(cancel)
+        env: move env_snap
+    }
+    let opts = std.sys.Thread.Options { name: .Some("bloodtoys-catalog-indexer") }
+    let spawned = std.sys.Thread.spawn<CatalogWorkerArgs, CatalogIndexResult>(
+        move worker_args,
+        opts,
+        { move a => run_catalog_indexer_worker(move a) },
+    )
+    match move spawned {
+        .Ok(thread) => {
+            std.hot.box_restore<CatalogIndexerSlot>(
+                move lease,
+                CatalogIndexerSlot.Active { thread: move thread, cancel: move cancel },
+            )
+            s.catalog_indexer = .Some(CatalogIndexerHandle { box_id })
+        }
+        .Err(err) => {
+            let CatalogWorkerArgs { cancel: unused_cancel, .. } = move err.arg
+            std.sync.Shared.release(move unused_cancel)
+            std.sync.Shared.release(move cancel)
+            std.hot.box_retire<CatalogIndexerSlot>(move lease)
+            populate_live_catalog(mut s)
+        }
+    }
+}
+
+/// Non-blockingly polls the background catalog indexer thread; merges `apps`, `steam_games`,
+/// and `user_folders` via `replace_kind` once ready, skipping `refresh_palette_search` when
+/// `!s.vis_palette`.
+priv fn poll_catalog_indexer_live(mut s: AppRuntime, now_epoch_ms: u64) {
+    let .Some(handle) = s.catalog_indexer else {
+        return
+    }
+    if handle.box_id == 0u64 {
+        s.catalog_indexer = .None
+        return
+    }
+    let key = std.hot.box_key<CatalogIndexerSlot>()
+    match std.hot.try_box_lease<CatalogIndexerSlot>(handle.box_id, key) {
+        .Claimed { value: (lease, slot) } => {
+            match move slot {
+                .Empty => {
+                    std.hot.box_retire<CatalogIndexerSlot>(move lease)
+                    s.catalog_indexer = .None
+                }
+                .Active { thread, cancel } => {
+                    if !thread.is_finished() {
+                        std.hot.box_restore<CatalogIndexerSlot>(
+                            move lease,
+                            CatalogIndexerSlot.Active { thread: move thread, cancel: move cancel },
+                        )
+                        return
+                    }
+                    let res = std.sys.Thread.join<CatalogIndexResult>(move thread)
+                    std.sync.Shared.release(move cancel)
+                    std.hot.box_retire<CatalogIndexerSlot>(move lease)
+                    s.catalog_indexer = .None
+                    if !res.cancelled && !s.quitting && !s.quit_requested {
+                        s.catalog.replace_kind(.App, move res.apps)
+                        s.catalog.replace_kind(.SteamGame, move res.steam_games)
+                        s.catalog.replace_kind(.FileFolder, move res.user_folders)
+                        let next_cnt = s.catalog.len().to_u32()
+                        if s.hub.indexed_item_count != next_cnt {
+                            s.hub.indexed_item_count = next_cnt
+                            if s.vis_hub {
+                                mark_window_dirty(mut s, .Hub)
+                            }
+                        }
+                        if s.vis_palette {
+                            refresh_palette_search(mut s, s.palette.query.clone(), now_epoch_ms)
+                        }
+                    }
+                }
+            }
+        }
+        .Busy => {}
+        .Invalid => {
+            s.catalog_indexer = .None
+        }
+    }
+}
+
+/// Signals cancellation on any active startup catalog indexer and cleanly joins + retires its
+/// `std.hot` slot during shutdown (never leaking OS threads).
+priv fn shutdown_catalog_indexer_live(mut s: AppRuntime) -> bool {
+    let .Some(handle) = s.catalog_indexer else {
+        return true
+    }
+    if handle.box_id == 0u64 {
+        s.catalog_indexer = .None
+        return true
+    }
+    let key = std.hot.box_key<CatalogIndexerSlot>()
+    match std.hot.try_box_lease<CatalogIndexerSlot>(handle.box_id, key) {
+        .Claimed { value: (lease, slot) } => {
+            match move slot {
+                .Empty => {
+                    std.hot.box_retire<CatalogIndexerSlot>(move lease)
+                    s.catalog_indexer = .None
+                    true
+                }
+                .Active { thread, cancel } => {
+                    std.sync.Shared.with(cancel, |f| f.cancelled.store(true, std.sync.Ordering.Release))
+                    let _ = std.sys.Thread.join<CatalogIndexResult>(move thread)
+                    std.sync.Shared.release(move cancel)
+                    std.hot.box_retire<CatalogIndexerSlot>(move lease)
+                    s.catalog_indexer = .None
+                    true
+                }
+            }
+        }
+        .Busy => false
+        .Invalid => {
+            s.catalog_indexer = .None
+            true
+        }
+    }
+}
+
+/// Syncs `s.aot_active_hwnd` into the WinEvent listener's atomic filter whenever it changes
+/// (0 Win32 syscalls via cached `state_box_id`), dropping unrelated `LOCATIONCHANGE` callbacks.
+priv fn sync_tracked_aot_hwnd_if_changed(mut s: AppRuntime) {
+    if s.aot_active_hwnd == s.tracked_aot_hwnd_synced {
+        return
+    }
+    if s.win_events is .Some(we) {
+        bloodtoys.win32.set_tracked_aot_hwnd(we, s.aot_active_hwnd)
+        s.tracked_aot_hwnd_synced = s.aot_active_hwnd
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2231,14 +2959,57 @@ priv fn resolve_external_target_hwnd(s: AppRuntime) -> u64 needs { bloodtoys.win
 // Pure state reducers (tested directly in `runtime_tests.blood`)
 // ---------------------------------------------------------------------------
 
-/// Refreshes `s.palette` search hits for `query` while preserving `scale_milli` and the current
-/// effective palette `acrylic` state (never resetting `acrylic` back to `true` after glass failure).
+/// Name of the scope a query's prefix picks (matching `palette.blood`).
+@budget(max_heap_allocs: 0)
+priv fn runtime_palette_scope_label(scope: bloodtoys.launcher.QueryScope) -> str {
+    match scope {
+        .All => "All"
+        .CalculatorOnly => "Calc"
+        .WindowsOnly => "Windows"
+        .SteamGamesOnly => "Steam"
+        .FilesOnly => "Files"
+        .ActionsOnly => "Commands"
+    }
+}
+
+/// Refreshes `s.palette` search hits for `query` using the persistent `s.search_scratch`
+/// (`search_with_scratch`) while preserving `scale_milli` and the current effective palette
+/// `acrylic` state (never resetting `acrylic` back to `true` after glass failure).
 pub fn refresh_palette_search(mut s: AppRuntime, query: str, now_ms: u64) {
     let keep_acrylic = s.palette.acrylic && effective_palette_acrylic(s)
-    let next = PaletteViewState.from_catalog(s.catalog, query, now_ms)
-    next.scale_milli = s.scale_milli
-    next.acrylic = keep_acrylic
-    s.palette = move next
+    let parsed = bloodtoys.launcher.parse_query(query)
+    let calc_preview: Option<bloodtoys.launcher.CalcResult> = match parsed.scope {
+        .All => bloodtoys.launcher.try_auto_calc(parsed.term)
+        .CalculatorOnly => bloodtoys.launcher.eval_calc(parsed.term)
+        .ActionsOnly | .WindowsOnly | .SteamGamesOnly | .FilesOnly => .None
+    }
+    let (calc_answer, calc_caption_text, calc_caption_src) = match calc_preview {
+        .Some(calc) => (group_answer(calc.formatted), calc_caption(calc), calc.subtitle.clone())
+        .None => ("", "", "")
+    }
+    let hits = bloodtoys.launcher.search_with_scratch(
+        s.catalog,
+        query,
+        now_ms,
+        PALETTE_MAX_HITS,
+        mut s.search_scratch,
+    )
+    s.palette = PaletteViewState {
+        query: query.clone()
+        hits: move hits
+        selected: 0u64
+        calc_preview
+        scope_label: runtime_palette_scope_label(parsed.scope)
+        total_indexed: s.catalog.len()
+        scale_milli: s.scale_milli
+        acrylic: keep_acrylic
+        calc_answer
+        calc_caption_text
+        calc_caption_src
+    }
+    if s.vis_palette {
+        mark_window_dirty(mut s, .Palette)
+    }
 }
 
 /// Replaces only the scope prefix of `s.palette.query` and keeps its search term intact.
@@ -2346,6 +3117,8 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
             rules.maximized_window.enabled = s.config.taskbar.dynamic_maximized
             s.config.taskbar.apply_taskbar_rules(rules.clone())
             s.taskbar_ctrl.set_rules(move rules)
+            bump_config_gen(mut s)
+            bump_taskbar_rules_gen(mut s)
             sync_hub_mirrors(mut s)
         }
         .ZonesSelectLayout(ix) => {
@@ -2556,8 +3329,10 @@ pub fn apply_resizer_msg_pure(mut s: AppRuntime, msg: ResizerMsg) {
     }
 }
 
-/// Applies pure PowerRename option edits and replans the preview table.
-pub fn apply_power_rename_msg_pure(mut s: AppRuntime, msg: PowerRenameMsg) {
+/// Applies pure PowerRename option edits and replans ONCE against cached `existing_entries`
+/// only when a pattern/option field actually changed (skipping replan on `ToggleDryRun`).
+/// Returns `true` when `s.power_rename.plan` was recomputed.
+pub fn apply_power_rename_msg_with_replan_flag(mut s: AppRuntime, msg: PowerRenameMsg) -> bool {
     let needs_replan = false
     match msg {
         .SearchChanged(text) => {
@@ -2598,7 +3373,7 @@ pub fn apply_power_rename_msg_pure(mut s: AppRuntime, msg: PowerRenameMsg) {
         .Close => {
             if s.color_picker_active {
                 abort_color_picker_pure(mut s, .None)
-                return
+                return false
             }
             s.vis_power_rename = false
             sync_hub_mirrors(mut s)
@@ -2614,6 +3389,12 @@ pub fn apply_power_rename_msg_pure(mut s: AppRuntime, msg: PowerRenameMsg) {
             s.power_rename.opts,
         )
     }
+    needs_replan
+}
+
+/// Applies pure PowerRename option edits and replans the preview table.
+pub fn apply_power_rename_msg_pure(mut s: AppRuntime, msg: PowerRenameMsg) {
+    let _ = apply_power_rename_msg_with_replan_flag(mut s, msg)
 }
 
 // ---------------------------------------------------------------------------
@@ -2638,11 +3419,7 @@ priv fn save_config_toml_live(mut s: AppRuntime) needs { std.sys.Fs } {
     sync_persisted_user_fields(mut s)
     let (parent, _) = path_parent_and_leaf(s.config_path)
     let text = bloodtoys.utilities.serialize_config_toml(s.persisted_config)
-    let raw: [u8] = text
-    let bytes: Vec<u8> = Vec.with_capacity(raw.len())
-    for i in 0u64..raw.len() {
-        bytes.push(raw[i])
-    }
+    let bytes = std.bytes.of_str(text)
     let wrote = try {
         if !parent.is_empty() {
             std.sys.Fs.make_dir_all(parent)?
@@ -2802,24 +3579,37 @@ priv fn import_powertoys_zones_live(mut s: AppRuntime) needs { std.sys.Env, std.
 /// Refreshes the AlwaysOnTop accent frame bounds from the active pinned HWND.
 priv fn sync_aot_frame_geometry(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
     if !s.config.modules.always_on_top || !s.config.aot.frame_enabled {
-        s.vis_aot_frame = false
+        if s.vis_aot_frame {
+            s.vis_aot_frame = false
+            mark_shell_changed(mut s)
+        }
         return
     }
     if s.config.aot.suppress_in_game_mode && bloodtoys.win32.is_fullscreen_game_active() {
-        s.vis_aot_frame = false
+        if s.vis_aot_frame {
+            s.vis_aot_frame = false
+            mark_shell_changed(mut s)
+        }
         return
     }
     // Keep tracking the active pinned HWND, or fall back to the newest tracked pin.
     if s.aot_active_hwnd == 0u64 || !s.aot_reg.is_pinned(s.aot_active_hwnd) {
         let entries = s.aot_reg.entries_view()
         s.aot_active_hwnd = if entries.is_empty() { 0u64 } else { entries[entries.len() - 1u64].hwnd }
+        sync_tracked_aot_hwnd_if_changed(mut s)
     }
     if s.aot_active_hwnd == 0u64 {
-        s.vis_aot_frame = false
+        if s.vis_aot_frame {
+            s.vis_aot_frame = false
+            mark_shell_changed(mut s)
+        }
         return
     }
     let .Some(bounds) = bloodtoys.win32.get_window_extended_bounds(s.aot_active_hwnd) else {
-        s.vis_aot_frame = false
+        if s.vis_aot_frame {
+            s.vis_aot_frame = false
+            mark_shell_changed(mut s)
+        }
         return
     }
     let (bx, by, bw, bh) = bloodtoys.utilities.compute_border_rect(
@@ -2830,22 +3620,43 @@ priv fn sync_aot_frame_geometry(mut s: AppRuntime) needs { bloodtoys.win32.Win32
         s.config.aot.frame_thickness_px,
     )
     if bw <= 0 || bh <= 0 {
-        s.vis_aot_frame = false
+        if s.vis_aot_frame {
+            s.vis_aot_frame = false
+            mark_shell_changed(mut s)
+        }
         return
     }
     let mon = find_monitor_for_rect(s.monitors.view_of(), bounds) ?? fallback_monitor(s)
-    s.aot_frame_origin = phys_point_on_monitor_to_logical(mon, bx, by)
-    s.aot_frame_size = phys_size_on_monitor_to_logical(mon, bw, bh)
-    s.aot_frame.scale_milli = mon.scale_milli
-    s.aot_frame.thickness_pt = px_to_pt(s.config.aot.frame_thickness_px, mon.scale_milli)
-    s.aot_frame.round_corners = s.config.aot.round_corners
-    s.aot_frame.accent_rgba = if s.config.aot.use_accent_color {
+    let next_origin = phys_point_on_monitor_to_logical(mon, bx, by)
+    let next_size = phys_size_on_monitor_to_logical(mon, bw, bh)
+    let next_thick = px_to_pt(s.config.aot.frame_thickness_px, mon.scale_milli)
+    let next_accent = if s.config.aot.use_accent_color {
         s.system_accent_rgba
     } else {
         s.config.aot.custom_color_rgba
     }
+    let geom_changed = !s.vis_aot_frame
+        || s.aot_frame_origin != next_origin
+        || s.aot_frame_size != next_size
+    let style_changed = s.aot_frame.scale_milli != mon.scale_milli
+        || s.aot_frame.thickness_pt != next_thick
+        || s.aot_frame.round_corners != s.config.aot.round_corners
+        || s.aot_frame.accent_rgba != next_accent
+        || s.aot_frame.showcase_backdrop
+    s.aot_frame_origin = next_origin
+    s.aot_frame_size = next_size
+    s.aot_frame.scale_milli = mon.scale_milli
+    s.aot_frame.thickness_pt = next_thick
+    s.aot_frame.round_corners = s.config.aot.round_corners
+    s.aot_frame.accent_rgba = next_accent
     s.aot_frame.showcase_backdrop = false
     s.vis_aot_frame = true
+    if geom_changed {
+        mark_shell_changed(mut s)
+    }
+    if geom_changed || style_changed {
+        mark_window_dirty(mut s, .AotFrame)
+    }
 }
 
 /// Toggles AlwaysOnTop on the active external user window via `step_aot_toggle` (`AotApplyStatus`).
@@ -2876,6 +3687,7 @@ priv fn toggle_always_on_top_live(mut s: AppRuntime) needs { bloodtoys.win32.Win
         }
         .Rejected => {}
     }
+    sync_tracked_aot_hwnd_if_changed(mut s)
     sync_aot_frame_geometry(mut s)
     sync_hub_mirrors(mut s)
 }
@@ -2998,10 +3810,135 @@ pub fn verify_color_backdrop_slot_with(
     }
 }
 
-/// Captures a live 15×15 GDI screen patch around the cursor for the ColorPicker Loupe on the
-/// monitor containing the cursor. Fails cleanly if `try_get_cursor_pos()` returns `.None`
-/// (never sampling `(0, 0)`) and marks `loupe_capture_valid = false` on GDI failure.
-priv fn refresh_color_loupe_capture(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+/// Closes and releases any active persistent `LoupeCaptureSession` GDI DIBSection/DC.
+/// Always called on Pick, Cancel, Abort, module disable, and shutdown (idempotent).
+priv fn close_loupe_session_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    if move std.mem.replace(mut s.loupe_session, .None) is .Some(sess) {
+        sess.close()
+    }
+    s.loupe_has_prev = false
+    s.loupe_upload_dirty = false
+}
+
+/// Pure testable capture throttle decision for ColorPicker loupe:
+/// captures immediately whenever the cursor moves, DPI cell size changes, or no valid capture
+/// exists yet; throttles stationary cursor captures to ~12 Hz (`80 ms`).
+@budget(max_heap_allocs: 0)
+pub fn decide_loupe_capture(
+    s: AppRuntime,
+    cx: i32,
+    cy: i32,
+    cell_px: u32,
+    now_ms: u64,
+) -> LoupeCaptureDecision {
+    if !s.loupe_has_prev
+        || !s.loupe_capture_valid
+        || cx != s.loupe_prev_cursor_x
+        || cy != s.loupe_prev_cursor_y
+        || cell_px != s.loupe_prev_cell_px
+    {
+        return .CaptureNeeded
+    }
+    if now_ms >= s.loupe_last_capture_ms
+        && now_ms - s.loupe_last_capture_ms < LOUPE_STATIONARY_CAPTURE_MS
+    {
+        .SkipThrottled
+    } else {
+        .CaptureNeeded
+    }
+}
+
+/// Pure testable 0-alloc loupe pixel-diff & `build_loupe_grid_into` applier:
+/// compares the 900B `s.loupe_bgra` patch against `s.prev_loupe_bgra`. When identical, skips
+/// `build_loupe_grid_into` and GPU upload (and skips `mark_window_dirty(.ColorLoupe)` when the
+/// cursor did not move). When `s.color_loupe.external_slot.is_some()`, skips populating the dead
+/// 225-element `s.color_loupe.cells` fallback vector.
+/// Returns `true` when `s.loupe_rgba` was rebuilt and requires a GPU texture upload.
+pub fn apply_loupe_bgra_patch_pure(
+    mut s: AppRuntime,
+    cx: i32,
+    cy: i32,
+    cell_px: u32,
+    now_ms: u64,
+) -> bool {
+    let cursor_moved = !s.loupe_has_prev
+        || cx != s.loupe_prev_cursor_x
+        || cy != s.loupe_prev_cursor_y
+    let scale_changed = !s.loupe_has_prev || cell_px != s.loupe_prev_cell_px
+    let pixels_same = s.loupe_has_prev
+        && !scale_changed
+        && s.prev_loupe_bgra.len() == s.loupe_bgra.len()
+        && std.bytes.eq(s.prev_loupe_bgra.view_of(), s.loupe_bgra.view_of())
+
+    s.loupe_last_capture_ms = now_ms
+    s.loupe_prev_cursor_x = cx
+    s.loupe_prev_cursor_y = cy
+    s.loupe_prev_cell_px = cell_px
+    s.loupe_capture_valid = true
+
+    if pixels_same {
+        if cursor_moved && s.vis_color_loupe {
+            mark_window_dirty(mut s, .ColorLoupe)
+        }
+        return false
+    }
+
+    let n = s.loupe_bgra.len()
+    if s.prev_loupe_bgra.len() != n {
+        s.prev_loupe_bgra.resize_u8(n, 0u8)
+    }
+    let _ = std.slice.copy_bytes(mut s.prev_loupe_bgra.view_of_mut(), s.loupe_bgra.view_of())
+    s.loupe_has_prev = true
+
+    let dim = bloodtoys.color_peek.LOUPE_GRID_DIM
+    let half = (dim / 2u32).to_i32()
+    let meta = bloodtoys.color_peek.build_loupe_grid_into(
+        s.loupe_bgra.view_of(),
+        dim,
+        dim,
+        half,
+        half,
+        dim,
+        cell_px,
+        mut s.loupe_rgba,
+    )
+    s.color_loupe.color = meta.center_color
+    s.loupe_tex_w = meta.texture_width
+    s.loupe_tex_h = meta.texture_height
+    s.loupe_upload_dirty = s.vis_color_loupe
+
+    if s.color_loupe.external_slot.is_none() {
+        let cell_count = LENS_CELLS * LENS_CELLS
+        s.color_loupe.cells.clear()
+        if s.color_loupe.cells.cap() < cell_count {
+            s.color_loupe.cells.reserve(cell_count)
+        }
+        for i in 0u64..cell_count {
+            let off = i * 4u64
+            if off + 3u64 < n {
+                s.color_loupe.cells.push(bloodtoys.color_peek.Rgb8.new(
+                    s.loupe_bgra[off + 2u64],
+                    s.loupe_bgra[off + 1u64],
+                    s.loupe_bgra[off],
+                ))
+            } else {
+                s.color_loupe.cells.push(bloodtoys.color_peek.OLED_DARK)
+            }
+        }
+    }
+    if s.vis_color_loupe {
+        mark_window_dirty(mut s, .ColorLoupe)
+    }
+    true
+}
+
+/// Captures a live 15×15 GDI screen patch around the cursor via the persistent
+/// `LoupeCaptureSession` (falling back cleanly to `capture_screen_patch` if session open failed).
+/// Throttles stationary captures to ~12 Hz (`80 ms`) and skips `build_loupe_grid_into`, GPU
+/// upload, and `.ColorLoupe` invalidation whenever the 900B BGRA patch is unchanged.
+priv fn refresh_color_loupe_capture(mut s: AppRuntime, now_ms: u64)
+    needs { bloodtoys.win32.Win32Sys }
+{
     let .Some(cursor) = bloodtoys.win32.try_get_cursor_pos() else {
         s.loupe_capture_valid = false
         return
@@ -3009,28 +3946,38 @@ priv fn refresh_color_loupe_capture(mut s: AppRuntime) needs { bloodtoys.win32.W
     let cx = cursor.x
     let cy = cursor.y
     let mon = find_monitor_for_point(s.monitors.view_of(), cx, cy) ?? fallback_monitor(s)
+    let cell_px = loupe_cell_px(mon.scale_milli)
+
+    if decide_loupe_capture(s, cx, cy, cell_px, now_ms) is .SkipThrottled {
+        return
+    }
+
+    let next_origin = compute_loupe_origin_on_monitor(cx, cy, mon)
+    if s.loupe_origin != next_origin {
+        s.loupe_origin = next_origin
+        mark_shell_changed(mut s)
+    }
     s.color_loupe.x = cx
     s.color_loupe.y = cy
     s.color_loupe.scale_milli = mon.scale_milli
-    s.loupe_origin = compute_loupe_origin_on_monitor(cx, cy, mon)
 
-    let dim = bloodtoys.color_peek.LOUPE_GRID_DIM.to_i32()
-    if bloodtoys.win32.capture_screen_patch(cx, cy, dim, dim) is .Some(patch) {
-        let cell_px = loupe_cell_px(mon.scale_milli)
-        let grid = patch.to_loupe(cell_px)
-        s.color_loupe.color = grid.center_color
-        s.loupe_rgba = move grid.rgba
-        s.loupe_tex_w = grid.texture_width
-        s.loupe_tex_h = grid.texture_height
-        s.loupe_upload_dirty = s.vis_color_loupe
-        s.loupe_capture_valid = true
-        let cells: Vec<bloodtoys.color_peek.Rgb8> = Vec.with_capacity(LENS_CELLS * LENS_CELLS)
-        for py in 0i32..dim {
-            for px in 0i32..dim {
-                cells.push(patch.pixel_at(px, py) ?? bloodtoys.color_peek.OLED_DARK)
-            }
+    let dim_u32 = bloodtoys.color_peek.LOUPE_GRID_DIM
+    let dim = dim_u32.to_i32()
+    let ox = cx - dim / 2i32
+    let oy = cy - dim / 2i32
+    let captured = false
+    if move std.mem.replace(mut s.loupe_session, .None) is .Some(sess) {
+        captured = sess.capture_into(ox, oy, mut s.loupe_bgra)
+        s.loupe_session = .Some(move sess)
+    }
+    if !captured {
+        if bloodtoys.win32.capture_screen_patch(cx, cy, dim, dim) is .Some(patch) {
+            s.loupe_bgra = move patch.bgra
+            captured = true
         }
-        s.color_loupe.cells = move cells
+    }
+    if captured {
+        let _ = apply_loupe_bgra_patch_pure(mut s, cx, cy, cell_px, now_ms)
     } else {
         s.loupe_capture_valid = false
     }
@@ -3166,17 +4113,25 @@ pub fn start_color_picker_with(
 }
 
 /// Starts ColorPicker capture mode, strictly enumerating all attached monitors before sizing
-/// per-monitor single-DPI shields (`WinId.ColorPickBackdrop0..3`), seeding button/key states,
+/// per-monitor single-DPI shields (`WinId.ColorPickBackdrop0..3`), opening a persistent
+/// `LoupeCaptureSession(15, 15)` (with clean fallback if open fails), seeding button/key states,
 /// and respecting `show_loupe`.
-priv fn start_color_picker_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+priv fn start_color_picker_live(mut s: AppRuntime) needs { std.sys.Clock, bloodtoys.win32.Win32Sys } {
     if !start_color_picker_with(mut s, || bloodtoys.win32.enumerate_monitors_strict()) {
+        close_loupe_session_live(mut s)
         return
     }
+    if s.loupe_session.is_none() {
+        let dim = bloodtoys.color_peek.LOUPE_GRID_DIM
+        s.loupe_session = bloodtoys.win32.LoupeCaptureSession.open(dim, dim)
+    }
+    s.loupe_has_prev = false
     s.loupe_prev_lbutton = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_LBUTTON)
     s.loupe_prev_rbutton = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_RBUTTON)
     s.loupe_prev_enter = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_RETURN)
     s.loupe_prev_escape = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_ESCAPE)
-    refresh_color_loupe_capture(mut s)
+    refresh_color_loupe_capture(mut s, monotonic_ms())
+    mark_shell_changed(mut s)
 }
 
 /// Pure testable ColorPicker cancellation: closes loupe + all click-capture backdrops, restores
@@ -3191,12 +4146,14 @@ pub fn cancel_color_picker_with(
     false
 }
 
-/// Cancels an active ColorPicker session, closing loupe and all click-capture backdrops and
-/// restoring ColorInspector or Hub without ever quitting the app.
+/// Cancels an active ColorPicker session, closing loupe, persistent `LoupeCaptureSession`, and
+/// all click-capture backdrops and restoring ColorInspector or Hub without ever quitting the app.
 pub fn cancel_color_picker_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
     needs { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys }
 {
+    close_loupe_session_live(mut s)
     let _ = cancel_color_picker_with(mut s, mut cmds, |mut rt| shutdown_runtime(mut rt))
+    mark_shell_changed(mut s)
 }
 
 /// Pure testable ColorPicker commit helper: fail-closed refuses pick acceptance unless
@@ -3243,9 +4200,17 @@ pub fn commit_color_pick_with(
 }
 
 /// Commits the current ColorPicker loupe color into history, opens Inspector, and auto-copies if enabled.
+/// Always closes the persistent `LoupeCaptureSession` on commit or abort.
 /// Refuses to commit a stale pixel if the most recent cursor query or `capture_screen_patch` failed.
 priv fn commit_color_pick_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
-    let _ = commit_color_pick_with(mut s, |rt, text| copy_to_clipboard_real(rt, text))
+    let ok = commit_color_pick_with(mut s, |rt, text| copy_to_clipboard_real(rt, text))
+    if !s.color_picker_active {
+        close_loupe_session_live(mut s)
+        mark_shell_changed(mut s)
+    }
+    if ok {
+        mark_window_dirty(mut s, .ColorInspector)
+    }
 }
 
 /// Opens Peek on a clean error/empty state so failed file reads, oversized files, or picker errors
@@ -3298,11 +4263,57 @@ pub fn show_peek_error_state(
     sync_hub_mirrors(mut s)
 }
 
-/// Internal Peek file loader supporting sibling-list preservation during Prev/Next browsing.
+/// Pure testable Peek sibling list resolver: when `reuse_sibling_index` is `.Some(ix)` and
+/// `s.peek_siblings[ix]` matches `clean` (ASCII case-insensitive), returns `ix` in O(1) without
+/// calling `list_dir_fn` or re-sorting. Otherwise lists `parent`, ensures `clean` is present,
+/// sorts in-place via `sort_paths_case_insensitive`, and returns `clean`'s index.
+pub fn resolve_peek_siblings_with(
+    mut s: AppRuntime,
+    parent: str,
+    clean: str,
+    reuse_sibling_index: Option<u64>,
+    list_dir_fn: (str) -> Vec<str> from { list_dir_fn },
+) -> u64 {
+    if reuse_sibling_index is .Some(ix)
+        && ix < s.peek_siblings.len()
+        && std.text.eq_ignore_ascii_case(s.peek_siblings[ix], clean)
+    {
+        return ix
+    }
+    let siblings: Vec<str> = if !parent.is_empty() {
+        list_dir_fn(parent)
+    } else {
+        []
+    }
+    let found = for sib in siblings {
+        if std.text.eq_ignore_ascii_case(sib, clean) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        siblings.push(clean.clone())
+    }
+    sort_paths_case_insensitive(mut siblings)
+    let idx: u64 = 0u64
+    for i in 0u64..siblings.len() {
+        if std.text.eq_ignore_ascii_case(siblings[i], clean) {
+            idx = i
+            break
+        }
+    }
+    s.peek_siblings = move siblings
+    idx
+}
+
+/// Internal Peek file loader supporting O(1) sibling-list reuse during Prev/Next browsing
+/// (avoiding repeated directory `Fs.list` + sorting when stepping through an already-sorted list).
 priv fn open_peek_file_internal(
     mut s: AppRuntime,
     full_path: str,
     preserve_siblings_on_error: bool,
+    reuse_sibling_index: Option<u64>,
 ) -> bool needs { std.sys.Fs } {
     if !s.config.modules.peek {
         let msg = "Peek is disabled. Enable it in the Hub to preview files."
@@ -3357,44 +4368,26 @@ priv fn open_peek_file_internal(
         bloodtoys.color_peek.DEFAULT_MAX_PREVIEW_DIM,
     )
 
-    let siblings: Vec<str> = []
-    if !parent.is_empty() {
+    let sibling_idx = resolve_peek_siblings_with(mut s, parent, clean, reuse_sibling_index, |dir| {
+        let out: Vec<str> = []
         let entries: Vec<std.sys.DirEntry> = try {
-            std.sys.Fs.list(parent)?
+            std.sys.Fs.list(dir)?
         } catch {
             std.sys.IoError { .. } => []
         }
         for entry in entries {
             if entry.kind is std.sys.FileKind.File {
-                siblings.push(join_app_path(parent, entry.name))
+                out.push(join_app_path(dir, entry.name))
             }
         }
-    }
-    let found = for sib in siblings {
-        if std.text.eq_ignore_ascii_case(sib, clean) {
-            break true
-        }
-    } else {
-        false
-    }
-    if !found {
-        siblings.push(clean.clone())
-    }
-    sort_paths_case_insensitive(mut siblings)
-    let sibling_idx: u64 = 0u64
-    for i in 0u64..siblings.len() {
-        if std.text.eq_ignore_ascii_case(siblings[i], clean) {
-            sibling_idx = i
-            break
-        }
-    }
+        out
+    })
 
     let has_pixels = match preview {
         .ImagePreview { rgba, .. } => !rgba.is_empty()
         .SvgPreview { rgba, .. } => !rgba.is_empty()
         _ => false
     }
-    s.peek_siblings = move siblings
     s.peek = PeekViewState {
         filename: move filename
         full_path: clean
@@ -3410,6 +4403,7 @@ priv fn open_peek_file_internal(
     }
     s.peek_upload_dirty = has_pixels
     s.vis_peek = true
+    mark_window_dirty(mut s, .Peek)
     sync_hub_mirrors(mut s)
     true
 }
@@ -3419,7 +4413,17 @@ priv fn open_peek_file_internal(
 /// oversized), ALWAYS opens Peek on a clean error state (`vis_peek = true`, `is_sample = false`),
 /// clearing any stale preview content and setting `s.peek.status_note`.
 pub fn open_peek_file(mut s: AppRuntime, full_path: str) -> bool needs { std.sys.Fs } {
-    open_peek_file_internal(mut s, full_path, false)
+    open_peek_file_internal(mut s, full_path, false, .None)
+}
+
+/// Opens an already-indexed sibling at `ix` in `s.peek_siblings` in O(1) without rescanning or
+/// re-sorting the parent directory.
+pub fn open_peek_sibling_at_index(mut s: AppRuntime, ix: u64) -> bool needs { std.sys.Fs } {
+    if ix >= s.peek_siblings.len() {
+        return false
+    }
+    let path = s.peek_siblings[ix].clone()
+    open_peek_file_internal(mut s, path, true, .Some(ix))
 }
 
 /// Pure testable sibling navigation helper for Peek (`delta = -1` for Prev, `+1` for Next).
@@ -3715,17 +4719,41 @@ priv fn advance_power_rename_selection(
     }
 }
 
-/// Reverts selected `s.power_rename.items` in-place after a successful undo batch.
-priv fn revert_power_rename_selection(
+/// Reverts selected `s.power_rename.items` in-place after a successful undo batch in O(N + M)
+/// time using a keyed `SecureMap`, faithfully replaying sequential chains, staging swap cycles,
+/// and case-only renames.
+pub fn revert_power_rename_selection(
     mut items: Vec<bloodtoys.utilities.RenameItemInput>,
     undo_steps: [bloodtoys.win32.UndoStepWithId],
 ) {
+    if items.is_empty() || undo_steps.is_empty() {
+        return
+    }
+    let by_name: std.SecureMap<str, Vec<u64>> =
+        std.SecureMap.with_key_and_capacity<str, Vec<u64>>(app_runtime_sip_key(), items.len())
+    for i in 0u64..items.len() {
+        let key = std.text.ascii_lower_str(items[i].original_name)
+        let bucket: Vec<u64> = match by_name.remove(key) {
+            .Some(existing) => move existing
+            .None => []
+        }
+        bucket.push(i)
+        by_name.insert(move key, move bucket)
+    }
     for entry in undo_steps {
         let step = entry.step
-        for i in 0u64..items.len() {
-            if std.text.eq_ignore_ascii_case(items[i].original_name, step.from_name) {
-                items[i].original_name = step.to_name.clone()
+        let from_key = std.text.ascii_lower_str(step.from_name)
+        if by_name.remove(from_key) is .Some(indices) {
+            let to_key = std.text.ascii_lower_str(step.to_name)
+            let dest: Vec<u64> = match by_name.remove(to_key) {
+                .Some(existing) => move existing
+                .None => []
             }
+            for idx in indices {
+                items[idx].original_name = step.to_name.clone()
+                dest.push(idx)
+            }
+            by_name.insert(move to_key, move dest)
         }
     }
 }
@@ -3876,35 +4904,83 @@ pub fn publish_resized_file_atomic(
     })
 }
 
-/// Returns `true` if `candidate` is already in `existing` (ASCII case-insensitive).
-priv fn resizer_has_path_ci(existing: [str], candidate: str) -> bool {
-    for p in existing {
-        if std.text.eq_ignore_ascii_case(p, candidate) {
-            return true
+/// Probes image `(width, height)` for Image Resizer by reading only the first 64 KiB on one
+/// `ReadNonBlock` handle and calling `bloodtoys.color_peek.probe_image_header` (zero pixel decode!).
+/// Falls back to reading the full bounded file (up to 64 MiB) on the same handle ONLY when the
+/// file exceeds 64 KiB and `probe_image_header` returned `.None` (e.g. >64 KiB EXIF/ICC markers).
+pub fn probe_resizer_image_dims(path: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let probe_res: Option<Option<(u32, u32)>> = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is std.sys.FileKind.File)
+            || st.len == 0u64
+            || st.len > bloodtoys.color_peek.PEEK_MAX_MEDIA_FILE_BYTES
+        {
+            return .None
         }
+        let want_prefix = std.num.min<u64>(st.len, RESIZER_HEADER_PROBE_BYTES)
+        let prefix = std.bytes.Bytes.with_capacity(want_prefix)
+        let total: u64 = 0u64
+        while total < want_prefix {
+            let n = std.sys.Fs.read_at(fd, total, want_prefix - total, mut prefix)?
+            if n == 0u64 {
+                break
+            }
+            total += n
+        }
+        if bloodtoys.color_peek.probe_image_header(prefix.view_of()) is .Some(info) {
+            return .Some((info.width, info.height))
+        }
+        if st.len <= prefix.len() {
+            return .None
+        }
+        let full = std.sys.Fs.read_regular_bounded_fd(
+            fd,
+            bloodtoys.color_peek.PEEK_MAX_MEDIA_FILE_BYTES,
+        )?
+        match bloodtoys.color_peek.probe_image_header(full.view_of()) {
+            .Some(info) => .Some(.Some((info.width, info.height)))
+            .None => .Some(.None)
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
     }
-    false
+    match probe_res {
+        .Some(inner) => inner
+        .None => .None
+    }
 }
 
-/// Pure testable helper that appends newly decoded image items into `s.resizer_paths` and
-/// `s.resizer.items` with ASCII case-insensitive deduplication (never wiping the existing queue)
-/// and surfaces the summary in `s.resizer.status_note`. Returns `(added, duplicates)`.
+/// Pure testable helper that appends newly probed image items into `s.resizer_paths` and
+/// `s.resizer.items` with O(N) `SecureMap` ASCII case-insensitive deduplication (never wiping
+/// the existing queue) and surfaces the summary in `s.resizer.status_note`.
+/// Returns `(added, duplicates)`.
 pub fn append_resizer_decoded_items(
     mut s: AppRuntime,
     incoming: [(str, ResizerItem)],
     pre_duplicates: u64,
     skipped: u64,
 ) -> (u64, u64) {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key_and_capacity<str, bool>(
+        app_runtime_sip_key(),
+        s.resizer_paths.len() + incoming.len(),
+    )
+    for existing in s.resizer_paths {
+        seen.insert(std.text.ascii_lower_str(existing), true)
+    }
     let added: u64 = 0u64
     let duplicates: u64 = pre_duplicates
     for (clean, item) in incoming {
         if clean.is_empty() {
             continue
         }
-        if resizer_has_path_ci(s.resizer_paths.view_of(), clean) {
+        let key = std.text.ascii_lower_str(clean)
+        if seen.contains(key) {
             duplicates += 1u64
             continue
         }
+        seen.insert(move key, true)
         s.resizer_paths.push(clean.clone())
         s.resizer.items.push(item.clone())
         added += 1u64
@@ -3930,11 +5006,15 @@ pub fn append_resizer_decoded_items(
         s.resizer.status_note = .Some(msg.clone())
         s.hub.status_banner = .Some(move msg)
     }
+    if s.vis_resizer {
+        mark_window_dirty(mut s, .ImageResizer)
+    }
     (added, duplicates)
 }
 
-/// Appends real image paths into Image Resizer by reading dimensions via `bloodtoys.color_peek`
-/// with case-insensitive deduplication (never wiping existing queued images).
+/// Appends real image paths into Image Resizer by header-probing dimensions (64 KiB prefix via
+/// `probe_image_header`, fallback to 64 MiB bounded read only on `.None`) with O(N) `SecureMap`
+/// case-insensitive deduplication (never wiping existing queued images).
 /// Returns the count of newly added valid images.
 pub fn load_resizer_files(mut s: AppRuntime, paths: [str]) -> u64 needs { std.sys.Fs } {
     if !s.config.modules.image_resizer {
@@ -3943,12 +5023,18 @@ pub fn load_resizer_files(mut s: AppRuntime, paths: [str]) -> u64 needs { std.sy
         s.hub.status_banner = .Some(move msg)
         return 0u64
     }
-    if s.resizer.run is .Some(_) {
+    if s.resizer.run is .Some(_) || s.resizer_pool.is_some() {
         s.resizer.status_note = .Some("Wait for the current resize batch to finish before adding images.")
         return 0u64
     }
-    let decoded: Vec<(str, ResizerItem)> = []
-    let seen_batch: Vec<str> = []
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key_and_capacity<str, bool>(
+        app_runtime_sip_key(),
+        s.resizer_paths.len() + paths.len(),
+    )
+    for existing in s.resizer_paths {
+        seen.insert(std.text.ascii_lower_str(existing), true)
+    }
+    let decoded: Vec<(str, ResizerItem)> = Vec.with_capacity(paths.len())
     let pre_duplicates: u64 = 0u64
     let skipped: u64 = 0u64
     for raw in paths {
@@ -3956,38 +5042,27 @@ pub fn load_resizer_files(mut s: AppRuntime, paths: [str]) -> u64 needs { std.sy
         if clean.is_empty() {
             continue
         }
-        if resizer_has_path_ci(s.resizer_paths.view_of(), clean)
-            || resizer_has_path_ci(seen_batch.view_of(), clean)
-        {
+        let key = std.text.ascii_lower_str(clean)
+        if seen.contains(key) {
             pre_duplicates += 1u64
             continue
         }
-        seen_batch.push(clean.clone())
+        seen.insert(move key, true)
         let (_, leaf) = path_parent_and_leaf(clean)
         let (stem, ext) = split_stem_ext(leaf)
-        let bytes_opt: Option<std.bytes.Bytes> = try {
-            .Some(std.sys.Fs.read_regular_bounded(clean, bloodtoys.color_peek.PEEK_MAX_MEDIA_FILE_BYTES)?)
-        } catch {
-            std.sys.IoError { .. } => .None
-        }
-        if bytes_opt is .Some(raw_bytes) {
-            let preview = bloodtoys.color_peek.build_preview(leaf, raw_bytes.view_of(), 64u32)
-            if preview is .ImagePreview { orig_width, orig_height, .. }
-                && orig_width > 0u32
-                && orig_height > 0u32
-            {
-                decoded.push((
-                    clean.clone(),
-                    ResizerItem {
-                        stem: move stem
-                        ext: move ext
-                        width: orig_width
-                        height: orig_height
-                    },
-                ))
-            } else {
-                skipped += 1u64
-            }
+        if probe_resizer_image_dims(clean) is .Some((orig_width, orig_height))
+            && orig_width > 0u32
+            && orig_height > 0u32
+        {
+            decoded.push((
+                clean.clone(),
+                ResizerItem {
+                    stem: move stem
+                    ext: move ext
+                    width: orig_width
+                    height: orig_height
+                },
+            ))
         } else {
             skipped += 1u64
         }
@@ -4109,6 +5184,373 @@ priv fn apply_picker_outcome_live(
     sync_hub_mirrors(mut s)
 }
 
+/// Resizes and atomically publishes a single image file via `publish_resized_file_atomic`
+/// (`CREATE_NEW` + `FileDispositionInfo`, kernel-atomic across concurrent worker threads).
+priv fn resize_one_file_worker(
+    src_path: str,
+    out_name: str,
+    opts: bloodtoys.utilities.ResizeJobOptions,
+) -> bool needs { std.sys.Fs, bloodtoys.win32.Win32Sys } {
+    if src_path.trim().is_empty() {
+        return false
+    }
+    let (parent, _) = path_parent_and_leaf(src_path)
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(
+            src_path,
+            bloodtoys.color_peek.PEEK_MAX_MEDIA_FILE_BYTES,
+        )?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(src_bytes) = move bytes_opt else {
+        return false
+    }
+    let resized: Result<Vec<u8>, bloodtoys.utilities.ResizeError> =
+        try bloodtoys.utilities.resize_encoded_bytes(src_bytes.view_of(), opts)
+    let .Ok(out_bytes) = move resized else {
+        return false
+    }
+    publish_resized_file_atomic(parent, out_name, src_path, out_bytes.view_of()).is_some()
+}
+
+/// Worker loop pulling item indices from `shared.next_idx` atomically until exhausted or cancelled.
+priv fn run_resizer_pool_worker(move shared: std.sync.Shared<ResizerSharedState>)
+    needs { std.sys.Fs, bloodtoys.win32.Win32Sys }
+{
+    defer std.sync.Shared.release(move shared)
+    loop {
+        if std.sync.Shared.with(shared, |st| st.cancelled.load(std.sync.Ordering.Acquire)) {
+            break
+        }
+        let idx = std.sync.Shared.with(shared, |st| {
+            st.next_idx.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        })
+        let work_opt: Option<(str, str, bloodtoys.utilities.ResizeJobOptions)> =
+            std.sync.Shared.with(shared, |st| {
+                if idx >= st.paths.len() || idx >= st.out_names.len() {
+                    .None
+                } else {
+                    .Some((st.paths[idx].clone(), st.out_names[idx].clone(), st.opts))
+                }
+            })
+        let .Some((src_path, out_name, opts)) = move work_opt else {
+            break
+        }
+        let ok = resize_one_file_worker(src_path, out_name, opts)
+        std.sync.Shared.with(shared, |st| {
+            if ok {
+                let _ = st.succeeded.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            } else {
+                let _ = st.failed.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            let _ = st.completed.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        })
+    }
+}
+
+/// Computes bounded parallel worker count `min(cores_or_8, pending_count)` in `[1, 8]`.
+priv fn compute_resizer_worker_count(pending_count: u64) -> u64 needs { std.sys.Env } {
+    if pending_count <= 1u64 {
+        return pending_count
+    }
+    let cores: u64 = match std.sys.Env.var("NUMBER_OF_PROCESSORS") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            try {
+                std.num.parse_u64(trimmed)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 4u64
+            }
+        }
+        .None => 4u64
+    }
+    let capped = std.num.clamp<u64>(cores, 1u64, RESIZER_MAX_WORKERS)
+    std.num.min<u64>(capped, pending_count)
+}
+
+/// Promotes a frozen `s.resizer_job` snapshot into a bounded multi-core `std.sys.Thread` worker
+/// pool backed by `std.sync.Shared<ResizerSharedState>` inside a `std.hot` slot.
+/// Falls back cleanly to single-item `s.resizer_job` if OS thread spawning fails.
+priv fn spawn_resizer_pool_from_job_live(mut s: AppRuntime)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Threads, bloodtoys.win32.Win32Sys }
+{
+    if s.resizer_pool.is_some() || s.resizer_job.is_none() || !(std.os.target() is .Windows) {
+        return
+    }
+    let .Some(job) = move std.mem.replace(mut s.resizer_job, .None) else {
+        return
+    }
+    let total = std.num.min<u64>(job.paths.len(), job.items.len())
+    if total == 0u64 {
+        s.resizer.run = .None
+        return
+    }
+    let worker_count = compute_resizer_worker_count(total)
+    let key = std.hot.box_key<ResizerPoolSlot>()
+    let box_id = match std.hot.try_box_new_shared_with_key<ResizerPoolSlot>(ResizerPoolSlot.Empty, key) {
+        .Ok(id) => id
+        .Err(slot) => {
+            match move slot {
+                .Empty => {}
+                .Active { workers, shared } => {
+                    for w in move workers {
+                        let _ = std.sys.Thread.join<()>(move w)
+                    }
+                    std.sync.Shared.release(move shared)
+                }
+            }
+            s.resizer_job = .Some(move job)
+            return
+        }
+    }
+    let lease = match std.hot.try_box_lease<ResizerPoolSlot>(box_id, key) {
+        .Claimed { value: (claimed_lease, empty_slot) } => {
+            match move empty_slot {
+                .Empty => {}
+                .Active { workers, shared } => {
+                    for w in move workers {
+                        let _ = std.sys.Thread.join<()>(move w)
+                    }
+                    std.sync.Shared.release(move shared)
+                }
+            }
+            move claimed_lease
+        }
+        .Busy | .Invalid => {
+            s.resizer_job = .Some(move job)
+            return
+        }
+    }
+
+    let out_names: Vec<str> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        let (_, _, out_name) = job.items[i].output(job.opts)
+        out_names.push(move out_name)
+    }
+    let shared = std.sync.Shared.new<ResizerSharedState>(ResizerSharedState {
+        next_idx: std.sync.Atomic.new(job.next_idx)
+        completed: std.sync.Atomic.new(job.next_idx)
+        succeeded: std.sync.Atomic.new(job.succeeded)
+        failed: std.sync.Atomic.new(job.failed)
+        cancelled: std.sync.Atomic.new(false)
+        paths: job.paths.clone()
+        out_names: move out_names
+        opts: job.opts
+    })
+
+    let workers: Vec<std.sys.Thread<()>> = Vec.with_capacity(worker_count)
+    for wi in 0u64..worker_count {
+        let w_shared = std.sync.Shared.share(shared)
+        let opts = std.sys.Thread.Options { name: .Some("bloodtoys-resizer-${wi}") }
+        match std.sys.Thread.spawn<std.sync.Shared<ResizerSharedState>, ()>(
+            move w_shared,
+            opts,
+            { move sh => run_resizer_pool_worker(move sh) },
+        ) {
+            .Ok(t) => workers.push(move t)
+            .Err(err) => {
+                std.sync.Shared.release(move err.arg)
+                break
+            }
+        }
+    }
+    if workers.is_empty() {
+        for w in move workers {
+            let _ = std.sys.Thread.join<()>(move w)
+        }
+        std.sync.Shared.release(move shared)
+        std.hot.box_retire<ResizerPoolSlot>(move lease)
+        s.resizer_job = .Some(move job)
+        return
+    }
+    std.hot.box_restore<ResizerPoolSlot>(
+        move lease,
+        ResizerPoolSlot.Active { workers: move workers, shared: move shared },
+    )
+    s.resizer_pool = .Some(ResizerPoolHandle { box_id, total })
+    s.resizer_pool_cancelling = false
+    s.resizer.run = .Some(ResizerRun { done: job.next_idx, total })
+    if s.vis_resizer {
+        mark_window_dirty(mut s, .ImageResizer)
+    }
+}
+
+/// Non-blockingly polls an active `ResizerPoolHandle`: joins finished workers incrementally and
+/// retires the `std.hot` slot + releases `Shared` once all workers exit.
+/// When `signal_cancel` is `true`, sets the shared `Atomic<bool>` cancel flag first.
+priv fn poll_resizer_pool_handle(handle: ResizerPoolHandle, signal_cancel: bool) -> ResizerPoolPoll {
+    if handle.box_id == 0u64 {
+        return .Done { completed: 0u64, succeeded: 0u64, failed: 0u64, cancelled: signal_cancel }
+    }
+    let key = std.hot.box_key<ResizerPoolSlot>()
+    match std.hot.try_box_lease<ResizerPoolSlot>(handle.box_id, key) {
+        .Claimed { value: (lease, slot) } => {
+            match move slot {
+                .Empty => {
+                    std.hot.box_retire<ResizerPoolSlot>(move lease)
+                    .Done { completed: 0u64, succeeded: 0u64, failed: 0u64, cancelled: signal_cancel }
+                }
+                .Active { workers, shared } => {
+                    if signal_cancel {
+                        std.sync.Shared.with(shared, |st| {
+                            st.cancelled.store(true, std.sync.Ordering.Release)
+                        })
+                    }
+                    let still_running: Vec<std.sys.Thread<()>> = []
+                    for w in move workers {
+                        if w.is_finished() {
+                            let _ = std.sys.Thread.join<()>(move w)
+                        } else {
+                            still_running.push(move w)
+                        }
+                    }
+                    let (completed, succeeded, failed, cancelled) = std.sync.Shared.with(shared, |st| {
+                        (
+                            st.completed.load(std.sync.Ordering.Acquire),
+                            st.succeeded.load(std.sync.Ordering.Acquire),
+                            st.failed.load(std.sync.Ordering.Acquire),
+                            st.cancelled.load(std.sync.Ordering.Acquire),
+                        )
+                    })
+                    if still_running.is_empty() {
+                        for w in move still_running {
+                            let _ = std.sys.Thread.join<()>(move w)
+                        }
+                        std.sync.Shared.release(move shared)
+                        std.hot.box_retire<ResizerPoolSlot>(move lease)
+                        .Done { completed, succeeded, failed, cancelled }
+                    } else {
+                        std.hot.box_restore<ResizerPoolSlot>(
+                            move lease,
+                            ResizerPoolSlot.Active {
+                                workers: move still_running
+                                shared: move shared
+                            },
+                        )
+                        .Running { completed, succeeded, failed }
+                    }
+                }
+            }
+        }
+        .Busy => .Running { completed: 0u64, succeeded: 0u64, failed: 0u64 }
+        .Invalid => .Done { completed: 0u64, succeeded: 0u64, failed: 0u64, cancelled: signal_cancel }
+    }
+}
+
+/// Formats a terminal resize batch summary message.
+priv fn format_resizer_done_msg(
+    total: u64,
+    completed: u64,
+    succeeded: u64,
+    failed: u64,
+    cancelled: bool,
+) -> str {
+    if cancelled {
+        let done = std.num.min<u64>(completed, total)
+        let remaining = if total > done { total - done } else { 0u64 }
+        "Cancelled (${done} done, ${remaining} remaining)"
+    } else if failed == 0u64 && succeeded > 0u64 {
+        "Resized ${succeeded} image(s)."
+    } else if succeeded == 0u64 {
+        "Image resize failed (${failed} failed, 0 resized)."
+    } else {
+        "Resized ${succeeded} image(s); ${failed} failed."
+    }
+}
+
+/// Non-blockingly polls atomic progress of an active parallel resizer pool on UI ticks (`0 ms` stall).
+priv fn poll_resizer_pool_live(mut s: AppRuntime) {
+    let .Some(handle) = s.resizer_pool else {
+        return
+    }
+    match poll_resizer_pool_handle(handle, s.resizer_pool_cancelling) {
+        .Running { completed, .. } => {
+            if !s.resizer_pool_cancelling {
+                let done = std.num.min<u64>(completed, handle.total)
+                let next_run: Option<ResizerRun> = .Some(ResizerRun { done, total: handle.total })
+                if s.resizer.run != next_run {
+                    s.resizer.run = next_run
+                    if s.vis_resizer {
+                        mark_window_dirty(mut s, .ImageResizer)
+                    }
+                }
+            }
+        }
+        .Done { completed, succeeded, failed, cancelled } => {
+            s.resizer_pool = .None
+            s.resizer_pool_cancelling = false
+            s.resizer_cancel_requested = false
+            s.resizer.run = .None
+            let msg = format_resizer_done_msg(handle.total, completed, succeeded, failed, cancelled)
+            s.resizer.status_note = .Some(msg.clone())
+            s.hub.status_banner = .Some(move msg)
+            if s.vis_resizer {
+                mark_window_dirty(mut s, .ImageResizer)
+            }
+            if s.vis_hub {
+                mark_window_dirty(mut s, .Hub)
+            }
+        }
+    }
+}
+
+/// Signals cancellation on an active parallel resizer pool and joins/retires workers immediately
+/// if already finished (or marks `resizer_pool_cancelling = true` to finish reaping cleanly).
+priv fn cancel_resizer_pool_live(mut s: AppRuntime) {
+    let .Some(handle) = s.resizer_pool else {
+        return
+    }
+    s.resizer_pool_cancelling = true
+    match poll_resizer_pool_handle(handle, true) {
+        .Done { completed, succeeded, failed, .. } => {
+            s.resizer_pool = .None
+            s.resizer_pool_cancelling = false
+            s.resizer_cancel_requested = false
+            s.resizer.run = .None
+            let msg = format_resizer_done_msg(handle.total, completed, succeeded, failed, true)
+            s.resizer.status_note = .Some(msg.clone())
+            s.hub.status_banner = .Some(move msg)
+        }
+        .Running { completed, .. } => {
+            let done = std.num.min<u64>(completed, handle.total)
+            let remaining = if handle.total > done { handle.total - done } else { 0u64 }
+            let msg = "Cancelling resize (${done} done, ${remaining} remaining)..."
+            s.resizer.status_note = .Some(msg.clone())
+            s.hub.status_banner = .Some(move msg)
+        }
+    }
+    if s.vis_resizer {
+        mark_window_dirty(mut s, .ImageResizer)
+    }
+    if s.vis_hub {
+        mark_window_dirty(mut s, .Hub)
+    }
+}
+
+/// Pure testable shutdown helper for an active parallel resizer pool: signals cancel via `poll_fn`
+/// and returns `true` only once all worker threads have been joined and the slot retired; returns
+/// `false` while workers are still running so shutdown honestly reports `"resizer_workers"`.
+pub fn settle_resizer_pool_for_shutdown_with(
+    mut s: AppRuntime,
+    poll_fn: (ResizerPoolHandle) -> ResizerPoolPoll from { poll_fn },
+) -> bool {
+    let .Some(handle) = s.resizer_pool else {
+        s.resizer_pool_cancelling = false
+        return true
+    }
+    s.resizer_pool_cancelling = true
+    match poll_fn(handle) {
+        .Done { .. } => {
+            s.resizer_pool = .None
+            s.resizer_pool_cancelling = false
+            s.resizer.run = .None
+            true
+        }
+        .Running { .. } => false
+    }
+}
+
 /// Freezes a complete Image Resizer job snapshot when valid real paths and items are queued.
 pub fn start_resizer_job_snapshot(mut s: AppRuntime) -> bool {
     if !s.config.modules.image_resizer {
@@ -4117,7 +5559,8 @@ pub fn start_resizer_job_snapshot(mut s: AppRuntime) -> bool {
         s.hub.status_banner = .Some(move msg)
         return false
     }
-    if !s.resizer.can_start()
+    if s.resizer_pool.is_some()
+        || !s.resizer.can_start()
         || s.resizer_paths.is_empty()
         || s.resizer_paths.len() != s.resizer.items.len()
     {
@@ -4506,13 +5949,36 @@ priv fn handle_global_hotkey_live(
     }
 }
 
-/// Returns `true` when high-cadence 8ms (~120 Hz) polling is active for Shift+Drag or ColorPicker.
+/// Returns `true` when high-cadence 8ms (~120 Hz) polling is active.
+/// Keeps 33ms cadence while dragging a window WITHOUT Shift (escalating to 8ms ONLY once
+/// `drag_overlay_active` is active, or during ColorPicker capture).
 @budget(max_heap_allocs: 0)
 pub fn is_high_cadence_active(s: AppRuntime) -> bool {
-    s.dragging_target.is_some()
+    s.drag_overlay_active
         || s.color_picker_active
         || s.vis_color_loupe
         || any_color_backdrop_visible(s)
+}
+
+/// Converts a zero-alloc 64-bit `HitMask` into `SnapSelection` (0 heap allocs for 0/1 zones).
+priv fn hit_mask_to_snap_selection(hm: bloodtoys.zones.HitMask) -> bloodtoys.zones.SnapSelection {
+    if hm.count == 0u8 || hm.mask == 0u64 {
+        return .None
+    }
+    if hm.count == 1u8 {
+        return .Single {
+            index: std.u64.trailing_zeros(hm.mask)
+            rect: hm.rect
+        }
+    }
+    let indices: Vec<u64> = Vec.with_capacity(hm.count.to_u64())
+    let rem = hm.mask
+    while rem != 0u64 {
+        let idx = std.u64.trailing_zeros(rem)
+        rem = rem & (rem - 1u64)
+        indices.push(idx)
+    }
+    .Multi { indices: move indices, rect: hm.rect }
 }
 
 /// Begins a drained WinEvent batch: if the ring queue overflowed, immediately cancels any active
@@ -4603,12 +6069,12 @@ pub fn is_runtime_emergency_exit_confirmed(s: AppRuntime) -> bool {
     let .Some(reg) = s.hotkeys else {
         return false
     }
-    let emer = effective_hotkey_config(s).emergency_exit
+    let (emer_mods, emer_vk) = effective_emergency_exit_mods_vk(s)
     bloodtoys.win32.is_emergency_exit_confirmed(
         reg,
         s.hub_hwnd,
-        emer.modifiers,
-        emer.vk,
+        emer_mods,
+        emer_vk,
     )
 }
 
@@ -4624,6 +6090,26 @@ pub fn can_step_live_taskbar_mutation(s: AppRuntime) -> bool {
     is_runtime_emergency_exit_confirmed(s)
 }
 
+/// Pure testable gate deciding whether an idle tick should run `probe_desktop_snapshots`:
+/// - In `SafeTest`/`DryRun` with `modified_count() == 0`, returns `false` (0 idle taskbar probes!).
+/// - In `Live`, returns `true` ONLY when Emergency Exit is confirmed AND either `taskbar_dirty`
+///   is set or a 1.5s `DesktopProbeHeartbeat` changed!
+pub fn should_step_taskbar_on_tick(
+    s: AppRuntime,
+    heartbeat_changed: bool,
+) -> bool {
+    if s.quitting || s.quit_requested || !s.config.modules.taskbar {
+        return false
+    }
+    if !bloodtoys.win32.allows_live_taskbar(s.safety_mode) {
+        return false
+    }
+    if !can_step_live_taskbar_mutation(s) {
+        return false
+    }
+    s.taskbar_dirty || !s.has_taskbar_heartbeat || heartbeat_changed
+}
+
 /// Guarded live taskbar tick: refuses to run once `quitting` / `quit_requested` is set, and
 /// refuses Live mutations unless Emergency Exit hotkey is directly confirmed on current `s.hub_hwnd`.
 pub fn step_taskbar_live(mut s: AppRuntime)
@@ -4636,12 +6122,14 @@ pub fn step_taskbar_live(mut s: AppRuntime)
         return
     }
     let _ = bloodtoys.win32.step_taskbar(mut s.taskbar_ctrl, s.safety_mode)
+    s.taskbar_dirty = false
 }
 
-/// Polls non-blocking WinEvents (ring queue), Shift+Drag zones (with real Ctrl-to-span, centralized
-/// identity-checked snapping, and mixed-DPI monitor placement), ColorPicker loupe + guarded
-/// input polling, non-blocking STA pickers, bounded hotkey removal retries, taskbar ticks, Awake
-/// ticks, real RAM/refresh measurement, and incremental Image Resizer progress.
+/// Polls non-blocking WinEvents (single 0-syscall `poll_events_and_overflow`), Shift+Drag zones
+/// (`hit_test_mask` + cursor/modifier caching), persistent `LoupeCaptureSession` + stationary
+/// diff skip, non-blocking STA pickers, async startup catalog, parallel resizer pool progress,
+/// bounded hotkey removal retries, heartbeat-gated Live taskbar ticks, AoT 750ms fallback,
+/// gated RAM/window polling, and generation-gated incremental Hub mirror updates (`0` idle redraws).
 priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
     needs {
         std.sys.Fs,
@@ -4660,117 +6148,174 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
     let now_epoch = wall_epoch_ms()
     s.awake.now_epoch_ms = now_epoch
 
-    // 1. Drain bounded WinEvent ring queue directly on UI owner thread (zero PostThreadMessageW).
-    //    On overflow, drain the ENTIRE bounded ring backlog (up to WINEVENT_RING_CAP) and set
-    //    skip_drag_events = true across the whole batch so stale drag records cannot resurrect a drag!
+    // 0. Poll async startup catalog indexer (non-blocking `is_finished()` check).
+    if s.catalog_indexer.is_some() {
+        poll_catalog_indexer_live(mut s, now_epoch)
+    }
+
+    // 0b. Keep WinEvent listener's tracked AoT filter synchronized (0 syscalls when unchanged).
+    sync_tracked_aot_hwnd_if_changed(mut s)
+
+    // 0c. Safety net: ensure persistent LoupeCaptureSession is closed if ColorPicker aborted purely.
+    if !s.color_picker_active && !s.vis_color_loupe && s.loupe_session.is_some() {
+        close_loupe_session_live(mut s)
+    }
+
+    // 1. Drain bounded WinEvent ring queue in a SINGLE lock + 0 syscalls + 0 allocs when empty!
     let ring_overflowed = false
-    let events: Vec<bloodtoys.win32.DesktopEvent> =
-        if move std.mem.replace(mut s.win_events, .None) is .Some(we) {
-            ring_overflowed = we.take_overflow_flag()
-            let drain_cap = if ring_overflowed { bloodtoys.win32.WINEVENT_RING_CAP } else { 64u64 }
-            let drained = we.poll_events(drain_cap)
-            if !ring_overflowed && we.take_overflow_flag() {
-                ring_overflowed = true
-                let rest = we.poll_events(bloodtoys.win32.WINEVENT_RING_CAP)
-                for extra in rest {
-                    drained.push(extra)
-                }
-            }
-            s.win_events = .Some(move we)
-            move drained
-        } else {
-            []
-        }
+    let events = move std.mem.replace(mut s.win_event_scratch, [])
+    events.clear()
+    if move std.mem.replace(mut s.win_events, .None) is .Some(we) {
+        ring_overflowed = bloodtoys.win32.poll_events_and_overflow(mut we, mut events)
+        s.win_events = .Some(move we)
+    }
 
-    let taskbar_dirty = process_win_event_batch_with(
-        mut s,
-        ring_overflowed,
-        events.view_of(),
-        |mut rt, hwnd| {
-            match bloodtoys.win32.capture_external_window_identity(hwnd) {
-                .Some(drag_id) => {
-                    let mons = bloodtoys.win32.list_monitors()
-                    if !mons.is_empty() {
-                        rt.monitors = move mons
+    s.aot_geom_dirty = false
+    let prev_fg = s.last_foreground_hwnd
+    let taskbar_dirty = if ring_overflowed || !events.is_empty() {
+        process_win_event_batch_with(
+            mut s,
+            ring_overflowed,
+            events.view_of(),
+            |mut rt, hwnd| {
+                match bloodtoys.win32.capture_external_window_identity(hwnd) {
+                    .Some(drag_id) => {
+                        let mons = bloodtoys.win32.list_monitors()
+                        if !mons.is_empty() {
+                            rt.monitors = move mons
+                        }
+                        rt.dragging_target = .Some(drag_id)
+                        rt.last_drag_valid = false
                     }
-                    rt.dragging_target = .Some(drag_id)
+                    .None => cancel_active_drag(mut rt)
                 }
-                .None => cancel_active_drag(mut rt)
-            }
-        },
-        |mut rt, drag, hwnd| {
-            let shift_ok = !rt.config.zones.shift_drag || bloodtoys.win32.is_shift_down()
-            if hwnd != 0u64
-                && hwnd == drag.hwnd
-                && rt.config.modules.zones
-                && rt.drag_overlay_active
-                && shift_ok
-            {
-                if bloodtoys.win32.try_get_cursor_pos() is .Some(cursor) {
-                    let mon = find_monitor_for_point(
-                        rt.monitors.view_of(),
-                        cursor.x,
-                        cursor.y,
-                    ) ?? fallback_monitor(rt)
-                    if mon.monitor_id != rt.zones_overlay_monitor_id {
-                        refresh_zones_overlay_for_monitor(mut rt, mon)
-                    }
-                    let allow_multi = bloodtoys.win32.is_vk_down(VK_CONTROL)
-                    let sel = hit_test_active_zones_overlay(rt, cursor, allow_multi)
-                    if sel.target_rect() is .Some(target_rect) {
-                        let _ = bloodtoys.win32.snap_window_to_zone_checked(
-                            drag.hwnd,
-                            drag.pid,
-                            drag.generation,
-                            target_rect,
-                        )
+            },
+            |mut rt, drag, hwnd| {
+                if hwnd != 0u64 && hwnd == rt.aot_active_hwnd {
+                    rt.aot_geom_dirty = true
+                }
+                let shift_ok = !rt.config.zones.shift_drag || bloodtoys.win32.is_shift_down()
+                if hwnd != 0u64
+                    && hwnd == drag.hwnd
+                    && rt.config.modules.zones
+                    && rt.drag_overlay_active
+                    && shift_ok
+                {
+                    if bloodtoys.win32.try_get_cursor_pos() is .Some(cursor) {
+                        let mon = find_monitor_for_point(
+                            rt.monitors.view_of(),
+                            cursor.x,
+                            cursor.y,
+                        ) ?? fallback_monitor(rt)
+                        if mon.monitor_id != rt.zones_overlay_monitor_id {
+                            refresh_zones_overlay_for_monitor(mut rt, mon)
+                        }
+                        let allow_multi = bloodtoys.win32.is_vk_down(VK_CONTROL)
+                        let sel = hit_test_active_zones_overlay(rt, cursor, allow_multi)
+                        if sel.target_rect() is .Some(target_rect) {
+                            let _ = bloodtoys.win32.snap_window_to_zone_checked(
+                                drag.hwnd,
+                                drag.pid,
+                                drag.generation,
+                                target_rect,
+                            )
+                        }
                     }
                 }
-            }
-        },
-        |mut rt, hwnd| {
-            // Destruction epoch was already bumped ONCE inside bt_win_event_proc;
-            // perform generation-aware eviction without double-recording the epoch.
-            let _ = bloodtoys.win32.evict_destroyed_aot(mut rt.aot_reg, hwnd)
-            if rt.aot_active_hwnd == hwnd && !rt.aot_reg.is_pinned(hwnd) {
-                rt.aot_active_hwnd = 0u64
-                sync_aot_frame_geometry(mut rt)
-            }
-        },
-        |mut rt, _hwnd| {
-            sync_aot_frame_geometry(mut rt)
-        },
-    )
+            },
+            |mut rt, hwnd| {
+                let _ = bloodtoys.win32.evict_destroyed_aot(mut rt.aot_reg, hwnd)
+                if rt.aot_active_hwnd == hwnd && !rt.aot_reg.is_pinned(hwnd) {
+                    rt.aot_active_hwnd = 0u64
+                    sync_tracked_aot_hwnd_if_changed(mut rt)
+                    rt.aot_geom_dirty = true
+                }
+            },
+            |mut rt, _hwnd| {
+                rt.aot_geom_dirty = true
+            },
+        )
+    } else {
+        false
+    }
+    s.win_event_scratch = move events
+    if taskbar_dirty {
+        s.taskbar_dirty = true
+    }
+    if !s.aot_reg.is_empty() && s.last_foreground_hwnd != prev_fg {
+        s.aot_geom_dirty = true
+    }
 
-    // 2. Drive FancyZones Shift+Drag live overlay on the cursor's current monitor (Ctrl-to-span!).
+    // 2. Drive FancyZones Shift+Drag live overlay with 0-alloc `hit_test_mask` & cursor/modifier caching.
+    //    Invalidates `.ZonesOverlay` ONLY when zone selection or monitor actually transitions!
     if s.dragging_target.is_some() {
         if !s.config.modules.zones {
             cancel_active_drag(mut s)
         } else {
             let should_show = !s.config.zones.shift_drag || bloodtoys.win32.is_shift_down()
-            s.drag_overlay_active = should_show
-            s.vis_zones_overlay = should_show
+            let overlay_toggled = should_show != s.drag_overlay_active || should_show != s.vis_zones_overlay
+            if overlay_toggled {
+                s.drag_overlay_active = should_show
+                s.vis_zones_overlay = should_show
+                s.last_drag_valid = false
+                mark_shell_changed(mut s)
+            }
             if should_show {
                 if bloodtoys.win32.try_get_cursor_pos() is .Some(cursor) {
-                    let mon = find_monitor_for_point(s.monitors.view_of(), cursor.x, cursor.y)
-                        ?? fallback_monitor(s)
-                    if mon.monitor_id != s.zones_overlay_monitor_id {
-                        refresh_zones_overlay_for_monitor(mut s, mon)
-                    }
                     let allow_multi = bloodtoys.win32.is_vk_down(VK_CONTROL)
-                    s.zones_overlay.selection = hit_test_active_zones_overlay(s, cursor, allow_multi)
+                    if !s.last_drag_valid
+                        || cursor.x != s.last_drag_cursor_x
+                        || cursor.y != s.last_drag_cursor_y
+                        || allow_multi != s.last_drag_ctrl
+                        || should_show != s.last_drag_shift
+                    {
+                        s.last_drag_cursor_x = cursor.x
+                        s.last_drag_cursor_y = cursor.y
+                        s.last_drag_ctrl = allow_multi
+                        s.last_drag_shift = should_show
+                        s.last_drag_valid = true
+                        let mon = find_monitor_for_point(s.monitors.view_of(), cursor.x, cursor.y)
+                            ?? fallback_monitor(s)
+                        let mon_switched = mon.monitor_id != s.zones_overlay_monitor_id
+                        if mon_switched {
+                            refresh_zones_overlay_for_monitor(mut s, mon)
+                        }
+                        if s.zones_overlay.zones.len() <= 64u64 {
+                            let hm = bloodtoys.zones.hit_test_mask(
+                                s.zones_overlay.zones.view_of(),
+                                cursor,
+                                active_zone_sensitivity_radius(s),
+                                allow_multi,
+                            )
+                            if mon_switched || overlay_toggled || hm != s.last_drag_hit_mask {
+                                s.last_drag_hit_mask = hm
+                                s.zones_overlay.selection = hit_mask_to_snap_selection(hm)
+                                mark_window_dirty(mut s, .ZonesOverlay)
+                            }
+                        } else {
+                            let next_sel = hit_test_active_zones_overlay(s, cursor, allow_multi)
+                            if mon_switched || overlay_toggled || next_sel != s.zones_overlay.selection {
+                                s.zones_overlay.selection = move next_sel
+                                mark_window_dirty(mut s, .ZonesOverlay)
+                            }
+                        }
+                    }
                 }
-            } else {
+            } else if !(s.zones_overlay.selection is .None) {
                 s.zones_overlay.selection = .None
+                s.last_drag_hit_mask = bloodtoys.zones.HitMask {
+                    mask: 0u64
+                    count: 0u8
+                    rect: bloodtoys.zones.Rect { x: 0, y: 0, w: 0, h: 0 }
+                }
             }
         }
     }
 
-    // 3. Drive ColorPicker capture & cancel-only input polling (Escape rising edge or right-click
-    //    press-then-release). Picks are NEVER accepted from unplaced left-click/Enter polling —
-    //    ONLY verified per-monitor backdrop clicks commit picks!
+    // 3. Drive ColorPicker capture (persistent `LoupeCaptureSession` + stationary 80ms throttle &
+    //    900B BGRA diff skip) & cancel-only input polling (Escape rising edge or right-click release).
     if s.color_picker_active || s.vis_color_loupe {
-        refresh_color_loupe_capture(mut s)
+        refresh_color_loupe_capture(mut s, now_mono)
         let sample = LoupeInputSample {
             lbutton: bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_LBUTTON)
             rbutton: bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_RBUTTON)
@@ -4782,9 +6327,21 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
         }
     }
     if s.color_copy_clear_ticks > 0u32 {
-        s.color_copy_clear_ticks -= 1u32
-        if s.color_copy_clear_ticks == 0u32 {
-            s.color_inspector.copied_label = ""
+        s.color_copy_clear_accum_ms += elapsed_ms
+        if s.color_copy_clear_accum_ms >= IDLE_TICK_MS {
+            let steps = (s.color_copy_clear_accum_ms / IDLE_TICK_MS).to_u32()
+            s.color_copy_clear_accum_ms = s.color_copy_clear_accum_ms % IDLE_TICK_MS
+            if steps >= s.color_copy_clear_ticks {
+                s.color_copy_clear_ticks = 0u32
+                if !s.color_inspector.copied_label.is_empty() {
+                    s.color_inspector.copied_label = ""
+                    if s.vis_color_inspector {
+                        mark_window_dirty(mut s, .ColorInspector)
+                    }
+                }
+            } else {
+                s.color_copy_clear_ticks -= steps
+            }
         }
     }
 
@@ -4811,8 +6368,7 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
     }
 
     // 4. Advance Awake session on the UI owner thread.
-    if s.config.modules.awake
-        || s.awake_state.is_active()
+    if s.awake_state.is_active()
         || s.awake_state.pending_flags().is_some()
         || s.awake_release_retry_needed
     {
@@ -4829,6 +6385,7 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
     if !high_cadence
         && s.hub_hwnd != 0u64
         && s.hotkey_retry_attempts < MAX_HOTKEY_RETRY_ATTEMPTS
+        && now_mono >= s.last_hotkey_retry_ms
         && now_mono - s.last_hotkey_retry_ms >= HOTKEY_RETRY_POLL_MS
     {
         if move std.mem.replace(mut s.hotkeys, .None) is .Some(hk_val) {
@@ -4849,7 +6406,9 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
         }
     }
 
-    // 5. Retry pending failed restores/unpins/releases when disabled, otherwise step Taskbar controller.
+    // 5. Retry pending failed restores/unpins/releases when disabled; otherwise gate Live
+    //    taskbar steps on `s.taskbar_dirty` + 1.5s `probe_desktop_heartbeat()` (0 idle probes in
+    //    SafeTest/DryRun when `modified_count() == 0`!).
     if !high_cadence && s.taskbar_restore_retry_needed && !bloodtoys.win32.allows_live_taskbar(s.safety_mode) {
         if s.taskbar_ctrl.modified_count() > 0u64 {
             let rep = bloodtoys.win32.shutdown_restore_taskbar(mut s.taskbar_ctrl)
@@ -4868,6 +6427,7 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
             if s.aot_reg.is_empty() {
                 s.aot_unpin_retry_needed = false
                 s.aot_active_hwnd = 0u64
+                sync_tracked_aot_hwnd_if_changed(mut s)
                 clear_module_release_warning_if_resolved(mut s)
             }
         } else {
@@ -4890,38 +6450,78 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
     if s.config.modules.taskbar
         && !high_cadence
         && !s.quitting
-        && (taskbar_dirty || now_mono - s.last_taskbar_ms >= TASKBAR_POLL_MS)
+        && bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+        && can_step_live_taskbar_mutation(s)
     {
-        s.last_taskbar_ms = now_mono
-        step_taskbar_live(mut s)
+        let hb_changed = false
+        let hb_due = !s.has_taskbar_heartbeat
+            || (now_mono >= s.last_taskbar_ms && now_mono - s.last_taskbar_ms >= TASKBAR_HEARTBEAT_MS)
+        if !s.taskbar_dirty && hb_due {
+            s.last_taskbar_ms = now_mono
+            let hb = bloodtoys.win32.probe_desktop_heartbeat()
+            hb_changed = !s.has_taskbar_heartbeat || hb != s.last_taskbar_heartbeat
+            s.last_taskbar_heartbeat = hb
+            s.has_taskbar_heartbeat = true
+        }
+        if should_step_taskbar_on_tick(s, hb_changed) {
+            s.last_taskbar_ms = now_mono
+            step_taskbar_live(mut s)
+            s.last_taskbar_heartbeat = bloodtoys.win32.probe_desktop_heartbeat()
+            s.has_taskbar_heartbeat = true
+        }
     }
 
-    // 6. Keep AlwaysOnTop frame geometry aligned if pinned windows exist.
-    if !s.aot_reg.is_empty() && !high_cadence {
+    // 6. Drive AlwaysOnTop frame geometry from WinEvents (LOCATIONCHANGE / MoveSizeEnd /
+    //    ForegroundChanged / WindowDestroyed) plus a 750 ms fallback when pinned windows exist.
+    if !s.aot_reg.is_empty()
+        && !high_cadence
+        && (s.aot_geom_dirty
+            || (now_mono >= s.last_aot_sync_ms && now_mono - s.last_aot_sync_ms >= AOT_FALLBACK_POLL_MS))
+    {
+        s.aot_geom_dirty = false
+        s.last_aot_sync_ms = now_mono
         sync_aot_frame_geometry(mut s)
     }
 
-    // 7. Refresh open window list, real RAM working set, and display refresh rate periodically.
-    if !high_cadence && now_mono - s.last_window_index_ms >= WINDOW_INDEX_POLL_MS {
+    // 7. Only refresh open window list while Palette is open (Palette already refreshes on open!).
+    if !high_cadence
+        && s.vis_palette
+        && now_mono >= s.last_window_index_ms
+        && now_mono - s.last_window_index_ms >= WINDOW_INDEX_POLL_MS
+    {
         s.last_window_index_ms = now_mono
         let wins = bloodtoys.win32.list_visible_windows()
         s.catalog.replace_kind(.Window, bloodtoys.win32.window_summaries_to_launcher_entries(wins.view_of()))
+    }
+
+    // 7b. Gate RAM working-set poll (4 s) strictly to visible Hub Overview!
+    if !high_cadence
+        && s.vis_hub
+        && (s.hub.active_section is .Overview)
+        && now_mono >= s.last_ram_poll_ms
+        && now_mono - s.last_ram_poll_ms >= RAM_POLL_MS
+    {
+        s.last_ram_poll_ms = now_mono
         if bloodtoys.win32.try_current_process_working_set_mb() is .Some(mb) {
-            s.hub.live_ram_mb = mb
-        }
-        let hz = bloodtoys.win32.get_primary_refresh_hz()
-        if hz > 0u32 {
-            s.hub.refresh_hz = hz
+            if mb != s.hub.live_ram_mb {
+                s.hub.live_ram_mb = mb
+                mark_window_dirty(mut s, .Hub)
+            }
         }
     }
 
-    // 8. Advance active Image Resizer batch one image per tick slice.
-    if s.resizer_job is .Some(_) {
+    // 8. Poll parallel Image Resizer worker pool atomically (`0 ms` stall) or fallback job slice.
+    if s.resizer_pool.is_some() {
+        poll_resizer_pool_live(mut s)
+    } else if s.resizer_job is .Some(_) {
         step_resizer_run_live(mut s)
+        if s.vis_resizer {
+            mark_window_dirty(mut s, .ImageResizer)
+        }
     }
 
     sync_awake_until_display_live(mut s)
-    sync_hub_mirrors(mut s)
+    sync_hub_mirrors_incremental(mut s, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -4973,16 +6573,30 @@ pub fn settle_active_picker_for_shutdown_with(
     }
 }
 
-/// Runs one verified teardown attempt across all live OS subsystems (Taskbar, AlwaysOnTop,
-/// Awake, WinEvents, Hotkeys, FolderWatch, and in-flight STA file picker), returning any
-/// unresolved resource labels.
+/// Runs one verified teardown attempt across all live OS subsystems (LoupeCaptureSession,
+/// startup catalog indexer, parallel resizer worker pool, STA file picker, Taskbar, AlwaysOnTop,
+/// Awake, WinEvents, Hotkeys, and FolderWatch), returning any unresolved resource labels.
 priv fn run_shutdown_attempt(mut s: AppRuntime) -> Vec<str>
     needs { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys }
 {
     let unresolved: Vec<str> = []
 
-    // 0. Poll any in-flight non-blocking STA picker first (retiring if `.Done`, reporting
-    //    `"file_picker"` if a native OS dialog thread is still open).
+    // 0a. Always release persistent GDI LoupeCaptureSession on shutdown.
+    close_loupe_session_live(mut s)
+
+    // 0b. Cancel and join/retire any in-flight startup background catalog indexer thread.
+    if !shutdown_catalog_indexer_live(mut s) {
+        unresolved.push("catalog_indexer")
+    }
+
+    // 0c. Signal cancel and reap any finished parallel Image Resizer worker threads; report
+    //     `"resizer_workers"` if any worker is still running (never leak threads!).
+    if !settle_resizer_pool_for_shutdown_with(mut s, |h| poll_resizer_pool_handle(h, true)) {
+        unresolved.push("resizer_workers")
+    }
+
+    // 0d. Poll any in-flight non-blocking STA picker first (retiring if `.Done`, reporting
+    //     `"file_picker"` if a native OS dialog thread is still open).
     if !settle_active_picker_for_shutdown_with(mut s, |h| bloodtoys.win32.poll_file_picker(h)) {
         unresolved.push("file_picker")
     }
@@ -5074,7 +6688,12 @@ pub fn has_remaining_live_effects(s: AppRuntime) -> bool {
     if s.win_events is .Some(we) && (we.is_active() || !we.teardown_published()) {
         return true
     }
-    if s.color_picker_active || s.vis_color_loupe || any_color_backdrop_visible(s) || s.color_backdrop_count > 0u64 {
+    if s.color_picker_active
+        || s.vis_color_loupe
+        || any_color_backdrop_visible(s)
+        || s.color_backdrop_count > 0u64
+        || s.loupe_session.is_some()
+    {
         return true
     }
     if s.dragging_target.is_some() || s.vis_zones_overlay || s.vis_aot_frame {
@@ -5083,7 +6702,7 @@ pub fn has_remaining_live_effects(s: AppRuntime) -> bool {
     if s.folder_watch_attached || s.folder_watch_close_failed {
         return true
     }
-    if s.active_picker.is_some() {
+    if s.active_picker.is_some() || s.catalog_indexer.is_some() || s.resizer_pool.is_some() {
         return true
     }
     false
@@ -5440,8 +7059,6 @@ pub fn shell_app(s: AppRuntime, mut sh: ui.app.Shell<WinId, AppMsg>) {
     }
 
     sh.on_quit(AppMsg.Quit)
-    let tick_ms = if is_high_cadence_active(s) { ACTIVE_TICK_MS.to_i64() } else { IDLE_TICK_MS.to_i64() }
-    sh.every("tick", std.time.millis(tick_ms), AppMsg.Tick)
 }
 
 /// Binds all 12 Win32 `WM_HOTKEY` IDs delivered to the persistent Hub window.
@@ -5581,9 +7198,9 @@ pub fn can_enable_live_taskbar(s: AppRuntime) -> Result<(), str> {
         return .Err("Enable the Taskbar module before turning on Live taskbar.")
     }
     if !is_runtime_emergency_exit_confirmed(s) {
-        let emer = effective_hotkey_config(s).emergency_exit
+        let emer_lbl = effective_emergency_exit_label(s)
         return .Err(
-            "Cannot enable Live taskbar while Emergency Exit hotkey (${emer.label}) is unavailable.",
+            "Cannot enable Live taskbar while Emergency Exit hotkey (${emer_lbl}) is unavailable.",
         )
     }
     .Ok(())
@@ -5926,6 +7543,10 @@ pub fn handle_window_closed(
     mut cmds: ui.Cmds<AppMsg>,
 ) needs { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys } {
     let _ = handle_window_closed_with(mut s, wid, mut cmds, |mut rt| shutdown_runtime(mut rt))
+    if !s.color_picker_active && s.loupe_session.is_some() {
+        close_loupe_session_live(mut s)
+    }
+    mark_shell_changed(mut s)
 }
 
 /// Unified message reducer driving all views and live Windows subsystems.
@@ -5961,20 +7582,21 @@ pub fn update_app(
             handle_window_closed(mut s, wid, mut cmds)
         }
         .WindowChanged(wid, info) => {
+            s.titlebar_dirty_mask = s.titlebar_dirty_mask | (1u32 << wid.index().to_u32())
             if std.f32.is_finite(info.w) && info.w > 0.0 {
                 s.window_vp_w[wid.index()] = info.w
             }
             if wid == .Hub {
                 s.hub_w = info.w
                 s.hub_h = info.h
-                let hz = bloodtoys.win32.get_primary_refresh_hz()
-                if hz > 0u32 {
-                    s.hub.refresh_hz = hz
-                }
                 if std.f32.is_finite(info.scale) && info.scale > 0.0 {
                     let next_milli = std.f32.round(info.scale * 1000.0).to_u32()
                     if next_milli != s.scale_milli {
                         sync_scale_milli(mut s, next_milli)
+                        let hz = bloodtoys.win32.get_primary_refresh_hz()
+                        if hz > 0u32 {
+                            s.hub.refresh_hz = hz
+                        }
                     }
                 }
             } else if std.f32.is_finite(info.scale) && info.scale > 0.0 {
@@ -6028,8 +7650,12 @@ pub fn update_app(
                                 s.user_enabled_live_taskbar = true
                                 s.safety_mode = .Live
                                 s.taskbar_ctrl.set_mode(.Live)
+                                s.taskbar_dirty = true
                                 if is_runtime_emergency_exit_confirmed(s) {
                                     step_taskbar_live(mut s)
+                                    s.last_taskbar_heartbeat = bloodtoys.win32.probe_desktop_heartbeat()
+                                    s.has_taskbar_heartbeat = true
+                                    s.last_taskbar_ms = monotonic_ms()
                                 }
                                 merge_status_banner(mut s, "Live taskbar enabled. Original style restores on exit.")
                             }
@@ -6127,6 +7753,7 @@ pub fn update_app(
                     s.taskbar_ctrl.set_mode(.ObserveOnly)
                     if s.aot_reg.is_empty() {
                         s.aot_active_hwnd = 0u64
+                        sync_tracked_aot_hwnd_if_changed(mut s)
                     }
                     s.vis_aot_frame = false
                     s.awake_session_custom_minutes = 0u32
@@ -6231,8 +7858,9 @@ pub fn update_app(
         .Peek(pkmsg) => {
             match pkmsg {
                 .PrevSibling => {
-                    let _ = step_peek_sibling_with(mut s, -1i32, |mut rt, path| {
-                        if open_peek_file_internal(mut rt, path, true) {
+                    let target_ix = if s.peek.sibling_index > 0u64 { s.peek.sibling_index - 1u64 } else { 0u64 }
+                    let _ = step_peek_sibling_with(mut s, -1i32, |mut rt, _path| {
+                        if open_peek_sibling_at_index(mut rt, target_ix) {
                             .Ok(())
                         } else {
                             let err = match rt.peek.status_note {
@@ -6244,8 +7872,9 @@ pub fn update_app(
                     })
                 }
                 .NextSibling => {
-                    let _ = step_peek_sibling_with(mut s, 1i32, |mut rt, path| {
-                        if open_peek_file_internal(mut rt, path, true) {
+                    let target_ix = s.peek.sibling_index + 1u64
+                    let _ = step_peek_sibling_with(mut s, 1i32, |mut rt, _path| {
+                        if open_peek_sibling_at_index(mut rt, target_ix) {
                             .Ok(())
                         } else {
                             let err = match rt.peek.status_note {
@@ -6295,12 +7924,24 @@ pub fn update_app(
                     let _ = request_picker_pure(mut s, .PowerRenameFolder)
                 }
                 .Close => handle_window_closed(mut s, .PowerRename, mut cmds)
+                .ToggleDryRun => {
+                    let _ = apply_power_rename_msg_with_replan_flag(mut s, .ToggleDryRun)
+                }
                 other => {
-                    apply_power_rename_msg_pure(mut s, other)
-                    if !s.rename_dir.is_empty() {
-                        replan_power_rename_live(mut s)
+                    if s.rename_dir.is_empty() || !s.rename_inventory_valid {
+                        let _ = apply_power_rename_msg_with_replan_flag(mut s, other)
+                        if s.rename_dir.is_empty() {
+                            invalidate_power_rename_plan(mut s, .None)
+                        }
+                    } else if !s.power_rename.items.is_empty() && !has_all_verified_rename_ids(s) {
+                        let _ = apply_power_rename_msg_with_replan_flag(mut s, other)
+                        invalidate_power_rename_plan(
+                            mut s,
+                            .Some("Could not verify file identities for all items in this folder."),
+                        )
                     } else {
-                        invalidate_power_rename_plan(mut s, .None)
+                        // Replan ONCE against cached `existing_entries` while typing (0 Fs.list syscalls).
+                        let _ = apply_power_rename_msg_with_replan_flag(mut s, other)
                     }
                 }
             }
@@ -6309,6 +7950,13 @@ pub fn update_app(
             match rmsg {
                 .StartResize => {
                     let _ = start_resizer_job_snapshot(mut s)
+                }
+                .CancelResize => {
+                    if s.resizer_pool.is_some() {
+                        cancel_resizer_pool_live(mut s)
+                    } else {
+                        apply_resizer_msg_pure(mut s, .CancelResize)
+                    }
                 }
                 .ChooseFiles => {
                     let _ = request_picker_pure(mut s, .ResizerFiles)
@@ -6389,6 +8037,9 @@ priv fn sync_runner_post_turn(
             failed_opens.view_of(),
             |mut rt| shutdown_runtime(mut rt),
         )
+        if !s.color_picker_active && s.loupe_session.is_some() {
+            close_loupe_session_live(mut s)
+        }
         if must_quit {
             r.request_quit()
             return
@@ -6396,44 +8047,50 @@ priv fn sync_runner_post_turn(
         r.wake_now()
     }
 
-    // 1. Resolve real host HWNDs directly from `r.window_handle(wid)` via `ui_win_hwnd_for_host`,
-    //    clearing stale cached handles when closed/missing, applying WDA_EXCLUDEFROMCAPTURE to
-    //    ColorLoupe, verifying each per-monitor ColorPickBackdrop0..3 with `get_window_rect`
-    //    readback, and respecting `set_glass` return value.
-    s.own_hwnds.clear()
-    s.hub_hwnd = 0u64
-    let win_hwnds: [u64; 15] = [0u64; 15]
+    // 1. Resolve real host HWNDs using cached `[u64; 15]` `(host_handle -> hwnd)` + cached
+    //    `own_pid` so steady turns execute 0 Win32 syscalls (still checking `h == 0u64` every
+    //    turn for `handle_hub_hwnd_lost_pure` and verifying newly opened ColorPicker backdrops!).
+    let own_hwnds_dirty = false
     for wid in ALL_WIN_IDS {
         let idx = wid.index()
         let h = r.window_handle(wid)
         if h == 0u64 {
-            s.glass_attempted[idx] = false
-            s.glass_applied[idx] = false
-            s.titlebar_applied_hwnd[idx] = 0u64
-            s.titlebar_applied_w[idx] = 0.0
-            if wid == .ColorLoupe {
-                s.loupe_excluded_hwnd = 0u64
-            } else if color_backdrop_slot(wid) is .Some(slot) {
-                s.color_backdrop_excluded_hwnds[slot] = 0u64
-                s.color_backdrop_verified_hwnds[slot] = 0u64
-                s.color_backdrop_placed[slot] = false
-                s.color_backdrop_verified[slot] = false
+            if s.cached_host_handles[idx] != 0u64 || s.cached_win_hwnds[idx] != 0u64 {
+                s.cached_host_handles[idx] = 0u64
+                s.cached_win_hwnds[idx] = 0u64
+                own_hwnds_dirty = true
+                s.glass_attempted[idx] = false
+                s.glass_applied[idx] = false
+                s.titlebar_applied_hwnd[idx] = 0u64
+                s.titlebar_applied_w[idx] = 0.0
+                if wid == .ColorLoupe {
+                    s.loupe_excluded_hwnd = 0u64
+                    s.color_loupe.external_slot = .None
+                } else if color_backdrop_slot(wid) is .Some(slot) {
+                    s.color_backdrop_excluded_hwnds[slot] = 0u64
+                    s.color_backdrop_verified_hwnds[slot] = 0u64
+                    s.color_backdrop_placed[slot] = false
+                    s.color_backdrop_verified[slot] = false
+                }
             }
             continue
         }
-        let hwnd = resolve_host_hwnd(h)
-        win_hwnds[idx] = hwnd
-        if hwnd != 0u64 {
-            s.own_hwnds.push(hwnd)
-            if wid == .Hub {
-                s.hub_hwnd = hwnd
-            } else if wid == .ColorLoupe && s.loupe_excluded_hwnd != hwnd {
-                if bloodtoys.win32.exclude_window_from_capture(hwnd) {
-                    s.loupe_excluded_hwnd = hwnd
-                }
-                if s.color_picker_active {
-                    let _ = bloodtoys.win32.raise_own_window_topmost(hwnd)
-                }
+        let hwnd = if h == s.cached_host_handles[idx] && s.cached_win_hwnds[idx] != 0u64 {
+            s.cached_win_hwnds[idx]
+        } else {
+            let resolved = resolve_host_hwnd_with_pid(h, s.cached_own_pid)
+            s.cached_host_handles[idx] = h
+            s.cached_win_hwnds[idx] = resolved
+            own_hwnds_dirty = true
+            s.titlebar_dirty_mask = s.titlebar_dirty_mask | (1u32 << idx.to_u32())
+            resolved
+        }
+        if hwnd != 0u64 && wid == .ColorLoupe && s.loupe_excluded_hwnd != hwnd {
+            if bloodtoys.win32.exclude_window_from_capture(hwnd) {
+                s.loupe_excluded_hwnd = hwnd
+            }
+            if s.color_picker_active {
+                let _ = bloodtoys.win32.raise_own_window_topmost(hwnd)
             }
         }
         if wid.wants_acrylic_glass() && !s.glass_attempted[idx] {
@@ -6444,6 +8101,16 @@ priv fn sync_runner_post_turn(
             })
             s.glass_attempted[idx] = true
             s.glass_applied[idx] = ok
+        }
+    }
+    s.hub_hwnd = s.cached_win_hwnds[WinId.Hub.index()]
+    if own_hwnds_dirty {
+        s.own_hwnds.clear()
+        for wid in ALL_WIN_IDS {
+            let hwnd = s.cached_win_hwnds[wid.index()]
+            if hwnd != 0u64 {
+                s.own_hwnds.push(hwnd)
+            }
         }
     }
     if s.color_picker_active {
@@ -6458,7 +8125,7 @@ priv fn sync_runner_post_turn(
             let host_state: BackdropHostState = if r.has_open_error(wid) {
                 .OpenError
             } else if r.is_open(wid) {
-                .Open { hwnd: win_hwnds[wid.index()] }
+                .Open { hwnd: s.cached_win_hwnds[wid.index()] }
             } else {
                 .PendingOpen
             }
@@ -6477,6 +8144,7 @@ priv fn sync_runner_post_turn(
                     }
                 }
                 .FailedOpen | .FailedCover => {
+                    close_loupe_session_live(mut s)
                     r.wake_now()
                     break
                 }
@@ -6484,23 +8152,28 @@ priv fn sync_runner_post_turn(
             }
         }
         if any_newly_verified && s.color_picker_active {
-            let loupe_hwnd = win_hwnds[WinId.ColorLoupe.index()]
+            let loupe_hwnd = s.cached_win_hwnds[WinId.ColorLoupe.index()]
             if loupe_hwnd != 0u64 {
                 let _ = bloodtoys.win32.raise_own_window_topmost(loupe_hwnd)
             }
         }
+    } else if s.loupe_session.is_some() {
+        close_loupe_session_live(mut s)
     }
     sync_panel_acrylic(mut s)
 
-    // 2. Sync unified titlebar multi-rect HTCLIENT cutouts on open AND resize for ALL 5 standard
-    //    windows (`Hub`, `ZoneEditor`, `Peek`, `PowerRename`, `ImageResizer`).
+    // 2. Sync unified titlebar multi-rect HTCLIENT cutouts ONLY on HWND change or WindowChanged
+    //    dirty bit for ALL 5 standard windows (`Hub`, `ZoneEditor`, `Peek`, `PowerRename`, `ImageResizer`).
     let hub_idx = WinId.Hub.index()
-    if s.hub_hwnd != 0u64 {
+    let hub_bit = 1u32 << hub_idx.to_u32()
+    if s.hub_hwnd != 0u64
+        && ((s.titlebar_dirty_mask & hub_bit) != 0u32 || s.titlebar_applied_hwnd[hub_idx] != s.hub_hwnd)
+    {
         if r.find_slot(.Hub) is .Some(slot_ix) {
             if move r.take_slot(slot_ix) is .Some(lw) {
                 defer r.restore_slot(slot_ix, move lw)
                 let vp_w = if lw.session.scene.slab.v.vw > 0.0 { lw.session.scene.slab.v.vw } else { s.hub_w }
-                let cutout = lw.session.scene.rect_of(scoped_hub_titlebar_search_id())
+                let cutout = lw.session.scene.rect_of(s.hub_titlebar_search_id)
                 let next_rect = cutout ?? ui.Rect.zero()
                 if s.titlebar_applied_hwnd[hub_idx] != s.hub_hwnd
                     || next_rect != s.last_cutout_rect
@@ -6518,7 +8191,12 @@ priv fn sync_runner_post_turn(
                         s.titlebar_applied_hwnd[hub_idx] = s.hub_hwnd
                         s.titlebar_applied_w[hub_idx] = vp_w
                         s.last_cutout_rect = next_rect
+                        if cutout.is_some() {
+                            s.titlebar_dirty_mask = s.titlebar_dirty_mask & (hub_bit ^ 0xFFFF_FFFFu32)
+                        }
                     }
+                } else if cutout.is_some() {
+                    s.titlebar_dirty_mask = s.titlebar_dirty_mask & (hub_bit ^ 0xFFFF_FFFFu32)
                 }
             }
         }
@@ -6526,8 +8204,12 @@ priv fn sync_runner_post_turn(
     let unified_tools: [WinId; 4] = [.ZoneEditor, .Peek, .PowerRename, .ImageResizer]
     for wid in unified_tools {
         let idx = wid.index()
-        let hwnd = win_hwnds[idx]
+        let bit = 1u32 << idx.to_u32()
+        let hwnd = s.cached_win_hwnds[idx]
         if hwnd == 0u64 {
+            continue
+        }
+        if (s.titlebar_dirty_mask & bit) == 0u32 && s.titlebar_applied_hwnd[idx] == hwnd {
             continue
         }
         let vp_w = s.window_vp_w[idx]
@@ -6547,13 +8229,21 @@ priv fn sync_runner_post_turn(
                 if apply_unified_titlebar_cutouts(hwnd, tb_h, rects.view_of()) {
                     s.titlebar_applied_hwnd[idx] = hwnd
                     s.titlebar_applied_w[idx] = vp_w
+                    s.titlebar_dirty_mask = s.titlebar_dirty_mask & (bit ^ 0xFFFF_FFFFu32)
                 }
             }
+        } else {
+            s.titlebar_dirty_mask = s.titlebar_dirty_mask & (bit ^ 0xFFFF_FFFFu32)
         }
     }
 
     if s.quitting || s.quit_requested {
         return
+    }
+
+    // 2b. Promote any freshly queued Image Resizer batch snapshot to a multi-core worker pool.
+    if s.resizer_job.is_some() && s.resizer_pool.is_none() && !s.resizer_cancel_requested {
+        spawn_resizer_pool_from_job_live(mut s)
     }
 
     // 3. Reconcile module-filtered global hotkeys on verified Hub HWND (`register_enabled_hotkeys`),
@@ -6648,15 +8338,15 @@ priv fn sync_runner_post_turn(
                 } else {
                     let owner = match target {
                         .PeekFile => {
-                            let h = win_hwnds[WinId.Peek.index()]
+                            let h = s.cached_win_hwnds[WinId.Peek.index()]
                             if h != 0u64 { h } else { s.active_owner_hwnd() }
                         }
                         .PowerRenameFolder => {
-                            let h = win_hwnds[WinId.PowerRename.index()]
+                            let h = s.cached_win_hwnds[WinId.PowerRename.index()]
                             if h != 0u64 { h } else { s.active_owner_hwnd() }
                         }
                         .ResizerFiles => {
-                            let h = win_hwnds[WinId.ImageResizer.index()]
+                            let h = s.cached_win_hwnds[WinId.ImageResizer.index()]
                             if h != 0u64 { h } else { s.active_owner_hwnd() }
                         }
                     }
@@ -6711,6 +8401,7 @@ priv fn sync_runner_post_turn(
         })
         if uploaded {
             s.color_loupe.external_slot = .Some(LOUPE_EXTERNAL_SLOT)
+            s.color_loupe.cells.clear()
             s.loupe_upload_dirty = false
             r.invalidate(.ColorLoupe)
         }
@@ -6826,8 +8517,22 @@ priv fn collect_watch_roots(config_path: str) -> Vec<str> needs { std.sys.Env, s
     roots
 }
 
+/// Returns `true` if `changed_path` resides in `dir` (ASCII case-insensitive).
+priv fn is_path_in_dir_ci(dir: str, changed_path: str) -> bool {
+    if dir.is_empty() || changed_path.is_empty() {
+        return false
+    }
+    if std.text.eq_ignore_ascii_case(dir, changed_path) {
+        return true
+    }
+    let (parent, _) = path_parent_and_leaf(changed_path)
+    !parent.is_empty() && std.text.eq_ignore_ascii_case(dir, parent)
+}
+
 /// Launches the unified native Windows 11 multi-window `ui.app.Runner<WinId, AppMsg>` loop
-/// with guaranteed retryable teardown strictly BEFORE `Runner.close()` destroys the Hub HWND.
+/// with outer-loop periodic background ticks, dirty-window-only invalidation (0 idle redraws/s),
+/// post-first-frame `FolderWatch` + async startup catalog indexing, and guaranteed retryable
+/// teardown strictly BEFORE `Runner.close()` destroys the Hub HWND.
 pub fn run_desktop_app(opts: LaunchOptions) -> u8
     needs {
         std.sys.Env,
@@ -6844,14 +8549,8 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
     }
 {
     let state = AppRuntime.init_live(opts)
-
-    let watch_roots = collect_watch_roots(state.config_path)
-    let folder_watch: Option<bloodtoys.win32.FolderWatch> = if !watch_roots.is_empty() {
-        bloodtoys.win32.FolderWatch.open(watch_roots.view_of(), 250u64)
-    } else {
-        .None
-    }
-    state.folder_watch_attached = folder_watch.is_some()
+    let folder_watch: Option<bloodtoys.win32.FolderWatch> = .None
+    let post_first_frame_ready = false
 
     let sig_open_err: Option<str> = .None
     let sig_watcher: Option<std.sys.SignalWatcher> = try {
@@ -6881,8 +8580,8 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
     }
 
     // Register `defer r.close()` BEFORE `defer shutdown_runtime_with_watch` so LIFO executes
-    // verified teardown (including `FolderWatch.close_checked()` and `UnregisterHotKey`) strictly
-    // BEFORE `r.close()` destroys the Hub HWND!
+    // verified teardown (including `FolderWatch.close_checked()`, worker cleanup, and
+    // `UnregisterHotKey`) strictly BEFORE `r.close()` destroys the Hub HWND!
     let r = ui.app.Runner.open<WinId, AppMsg>()
     defer r.close()
     defer {
@@ -6894,6 +8593,9 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
     }
     r.set_quit_policy(.Explicit)
     r.set_idle_wait_ms(IDLE_TICK_MS)
+    // Wake immediately after turn 0 renders Hub's first frame so hotkeys, titlebar cutouts,
+    // FolderWatch, and the async catalog indexer attach post-first-frame with 0 ms delay.
+    r.wake_now()
 
     let exit_code: u8 = 0u8
     while r.next(mut state, shell_app, draw_app_window, update_app) {
@@ -6925,6 +8627,9 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
                 state.sig_watcher_degraded = true
                 write_stderr_line("warning: OS signal watcher failed (${why})")
                 state.hub.status_banner = .Some("OS signal watcher degraded (${why}).")
+                if state.vis_hub {
+                    mark_window_dirty(mut state, .Hub)
+                }
             }
             if got_sig {
                 let _ = shutdown_runtime_with_watch(mut state, mut folder_watch)
@@ -6934,14 +8639,40 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
             }
         }
 
-        // Switch wait cadence dynamically between 8ms (~120 Hz) active drag/color-pick and 33ms idle.
+        // Post-first-frame initialization: spawn async catalog indexer & attach FolderWatch
+        // AFTER Hub opens its first frame so startup time stays <15 ms!
+        if !post_first_frame_ready {
+            post_first_frame_ready = true
+            spawn_catalog_indexer_live(mut state)
+            let watch_roots = collect_watch_roots(state.config_path)
+            let new_fw: Option<bloodtoys.win32.FolderWatch> = if !watch_roots.is_empty() {
+                bloodtoys.win32.FolderWatch.open(watch_roots.view_of(), 250u64)
+            } else {
+                .None
+            }
+            if move std.mem.replace(mut folder_watch, move new_fw) is .Some(old_fw) {
+                let _ = old_fw.close_checked()
+            }
+            state.folder_watch_attached = folder_watch.is_some()
+        }
+
+        // Drive periodic background ticks directly from the outer loop (zero forced redraws!).
+        let tick_cmds = ui.Cmds.new<AppMsg>()
+        step_runtime_tick_live(mut state, mut tick_cmds)
+        if state.quit_requested {
+            r.request_quit()
+            break
+        }
+
+        // Switch wait cadence dynamically between 8ms (~120 Hz) active drag overlay / ColorPicker
+        // and 33ms idle (including dragging without Shift).
         let high_cadence = is_high_cadence_active(state)
         r.set_idle_wait_ms(if high_cadence { ACTIVE_TICK_MS } else { IDLE_TICK_MS })
 
         // Poll FolderWatch non-blockingly every 500 ms when idle: hot-reload config.toml on
-        // config-dir changes and refresh user folder entries on folder changes.
+        // config-dir changes, refresh PowerRename if its folder changed, and refresh user folders.
         let now_ms = monotonic_ms()
-        if !high_cadence && now_ms - state.last_folder_poll_ms >= FOLDER_WATCH_POLL_MS {
+        if !high_cadence && now_ms >= state.last_folder_poll_ms && now_ms - state.last_folder_poll_ms >= FOLDER_WATCH_POLL_MS {
             state.last_folder_poll_ms = now_ms
             folder_watch = match move folder_watch {
                 .Some(fw_val) => {
@@ -6951,22 +8682,42 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
                     if !changes.is_empty() {
                         let config_changed = false
                         let folders_changed = false
+                        let rename_dir_changed = false
                         for ch in changes {
                             if is_config_watch_change(state.config_path, ch.path) {
                                 config_changed = true
                             } else {
                                 folders_changed = true
                             }
+                            if state.vis_power_rename
+                                && !state.rename_dir.is_empty()
+                                && is_path_in_dir_ci(state.rename_dir, ch.path)
+                            {
+                                rename_dir_changed = true
+                            }
                         }
                         if config_changed {
                             reload_config_toml_from_watch(mut state)
+                        }
+                        if rename_dir_changed {
+                            replan_power_rename_live(mut state)
+                            mark_window_dirty(mut state, .PowerRename)
                         }
                         if folders_changed {
                             state.catalog.replace_kind(
                                 .FileFolder,
                                 bloodtoys.win32.index_user_folders(DEFAULT_USER_FOLDER_LIMIT),
                             )
-                            state.hub.indexed_item_count = state.catalog.len().to_u32()
+                            let next_cnt = state.catalog.len().to_u32()
+                            if state.hub.indexed_item_count != next_cnt {
+                                state.hub.indexed_item_count = next_cnt
+                                if state.vis_hub {
+                                    mark_window_dirty(mut state, .Hub)
+                                }
+                            }
+                            if state.vis_palette {
+                                refresh_palette_search(mut state, state.palette.query.clone(), wall_epoch_ms())
+                            }
                         }
                     }
                     .Some(move fw)
@@ -6987,6 +8738,21 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
         }
 
         sync_runner_post_turn(mut r, mut state)
+
+        // Flush exact dirty-window invalidations ONLY for actually mutated windows!
+        if state.dirty_windows_mask != 0u32 {
+            for wid in ALL_WIN_IDS {
+                if is_window_dirty(state, wid) {
+                    r.invalidate(wid)
+                }
+            }
+            let _ = take_dirty_windows_mask(mut state)
+        }
+        // Wake immediately ONLY when shell visibility or overlay geometry actually changed!
+        if detect_shell_changes(mut state) {
+            state.shell_changed = false
+            r.wake_now()
+        }
     }
 
     // Explicit pre-HWND-destruction shutdown & verified FolderWatch.close_checked() teardown.
@@ -7049,7 +8815,8 @@ pub fn run_smoke_self_test() -> u8
         }
     }
 
-    // 3. Initialize full runtime strictly in SafeTest mode (ZERO live taskbar mutation).
+    // 3. Initialize full runtime strictly in SafeTest mode (ZERO live taskbar mutation),
+    //    and await/run full catalog population so `--smoke` verifies live Start Menu/Steam/folders.
     let state = AppRuntime.init_live(LaunchOptions {
         safe_test: true
         live_taskbar: false
@@ -7057,6 +8824,7 @@ pub fn run_smoke_self_test() -> u8
         peek_path: .None
     })
     defer { let _ = shutdown_runtime(mut state) }
+    populate_live_catalog(mut state)
 
     if bloodtoys.win32.allows_live_taskbar(state.safety_mode) {
         return 14u8

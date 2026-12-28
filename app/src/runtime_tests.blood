@@ -8,6 +8,7 @@ test "CLI parser handles all flags and safe defaults" {
     assert parse_cli_args(["--check-wiring"]) == .CheckWiring
     assert parse_cli_args(["--smoke"]) == .SmokeSelfTest
     assert parse_cli_args(["--self-test"]) == .NativeSelfTest
+    assert parse_cli_args(["--bench"]) == .RunWinBench
     assert parse_cli_args(["--headless-smoke", "out.png"]) == .HeadlessSmoke { out_path: "out.png" }
     assert parse_cli_args(["--dump-shots", "shots"]) == .DumpShots { out_dir: "shots" }
     assert parse_cli_args(["--live-taskbar", "--standard-hotkeys"]) == .RunDesktop(LaunchOptions {
@@ -271,8 +272,11 @@ test "ColorPicker cancel-only polling rejects left-click/Enter commits and keeps
     assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: false }) == .Cancel
     assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: false }) == .None
 
+    // Dragging without Shift keeps 33ms idle cadence; escalating to 8ms ONLY when drag_overlay_active!
     s.vis_color_loupe = false
     s.dragging_target = .Some(bloodtoys.win32.WindowIdentity { hwnd: 0x10u64, pid: 10u32, generation: 1u64 })
+    assert !is_high_cadence_active(s)
+    s.drag_overlay_active = true
     assert is_high_cadence_active(s)
     cancel_active_drag(mut s)
     assert !is_high_cadence_active(s)
@@ -2166,4 +2170,246 @@ test "Active layout sensitivity_radius drives live hit-testing and gapless layou
     apply_hub_msg_pure(mut g2, .ZonesSelectLayout(2u64))
     assert g2.hub.config.zones.spacing == 16i32
     assert g2.hub.config.zones.show_spacing
+}
+
+test "Dirty-window invalidation mask sets only mutated windows and idle incremental sync produces 0 dirty bits" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.dirty_windows_mask = 0u32
+    s.shell_changed = false
+    assert take_dirty_windows_mask(mut s) == 0u32
+    assert !detect_shell_changes(mut s)
+
+    // Incremental sync with zero state mutations sets zero dirty bits and zero shell changes.
+    sync_hub_mirrors_incremental(mut s, false)
+    assert s.dirty_windows_mask == 0u32
+    assert !detect_shell_changes(mut s)
+
+    // Marking one specific window dirty sets only that bit and clears atomically on take.
+    mark_window_dirty(mut s, .ZonesOverlay)
+    assert is_window_dirty(s, .ZonesOverlay)
+    assert !is_window_dirty(s, .Hub)
+    assert !is_window_dirty(s, .ColorLoupe)
+    let mask = take_dirty_windows_mask(mut s)
+    assert mask == (1u32 << WinId.ZonesOverlay.index().to_u32())
+    assert s.dirty_windows_mask == 0u32
+
+    // Changing visibility triggers detect_shell_changes once, then stays clean on steady turns.
+    s.vis_palette = true
+    assert detect_shell_changes(mut s)
+    s.shell_changed = false
+    assert !detect_shell_changes(mut s)
+}
+
+test "O(N) revert_power_rename_selection replays bulk batches, staging swap cycles, and case-only renames" {
+    let fid = bloodtoys.win32.WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 1u32 }
+
+    // 1. Two-file staging swap cycle (`a.txt <-> b.txt` undo: b->tmp, a->b, tmp->a) + case-only rename.
+    let cycle_items: Vec<bloodtoys.utilities.RenameItemInput> = [
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\Swap", original_name: "b.txt" },
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\Swap", original_name: "a.txt" },
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\Swap", original_name: "NOTE.MD" },
+    ]
+    let cycle_undo: Vec<bloodtoys.win32.UndoStepWithId> = [
+        bloodtoys.win32.UndoStepWithId {
+            step: bloodtoys.utilities.RenameStep { dir: "C:\\Swap", from_name: "b.txt", to_name: "__tmp_1", is_staging: true }
+            expected_id: fid
+        },
+        bloodtoys.win32.UndoStepWithId {
+            step: bloodtoys.utilities.RenameStep { dir: "C:\\Swap", from_name: "a.txt", to_name: "b.txt", is_staging: false }
+            expected_id: fid
+        },
+        bloodtoys.win32.UndoStepWithId {
+            step: bloodtoys.utilities.RenameStep { dir: "C:\\Swap", from_name: "__tmp_1", to_name: "a.txt", is_staging: false }
+            expected_id: fid
+        },
+        bloodtoys.win32.UndoStepWithId {
+            step: bloodtoys.utilities.RenameStep { dir: "C:\\Swap", from_name: "NOTE.MD", to_name: "note.md", is_staging: false }
+            expected_id: fid
+        },
+    ]
+    revert_power_rename_selection(mut cycle_items, cycle_undo.view_of())
+    assert cycle_items[0u64].original_name == "a.txt"
+    assert cycle_items[1u64].original_name == "b.txt"
+    assert cycle_items[2u64].original_name == "note.md"
+
+    // 2. Large 400-file batch completes cleanly in O(N) with ASCII case-insensitive matching.
+    let n: u64 = 400u64
+    let bulk_items: Vec<bloodtoys.utilities.RenameItemInput> = Vec.with_capacity(n)
+    let bulk_undo: Vec<bloodtoys.win32.UndoStepWithId> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        bulk_items.push(bloodtoys.utilities.RenameItemInput {
+            dir: "C:\\Bulk"
+            original_name: "NEW_${i}.png"
+        })
+        bulk_undo.push(bloodtoys.win32.UndoStepWithId {
+            step: bloodtoys.utilities.RenameStep {
+                dir: "C:\\Bulk"
+                from_name: "new_${i}.png"
+                to_name: "old_${i}.png"
+                is_staging: false
+            }
+            expected_id: fid
+        })
+    }
+    revert_power_rename_selection(mut bulk_items, bulk_undo.view_of())
+    assert bulk_items[0u64].original_name == "old_0.png"
+    assert bulk_items[199u64].original_name == "old_199.png"
+    assert bulk_items[399u64].original_name == "old_399.png"
+}
+
+test "PowerRename ToggleDryRun skips replan while option edits replan once" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.power_rename.items = [
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\Work", original_name: "alpha_1.txt" },
+    ]
+    s.power_rename.existing_entries = s.power_rename.items.clone()
+    s.power_rename.dry_run_only = true
+
+    assert apply_power_rename_msg_with_replan_flag(mut s, .SearchChanged("alpha"))
+    assert apply_power_rename_msg_with_replan_flag(mut s, .ReplaceChanged("beta"))
+    assert s.power_rename.plan.ready_count == 1u64
+    let plan_before = s.power_rename.plan.clone()
+
+    // ToggleDryRun MUST NOT trigger a replan!
+    assert !apply_power_rename_msg_with_replan_flag(mut s, .ToggleDryRun)
+    assert !s.power_rename.dry_run_only
+    assert s.power_rename.plan == plan_before
+    assert s.power_rename.can_apply()
+
+    assert !apply_power_rename_msg_with_replan_flag(mut s, .ToggleDryRun)
+    assert s.power_rename.dry_run_only
+    assert s.power_rename.plan == plan_before
+}
+
+test "Peek resolve_peek_siblings_with reuses sorted peek_siblings in O(1) without rescanning" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    let list_calls: u64 = 0u64
+
+    // Initial open scans parent once and sorts in-place without string clones.
+    let ix0 = resolve_peek_siblings_with(mut s, "C:\\Docs", "C:\\Docs\\01_alpha.txt", .None, |_dir| {
+        list_calls += 1u64
+        ["C:\\Docs\\03_gamma.txt", "C:\\Docs\\01_alpha.txt", "C:\\Docs\\02_beta.txt"]
+    })
+    assert list_calls == 1u64
+    assert ix0 == 0u64
+    assert s.peek_siblings.len() == 3u64
+    assert s.peek_siblings[0u64] == "C:\\Docs\\01_alpha.txt"
+    assert s.peek_siblings[1u64] == "C:\\Docs\\02_beta.txt"
+    assert s.peek_siblings[2u64] == "C:\\Docs\\03_gamma.txt"
+
+    // Prev/Next browsing with reuse_sibling_index skips directory listing completely (0 calls)!
+    let ix1 = resolve_peek_siblings_with(mut s, "C:\\Docs", "c:\\docs\\02_beta.txt", .Some(1u64), |_dir| {
+        list_calls += 1u64
+        []
+    })
+    assert ix1 == 1u64
+    assert list_calls == 1u64
+
+    let ix2 = resolve_peek_siblings_with(mut s, "C:\\Docs", "C:\\Docs\\03_gamma.txt", .Some(2u64), |_dir| {
+        list_calls += 1u64
+        []
+    })
+    assert ix2 == 2u64
+    assert list_calls == 1u64
+
+    // Mismatched cached index safely falls back to rescanning.
+    let ix_fb = resolve_peek_siblings_with(mut s, "C:\\Docs", "C:\\Docs\\04_delta.txt", .Some(2u64), |_dir| {
+        list_calls += 1u64
+        ["C:\\Docs\\04_delta.txt", "C:\\Docs\\01_alpha.txt"]
+    })
+    assert list_calls == 2u64
+    assert ix_fb == 1u64
+    assert s.peek_siblings.len() == 2u64
+}
+
+test "Stationary ColorPicker loupe throttles to 80ms, skips rebuild/upload on identical 900B patch, and skips dead cells when external_slot is bound" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.vis_color_loupe = true
+    s.loupe_bgra = Vec.filled(15u64 * 15u64 * 4u64, 0x44u8)
+    s.dirty_windows_mask = 0u32
+
+    // 1. First capture always runs, builds RGBA texture, populates fallback cells, and marks dirty.
+    assert decide_loupe_capture(s, 500, 300, 17u32, 1000u64) == .CaptureNeeded
+    assert apply_loupe_bgra_patch_pure(mut s, 500, 300, 17u32, 1000u64)
+    assert s.loupe_capture_valid
+    assert s.loupe_upload_dirty
+    assert s.color_loupe.cells.len() == 225u64
+    assert is_window_dirty(s, .ColorLoupe)
+
+    // 2. Stationary cursor within 80ms is throttled without even calling GDI capture!
+    assert decide_loupe_capture(s, 500, 300, 17u32, 1040u64) == .SkipThrottled
+    // After 80ms elapses, stationary capture runs to detect screen animations under the cursor.
+    assert decide_loupe_capture(s, 500, 300, 17u32, 1080u64) == .CaptureNeeded
+
+    // 3. Identical 900B BGRA patch on stationary cursor skips build_loupe_grid_into, upload, and invalidation!
+    s.loupe_upload_dirty = false
+    s.dirty_windows_mask = 0u32
+    assert !apply_loupe_bgra_patch_pure(mut s, 500, 300, 17u32, 1080u64)
+    assert !s.loupe_upload_dirty
+    assert !is_window_dirty(s, .ColorLoupe)
+
+    // 4. Once external_slot is bound, a changed pixel patch skips populating dead 225-elem cells Vec!
+    s.color_loupe.external_slot = .Some(LOUPE_EXTERNAL_SLOT)
+    s.color_loupe.cells.clear()
+    s.loupe_bgra[0u64] = 0x99u8
+    assert apply_loupe_bgra_patch_pure(mut s, 501, 300, 17u32, 1088u64)
+    assert s.loupe_upload_dirty
+    assert s.color_loupe.cells.is_empty()
+    assert is_window_dirty(s, .ColorLoupe)
+}
+
+test "SafeTest zero-probe idle taskbar gate and ResizerPool shutdown tracking" {
+    let s = AppRuntime.new_offline(LaunchOptions {
+        safe_test: true
+        live_taskbar: false
+        standard_hotkeys: false
+        peek_path: .None
+    })
+    // SafeTest with modified_count == 0 NEVER runs idle taskbar probes even if taskbar_dirty or heartbeat changed!
+    s.taskbar_dirty = true
+    assert !should_step_taskbar_on_tick(s, true)
+    assert !should_step_taskbar_on_tick(s, false)
+
+    // Live mode without confirmed Emergency Exit STILL refuses probes/mutations!
+    s.safety_mode = .Live
+    assert !should_step_taskbar_on_tick(s, true)
+
+    // Live mode WITH confirmed Emergency Exit steps ONLY when dirty or heartbeat changed!
+    let hub_hwnd: u64 = 0x5555u64
+    let emer = effective_hotkey_config(s).emergency_exit
+    s.hub_hwnd = hub_hwnd
+    s.hotkeys_bound_hwnd = hub_hwnd
+    s.hotkeys = .Some(bloodtoys.win32.GlobalHotkeyRegistry.with_confirmed_for_test(
+        hub_hwnd,
+        [bloodtoys.win32.ConfirmedHotkey {
+            id: bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT
+            hwnd: hub_hwnd
+            mods: emer.modifiers
+            vk: emer.vk
+        }],
+        [],
+    ))
+    s.has_taskbar_heartbeat = true
+    s.taskbar_dirty = false
+    assert !should_step_taskbar_on_tick(s, false)
+    assert should_step_taskbar_on_tick(s, true)
+    s.taskbar_dirty = true
+    assert should_step_taskbar_on_tick(s, false)
+
+    // Active ResizerPool counts as a live effect and settles honestly on shutdown.
+    let sr = AppRuntime.new_offline(LaunchOptions {})
+    sr.shutdown_complete = true
+    sr.resizer_pool = .Some(ResizerPoolHandle { box_id: 77u64, total: 4u64 })
+    assert has_remaining_live_effects(sr)
+    assert !can_skip_cached_shutdown(sr, false)
+    assert !settle_resizer_pool_for_shutdown_with(mut sr, |_h| {
+        .Running { completed: 1u64, succeeded: 1u64, failed: 0u64 }
+    })
+    assert sr.resizer_pool.is_some()
+    assert sr.resizer_pool_cancelling
+    assert settle_resizer_pool_for_shutdown_with(mut sr, |_h| {
+        .Done { completed: 2u64, succeeded: 2u64, failed: 0u64, cancelled: true }
+    })
+    assert sr.resizer_pool.is_none()
+    assert !has_remaining_live_effects(sr)
 }
