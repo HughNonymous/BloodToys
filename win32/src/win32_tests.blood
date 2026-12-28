@@ -2945,3 +2945,94 @@ test "set_window_bounds_physical fails closed on zero HWND or non-positive dimen
         }
     }
 }
+
+test "validate_strict_monitor_enum fails closed on zero, error, callback failure, incomplete count, or invalid dimensions" {
+    let prim = MonitorWorkArea {
+        monitor_id: 1u64
+        full_bounds: bloodtoys.zones.Rect.new(0, 0, 2560, 1440)
+        work_area: bloodtoys.zones.Rect.new(0, 0, 2560, 1400)
+        is_primary: true
+        scale_milli: 1000u32
+    }
+    let sec = MonitorWorkArea {
+        monitor_id: 2u64
+        full_bounds: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1080)
+        work_area: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1040)
+        is_primary: false
+        scale_milli: 1500u32
+    }
+    let zero_w = MonitorWorkArea {
+        monitor_id: 3u64
+        full_bounds: bloodtoys.zones.Rect.new(0, 0, 0, 1080)
+        work_area: bloodtoys.zones.Rect.new(0, 0, 0, 1080)
+        is_primary: false
+        scale_milli: 1000u32
+    }
+
+    assert validate_strict_monitor_enum(StrictMonitorEnumSnapshot {
+        expected_count: 0i32
+        enum_ok: true
+        callback_failed: false
+        monitors: []
+    }).is_err()
+    assert validate_strict_monitor_enum(StrictMonitorEnumSnapshot {
+        expected_count: 1i32
+        enum_ok: false
+        callback_failed: false
+        monitors: [prim]
+    }).is_err()
+    assert validate_strict_monitor_enum(StrictMonitorEnumSnapshot {
+        expected_count: 1i32
+        enum_ok: true
+        callback_failed: true
+        monitors: [prim]
+    }).is_err()
+    assert validate_strict_monitor_enum(StrictMonitorEnumSnapshot {
+        expected_count: 2i32
+        enum_ok: true
+        callback_failed: false
+        monitors: [prim]
+    }).is_err()
+    assert validate_strict_monitor_enum(StrictMonitorEnumSnapshot {
+        expected_count: 2i32
+        enum_ok: true
+        callback_failed: false
+        monitors: [prim, zero_w]
+    }).is_err()
+
+    let .Ok(ordered) = validate_strict_monitor_enum(StrictMonitorEnumSnapshot {
+        expected_count: 2i32
+        enum_ok: true
+        callback_failed: false
+        monitors: [sec, prim]
+    }) else {
+        assert false
+        return
+    }
+    assert ordered.len() == 2u64
+    assert ordered[0u64] == prim
+    assert ordered[1u64] == sec
+}
+
+test "check_failed_write_cleanup_stages rejects unrelated errors and any missing cleanup stage" {
+    let ok_err = WriteNewOutcome.IoError("WriteFile failed (Win32 error 29)")
+    let create_err = WriteNewOutcome.IoError("CreateFileW(CREATE_NEW) failed (Win32 error 3)")
+    let cleanup_err = WriteNewOutcome.IoError("WriteFile failed (Win32 error 29); cleanup failed: SetFileInformationByHandle(FileDispositionInfo) returned Win32 error 5")
+    let all_ok = FailWriteCleanupProbe {
+        created_ok: true
+        partial_written_ok: true
+        disposition_ok: true
+        closed_ok: true
+    }
+
+    assert check_failed_write_cleanup_stages(ok_err, all_ok, true)
+    assert !check_failed_write_cleanup_stages(create_err, all_ok, true)
+    assert !check_failed_write_cleanup_stages(cleanup_err, all_ok, true)
+    assert !check_failed_write_cleanup_stages(.AlreadyExists, all_ok, true)
+    assert !check_failed_write_cleanup_stages(.Written, all_ok, true)
+    assert !check_failed_write_cleanup_stages(ok_err, FailWriteCleanupProbe { created_ok: false, ..all_ok }, true)
+    assert !check_failed_write_cleanup_stages(ok_err, FailWriteCleanupProbe { partial_written_ok: false, ..all_ok }, true)
+    assert !check_failed_write_cleanup_stages(ok_err, FailWriteCleanupProbe { disposition_ok: false, ..all_ok }, true)
+    assert !check_failed_write_cleanup_stages(ok_err, FailWriteCleanupProbe { closed_ok: false, ..all_ok }, true)
+    assert !check_failed_write_cleanup_stages(ok_err, all_ok, false)
+}

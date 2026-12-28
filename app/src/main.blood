@@ -309,7 +309,15 @@ priv fn self_test_write_create_new(tmp_dir: str) -> bool
     if !bloodtoys.win32.verify_create_new_failed_write_cleanup(p_disp) {
         return false
     }
-    self_test_exists(p_disp) == .Some(false)
+    if self_test_exists(p_disp) != .Some(false) {
+        return false
+    }
+    // Negative checks: already-existing path and missing parent directory MUST fail strictly!
+    if bloodtoys.win32.verify_create_new_failed_write_cleanup(p_ok) {
+        return false
+    }
+    let p_missing_dir = join_app_path(join_app_path(tmp_dir, "missing_parent_dir"), "nope.bin")
+    !bloodtoys.win32.verify_create_new_failed_write_cleanup(p_missing_dir)
 }
 
 /// Verifies `rename_verified_handle` same-handle NTFS identity checking (mismatch refusal,
@@ -466,7 +474,11 @@ priv fn self_test_win32_read_only_probes() -> bool needs { bloodtoys.win32.Win32
         .Some(mb) => mb >= 1u32
         .None => false
     }
-    vrect_ok && hz_ok && time_ok && ram_ok
+    let strict_mons_ok = match bloodtoys.win32.enumerate_monitors_strict() {
+        .Ok(mons) => !mons.is_empty()
+        .Err(_) => false
+    }
+    vrect_ok && hz_ok && time_ok && ram_ok && strict_mons_ok
 }
 
 /// Executes non-destructive native Windows 11 D3D12 `ui_kit` + Win32 FFI self-checks directly

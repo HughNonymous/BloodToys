@@ -28,16 +28,25 @@ test "CLI parser handles all flags and safe defaults" {
 
 test "Hub spacing, sensitivity, and AoT thickness deltas clamp strictly to bounds" {
     let s = AppRuntime.new_offline(LaunchOptions {})
+    apply_hub_msg_pure(mut s, .ZonesSelectLayout(2u64))
 
     apply_hub_msg_pure(mut s, .ZonesStepSpacing(-10_000))
-    assert s.config.zones.spacing == 0
+    assert active_zone_spacing(s) == 0
+    assert s.hub.config.zones.spacing == 0
+    assert s.config.zones.spacing == 16
     apply_hub_msg_pure(mut s, .ZonesStepSpacing(10_000))
-    assert s.config.zones.spacing == bloodtoys.zones.MAX_ZONE_SPACING
+    assert active_zone_spacing(s) == bloodtoys.zones.MAX_ZONE_SPACING
+    assert s.hub.config.zones.spacing == bloodtoys.zones.MAX_ZONE_SPACING
+    assert s.config.zones.spacing == 16
 
     apply_hub_msg_pure(mut s, .ZonesStepSensitivity(-10_000))
-    assert s.config.zones.sensitivity_radius == 0
+    assert active_zone_sensitivity_radius(s) == 0
+    assert s.hub.config.zones.sensitivity_radius == 0
+    assert s.config.zones.sensitivity_radius == 20
     apply_hub_msg_pure(mut s, .ZonesStepSensitivity(10_000))
-    assert s.config.zones.sensitivity_radius == bloodtoys.zones.MAX_SENSITIVITY_RADIUS
+    assert active_zone_sensitivity_radius(s) == bloodtoys.zones.MAX_SENSITIVITY_RADIUS
+    assert s.hub.config.zones.sensitivity_radius == bloodtoys.zones.MAX_SENSITIVITY_RADIUS
+    assert s.config.zones.sensitivity_radius == 20
 
     apply_hub_msg_pure(mut s, .AotStepThickness(-10_000))
     assert s.config.aot.frame_thickness_px == 1
@@ -1635,9 +1644,13 @@ test "Hub spacing, sensitivity, and show_spacing edits persist across TOML round
     apply_hub_msg_pure(mut s, .ZonesStepSensitivity(15i32))
     apply_hub_msg_pure(mut s, .ZonesToggleShowSpacing)
 
-    assert s.config.zones.spacing == 24i32
-    assert s.config.zones.sensitivity_radius == 35i32
-    assert !s.config.zones.show_spacing
+    // Active layout and Hub mirrors reflect the edits while global defaults stay intact.
+    assert s.hub.config.zones.spacing == 24i32
+    assert s.hub.config.zones.sensitivity_radius == 35i32
+    assert !s.hub.config.zones.show_spacing
+    assert s.config.zones.spacing == 16i32
+    assert s.config.zones.sensitivity_radius == 20i32
+    assert s.config.zones.show_spacing
     assert !s.config.zones.custom_layouts.is_empty()
     assert s.zone_editor.layouts[2u64].kind is .Grid { spacing: 24i32, show_spacing: false, .. }
     assert s.zone_editor.layouts[2u64].sensitivity_radius == 35i32
@@ -1651,7 +1664,8 @@ test "Hub spacing, sensitivity, and show_spacing edits persist across TOML round
     assert s.zone_editor.edited
     assert bloodtoys.zones.zone_count(s.zone_editor.draft) == draft_zones
 
-    // Serialize -> parse -> reload into a fresh AppRuntime and verify every Hub edit survived!
+    // Serialize -> parse -> reload into a fresh AppRuntime and verify every Hub edit survived
+    // without leaking onto un-customized built-in grids!
     let toml_out = bloodtoys.utilities.serialize_config_toml(s.config)
     let parsed_res: Result<bloodtoys.utilities.BloodToysConfig, bloodtoys.utilities.ConfigError> =
         try bloodtoys.utilities.parse_config_toml(toml_out)
@@ -1659,14 +1673,19 @@ test "Hub spacing, sensitivity, and show_spacing edits persist across TOML round
     let s2 = AppRuntime.new_offline(LaunchOptions {})
     apply_persisted_config_with_launch_policy(mut s2, reloaded)
     assert s2.config.zones.active_layout_name == "4 Grid"
-    assert s2.config.zones.spacing == 24i32
-    assert s2.config.zones.sensitivity_radius == 35i32
-    assert !s2.config.zones.show_spacing
+    assert s2.hub.config.zones.spacing == 24i32
+    assert s2.hub.config.zones.sensitivity_radius == 35i32
+    assert !s2.hub.config.zones.show_spacing
+    assert s2.config.zones.spacing == 16i32
+    assert s2.config.zones.sensitivity_radius == 20i32
+    assert s2.config.zones.show_spacing
     let active = s2.hub.zone_presets[s2.hub.active_layout_idx]
     assert active.name == "4 Grid"
     assert active.sensitivity_radius == 35i32
     assert active.kind is .Grid { spacing: 24i32, show_spacing: false, .. }
     assert s2.zone_editor.layouts[s2.hub.active_layout_idx] == active
+    assert s2.hub.zone_presets[3u64].kind is .Grid { spacing: 16i32, show_spacing: true, .. }
+    assert s2.hub.zone_presets[4u64].kind is .Grid { spacing: 16i32, show_spacing: true, .. }
 }
 
 test "Peek error state and picker failure always open Peek, clear stale preview, and never quit" {
@@ -1905,4 +1924,246 @@ test "Hiding Palette during active ColorPicker never quits, double color hotkey 
     let active4 = s4.hub.zone_presets[s4.hub.active_layout_idx]
     assert active4.name == "Gapless Grid"
     assert active4.kind is .Grid { spacing: 0i32, show_spacing: false, .. }
+}
+
+test "AwakeMsg.ReleaseNow failure tracks awake_release_retry_needed and preserves release warning" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    let _ = s.awake_state.set_mode(.Indefinite, true)
+    s.awake_state.ack_applied(bloodtoys.utilities.ExecutionFlags.for_awake(true))
+    s.awake_session_custom_minutes = 45u32
+    s.awake.selected_mode = AWAKE_CUSTOM_MODE
+
+    // Failed release keeps retry state, sets warning, and surfaces it in Hub status_banner.
+    assert !handle_awake_release_now_with(mut s, |mut rt| {
+        let _ = rt.awake_state.shutdown()
+        rt.awake_state.ack_failed()
+        false
+    })
+    assert s.awake_release_retry_needed
+    assert s.awake_session_custom_minutes == 0u32
+    assert s.awake.selected_mode == 0u64
+    assert s.module_release_warning == .Some("Awake could not release keep-awake state yet.")
+    assert has_remaining_live_effects(s)
+    if s.hub.status_banner is .Some(b1) {
+        assert b1.contains("Awake could not release keep-awake state yet.")
+    } else {
+        assert false
+    }
+
+    // Subsequent status banner merges MUST preserve the unresolved Awake release warning!
+    merge_status_banner(mut s, "Hotkey conflict on Alt+Shift+1.")
+    if s.hub.status_banner is .Some(b2) {
+        assert b2.contains("Awake could not release keep-awake state yet.")
+        assert b2.contains("Hotkey conflict on Alt+Shift+1.")
+    } else {
+        assert false
+    }
+
+    // Subsequent successful release clears retry flag and resolves module_release_warning.
+    assert handle_awake_release_now_with(mut s, |mut rt| {
+        let rel = rt.awake_state.shutdown()
+        rt.awake_state.ack_applied(rel)
+        true
+    })
+    assert !s.awake_release_retry_needed
+    assert s.module_release_warning is .None
+}
+
+test "Strict ColorPicker startup aborts cleanly on failed/incomplete monitor enum and failed exclude_window_from_capture" {
+    let primary_100 = bloodtoys.win32.MonitorWorkArea {
+        monitor_id: 1u64
+        full_bounds: bloodtoys.zones.Rect.new(0, 0, 2560, 1440)
+        work_area: bloodtoys.zones.Rect.new(0, 0, 2560, 1400)
+        is_primary: true
+        scale_milli: 1000u32
+    }
+    let left_150 = bloodtoys.win32.MonitorWorkArea {
+        monitor_id: 2u64
+        full_bounds: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1080)
+        work_area: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1040)
+        is_primary: false
+        scale_milli: 1500u32
+    }
+
+    // (a1) Incomplete monitor enumeration from Inspector aborts cleanly and keeps Inspector open
+    //      without ever falling back to stale s.monitors!
+    let s1 = AppRuntime.new_offline(LaunchOptions {})
+    s1.monitors = [primary_100]
+    s1.vis_hub = false
+    s1.vis_color_inspector = true
+    assert !start_color_picker_with(mut s1, || {
+        .Err("Display enumeration was incomplete (1 of 2 displays).")
+    })
+    assert !s1.color_picker_active
+    assert !s1.vis_color_loupe
+    assert !any_color_backdrop_visible(s1)
+    assert s1.color_backdrop_count == 0u64
+    assert s1.vis_color_inspector
+    assert !s1.vis_hub
+    if s1.hub.status_banner is .Some(msg) {
+        assert msg.contains("incomplete")
+    } else {
+        assert false
+    }
+
+    // (a2) Zero-display monitor enumeration with Hub hidden restores Hub instead of leaving no window!
+    let s2 = AppRuntime.new_offline(LaunchOptions {})
+    s2.monitors = [primary_100]
+    s2.vis_hub = false
+    s2.vis_color_inspector = false
+    assert !start_color_picker_with(mut s2, || .Ok([]))
+    assert !s2.color_picker_active
+    assert !any_color_backdrop_visible(s2)
+    assert s2.vis_hub
+    if s2.hub.status_banner is .Some(msg) {
+        assert msg.contains("zero displays")
+    } else {
+        assert false
+    }
+
+    // (a3) Re-triggering ColorPicker while already picking from Inspector when enumeration fails
+    //      aborts all shields and restores Inspector!
+    let s3 = AppRuntime.new_offline(LaunchOptions {})
+    s3.vis_hub = false
+    s3.vis_color_inspector = true
+    assert start_color_picker_with(mut s3, || .Ok([primary_100, left_150]))
+    assert s3.color_picker_active && s3.color_backdrop_count == 2u64
+    assert !start_color_picker_with(mut s3, || .Err("EnumDisplayMonitors failed."))
+    assert !s3.color_picker_active
+    assert !any_color_backdrop_visible(s3)
+    assert s3.vis_color_inspector
+    assert !s3.vis_hub
+
+    // (b) Failed exclude_window_from_capture immediately aborts picking cleanly without placing
+    //     or reading bounds, closes all shields + loupe, and restores Inspector!
+    let s4 = AppRuntime.new_offline(LaunchOptions {})
+    s4.vis_hub = false
+    s4.vis_color_inspector = true
+    assert start_color_picker_with(mut s4, || .Ok([primary_100, left_150]))
+    let place_called = false
+    let read_called = false
+    assert verify_color_backdrop_slot_with(
+        mut s4,
+        0u64,
+        .Open { hwnd: 0xCC01u64 },
+        |_h| false,
+        |_h, _r| {
+            place_called = true
+            true
+        },
+        |_h| {
+            read_called = true
+            .Some(primary_100.full_bounds)
+        },
+    ) == .FailedCover
+    assert !place_called
+    assert !read_called
+    assert !s4.color_picker_active
+    assert !s4.vis_color_loupe
+    assert !any_color_backdrop_visible(s4)
+    assert s4.color_backdrop_count == 0u64
+    assert s4.vis_color_inspector
+    assert !s4.vis_hub
+    if s4.hub.status_banner is .Some(msg) {
+        assert msg.contains("could not cover display safely")
+    } else {
+        assert false
+    }
+}
+
+test "Active layout sensitivity_radius drives live hit-testing and gapless layout Hub edits never leak globally" {
+    // (a) Selecting a custom layout with sensitivity_radius = 45 uses 45 in live hit-testing
+    //     (NOT global 20) and displays 45 in Hub while global default stays 20!
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    assert s.config.zones.sensitivity_radius == 20i32
+    let sensitive_grid = s.hub.zone_presets[2u64].clone()
+    sensitive_grid.id = "custom-sens-45"
+    sensitive_grid.name = "Wide Snap 45"
+    let _ = try bloodtoys.zones.set_sensitivity(mut sensitive_grid, 45i32)
+    s.hub.zone_presets.push(sensitive_grid.clone())
+    upsert_custom_zone_layout(mut s.config.zones.custom_layouts, sensitive_grid)
+    let sens_ix = s.hub.zone_presets.len() - 1u64
+
+    apply_hub_msg_pure(mut s, .ZonesSelectLayout(sens_ix))
+    assert active_zone_sensitivity_radius(s) == 45i32
+    assert s.hub.config.zones.sensitivity_radius == 45i32
+    assert s.config.zones.sensitivity_radius == 20i32
+
+    assert s.zones_overlay.zones.len() >= 2u64
+    let z0 = s.zones_overlay.zones[0u64]
+    // Point 30px past z0's right edge (inside z1): misses z0 at global 20px, hits BOTH at 45px!
+    let edge_pt = bloodtoys.zones.Point { x: z0.right() + 30i32, y: z0.y + z0.h / 2i32 }
+    assert bloodtoys.zones.hit_test(s.zones_overlay.zones.view_of(), edge_pt, s.config.zones.sensitivity_radius, true)
+        is .Single { .. }
+    assert hit_test_active_zones_overlay(s, edge_pt, true) is .Multi { .. }
+
+    // Fallback to global config.zones.sensitivity_radius ONLY when no active layout exists.
+    let s_empty = AppRuntime.new_offline(LaunchOptions {})
+    s_empty.hub.zone_presets = []
+    s_empty.hub.active_layout_idx = 0u64
+    s_empty.config.zones.sensitivity_radius = 33i32
+    assert active_zone_sensitivity_radius(s_empty) == 33i32
+
+    // (b) Selecting a gapless layout (spacing = 0, show_spacing = false) displays 0 in Hub,
+    //     stepping +4 moves it 0 -> 4 (NOT 16 -> 20), and toggling Show spacing does NOT strip
+    //     gaps from other built-in grids after Save & reload!
+    let g = AppRuntime.new_offline(LaunchOptions {})
+    assert g.config.zones.spacing == 16i32 && g.config.zones.show_spacing
+    let gapless = g.hub.zone_presets[2u64].clone()
+    gapless.id = "custom-gapless-step"
+    gapless.name = "Gapless Step"
+    let _ = try bloodtoys.zones.set_spacing(mut gapless, 0i32)
+    let _ = try bloodtoys.zones.set_show_spacing(mut gapless, false)
+    g.hub.zone_presets.push(gapless.clone())
+    upsert_custom_zone_layout(mut g.config.zones.custom_layouts, gapless)
+    let gapless_ix = g.hub.zone_presets.len() - 1u64
+
+    apply_hub_msg_pure(mut g, .ZonesSelectLayout(gapless_ix))
+    assert active_zone_spacing(g) == 0i32
+    assert !active_zone_show_spacing(g)
+    assert g.hub.config.zones.spacing == 0i32
+    assert !g.hub.config.zones.show_spacing
+    assert g.config.zones.spacing == 16i32
+    assert g.config.zones.show_spacing
+
+    // Step spacing +4: moves 0 -> 4 (NOT 16 -> 20)!
+    apply_hub_msg_pure(mut g, .ZonesStepSpacing(4i32))
+    assert active_zone_spacing(g) == 4i32
+    assert active_zone_show_spacing(g)
+    assert g.hub.config.zones.spacing == 4i32
+    assert g.hub.config.zones.show_spacing
+    assert g.config.zones.spacing == 16i32
+    assert g.hub.zone_presets[gapless_ix].kind is .Grid { spacing: 4i32, show_spacing: true, .. }
+
+    // Toggle Show spacing off on the gapless layout: ONLY the gapless layout turns off gaps!
+    apply_hub_msg_pure(mut g, .ZonesToggleShowSpacing)
+    assert active_zone_spacing(g) == 4i32
+    assert !active_zone_show_spacing(g)
+    assert g.hub.config.zones.spacing == 4i32
+    assert !g.hub.config.zones.show_spacing
+    assert g.config.zones.spacing == 16i32
+    assert g.config.zones.show_spacing
+    assert g.hub.zone_presets[gapless_ix].kind is .Grid { spacing: 4i32, show_spacing: false, .. }
+
+    // Save & reload via TOML: Gapless Step keeps (spacing=4, show_spacing=false), while ALL
+    // other built-in grids ("4 Grid", "Priority Grid", "Columns (3)") keep 16px gaps!
+    let toml_out = bloodtoys.utilities.serialize_config_toml(g.config)
+    let parsed_res: Result<bloodtoys.utilities.BloodToysConfig, bloodtoys.utilities.ConfigError> =
+        try bloodtoys.utilities.parse_config_toml(toml_out)
+    let .Ok(reloaded) = move parsed_res else { assert false; return }
+
+    let g2 = AppRuntime.new_offline(LaunchOptions {})
+    apply_persisted_config_with_launch_policy(mut g2, reloaded)
+    assert g2.hub.zone_presets[g2.hub.active_layout_idx].name == "Gapless Step"
+    assert g2.hub.zone_presets[g2.hub.active_layout_idx].kind is .Grid { spacing: 4i32, show_spacing: false, .. }
+    assert g2.hub.config.zones.spacing == 4i32
+    assert !g2.hub.config.zones.show_spacing
+    assert g2.hub.zone_presets[2u64].kind is .Grid { spacing: 16i32, show_spacing: true, .. }
+    assert g2.hub.zone_presets[3u64].kind is .Grid { spacing: 16i32, show_spacing: true, .. }
+    assert g2.hub.zone_presets[4u64].kind is .Grid { spacing: 16i32, show_spacing: true, .. }
+
+    // Switching back to built-in "4 Grid" restores Hub display readout to 16px / shown!
+    apply_hub_msg_pure(mut g2, .ZonesSelectLayout(2u64))
+    assert g2.hub.config.zones.spacing == 16i32
+    assert g2.hub.config.zones.show_spacing
 }

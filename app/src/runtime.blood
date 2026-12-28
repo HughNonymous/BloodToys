@@ -1310,10 +1310,70 @@ pub fn enter_quitting_mode(mut s: AppRuntime) {
     s.hub.taskbar_live_mode = false
 }
 
+/// Returns the active layout's effective `sensitivity_radius`, falling back to
+/// `s.config.zones.sensitivity_radius` only when no active layout exists.
+@budget(max_heap_allocs: 0)
+pub fn active_zone_sensitivity_radius(s: AppRuntime) -> i32 {
+    if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+        s.hub.zone_presets[s.hub.active_layout_idx].sensitivity_radius
+    } else {
+        s.config.zones.sensitivity_radius
+    }
+}
+
+/// Returns the active layout's effective grid `spacing` in pixels, falling back to
+/// `s.config.zones.spacing` only for non-grid (Canvas) layouts or when no active layout exists.
+@budget(max_heap_allocs: 0)
+pub fn active_zone_spacing(s: AppRuntime) -> i32 {
+    if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+        match s.hub.zone_presets[s.hub.active_layout_idx].kind {
+            .Grid { spacing, .. } => spacing
+            .Canvas { .. } => s.config.zones.spacing
+        }
+    } else {
+        s.config.zones.spacing
+    }
+}
+
+/// Returns the active layout's effective grid `show_spacing`, falling back to
+/// `s.config.zones.show_spacing` only for non-grid (Canvas) layouts or when no active layout exists.
+@budget(max_heap_allocs: 0)
+pub fn active_zone_show_spacing(s: AppRuntime) -> bool {
+    if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+        match s.hub.zone_presets[s.hub.active_layout_idx].kind {
+            .Grid { show_spacing, .. } => show_spacing
+            .Canvas { .. } => s.config.zones.show_spacing
+        }
+    } else {
+        s.config.zones.show_spacing
+    }
+}
+
+/// Runs FancyZones hit-testing against `s.zones_overlay.zones` using the active layout's own
+/// `sensitivity_radius` (falling back to `s.config.zones.sensitivity_radius` only if no active
+/// layout exists).
+pub fn hit_test_active_zones_overlay(
+    s: AppRuntime,
+    cursor: bloodtoys.zones.Point,
+    allow_multi: bool,
+) -> bloodtoys.zones.SnapSelection {
+    bloodtoys.zones.hit_test(
+        s.zones_overlay.zones.view_of(),
+        cursor,
+        active_zone_sensitivity_radius(s),
+        allow_multi,
+    )
+}
+
 /// Synchronizes `HubViewState` mirrors from the authoritative `AppRuntime` fields without
 /// clobbering monitor-specific AlwaysOnTop DPI scaling or losing Awake expiry segment resets.
+/// Mirrors the active layout's own `spacing`, `show_spacing`, and `sensitivity_radius` into
+/// `s.hub.config.zones` for Hub display without mutating persisted global defaults.
 priv fn sync_hub_mirrors(mut s: AppRuntime) {
     s.hub.config = s.config.clone()
+    s.hub.config.zones.spacing = active_zone_spacing(s)
+    s.hub.config.zones.show_spacing = active_zone_show_spacing(s)
+    s.hub.config.zones.sensitivity_radius = active_zone_sensitivity_radius(s)
     s.hub.taskbar_live_mode = !s.quitting && bloodtoys.win32.allows_live_taskbar(s.safety_mode)
     s.hub.taskbar_style_idx = taskbar_style_to_index(s.config.taskbar.default_style)
     s.hub.taskbar_modified_count = s.taskbar_ctrl.modified_count()
@@ -2299,31 +2359,41 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
         }
         .ZonesStepSpacing(delta) => {
             let next = std.num.clamp<i32>(
-                s.config.zones.spacing + delta,
+                active_zone_spacing(s) + delta,
                 0i32,
                 bloodtoys.zones.MAX_ZONE_SPACING,
             )
-            s.config.zones.spacing = next
             if s.hub.active_layout_idx < s.hub.zone_presets.len() {
-                let res = try bloodtoys.zones.set_spacing(mut s.hub.zone_presets[s.hub.active_layout_idx], next)
-                if res is .Ok(_) {
-                    sync_active_hub_zone_edit(mut s)
+                if s.hub.zone_presets[s.hub.active_layout_idx].kind is .Grid { .. } {
+                    let res = try bloodtoys.zones.set_spacing(
+                        mut s.hub.zone_presets[s.hub.active_layout_idx],
+                        next,
+                    )
+                    if res is .Ok(_) {
+                        sync_active_hub_zone_edit(mut s)
+                    }
                 }
+            } else {
+                s.config.zones.spacing = next
             }
             sync_hub_mirrors(mut s)
         }
         .ZonesStepSensitivity(delta) => {
             let next = std.num.clamp<i32>(
-                s.config.zones.sensitivity_radius + delta,
+                active_zone_sensitivity_radius(s) + delta,
                 0i32,
                 bloodtoys.zones.MAX_SENSITIVITY_RADIUS,
             )
-            s.config.zones.sensitivity_radius = next
             if s.hub.active_layout_idx < s.hub.zone_presets.len() {
-                let res = try bloodtoys.zones.set_sensitivity(mut s.hub.zone_presets[s.hub.active_layout_idx], next)
+                let res = try bloodtoys.zones.set_sensitivity(
+                    mut s.hub.zone_presets[s.hub.active_layout_idx],
+                    next,
+                )
                 if res is .Ok(_) {
                     sync_active_hub_zone_edit(mut s)
                 }
+            } else {
+                s.config.zones.sensitivity_radius = next
             }
             sync_hub_mirrors(mut s)
         }
@@ -2332,23 +2402,19 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
             sync_hub_mirrors(mut s)
         }
         .ZonesToggleShowSpacing => {
-            let next_shown = if s.hub.active_layout_idx < s.hub.zone_presets.len() {
-                match s.hub.zone_presets[s.hub.active_layout_idx].kind {
-                    .Grid { show_spacing, .. } => !show_spacing
-                    .Canvas { .. } => !s.config.zones.show_spacing
+            let next_shown = !active_zone_show_spacing(s)
+            if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+                if s.hub.zone_presets[s.hub.active_layout_idx].kind is .Grid { .. } {
+                    let res = try bloodtoys.zones.set_show_spacing(
+                        mut s.hub.zone_presets[s.hub.active_layout_idx],
+                        next_shown,
+                    )
+                    if res is .Ok(_) {
+                        sync_active_hub_zone_edit(mut s)
+                    }
                 }
             } else {
-                !s.config.zones.show_spacing
-            }
-            s.config.zones.show_spacing = next_shown
-            if s.hub.active_layout_idx < s.hub.zone_presets.len() {
-                let res = try bloodtoys.zones.set_show_spacing(
-                    mut s.hub.zone_presets[s.hub.active_layout_idx],
-                    next_shown,
-                )
-                if res is .Ok(_) {
-                    sync_active_hub_zone_edit(mut s)
-                }
+                s.config.zones.show_spacing = next_shown
             }
             sync_hub_mirrors(mut s)
         }
@@ -3015,12 +3081,7 @@ pub fn begin_color_picker_state_pure(mut s: AppRuntime) -> bool {
     for i in 0u64..target_mons.len() {
         let .Some((org, sz, phys)) = compute_single_monitor_backdrop_geometry(target_mons[i]) else {
             let msg = "Color Picker shield could not determine valid bounds for display ${i + 1u64}."
-            if s.color_picker_active {
-                abort_color_picker_pure(mut s, .Some(move msg))
-            } else {
-                merge_status_banner(mut s, msg)
-                sync_hub_mirrors(mut s)
-            }
+            abort_color_picker_pure(mut s, .Some(move msg))
             return false
         }
         planned_origins[i] = org
@@ -3070,19 +3131,45 @@ pub fn abort_color_picker_pure(mut s: AppRuntime, banner: Option<str>) {
     sync_hub_mirrors(mut s)
 }
 
-/// Starts ColorPicker capture mode, refreshing attached monitors before sizing per-monitor
-/// single-DPI shields (`WinId.ColorPickBackdrop0..3`), seeding button/key states, and respecting
-/// `show_loupe`.
-priv fn start_color_picker_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+/// Pure testable ColorPicker startup transition: refreshes `s.monitors` freshly via `enum_fn()`.
+/// Fails closed — aborting cleanly via `abort_color_picker_pure` while keeping Inspector or Hub
+/// restored — whenever `enum_fn()` fails, returns zero displays, or reports more than
+/// `MAX_COLOR_BACKDROPS` (4) displays. NEVER falls back to stale or synthetic primary-only lists.
+pub fn start_color_picker_with(
+    mut s: AppRuntime,
+    enum_fn: () -> Result<Vec<bloodtoys.win32.MonitorWorkArea>, str> from { enum_fn },
+) -> bool {
     if !s.config.modules.color_picker {
         merge_status_banner(mut s, "Color Picker is disabled. Enable it in the Hub to pick colors.")
-        return
+        return false
     }
-    let mons = bloodtoys.win32.list_monitors()
-    if !mons.is_empty() {
-        s.monitors = move mons
+    let mons = match enum_fn() {
+        .Ok(v) => move v
+        .Err(err) => {
+            abort_color_picker_pure(mut s, .Some(move err))
+            return false
+        }
     }
-    if !begin_color_picker_state_pure(mut s) {
+    if mons.is_empty() {
+        abort_color_picker_pure(mut s, .Some("Windows reported zero displays."))
+        return false
+    }
+    if mons.len() > MAX_COLOR_BACKDROPS {
+        abort_color_picker_pure(
+            mut s,
+            .Some("Color Picker supports up to ${MAX_COLOR_BACKDROPS} displays; cannot safely shield ${mons.len()} displays."),
+        )
+        return false
+    }
+    s.monitors = move mons
+    begin_color_picker_state_pure(mut s)
+}
+
+/// Starts ColorPicker capture mode, strictly enumerating all attached monitors before sizing
+/// per-monitor single-DPI shields (`WinId.ColorPickBackdrop0..3`), seeding button/key states,
+/// and respecting `show_loupe`.
+priv fn start_color_picker_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    if !start_color_picker_with(mut s, || bloodtoys.win32.enumerate_monitors_strict()) {
         return
     }
     s.loupe_prev_lbutton = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_LBUTTON)
@@ -4629,12 +4716,7 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
                         refresh_zones_overlay_for_monitor(mut rt, mon)
                     }
                     let allow_multi = bloodtoys.win32.is_vk_down(VK_CONTROL)
-                    let sel = bloodtoys.zones.hit_test(
-                        rt.zones_overlay.zones.view_of(),
-                        cursor,
-                        rt.config.zones.sensitivity_radius,
-                        allow_multi,
-                    )
+                    let sel = hit_test_active_zones_overlay(rt, cursor, allow_multi)
                     if sel.target_rect() is .Some(target_rect) {
                         let _ = bloodtoys.win32.snap_window_to_zone_checked(
                             drag.hwnd,
@@ -4676,12 +4758,7 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
                         refresh_zones_overlay_for_monitor(mut s, mon)
                     }
                     let allow_multi = bloodtoys.win32.is_vk_down(VK_CONTROL)
-                    s.zones_overlay.selection = bloodtoys.zones.hit_test(
-                        s.zones_overlay.zones.view_of(),
-                        cursor,
-                        s.config.zones.sensitivity_radius,
-                        allow_multi,
-                    )
+                    s.zones_overlay.selection = hit_test_active_zones_overlay(s, cursor, allow_multi)
                 }
             } else {
                 s.zones_overlay.selection = .None
@@ -4734,7 +4811,11 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
     }
 
     // 4. Advance Awake session on the UI owner thread.
-    if s.config.modules.awake || s.awake_state.is_active() || s.awake_state.pending_flags().is_some() {
+    if s.config.modules.awake
+        || s.awake_state.is_active()
+        || s.awake_state.pending_flags().is_some()
+        || s.awake_release_retry_needed
+    {
         let awake_step_ok = bloodtoys.win32.step_awake(s.awake_session, mut s.awake_state, elapsed_ms, now_epoch)
         if s.awake_release_retry_needed && awake_step_ok && !awake_needs_os_release(s) {
             s.awake_release_retry_needed = false
@@ -5671,14 +5752,32 @@ pub fn apply_zone_editor_draft_to_runtime(mut s: AppRuntime) {
     s.zone_editor.edited = false
     s.hub.active_layout_idx = ix
     s.config.zones.active_layout_name = applied.name.clone()
-    s.config.zones.sensitivity_radius = applied.sensitivity_radius
-    if applied.kind is .Grid { spacing, show_spacing, .. } {
-        s.config.zones.spacing = spacing
-        s.config.zones.show_spacing = show_spacing
-    }
     refresh_active_zones_overlay(mut s)
     sync_hub_mirrors(mut s)
     set_zone_editor_status(mut s, "Applied layout \"${applied.name}\".")
+}
+
+/// Pure testable handler for `AwakeMsg.ReleaseNow`: invokes `release_fn(mut s)` and clears
+/// `awake_release_retry_needed` only when release succeeds AND `!awake_needs_os_release(s)`.
+/// On failure, sets `s.awake_release_retry_needed = true`, records the unresolved release warning
+/// via `set_module_release_warning`, and preserves it in the Hub status banner.
+pub fn handle_awake_release_now_with(
+    mut s: AppRuntime,
+    release_fn: (mut AppRuntime) -> bool from { release_fn },
+) -> bool {
+    s.awake_session_custom_minutes = 0u32
+    s.awake.selected_mode = 0u64
+    let awake_ok = release_fn(mut s)
+    let resolved = awake_ok && !awake_needs_os_release(s)
+    if resolved {
+        s.awake_release_retry_needed = false
+        clear_module_release_warning_if_resolved(mut s)
+    } else {
+        s.awake_release_retry_needed = true
+        set_module_release_warning(mut s, "Awake could not release keep-awake state yet.")
+    }
+    sync_hub_mirrors(mut s)
+    resolved
 }
 
 /// Pure Hub Awake mode selection reducer: strictly gates on `s.config.modules.awake`, supports
@@ -6245,14 +6344,9 @@ pub fn update_app(
                     }
                 }
                 .ReleaseNow => {
-                    s.awake_session_custom_minutes = 0u32
-                    s.awake.selected_mode = 0u64
-                    let awake_ok = bloodtoys.win32.shutdown_awake(s.awake_session, mut s.awake_state)
-                    if awake_ok && !awake_needs_os_release(s) {
-                        s.awake_release_retry_needed = false
-                        clear_module_release_warning_if_resolved(mut s)
-                    }
-                    sync_hub_mirrors(mut s)
+                    let _ = handle_awake_release_now_with(mut s, |mut rt| {
+                        bloodtoys.win32.shutdown_awake(rt.awake_session, mut rt.awake_state)
+                    })
                 }
                 .Close => handle_window_closed(mut s, .Awake, mut cmds)
             }

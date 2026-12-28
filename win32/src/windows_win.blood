@@ -1302,6 +1302,128 @@ pub fn list_monitors() -> Vec<MonitorWorkArea> needs { Win32Sys } {
     monitors
 }
 
+/// Raw outcome collected from a single `EnumDisplayMonitors` pass for strict validation.
+@derive(Eq, Show)
+pub struct StrictMonitorEnumSnapshot {
+    pub expected_count: i32 = 0i32
+    pub enum_ok: bool = false
+    pub callback_failed: bool = false
+    pub monitors: Vec<MonitorWorkArea> = []
+}
+
+/// Pure strict validator for a display monitor enumeration pass.
+/// Fails closed (NEVER falling back to a synthetic or primary-only list) when:
+/// - `SM_CMONITORS <= 0`,
+/// - `EnumDisplayMonitors` returned `0`,
+/// - any monitor callback or `GetMonitorInfoW` failed,
+/// - enumerated monitor count does not equal `SM_CMONITORS`, or
+/// - any monitor reports non-positive width or height (`w <= 0 || h <= 0`).
+/// Orders primary monitor(s) first while preserving every enumerated display.
+pub fn validate_strict_monitor_enum(
+    snap: StrictMonitorEnumSnapshot,
+) -> Result<Vec<MonitorWorkArea>, str> {
+    if snap.expected_count <= 0i32 {
+        return .Err("Windows reported zero displays.")
+    }
+    if snap.callback_failed {
+        return .Err("GetMonitorInfoW failed while enumerating displays.")
+    }
+    if !snap.enum_ok {
+        return .Err("EnumDisplayMonitors failed.")
+    }
+    let expected = snap.expected_count.to_u64()
+    if snap.monitors.len() != expected {
+        return .Err("Display enumeration was incomplete (${snap.monitors.len()} of ${expected} displays).")
+    }
+    let primary: Vec<MonitorWorkArea> = []
+    let secondary: Vec<MonitorWorkArea> = []
+    for mon in snap.monitors {
+        if mon.full_bounds.w <= 0i32 || mon.full_bounds.h <= 0i32 {
+            return .Err("Display enumeration returned invalid display dimensions.")
+        }
+        if mon.is_primary {
+            primary.push(mon)
+        } else {
+            secondary.push(mon)
+        }
+    }
+    let ordered: Vec<MonitorWorkArea> = []
+    ordered.append_copy(primary)
+    ordered.append_copy(secondary)
+    .Ok(move ordered)
+}
+
+/// Strictly enumerates every attached display monitor in physical pixels (primary ordered first).
+/// Verifies `GetSystemMetrics(SM_CMONITORS) > 0`, `EnumDisplayMonitors != 0`, every callback
+/// `GetMonitorInfoW != 0`, exact count equality `monitors.len() == expected.to_u64()`, and
+/// positive width/height (`w > 0 && h > 0`) on every monitor. NEVER falls back to a synthetic or
+/// primary-only monitor list.
+pub fn enumerate_monitors_strict() -> Result<Vec<MonitorWorkArea>, str> needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .Err("Display enumeration requires Windows.")
+    }
+    let expected = Win32Sys.get_system_metrics(SM_CMONITORS)
+    if expected <= 0i32 {
+        return .Err("Windows reported zero displays.")
+    }
+    let handles: Vec<u64> = []
+    let callback_failed = false
+    let enum_rc = Win32Sys.enum_display_monitors(
+        0u64,
+        .None,
+        |hmon, _hdc, _rect, _ctx| {
+            if hmon == 0u64 {
+                callback_failed = true
+                return 0i32
+            }
+            handles.push(hmon)
+            1i32
+        },
+        std.ffi.Ctx.null(),
+    )
+    let raw_monitors: Vec<MonitorWorkArea> = []
+    if enum_rc != 0i32 && !callback_failed {
+        for hmon in handles {
+            let info = WinMonitorInfo { cb_size: 40u32 }
+            if Win32Sys.get_monitor_info_w(hmon, mut info) == 0i32 {
+                callback_failed = true
+                break
+            }
+            if info.rc_monitor.right <= info.rc_monitor.left
+                || info.rc_monitor.bottom <= info.rc_monitor.top
+            {
+                return .Err("Display enumeration returned invalid display dimensions.")
+            }
+            let is_primary = (info.dw_flags & MONITORINFOF_PRIMARY) != 0u32
+            let dpi_x: u32 = 96u32
+            let dpi_y: u32 = 96u32
+            let scale_milli: u32 = if Win32Sys.get_dpi_for_monitor(
+                hmon,
+                MDT_EFFECTIVE_DPI,
+                mut dpi_x,
+                mut dpi_y,
+            ) == 0 && dpi_x >= 48u32 && dpi_x <= 960u32 {
+                (dpi_x * 1000u32 + 48u32) / 96u32
+            } else {
+                1000u32
+            }
+            raw_monitors.push(MonitorWorkArea {
+                monitor_id: hmon
+                full_bounds: win_rect_to_zone_rect(info.rc_monitor)
+                work_area: win_rect_to_zone_rect(info.rc_work)
+                is_primary
+                scale_milli
+            })
+        }
+    }
+    validate_strict_monitor_enum(StrictMonitorEnumSnapshot {
+        expected_count: expected
+        enum_ok: enum_rc != 0i32
+        callback_failed
+        monitors: move raw_monitors
+    })
+}
+
 /// Queries the primary display monitor's current vertical refresh rate in Hz via
 /// `EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, ...)`, returning `0` on failure or when
 /// Windows reports the hardware-default sentinel (`<= 1`).

@@ -1521,10 +1521,46 @@ pub fn write_file_create_new(path: str, data: [u8]) -> WriteNewOutcome needs { W
     }
 }
 
-/// Live-handle `CreateNewFileOps` layer that writes a partial byte to a real `CREATE_NEW` file
-/// and then injects a write error so `verify_create_new_failed_write_cleanup` exercises real NTFS
+/// Verification flags recorded during `verify_create_new_failed_write_cleanup` so an unrelated
+/// `CreateFileW` error or ignored `WriteFile` failure can NEVER pass the self-test.
+@derive(Copy, Eq, Show)
+priv struct FailWriteCleanupProbe {
+    pub created_ok: bool = false
+    pub partial_written_ok: bool = false
+    pub disposition_ok: bool = false
+    pub closed_ok: bool = false
+}
+
+/// Pure strict stage verifier for `verify_create_new_failed_write_cleanup`: requires ALL five
+/// stages (valid `CREATE_NEW` handle, verified partial `WriteFile`, `FileDispositionInfo` mark,
+/// `CloseHandle`, and post-close `ERROR_FILE_NOT_FOUND` absence) AND an injected `WriteFile`
+/// failure without any cleanup error.
+priv fn check_failed_write_cleanup_stages(
+    outcome: WriteNewOutcome,
+    probe: FailWriteCleanupProbe,
+    absent_not_found: bool,
+) -> bool {
+    let outcome_ok = match outcome {
+        .IoError(msg) => {
+            msg.contains("WriteFile failed")
+                && !msg.contains("cleanup failed")
+                && !msg.contains("cleanup incomplete")
+        }
+        _ => false
+    }
+    outcome_ok
+        && probe.created_ok
+        && probe.partial_written_ok
+        && probe.disposition_ok
+        && probe.closed_ok
+        && absent_not_found
+}
+
+/// Live-handle `CreateNewFileOps` layer that writes a real partial payload to a newly created
+/// `CREATE_NEW` file, strictly checks `WriteFile != 0 && written == partial.len()`, and then
+/// injects a write failure so `write_file_create_new_with_ops` exercises real NTFS
 /// `SetFileInformationByHandle(FileDispositionInfo)` delete-on-close strictly before `CloseHandle`.
-priv layer FailWriteLiveCleanupOps: CreateNewFileOps needs { Win32Sys } {
+priv layer FailWriteLiveCleanupOps(box_id: u64): CreateNewFileOps needs { Win32Sys } {
     fn create_new(path: str) -> Result<u64, u32> {
         let path_w = to_wide_nul(path)
         defer keep_buf(path_w)
@@ -1540,13 +1576,23 @@ priv layer FailWriteLiveCleanupOps: CreateNewFileOps needs { Win32Sys } {
         if h == 0u64 || h == INVALID_HANDLE_VALUE {
             .Err(Win32Sys.get_last_error())
         } else {
+            std.hot.with_box_mut<FailWriteCleanupProbe, ()>(box_id, |mut st| {
+                st.created_ok = true
+            })
             .Ok(h)
         }
     }
     fn write_chunk(handle: u64, chunk: [u8]) -> Result<u32, u32> {
         if !chunk.is_empty() {
+            let partial = chunk[0u64..1u64]
+            let expected_len = partial.len().to_u32()
             let written: u32 = 0u32
-            let _ = Win32Sys.write_file(handle, chunk[0u64..1u64], 1u32, mut written, 0u64)
+            let ok = Win32Sys.write_file(handle, partial, expected_len, mut written, 0u64)
+            if ok != 0i32 && written == expected_len {
+                std.hot.with_box_mut<FailWriteCleanupProbe, ()>(box_id, |mut st| {
+                    st.partial_written_ok = true
+                })
+            }
         }
         .Err(ERROR_WRITE_FAULT)
     }
@@ -1560,34 +1606,76 @@ priv layer FailWriteLiveCleanupOps: CreateNewFileOps needs { Win32Sys } {
             FILE_DISPOSITION_INFO_CLASS,
             disp,
             1u32,
-        ) == 0 {
+        ) == 0i32 {
             .Err(Win32Sys.get_last_error())
         } else {
+            std.hot.with_box_mut<FailWriteCleanupProbe, ()>(box_id, |mut st| {
+                st.disposition_ok = true
+            })
             .Ok(())
         }
     }
     fn close(handle: u64) -> Result<(), u32> {
-        if Win32Sys.close_handle(handle) == 0 {
+        if Win32Sys.close_handle(handle) == 0i32 {
             .Err(Win32Sys.get_last_error())
         } else {
+            std.hot.with_box_mut<FailWriteCleanupProbe, ()>(box_id, |mut st| {
+                st.closed_ok = true
+            })
             .Ok(())
         }
     }
 }
 
-/// Exercises `write_file_create_new_with_ops` against a real `CREATE_NEW` Win32 file handle,
-/// injecting a partial write failure so `SetFileInformationByHandle(FileDispositionInfo)` deletes
-/// the file on close. Returns `true` iff `.IoError` is returned with zero cleanup failure.
-pub fn verify_create_new_failed_write_cleanup(path: str) -> bool needs { Win32Sys } {
-    if !(std.os.target() is .Windows) {
+/// Strictly confirms `path` no longer exists on disk via `CreateFileW(OPEN_EXISTING)`, requiring
+/// `INVALID_HANDLE_VALUE` AND `GetLastError() == ERROR_FILE_NOT_FOUND` (`2`).
+priv fn verify_path_strictly_absent_not_found(path: str) -> bool needs { Win32Sys } {
+    if path.is_empty() {
         return false
     }
-    provide { CreateNewFileOps = FailWriteLiveCleanupOps } {
-        match write_file_create_new_with_ops(path, [0x42u8, 0x54u8, 0x21u8]) {
-            .IoError(msg) => !msg.contains("cleanup failed") && !msg.contains("cleanup incomplete")
-            _ => false
-        }
+    let path_w = to_wide_nul(path)
+    defer keep_buf(path_w)
+    Win32Sys.set_last_error(0u32)
+    let h = Win32Sys.create_file_w(
+        path_w.view_of(),
+        0u32,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        0u64,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        0u64,
+    )
+    if h != 0u64 && h != INVALID_HANDLE_VALUE {
+        let _ = Win32Sys.close_handle(h)
+        return false
     }
+    h == INVALID_HANDLE_VALUE && Win32Sys.get_last_error() == ERROR_FILE_NOT_FOUND
+}
+
+/// Exercises `write_file_create_new_with_ops` against a real `CREATE_NEW` Win32 file handle,
+/// injecting a partial write failure so `SetFileInformationByHandle(FileDispositionInfo)` deletes
+/// the file on close. Returns `true` ONLY when ALL five stages strictly succeed:
+/// 1. `CreateFileW(CREATE_NEW, GENERIC_WRITE | DELETE)` returns a valid handle;
+/// 2. `WriteFile` returns `!= 0` with `written == partial.len()`;
+/// 3. `SetFileInformationByHandle(FileDispositionInfo)` returns `!= 0`;
+/// 4. `CloseHandle` returns `!= 0`; and
+/// 5. `CreateFileW(OPEN_EXISTING)` returns `INVALID_HANDLE_VALUE` with `GetLastError() == 2`.
+pub fn verify_create_new_failed_write_cleanup(path: str) -> bool needs { Win32Sys } {
+    if !(std.os.target() is .Windows) || path.is_empty() {
+        return false
+    }
+    let box_id = std.hot.box_new<FailWriteCleanupProbe>(FailWriteCleanupProbe {})
+    defer std.hot.box_drop<FailWriteCleanupProbe>(box_id)
+    let outcome = provide { CreateNewFileOps = FailWriteLiveCleanupOps(box_id) } {
+        write_file_create_new_with_ops(path, [0x42u8, 0x54u8, 0x21u8])
+    }
+    let probe = std.hot.with_box<FailWriteCleanupProbe, FailWriteCleanupProbe>(box_id, |st| st)
+    let absent_ok = if probe.created_ok && probe.partial_written_ok && probe.disposition_ok && probe.closed_ok {
+        verify_path_strictly_absent_not_found(path)
+    } else {
+        false
+    }
+    check_failed_write_cleanup_stages(outcome, probe, absent_ok)
 }
 
 /// Strictly read-only discovery of PowerToys and TranslucentTB JSON configs for one-click import.
