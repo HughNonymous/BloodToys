@@ -2,18 +2,35 @@
 /// `PeekPreview` that `bloodtoys.color_peek` builds.
 namespace bloodtoys.app
 
-/// Panel size the host opens Peek at. Previews are fitted to this size.
+/// Size the host opens Peek at, and the smallest one it is laid out for.
 pub const PEEK_PANEL_W: f32 = 960.0
 pub const PEEK_PANEL_H: f32 = 660.0
+pub const PEEK_MIN_W: f32 = 720.0
+pub const PEEK_MIN_H: f32 = 480.0
 
-priv const PEEK_BAR_H: f32 = 44.0
-priv const PEEK_FOOT_H: f32 = 32.0
-/// Stage inside the panel's 8 pt padding, the bar, the footer and two 8 pt gaps.
-priv const PEEK_STAGE_W: f32 = PEEK_PANEL_W - 16.0
-priv const PEEK_STAGE_H: f32 = PEEK_PANEL_H - 32.0 - PEEK_BAR_H - PEEK_FOOT_H
+priv const PEEK_FOOT_H: f32 = 36.0
+/// Line of facts under a picture.
+priv const PEEK_FACTS_H: f32 = 32.0
 
-/// Room for the bar's buttons, their gaps and the padding around them.
-priv const PEEK_ACTIONS_W: f32 = 508.0
+/// Header buttons: open another file, open in the default app, reveal, copy the path. In a narrow
+/// window only the first keeps its label, so the file name has room.
+priv const PEEK_HEADER_WIDE: [f32; 4] = [120.0, 128.0, 84.0, 108.0]
+priv const PEEK_HEADER_NARROW: [f32; 4] = [120.0, bloodtoys.ui_kit.HEADER_BUTTON, bloodtoys.ui_kit.HEADER_BUTTON, bloodtoys.ui_kit.HEADER_BUTTON]
+priv const PEEK_NARROW_BELOW: f32 = 880.0
+
+@budget(max_heap_allocs: 0)
+priv fn peek_header_widths(vp_w: f32) -> [f32; 4] {
+    if vp_w < PEEK_NARROW_BELOW { PEEK_HEADER_NARROW } else { PEEK_HEADER_WIDE }
+}
+
+/// Height of Peek's header, for `blood_win_set_titlebar`.
+@budget(max_heap_allocs: 0)
+pub fn peek_titlebar_h() -> f32 { bloodtoys.ui_kit.TOOL_HEADER_H }
+
+/// The header's four buttons in a window `vp_w` points wide, as `[x, y, w, h]` runs.
+pub fn peek_header_client_rects(vp_w: f32) -> Vec<f32> {
+    bloodtoys.ui_kit.header_client_rects(vp_w, peek_header_widths(vp_w))
+}
 
 /// What Peek asks the host to do.
 @derive(Copy, Eq, Show)
@@ -41,8 +58,12 @@ pub struct PeekViewState {
     /// Slot holding the uploaded `rgba` of an image or SVG. `.None` until the upload lands.
     pub image_slot: Option<ui.ExternalSlot>
     pub scale_milli: u32
-    /// The window has a live OS Acrylic backdrop, so the panel lets some of it through.
+    /// The window has a live OS Acrylic backdrop, so its chrome lets some of it through.
     pub acrylic: bool = false
+    /// A built-in sample. There is no file behind it to browse from, open or reveal.
+    pub is_sample: bool = false
+    /// Outcome of the last action, such as a file that could not be opened.
+    pub status_note: Option<str> = Option.None
 }
 
 // ---------------------------------------------------------------------------
@@ -105,23 +126,24 @@ pub fn PeekViewState.sample_code_showcase() -> PeekViewState {
         preview: bloodtoys.color_peek.build_preview("snap.blood", PEEK_SAMPLE_SOURCE, bloodtoys.color_peek.DEFAULT_MAX_PREVIEW_DIM)
         image_slot: .None
         scale_milli: 1250u32
+        is_sample: true
     }
 }
 
-/// A CD-quality track short enough for the engine to decode its waveform.
+/// A full-length CD-quality track with its whole waveform.
 pub fn PeekViewState.sample_flac_showcase() -> PeekViewState {
     PeekViewState {
         filename: "04 Tape Loop.flac"
         full_path: "D:\\Music\\Halden Quartet\\Slow Tides\\04 Tape Loop.flac"
-        byte_size: 10_066_330u64
+        byte_size: 16_147_000u64
         sibling_index: 3u64
         sibling_total: 9u64
         preview: .FlacPreview {
             sample_rate: 44_100u32
             channels: 2u8
             bits_per_sample: 16u8
-            total_samples: 4_021_920u64
-            duration_ms: 91_200u64
+            total_samples: 10_072_440u64
+            duration_ms: 228_400u64
             title: "Tape Loop"
             artist: "Halden Quartet"
             album: "Slow Tides"
@@ -130,6 +152,7 @@ pub fn PeekViewState.sample_flac_showcase() -> PeekViewState {
         }
         image_slot: .None
         scale_milli: 1250u32
+        is_sample: true
     }
 }
 
@@ -153,18 +176,22 @@ pub fn PeekViewState.sample_image_showcase() -> PeekViewState {
         }
         image_slot: .None
         scale_milli: 1250u32
+        is_sample: true
     }
 }
 
-/// Envelope of a short piece: fade in, two swells and a long tail.
+/// Envelope of a whole song in 96 bars: intro, verse, chorus, second verse, a longer chorus, a bridge
+/// that drops away, the last chorus and a fade.
 priv fn peek_sample_peaks() -> Vec<f32> {
-    let sections: [(u64, f32, f32); 6] = [
-        (12u64, 0.10, 0.42),
-        (20u64, 0.46, 0.78),
-        (12u64, 0.52, 0.36),
-        (26u64, 0.58, 0.97),
-        (14u64, 0.84, 0.44),
-        (12u64, 0.34, 0.05),
+    let sections: [(u64, f32, f32); 8] = [
+        (8u64, 0.08, 0.34),
+        (14u64, 0.50, 0.60),
+        (13u64, 0.84, 0.90),
+        (12u64, 0.56, 0.62),
+        (15u64, 0.88, 0.94),
+        (10u64, 0.40, 0.26),
+        (16u64, 0.92, 1.00),
+        (8u64, 0.62, 0.05),
     ]
     let out: Vec<f32> = Vec.with_capacity(bloodtoys.color_peek.FLAC_WAVEFORM_BARS)
     let noise: u32 = 0x2F6E2B1u32
@@ -175,7 +202,7 @@ priv fn peek_sample_peaks() -> Vec<f32> {
             noise = noise ^ (noise << 5u32)
             let level = from + (to - from) * (i.to_f32() / bars.to_f32())
             let dip = (noise % 1000u32).to_f32() / 1000.0
-            out.push(level * (1.0 - dip * 0.48))
+            out.push(level * (1.0 - dip * 0.38))
         }
     }
     out
@@ -371,10 +398,10 @@ priv fn peek_sibling_label(s: PeekViewState) -> str {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn peek_has_prev(s: PeekViewState) -> bool { s.sibling_total > 1u64 && s.sibling_index > 0u64 }
+priv fn peek_has_prev(s: PeekViewState) -> bool { !s.is_sample && s.sibling_total > 1u64 && s.sibling_index > 0u64 }
 
 @budget(max_heap_allocs: 0)
-priv fn peek_has_next(s: PeekViewState) -> bool { s.sibling_index < s.sibling_total && s.sibling_total - s.sibling_index > 1u64 }
+priv fn peek_has_next(s: PeekViewState) -> bool { !s.is_sample && s.sibling_index < s.sibling_total && s.sibling_total - s.sibling_index > 1u64 }
 
 /// Syntax ink for a token. Declarations and calls stay bright, plumbing steps back, and every other
 /// role has its own hue. A diff adds in the green of strings and removes in the red of keywords.
@@ -620,57 +647,63 @@ priv fn peek_waveform_bars(peaks: [f32]) -> Vec<f32> {
 }
 
 // ---------------------------------------------------------------------------
-// Bar and footer
+// Header and footer
 // ---------------------------------------------------------------------------
 
-priv fn draw_peek_bar(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PeekMsg>) {
+/// Icon for the kind of file on the stage.
+@budget(max_heap_allocs: 0)
+priv fn peek_kind_icon(preview: bloodtoys.color_peek.PeekPreview) -> bloodtoys.ui_kit.UiIcon {
+    match preview {
+        .CodePreview { .. } => .Code
+        .ImagePreview { .. } | .SvgPreview { .. } => .Image
+        .FlacPreview { .. } => .Play
+        .MarkdownPreview { .. } | .TextPreview { .. } | .BinaryPreview { .. } => .File
+    }
+}
+
+priv fn draw_peek_header(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PeekMsg>) {
     let p = th.pal
-    let bar_st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_8, top: 0.0, right: bloodtoys.ui_kit.SP_4, bottom: 0.0 } })
+    let vp_w = v.vp().w
+    let widths = peek_header_widths(vp_w)
     let (kind, meta) = (peek_kind_label(s), peek_meta_label(s))
     let (strong, mono) = (bloodtoys.ui_kit.font_body_strong(), bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION))
-    // The name takes what the kind, the metadata and the buttons leave.
-    let taken = v.measure_text(kind, ui.Font.sized(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_MEDIUM)) + v.measure_text(meta, mono) + bloodtoys.ui_kit.SP_12 * 3.0 + bloodtoys.ui_kit.SP_16
-    let name_w = std.num.max<f32>(96.0, PEEK_PANEL_W - bloodtoys.ui_kit.SP_16 - PEEK_ACTIONS_W - taken)
-    v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: PEEK_BAR_H }, gap: bloodtoys.ui_kit.SP_12, align: .Center, style: bar_st }) { mut v =>
+    // The name keeps what the kind leaves. The metadata only joins while enough of the name shows.
+    let gap = bloodtoys.ui_kit.SP_8
+    let kind_w = v.measure_text(kind, ui.Font.sized(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_MEDIUM)) + bloodtoys.ui_kit.SP_16 + gap
+    let meta_w = v.measure_text(meta, mono) + gap
+    let room = bloodtoys.ui_kit.header_title_room(vp_w, widths) - kind_w - 2.0
+    let with_meta = room - meta_w >= std.num.min<f32>(v.measure_text(s.filename, strong), 160.0)
+    let name = peek_fit_name(mut v, s.filename, strong, std.num.max<f32>(64.0, if with_meta { room - meta_w } else { room }))
+    bloodtoys.ui_kit.tool_header(mut v, th, "header", peek_kind_icon(s.preview), name) { mut v =>
         bloodtoys.ui_kit.status_pill(mut v, th, "kind", kind, .Neutral)
-        v.row("file", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, gap: bloodtoys.ui_kit.SP_12, align: .Center }) { mut v =>
-            bloodtoys.ui_kit.text_hug(mut v, "name", peek_fit_name(mut v, s.filename, strong, name_w), strong, bloodtoys.ui_kit.LINE_BODY, p.text_primary)
-            v.describe_heading()
-            bloodtoys.ui_kit.text_hug(mut v, "meta", meta, mono, bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
-        }
-        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_4, align: .Center }) { mut v =>
-            bloodtoys.ui_kit.action_button(mut v, th, "choose", bloodtoys.ui_kit.Button {
+        if with_meta { bloodtoys.ui_kit.text_hug(mut v, "meta", meta, mono, bloodtoys.ui_kit.LINE_CAPTION, p.text_muted) }
+        bloodtoys.ui_kit.header_gap(mut v)
+        bloodtoys.ui_kit.header_actions(mut v) { mut v =>
+            bloodtoys.ui_kit.header_button(mut v, th, "choose", bloodtoys.ui_kit.Button {
                 label: "Open file…"
                 name: "Open another file"
                 variant: .Ghost
                 icon: .Some(bloodtoys.ui_kit.UiIcon.File)
-                height: bloodtoys.ui_kit.CONTROL_28
-            }, .ChooseFile)
-            bloodtoys.ui_kit.action_button(mut v, th, "open", bloodtoys.ui_kit.Button {
+            }, widths[0u64], .ChooseFile)
+            bloodtoys.ui_kit.header_button(mut v, th, "open", bloodtoys.ui_kit.Button {
                 label: "Open in app"
                 name: "Open in default app"
+                variant: .Ghost
                 icon: .Some(bloodtoys.ui_kit.UiIcon.OpenExternal)
-                height: bloodtoys.ui_kit.CONTROL_28
-            }, .OpenDefault)
-            bloodtoys.ui_kit.action_button(mut v, th, "reveal", bloodtoys.ui_kit.Button {
+                disabled: s.is_sample
+            }, widths[1u64], .OpenDefault)
+            bloodtoys.ui_kit.header_button(mut v, th, "reveal", bloodtoys.ui_kit.Button {
                 label: "Reveal"
                 name: "Reveal in Explorer"
                 variant: .Ghost
                 icon: .Some(bloodtoys.ui_kit.UiIcon.Folder)
-                height: bloodtoys.ui_kit.CONTROL_28
-            }, .RevealExplorer)
-            bloodtoys.ui_kit.action_button(mut v, th, "copy", bloodtoys.ui_kit.Button {
+                disabled: s.is_sample
+            }, widths[2u64], .RevealExplorer)
+            bloodtoys.ui_kit.header_button(mut v, th, "copy", bloodtoys.ui_kit.Button {
                 label: "Copy path"
                 variant: .Ghost
                 icon: .Some(bloodtoys.ui_kit.UiIcon.Copy)
-                height: bloodtoys.ui_kit.CONTROL_28
-            }, .CopyPath)
-            bloodtoys.ui_kit.icon_button(mut v, th, "close", bloodtoys.ui_kit.IconButton {
-                name: "Close Peek"
-                icon: .Close
-                size: bloodtoys.ui_kit.CONTROL_28
-                glyph: bloodtoys.ui_kit.ICON_12
-            }, .Close)
+            }, widths[3u64], .CopyPath)
         }
     }
 }
@@ -685,10 +718,23 @@ priv fn draw_peek_keys(th: bloodtoys.ui_kit.Theme, key: str, caps: [str], what: 
     }
 }
 
+/// Footer without the position and the path: the arrows, the keycaps and every gap.
+priv const PEEK_KEYS_W: f32 = 420.0
+
 priv fn draw_peek_footer(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PeekMsg>) {
     let p = th.pal
     let line = bloodtoys.ui_kit.LINE_CAPTION
-    let foot_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_4, 0.0) })
+    let foot_st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_8, top: 0.0, right: bloodtoys.ui_kit.SP_16, bottom: 0.0 } })
+    let mono = bloodtoys.ui_kit.font_mono(bloodtoys.ui_kit.TYPE_CAPTION)
+    let at = peek_sibling_label(s)
+    // The path takes what the position and the keys leave.
+    let path_w = v.vp().w - PEEK_KEYS_W - v.measure_text(at, bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION))
+    let path_cols = std.num.max<f32>(12.0, path_w / std.num.max<f32>(v.measure_text("0", mono), 4.0)).to_u64()
+    let (place, place_font) = if s.is_sample {
+        ("Built-in sample, not a file on this PC", bloodtoys.ui_kit.font_caption())
+    } else {
+        (peek_fit_path(s.full_path, path_cols), mono)
+    }
     v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: PEEK_FOOT_H }, gap: bloodtoys.ui_kit.SP_16, align: .Center, style: foot_st }) { mut v =>
         v.row("siblings", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_4, align: .Center }) { mut v =>
             bloodtoys.ui_kit.icon_button(mut v, th, "prev", bloodtoys.ui_kit.IconButton {
@@ -698,7 +744,7 @@ priv fn draw_peek_footer(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui
                 glyph: bloodtoys.ui_kit.ICON_12
                 disabled: !peek_has_prev(s)
             }, .PrevSibling)
-            bloodtoys.ui_kit.text_hug(mut v, "at", peek_sibling_label(s), bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), line, p.text_secondary)
+            bloodtoys.ui_kit.text_hug(mut v, "at", at, bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), line, p.text_secondary)
             bloodtoys.ui_kit.icon_button(mut v, th, "next", bloodtoys.ui_kit.IconButton {
                 name: "Next file"
                 icon: .ChevronRight
@@ -707,7 +753,7 @@ priv fn draw_peek_footer(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui
                 disabled: !peek_has_next(s)
             }, .NextSibling)
         }
-        bloodtoys.ui_kit.text_line(mut v, "path", peek_fit_path(s.full_path, 72u64), bloodtoys.ui_kit.font_mono(bloodtoys.ui_kit.TYPE_CAPTION), line, p.text_muted)
+        bloodtoys.ui_kit.text_line(mut v, "path", place, place_font, line, p.text_muted)
         draw_peek_keys(th, "browse", ["Left", "Right"], "Browse", mut v)
         draw_peek_keys(th, "dismiss", ["Space", "Esc"], "Close", mut v)
     }
@@ -716,6 +762,9 @@ priv fn draw_peek_footer(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui
 // ---------------------------------------------------------------------------
 // Previews
 // ---------------------------------------------------------------------------
+
+/// Height of the strip under a preview that shows only the start of a file.
+priv const PEEK_CUT_H: f32 = 76.0
 
 /// Quiet strip under a preview that shows only the start of a file.
 priv fn draw_peek_cut_note(th: bloodtoys.ui_kit.Theme, shown: u64, total: u64, mut v: ui.View<PeekMsg>) {
@@ -730,19 +779,30 @@ priv fn draw_peek_cut_note(th: bloodtoys.ui_kit.Theme, shown: u64, total: u64, m
     }
 }
 
-priv fn draw_peek_code(th: bloodtoys.ui_kit.Theme, lines: [bloodtoys.color_peek.HighlightedLine], mut v: ui.View<PeekMsg>) {
+/// Height of a code view that ends on a whole line inside `room`, with at least as much space under
+/// it as above.
+@budget(max_heap_allocs: 0)
+priv fn peek_code_h(room: f32) -> f32 {
+    let pad = bloodtoys.ui_kit.SP_12
+    let line = bloodtoys.ui_kit.LINE_BODY
+    pad + line * std.num.max<f32>(1.0, std.f32.floor((room - pad * 2.0) / line))
+}
+
+priv fn draw_peek_code(th: bloodtoys.ui_kit.Theme, lines: [bloodtoys.color_peek.HighlightedLine], stage: ui.Size, mut v: ui.View<PeekMsg>) {
     let sp = bloodtoys.ui_kit.SP_16
     let last: u64 = if lines.is_empty() { 1u64 } else { lines[lines.len() - 1u64].line_number.to_u64() }
     let digits = std.num.max<u64>("$last".len(), 2u64)
     let num_w = v.measure_text("0", bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION))
     let gutter = sp + std.f32.ceil(digits.to_f32() * num_w)
     let cell = std.num.max<f32>(v.measure_text("0", bloodtoys.ui_kit.font_mono(bloodtoys.ui_kit.TYPE_BODY)), 4.0)
-    let cols = ((PEEK_STAGE_W - gutter - sp * 2.0 - 2.0) / cell).to_u64()
-    bloodtoys.ui_kit.scroll_view(mut v, "scroll", ui.Insets { left: 0.0, top: bloodtoys.ui_kit.SP_12, right: sp, bottom: bloodtoys.ui_kit.SP_12 }, 0.0) { mut v =>
-        for i in 0u64..lines.len() {
-            let row = peek_code_row(lines[i], cols)
-            v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                bloodtoys.ui_kit.code_line_row(mut v, th, "line", lines[i].line_number.to_u64(), gutter, row.indent, row.spans)
+    let cols = ((stage.w - gutter - sp * 2.0 - 2.0) / cell).to_u64()
+    v.col("code", ui.Box { w: .Fill, h: .Fixed { pt: peek_code_h(stage.h) } }) { mut v =>
+        bloodtoys.ui_kit.scroll_view(mut v, "scroll", ui.Insets { left: 0.0, top: bloodtoys.ui_kit.SP_12, right: sp, bottom: 0.0 }, 0.0) { mut v =>
+            for i in 0u64..lines.len() {
+                let row = peek_code_row(lines[i], cols)
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    bloodtoys.ui_kit.code_line_row(mut v, th, "line", lines[i].line_number.to_u64(), gutter, row.indent, row.spans)
+                }
             }
         }
     }
@@ -815,14 +875,16 @@ priv fn draw_peek_picture(th: bloodtoys.ui_kit.Theme, pic: PeekPicture, mut v: u
             }
         }
     }
-    v.row("facts", ui.Box { w: .Fill, h: .Fixed { pt: PEEK_FOOT_H }, align: .Center, justify: .Center }) { mut v =>
+    v.row("facts", ui.Box { w: .Fill, h: .Fixed { pt: PEEK_FACTS_H }, align: .Center, justify: .Center }) { mut v =>
         bloodtoys.ui_kit.text_hug(mut v, "text", pic.facts, bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
     }
 }
 
 /// Room for a picture above its facts line, with 24 pt at the sides and 16 pt on top.
-priv const PEEK_PICTURE_W: f32 = PEEK_STAGE_W - 48.0
-priv const PEEK_PICTURE_H: f32 = PEEK_STAGE_H - PEEK_FOOT_H - 32.0
+@budget(max_heap_allocs: 0)
+priv fn peek_picture_room(stage: ui.Size) -> ui.Size {
+    ui.Size { w: std.num.max<f32>(1.0, stage.w - 48.0), h: std.num.max<f32>(1.0, stage.h - PEEK_FACTS_H - 32.0) }
+}
 
 priv fn draw_peek_markdown(th: bloodtoys.ui_kit.Theme, title: str, blocks: [PeekMdBlock], headings: u32, words: u32, mut v: ui.View<PeekMsg>) {
     let p = th.pal
@@ -913,23 +975,38 @@ priv struct PeekTrack {
     bars: Option<Vec<f32>>
 }
 
-/// Width of the audio card and height of its waveform, sized to fill the stage with an even margin.
-priv const PEEK_WAVE_W: f32 = 848.0
-priv const PEEK_WAVE_H: f32 = 208.0
+/// Everything in the audio card but the waveform's bars.
+priv const PEEK_TRACK_REST_H: f32 = 208.0
+/// Widest the audio card grows, so its numbers stay together on a large window.
+priv const PEEK_TRACK_MAX_W: f32 = 1200.0
+
+/// Distance from one waveform bar to the next, in whole pixels, for a stage this wide.
+@budget(max_heap_allocs: 0)
+priv fn peek_wave_pitch(th: bloodtoys.ui_kit.Theme, stage_w: f32) -> f32 {
+    let margin = if stage_w < 800.0 { bloodtoys.ui_kit.SP_24 } else { bloodtoys.ui_kit.SP_24 * 2.0 }
+    let room = std.num.min<f32>(stage_w - margin * 2.0, PEEK_TRACK_MAX_W)
+    std.num.max<f32>(2.0, std.f32.floor(room / bloodtoys.color_peek.FLAC_WAVEFORM_BARS.to_f32() / th.hair)) * th.hair
+}
+
+/// Height of the waveform: in proportion to the card, unless the stage has less to give.
+@budget(max_heap_allocs: 0)
+priv fn peek_wave_h(card_w: f32, stage_h: f32) -> f32 {
+    std.num.max<f32>(48.0, std.num.min<f32>(card_w * 0.27, stage_h - PEEK_TRACK_REST_H - bloodtoys.ui_kit.SP_24 * 2.0))
+}
 
 /// Waveform mirrored around its centre line. Every bar and gap is a whole number of pixels. Peek
 /// does not play sound, so the line under it says what the bars are instead of showing times.
-priv fn draw_peek_waveform(th: bloodtoys.ui_kit.Theme, bars: [f32], pitch: f32, mut v: ui.View<PeekMsg>) {
+priv fn draw_peek_waveform(th: bloodtoys.ui_kit.Theme, bars: [f32], pitch: f32, height: f32, mut v: ui.View<PeekMsg>) {
     let p = th.pal
     let gap = th.snap(pitch / 3.0)
     let bar_w = pitch - gap
     let bar_st = v.style(ui.Style { bg: .Some(p.accent_ice), corners: .Capsule })
     v.col("wave", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
-        v.row("bars", ui.Box { w: .Fill, h: .Fixed { pt: PEEK_WAVE_H }, gap, align: .Center }) { mut v =>
+        v.row("bars", ui.Box { w: .Fill, h: .Fixed { pt: height }, gap, align: .Center }) { mut v =>
             v.describe_image("Waveform")
             for i in 0u64..bars.len() {
                 // Mirrored bars grow by two pixels at a time to stay centred on the pixel grid.
-                let half = th.snap(bars[i] * PEEK_WAVE_H * 0.5)
+                let half = th.snap(bars[i] * height * 0.5)
                 v.row_ix(i, ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: std.num.max<f32>(half * 2.0, bar_w) }, style: bar_st }) { mut _v => }
             }
         }
@@ -937,11 +1014,11 @@ priv fn draw_peek_waveform(th: bloodtoys.ui_kit.Theme, bars: [f32], pitch: f32, 
     }
 }
 
-priv fn draw_peek_track(th: bloodtoys.ui_kit.Theme, track: PeekTrack, mut v: ui.View<PeekMsg>) {
+priv fn draw_peek_track(th: bloodtoys.ui_kit.Theme, track: PeekTrack, stage: ui.Size, mut v: ui.View<PeekMsg>) {
     let p = th.pal
     // The card is as wide as a full waveform, so its edges line up with the first and last bar.
     let full = bloodtoys.color_peek.FLAC_WAVEFORM_BARS.to_f32()
-    let pitch = std.f32.floor(PEEK_WAVE_W / full / th.hair) * th.hair
+    let pitch = peek_wave_pitch(th, stage.w)
     let card_w = full * pitch - th.snap(pitch / 3.0)
     let byline = if track.album.is_empty() { track.artist.clone() } else { "${track.artist}  •  ${track.album}" }
     v.col("audio", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -952,7 +1029,7 @@ priv fn draw_peek_track(th: bloodtoys.ui_kit.Theme, track: PeekTrack, mut v: ui.
                 bloodtoys.ui_kit.text_line(mut v, "byline", peek_fit_name(mut v, byline, bloodtoys.ui_kit.font_body(), card_w), bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_secondary)
             }
             if track.bars is .Some(bars) {
-                draw_peek_waveform(th, bars, pitch, mut v)
+                draw_peek_waveform(th, bars, pitch, peek_wave_h(card_w, stage.h), mut v)
             } else {
                 bloodtoys.ui_kit.banner(mut v, th, "skipped", bloodtoys.ui_kit.Banner {
                     title: "No waveform for this track"
@@ -1021,10 +1098,18 @@ priv fn draw_peek_stage(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.
         radius: bloodtoys.ui_kit.RADIUS_MD
         clip_children: true
     })
+    // The stage without its border, for previews that fit themselves to it.
+    let window = v.vp()
+    let stage = ui.Size {
+        w: window.w - bloodtoys.ui_kit.SP_16 - th.hair * 2.0
+        h: window.h - bloodtoys.ui_kit.TOOL_HEADER_H - PEEK_FOOT_H - th.hair * 2.0 - bloodtoys.ui_kit.tool_status_h(mut v, th, window.w, s.status_note)
+    }
+    let picture = peek_picture_room(stage)
     v.col("stage", ui.Box { w: .Fill, h: .Fill, style: stage_st }) { mut v =>
         match s.preview {
             .CodePreview { lines, total_lines, truncated, .. } => {
-                draw_peek_code(th, lines, mut v)
+                let note_h = if truncated { PEEK_CUT_H } else { 0.0 }
+                draw_peek_code(th, lines, ui.Size { w: stage.w, h: stage.h - note_h }, mut v)
                 if truncated { draw_peek_cut_note(th, lines.len(), total_lines.to_u64(), mut v) }
             }
             .TextPreview { lines, total_lines, truncated } => {
@@ -1035,7 +1120,7 @@ priv fn draw_peek_stage(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.
                 let top = peek_band_color(rgba, width, height, 0.0, 0.25)
                 let low = peek_band_color(rgba, width, height, 0.75, 1.0)
                 draw_peek_picture(th, PeekPicture {
-                    size: peek_fit(th, orig_width, orig_height, PEEK_PICTURE_W, PEEK_PICTURE_H, false)
+                    size: peek_fit(th, orig_width, orig_height, picture.w, picture.h, false)
                     label: "${s.filename}, $orig_width by $orig_height pixels"
                     facts: "$orig_width × $orig_height  •  $format_label"
                     slot: s.image_slot
@@ -1046,7 +1131,7 @@ priv fn draw_peek_stage(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.
                 let top = peek_band_color(rgba, width, height, 0.0, 0.25)
                 let low = peek_band_color(rgba, width, height, 0.75, 1.0)
                 draw_peek_picture(th, PeekPicture {
-                    size: peek_fit(th, width, height, PEEK_PICTURE_W, PEEK_PICTURE_H, true)
+                    size: peek_fit(th, width, height, picture.w, picture.h, true)
                     label: "${s.filename}, vector image"
                     facts: "viewBox $viewbox_label  •  SVG"
                     slot: s.image_slot
@@ -1066,29 +1151,27 @@ priv fn draw_peek_stage(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.
                     channels
                     duration: peek_format_duration(duration_ms)
                     bars: if waveform_available { .Some(peek_waveform_bars(waveform_peaks)) } else { .None }
-                }, mut v)
+                }, stage, mut v)
             }
             .BinaryPreview { byte_len, hex_head, magic_label } => draw_peek_binary(th, magic_label, byte_len, hex_head, mut v)
         }
     }
 }
 
-/// Draws Peek into a floating panel of `PEEK_PANEL_W x PEEK_PANEL_H`. Left and Right move
-/// between siblings; Space and Escape close.
+/// Draws Peek over its whole window. Left and Right move between siblings; Space and Escape close.
 pub fn draw_peek_view(s: PeekViewState, mut v: ui.View<PeekMsg>) {
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
     if peek_has_prev(s) { v.key(ui.KeyIn.Left, ui.Mods {}, .PrevSibling) }
     if peek_has_next(s) { v.key(ui.KeyIn.Right, ui.Mods {}, .NextSibling) }
     v.key(ui.KeyIn.Space, ui.Mods {}, .Close)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
-    bloodtoys.ui_kit.overlay_panel(mut v, th, "peek", bloodtoys.ui_kit.OverlayPanel {
-        h: .Fill
-        pad: bloodtoys.ui_kit.SP_8
-        gap: bloodtoys.ui_kit.SP_8
-        acrylic: s.acrylic
-    }) { mut v =>
-        draw_peek_bar(s, th, mut v)
-        draw_peek_stage(s, th, mut v)
+    let desk_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_8, 0.0) })
+    bloodtoys.ui_kit.tool_window(mut v, th, "peek", s.acrylic) { mut v =>
+        draw_peek_header(s, th, mut v)
+        v.col("desk", ui.Box { w: .Fill, h: .Fill, style: desk_st }) { mut v =>
+            draw_peek_stage(s, th, mut v)
+        }
+        if s.status_note is .Some(note) { bloodtoys.ui_kit.tool_status(mut v, th, "status", note) }
         draw_peek_footer(s, th, mut v)
     }
 }

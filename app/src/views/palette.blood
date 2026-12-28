@@ -306,7 +306,7 @@ priv fn kind_icon(kind: bloodtoys.launcher.EntryKind, folder: bool) -> bloodtoys
     match kind {
         .App => .App
         .Window => .Window
-        .SteamGame => .Play
+        .SteamGame => .Game
         .FileFolder => if folder { .Folder } else { .File }
         .Action => .Command
         .Calculator => .Plus
@@ -363,6 +363,7 @@ priv fn result_title(mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, tit
 }
 
 /// One result, shaped like the kit's `list_row` with room for an icon tile and the `Enter` key.
+/// The selected row is a raised surface with the navigation rail's Crimson marker.
 /// `Enter` on a focused row runs that row, not the selected one. The control is `<key>/action`.
 priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, hit: bloodtoys.launcher.SearchHit, ix: u64, selected: bool, title_w: f32) {
     let p = th.pal
@@ -373,11 +374,13 @@ priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Th
         bg: .Some(if selected { p.bg_elevated } else { ui.Color.clear() })
         hover_bg: .Some(if selected { p.bg_elevated } else { p.bg_surface })
         pressed_bg: .Some(p.bg_hover)
+        border_w: th.hair
+        border: .Some(if selected { p.border_default } else { ui.Color.clear() })
         radius: bloodtoys.ui_kit.RADIUS_MD
         inherit_hover: true
         focus_for: action_id
     })
-    let rail_st = v.style(ui.Style { bg: .Some(if selected { p.accent_ice } else { ui.Color.clear() }), corners: .Capsule })
+    let rail_st = v.style(ui.Style { bg: .Some(if selected { p.accent_crimson } else { ui.Color.clear() }), corners: .Capsule })
     let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 } })
     let spoken = spoken_style(mut v)
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: RESULT_ROW_H } }) { mut v =>
@@ -388,8 +391,8 @@ priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Th
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ExecuteIndex(ix))
         v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_12, align: .Center, style: line_st }) { mut v =>
             v.decorative()
-            v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 20.0 }, style: rail_st })
-            bloodtoys.ui_kit.icon_tile(mut v, "tile", kind_icon(hit.kind, folder), bloodtoys.ui_kit.CONTROL_28,
+            v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 16.0 }, style: rail_st })
+            bloodtoys.ui_kit.kind_icon_tile(mut v, th, "tile", kind_icon(hit.kind, folder), bloodtoys.ui_kit.CONTROL_28,
                 if selected { p.bg_active } else { p.bg_elevated }, if selected { p.text_primary } else { p.text_secondary })
             result_title(mut v, th, hit.title, hit.match_positions, title_w)
             bloodtoys.ui_kit.text_line(mut v, "detail", hit.subtitle, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
@@ -399,25 +402,40 @@ priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Th
     }
 }
 
-/// The answer in large tabular figures under what was asked. The control is `<key>/action`.
+/// The answer in large figures under what was asked. Proportional ones: nothing lines up with them,
+/// and a comma keeps close to its digits. The control is `<key>/action`.
 priv fn calc_card(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, calc: bloodtoys.launcher.CalcResult, ix: u64, selected: bool, alone: bool) {
     let p = th.pal
     let action_id = v.scope_id().child(key).child("action")
     let answer = group_answer(calc.formatted)
     let size: f32 = if alone { 36.0 } else { bloodtoys.ui_kit.TYPE_DISPLAY }
     let line: f32 = if alone { 44.0 } else { bloodtoys.ui_kit.LINE_DISPLAY }
-    let line_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_20, 0.0) })
+    // The same raised surface and Crimson marker as a selected result.
+    let face_st = v.style(ui.Style {
+        bg: .Some(if selected { p.bg_elevated } else { p.bg_surface })
+        hover_bg: .Some(p.bg_elevated)
+        pressed_bg: .Some(p.bg_hover)
+        border_w: th.hair
+        border: .Some(if selected { p.border_default } else { p.border_subtle })
+        radius: bloodtoys.ui_kit.RADIUS_LG
+        inherit_hover: true
+        focus_for: action_id
+    })
+    let rail_st = v.style(ui.Style { bg: .Some(if selected { p.accent_crimson } else { ui.Color.clear() }), corners: .Capsule })
+    let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_20, bottom: 0.0 } })
     let spoken = spoken_style(mut v)
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: if alone { CALC_HERO_H } else { CALC_CARD_H } } }) { mut v =>
-        pick_face(mut v, th, selected, bloodtoys.ui_kit.RADIUS_LG, action_id)
+        v.rect("face", ui.Box { w: .Fill, h: .Fill, style: face_st })
+        v.decorative()
         v.button_box("action", answer, .Fill, .Fill, spoken, .ExecuteIndex(ix))
         v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Copy, ${calc.subtitle}")
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ExecuteIndex(ix))
         v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_16, align: .Center, style: line_st }) { mut v =>
             v.decorative()
+            v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 40.0 }, style: rail_st })
             v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
                 bloodtoys.ui_kit.text_line(mut v, "formula", calc_caption(calc), bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_secondary)
-                bloodtoys.ui_kit.text_line(mut v, "answer", answer, bloodtoys.ui_kit.font_tabular(size), line, p.text_primary)
+                bloodtoys.ui_kit.text_line(mut v, "answer", answer, ui.Font.sized(size, bloodtoys.ui_kit.FACE_BOLD), line, p.text_primary)
             }
             v.row("hint", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
                 if selected { bloodtoys.ui_kit.keycap(mut v, th, "enter", "Enter") }
@@ -449,9 +467,9 @@ priv fn nothing_found(query: str) -> bloodtoys.ui_kit.EmptyState {
             bloodtoys.ui_kit.EmptyState { icon: .Window, title: "No window matches $quoted", body: "Only windows that are open now are listed." }
         }
         .SteamGamesOnly => if blank {
-            bloodtoys.ui_kit.EmptyState { icon: .Play, title: "No Steam games found", body: "Installed games are listed here." }
+            bloodtoys.ui_kit.EmptyState { icon: .Game, title: "No Steam games found", body: "Installed games are listed here." }
         } else {
-            bloodtoys.ui_kit.EmptyState { icon: .Play, title: "No game matches $quoted", body: "Only installed games are listed." }
+            bloodtoys.ui_kit.EmptyState { icon: .Game, title: "No game matches $quoted", body: "Only installed games are listed." }
         }
         .FilesOnly => if blank {
             bloodtoys.ui_kit.EmptyState { icon: .Folder, title: "No files indexed" }
@@ -554,9 +572,8 @@ pub fn draw_palette_view(s: PaletteViewState, mut v: ui.View<PaletteMsg>) {
     let alone = answer_only(s)
     let spare = v.vp().h - palette_panel_h(s)
     bloodtoys.ui_kit.overlay_panel(mut v, th, "palette", bloodtoys.ui_kit.OverlayPanel { h: .Fill, gap: bloodtoys.ui_kit.SP_8, acrylic: s.acrylic }) { mut v =>
-        v.row("search", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
-            bloodtoys.ui_kit.query_field(mut v, th, "field", "Search apps, windows, games and files", s.query, .ClearQuery, { move text => PaletteMsg.QueryChanged(move text) })
-            bloodtoys.ui_kit.status_pill(mut v, th, "scope", s.scope_label, if s.scope_label == "All" { .Neutral } else { .Ice })
+        v.row("search", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            bloodtoys.ui_kit.query_field(mut v, th, "field", "Search apps, windows, games and files", s.query, bloodtoys.ui_kit.SearchScope { label: s.scope_label.clone(), tone: if s.scope_label == "All" { .Neutral } else { .Ice } }, .ClearQuery, { move text => PaletteMsg.QueryChanged(move text) })
         }
         if s.calc_preview is .Some(calc) {
             calc_card(mut v, "answer", th, calc, card ?? 0u64, s.hits.is_empty() || card == .Some(s.selected), alone)

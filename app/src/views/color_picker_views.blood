@@ -129,7 +129,7 @@ priv fn draw_color_loupe(s: ColorLoupeState, mut v: ui.View<ColorLoupeMsg>) {
         shadow_dy: 4.0
         shadow_alpha: 0.40
     })
-    let line_st = v.style(ui.Style { pad: ui.Insets { left: 6.0, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 } })
+    let line_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_12, 0.0) })
     let where_st = v.style(ui.Style {
         color: .Some(p.text_muted)
         font: ui.Font.aligned(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_TABULAR_MONO, .Right)
@@ -138,8 +138,8 @@ priv fn draw_color_loupe(s: ColorLoupeState, mut v: ui.View<ColorLoupeMsg>) {
     v.col("loupe", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_8, style: root_st }) { mut v =>
         draw_lens(s, th, mut v)
         v.col("readout", ui.Box { w: .Fixed { pt: LENS_SIDE }, h: .Hug, style: card_st }) { mut v =>
-            v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_4, align: .Center, style: line_st }) { mut v =>
-                bloodtoys.ui_kit.swatch_chip(mut v, th, "color", .Hug, paint_of(s.color), "#${hex_digits(s.color)}", false, .Pick)
+            v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_8, align: .Center, style: line_st }) { mut v =>
+                bloodtoys.ui_kit.swatch_label(mut v, th, "color", paint_of(s.color), "#${hex_digits(s.color)}")
                 v.text_box("at", coordinate_label(s.x, s.y), .Fill, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, where_st)
             }
             bloodtoys.ui_kit.divider_h(mut v, th, "rule")
@@ -430,22 +430,10 @@ priv fn draw_shades(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: u
                 let fill = paint_of(c)
                 let current = i == middle
                 let edge = bloodtoys.ui_kit.over_surface(fill, p.text_on_accent, 0.22)
-                // The ring stands off the color, so it shows even on a white or Ice swatch.
-                let paint = if current {
-                    TilePaint { bg: p.bg_void, hover_bg: p.bg_void, pressed_bg: p.bg_void, border: p.text_primary, hover_border: p.text_primary, border_w: th.snap(2.0), radius: bloodtoys.ui_kit.RADIUS_MD }
-                } else {
-                    TilePaint { bg: fill, hover_bg: fill, pressed_bg: fill, border: edge, hover_border: p.text_primary, border_w: th.hair, radius: bloodtoys.ui_kit.RADIUS_MD }
-                }
+                let paint = TilePaint { bg: fill, hover_bg: fill, pressed_bg: fill, border: edge, hover_border: p.text_primary, border_w: th.hair, radius: bloodtoys.ui_kit.RADIUS_MD }
                 v.stack_ix(i, ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     press_tile(mut v, paint, TileName { name: "Shade #${hex_digits(c)}", selected: current }, .Select { color: c })
-                    if current {
-                        let inset = v.style(ui.Style { pad: ui.Insets.all(th.snap(4.0)) })
-                        let core = v.style(ui.Style { bg: .Some(fill), border_w: th.hair, border: .Some(edge), radius: bloodtoys.ui_kit.RADIUS_XS })
-                        v.col("core", ui.Box { w: .Fill, h: .Fill, style: inset }) { mut v =>
-                            v.decorative()
-                            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: core })
-                        }
-                    }
+                    if current { bloodtoys.ui_kit.color_ring(mut v, th, "ring", fill, edge) }
                 }
             }
         }

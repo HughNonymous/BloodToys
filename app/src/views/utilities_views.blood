@@ -1,4 +1,4 @@
-/// PowerRename, Image Resizer and Awake: the floating utility panels. Each draws the state that
+/// PowerRename and Image Resizer, which are windows, and the floating Awake panel. Each draws the state that
 /// `bloodtoys.utilities` plans and reports what was pressed; none of them touches the system.
 namespace bloodtoys.app
 
@@ -68,19 +68,56 @@ priv fn util_well_style<Msg>(mut v: ui.View<Msg>, th: bloodtoys.ui_kit.Theme) ->
 // PowerRename: state
 // ---------------------------------------------------------------------------
 
-/// Panel size the host opens PowerRename at.
+/// Size the host opens PowerRename at, and the smallest one it is laid out for.
 pub const POWER_RENAME_PANEL_W: f32 = 960.0
 pub const POWER_RENAME_PANEL_H: f32 = 620.0
+pub const POWER_RENAME_MIN_W: f32 = 760.0
+pub const POWER_RENAME_MIN_H: f32 = 500.0
 
-priv const RENAME_RAIL_W: f32 = 316.0
-/// Width of the "Proposed" and "Status" columns together.
-priv const RENAME_RIGHT_W: f32 = 340.0
 /// Every row is this tall, so a second line with a reason doesn't break the rhythm.
 priv const RENAME_ROW_H: f32 = 48.0
 priv const RENAME_STATUS_W: f32 = 80.0
-/// "Original" and "Proposed" columns: the table without its padding, the gaps and what is beside them.
-priv const RENAME_FROM_W: f32 = POWER_RENAME_PANEL_W - 16.0 - RENAME_RAIL_W - 8.0 - 32.0 - 16.0 - RENAME_RIGHT_W
-priv const RENAME_TO_W: f32 = RENAME_RIGHT_W - 16.0 - RENAME_STATUS_W
+/// Window width under which the rail narrows and "Choose folder…" keeps only its icon.
+priv const RENAME_NARROW_BELOW: f32 = 880.0
+
+/// "Choose folder…" in the header.
+@budget(max_heap_allocs: 0)
+priv fn rename_header_widths(vp_w: f32) -> [f32; 1] {
+    [if vp_w < RENAME_NARROW_BELOW { bloodtoys.ui_kit.HEADER_BUTTON } else { 148.0 }]
+}
+
+/// Height of PowerRename's header, for `blood_win_set_titlebar`.
+@budget(max_heap_allocs: 0)
+pub fn power_rename_titlebar_h() -> f32 { bloodtoys.ui_kit.TOOL_HEADER_H }
+
+/// The header's button in a window `vp_w` points wide, as one `[x, y, w, h]` run.
+pub fn power_rename_header_client_rects(vp_w: f32) -> Vec<f32> {
+    bloodtoys.ui_kit.header_client_rects(vp_w, rename_header_widths(vp_w))
+}
+
+/// Column widths for one window size.
+@derive(Copy, Eq, Show)
+priv struct RenameColumns {
+    rail: f32
+    from: f32
+    to: f32
+}
+
+/// Splits a window `vp_w` points wide: a rail that changes little, then "Original" and "Proposed"
+/// in the rest. The proposed name is usually the longer one, so it gets more of it.
+@budget(max_heap_allocs: 0)
+priv fn rename_columns(vp_w: f32) -> RenameColumns {
+    let rail: f32 = if vp_w < RENAME_NARROW_BELOW { 288.0 } else { 316.0 }
+    let gap = bloodtoys.ui_kit.SP_16
+    let names = std.num.max<f32>(160.0, vp_w - rail - gap * 4.0 - RENAME_STATUS_W - 2.0)
+    let from = std.f32.floor(names * 0.46)
+    RenameColumns { rail, from, to: names - from }
+}
+
+/// "Proposed", its gap and "Status".
+@budget(max_heap_allocs: 0)
+priv fn RenameColumns.right(c: RenameColumns) -> f32 { c.to + bloodtoys.ui_kit.SP_16 + RENAME_STATUS_W }
+
 /// Rows drawn at once. A larger batch lists its problems first.
 priv const RENAME_MAX_ROWS: u64 = 200u64
 
@@ -117,10 +154,10 @@ pub struct PowerRenameState {
     pub dry_run_only: bool
     /// Files the last batch renamed, or `0` when there is nothing to undo.
     pub last_batch_undo_count: u64
-    /// Outcome of the last action. Replaces the hint in the bottom bar.
+    /// Outcome of the last action, shown above the bottom bar.
     pub status_note: Option<str>
     pub scale_milli: u32
-    /// The window has a live OS Acrylic backdrop, so the panel lets some of it through.
+    /// The window has a live OS Acrylic backdrop, so its chrome lets some of it through.
     pub acrylic: bool = false
 }
 
@@ -293,6 +330,15 @@ priv fn rename_visible_rows(plan: bloodtoys.utilities.RenamePlan, cap: u64) -> V
     out
 }
 
+/// Where the spaces and dots a file name can't end in start, or the end of `name` when there are
+/// none.
+@budget(max_heap_allocs: 0)
+priv fn rename_bad_tail(name: str) -> u64 {
+    let n = name.len()
+    while n > 0u64 && (name.byte(n - 1u64) == ' ' || name.byte(n - 1u64) == '.') { n -= 1u64 }
+    n
+}
+
 /// Bytes `start..end` of `to` that differ from `from`, on character boundaries. Covers all of `to`
 /// when the change only removed something. Never ends just after a space, which text layout drops.
 @budget(max_heap_allocs: 0)
@@ -314,7 +360,6 @@ priv fn rename_changed_range(from: str, to: str) -> (u64, u64) {
 
 /// What stands between the user and "Apply", or what pressing it will do.
 priv fn rename_hint(s: PowerRenameState) -> str {
-    if s.status_note is .Some(note) { return note.clone() }
     let why = rename_pattern_error(s.plan)
     if why.len() > 0u64 {
         return if rename_error_in_replacement(why) { "Fix the replacement to continue" } else { "Fix the search pattern to continue" }
@@ -330,55 +375,53 @@ priv fn rename_hint(s: PowerRenameState) -> str {
 // PowerRename: view
 // ---------------------------------------------------------------------------
 
-/// The way to a folder, in the title row and in the empty table.
-priv fn draw_choose_folder(th: bloodtoys.ui_kit.Theme, height: f32, mut v: ui.View<PowerRenameMsg>) {
-    bloodtoys.ui_kit.action_button(mut v, th, "choose", bloodtoys.ui_kit.Button {
-        label: "Choose folder…"
-        name: "Choose folder"
-        icon: .Some(bloodtoys.ui_kit.UiIcon.Folder)
-        height
-    }, .ChooseFolder)
+/// The way to a folder, in the header and in the empty table.
+priv fn rename_choose_button() -> bloodtoys.ui_kit.Button {
+    bloodtoys.ui_kit.Button { label: "Choose folder…", name: "Choose folder", icon: .Some(bloodtoys.ui_kit.UiIcon.Folder) }
 }
 
-priv fn draw_rename_head(s: PowerRenameState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
-    let p = th.pal
-    let broken = rename_pattern_error(s.plan).len() > 0u64
-    let inset_st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_8, top: 0.0, right: bloodtoys.ui_kit.SP_4, bottom: 0.0 } })
-    let folder_st = v.style(ui.Style {
-        bg: .Some(p.bg_elevated)
-        corners: .Capsule
-        pad: ui.Insets.xy(bloodtoys.ui_kit.SP_12, 0.0)
-    })
-    v.col("top", ui.Box { w: .Fill, h: .Hug, style: inset_st }) { mut v =>
-        util_panel_head(mut v, th, "PowerRename", 44.0, PowerRenameMsg.Close) { mut v =>
-            v.row("where", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
-                // Without a folder the empty table asks for one.
-                if !s.folder_display.is_empty() {
-                    v.row("folder", ui.Box { w: .Hug, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_28 }, gap: bloodtoys.ui_kit.SP_8, align: .Center, style: folder_st }) { mut v =>
-                        bloodtoys.ui_kit.ui_icon(mut v, "icon", .Folder, bloodtoys.ui_kit.ICON_12, p.text_muted)
-                        bloodtoys.ui_kit.text_hug(mut v, "path", peek_fit_path(s.folder_display, 32u64), bloodtoys.ui_kit.font_mono(bloodtoys.ui_kit.TYPE_CAPTION), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
-                    }
-                    draw_choose_folder(th, bloodtoys.ui_kit.CONTROL_28, mut v)
-                }
+/// What the plan comes to, one pill each: `5 ready`, `1 collision`, `1 invalid`, `2 unchanged`.
+priv fn rename_counts(s: PowerRenameState) -> Vec<(str, bloodtoys.ui_kit.Tone)> {
+    if s.items.is_empty() { return [] }
+    if rename_pattern_error(s.plan).len() > 0u64 { return [("Pattern error", .Rose)] }
+    let out: Vec<(str, bloodtoys.ui_kit.Tone)> = [("${peek_group_digits(s.plan.ready_count)} ready", if s.plan.ready_count > 0u64 { .Emerald } else { .Neutral })]
+    let (taken, invalid) = rename_problem_counts(s.plan)
+    if taken > 0u64 { out.push((peek_count_label(taken, "collision", "collisions"), .Rose)) }
+    if invalid > 0u64 { out.push(("${peek_group_digits(invalid)} invalid", .Rose)) }
+    out.push(("${peek_group_digits(rename_unchanged_count(s.plan))} unchanged", .Neutral))
+    out
+}
+
+/// Header: the folder, what the plan comes to, and the way to another folder. The folder is cut
+/// from the left to what the counts leave.
+priv fn draw_rename_header(s: PowerRenameState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
+    let vp_w = v.vp().w
+    let widths = rename_header_widths(vp_w)
+    let counts = rename_counts(s)
+    let pill_font = ui.Font.sized(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_MEDIUM)
+    let title = "PowerRename"
+    let room = bloodtoys.ui_kit.header_title_room(vp_w, widths) - v.measure_text(title, bloodtoys.ui_kit.font_body_strong()) - 4.0
+    for (label, _) in counts { room -= v.measure_text(label, pill_font) + bloodtoys.ui_kit.SP_24 }
+    let cell = std.num.max<f32>(v.measure_text("0", bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION)), 4.0)
+    let cols = (ui.nonneg_f32(room - bloodtoys.ui_kit.SP_24) / cell).to_u64()
+    bloodtoys.ui_kit.tool_header(mut v, th, "header", .Rename, title) { mut v =>
+        // Without a folder the empty table asks for one.
+        if !s.folder_display.is_empty() && cols >= 6u64 {
+            bloodtoys.ui_kit.readout_pill(mut v, th, "folder", peek_fit_path(s.folder_display, std.num.min<u64>(cols, 48u64)))
+        }
+        for i in 0u64..counts.len() {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                bloodtoys.ui_kit.status_pill(mut v, th, "count", counts[i].0, counts[i].1)
             }
-            v.row("counts", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
-                if s.items.is_empty() {
-                    // Nothing to count yet.
-                } else if broken {
-                    bloodtoys.ui_kit.status_pill(mut v, th, "pattern", "Pattern error", .Rose)
-                } else {
-                    bloodtoys.ui_kit.status_pill(mut v, th, "ready", "${peek_group_digits(s.plan.ready_count)} ready", if s.plan.ready_count > 0u64 { .Emerald } else { .Neutral })
-                    let (taken, invalid) = rename_problem_counts(s.plan)
-                    if taken > 0u64 { bloodtoys.ui_kit.status_pill(mut v, th, "collisions", peek_count_label(taken, "collision", "collisions"), .Rose) }
-                    if invalid > 0u64 { bloodtoys.ui_kit.status_pill(mut v, th, "invalid", "${peek_group_digits(invalid)} invalid", .Rose) }
-                    bloodtoys.ui_kit.status_pill(mut v, th, "unchanged", "${peek_group_digits(rename_unchanged_count(s.plan))} unchanged", .Neutral)
-                }
-            }
+        }
+        bloodtoys.ui_kit.header_gap(mut v)
+        bloodtoys.ui_kit.header_actions(mut v) { mut v =>
+            bloodtoys.ui_kit.header_button(mut v, th, "choose", rename_choose_button(), widths[0u64], .ChooseFolder)
         }
     }
 }
 
-priv fn draw_rename_rail(s: PowerRenameState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
+priv fn draw_rename_rail(s: PowerRenameState, width: f32, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
     let why = rename_pattern_error(s.plan)
     let in_replacement = rename_error_in_replacement(why)
     let replace_help = if why.len() > 0u64 {
@@ -391,9 +434,8 @@ priv fn draw_rename_rail(s: PowerRenameState, th: bloodtoys.ui_kit.Theme, mut v:
     } else {
         ""
     }
-    v.col("rail", ui.Box { w: .Fixed { pt: RENAME_RAIL_W }, h: .Fill }) { mut v =>
-        // The side padding leaves room for focus rings inside the scroll clip.
-        bloodtoys.ui_kit.scroll_view(mut v, "scroll", ui.Insets.xy(bloodtoys.ui_kit.SP_8, bloodtoys.ui_kit.SP_4), bloodtoys.ui_kit.SP_20) { mut v =>
+    v.col("rail", ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
+        bloodtoys.ui_kit.scroll_view(mut v, "scroll", ui.Insets.xy(bloodtoys.ui_kit.SP_16, bloodtoys.ui_kit.SP_8), bloodtoys.ui_kit.SP_20) { mut v =>
             v.col("find", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
                 bloodtoys.ui_kit.text_input(mut v, th, "search", bloodtoys.ui_kit.TextInput {
                     label: "Search for"
@@ -427,9 +469,40 @@ priv fn draw_rename_rail(s: PowerRenameState, th: bloodtoys.ui_kit.Theme, mut v:
     }
 }
 
-/// Proposed name with its changed part in Amber. A name too long for its column is shortened and
-/// goes Amber whole.
-priv fn draw_rename_proposed(item: bloodtoys.utilities.RenameItemPreview, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
+/// The spaces and dots a name can't end in, one Rose cell each. A space shows as a middle dot, since
+/// nobody sees a blank at the end of a line.
+priv fn draw_rename_bad_tail(tail: str, font: ui.Font, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
+    let p = th.pal
+    let cell_st = v.style(ui.Style {
+        bg: .Some(bloodtoys.ui_kit.over_surface(p.bg_base, p.signal_rose, 0.28))
+        border_w: th.hair
+        border: .Some(p.signal_rose)
+        radius: 3.0
+    })
+    let mark_st = v.style(ui.Style {
+        color: .Some(p.signal_rose)
+        font: ui.Font { align: .Center, ..font }
+        text_trim: .Cap
+    })
+    let dot_st = v.style(ui.Style { bg: .Some(p.signal_rose), corners: .Circle })
+    let dot = th.snap(4.0)
+    v.row("bad", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center }) { mut v =>
+        // A few are enough to see what is wrong.
+        for i in 0u64..std.num.min<u64>(tail.len(), 4u64) {
+            v.row_ix(i, ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, align: .Center, justify: .Center, style: cell_st }) { mut v =>
+                if tail.byte(i) == ' ' {
+                    v.rect("space", ui.Box { w: .Fixed { pt: dot }, h: .Fixed { pt: dot }, style: dot_st })
+                } else {
+                    v.text_box("mark", ".", .Fill, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, mark_st)
+                }
+            }
+        }
+    }
+}
+
+/// Proposed name with its changed part in Amber, in a column `max_w` wide. A name too long for it is
+/// shortened and goes Amber whole.
+priv fn draw_rename_proposed(item: bloodtoys.utilities.RenameItemPreview, max_w: f32, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
     let p = th.pal
     let font = bloodtoys.ui_kit.font_mono(bloodtoys.ui_kit.TYPE_CAPTION)
     let line = bloodtoys.ui_kit.LINE_CAPTION
@@ -439,33 +512,43 @@ priv fn draw_rename_proposed(item: bloodtoys.utilities.RenameItemPreview, th: bl
         return
     }
     if !item.changed {
-        bloodtoys.ui_kit.text_line(mut v, "to", peek_fit_name(mut v, name, font, RENAME_TO_W), font, line, p.text_muted)
+        bloodtoys.ui_kit.text_line(mut v, "to", peek_fit_name(mut v, name, font, max_w), font, line, p.text_muted)
         return
     }
-    let n = name.len()
-    let (a, b) = rename_changed_range(item.original_name, name)
-    // Each of the three pieces may round up by a pixel.
-    if b - a == n || v.measure_text(name, font) + 3.0 > RENAME_TO_W {
-        bloodtoys.ui_kit.text_line(mut v, "to", peek_fit_name(mut v, name, font, RENAME_TO_W), font, line, p.signal_amber_ink)
-        return
-    }
+    // What makes the ending invalid is drawn apart from the name.
+    let n = if item.status is .InvalidName(_) { rename_bad_tail(name) } else { name.len() }
+    let body: view str = name[0u64..n]
+    let bad: view str = name[n..name.len()]
+    let bad_w = std.num.min<u64>(bad.len(), 4u64).to_f32() * 14.0
+    // Compared whole, so a bad ending never lends its characters to the part that stays plain.
+    let (from, to) = rename_changed_range(item.original_name, name)
+    let (a, b) = (std.num.min<u64>(from, n), std.num.min<u64>(to, n))
     let spoken_st = util_spoken_style(mut v)
     v.stack("to", ui.Box { w: .Fill, h: .Fixed { pt: line } }) { mut v =>
         // Read as one name; the coloured pieces on top are paint.
         v.text_box("name", name, .Fill, .Fill, spoken_st)
         v.row("diff", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
             v.decorative()
-            let head: view str = name[0u64..a]
-            let mid: view str = name[a..b]
-            let tail: view str = name[b..n]
-            if a > 0u64 { bloodtoys.ui_kit.text_hug(mut v, "head", head, font, line, p.text_primary) }
-            bloodtoys.ui_kit.text_hug(mut v, "changed", mid, font, line, p.signal_amber_ink)
-            if b < n { bloodtoys.ui_kit.text_hug(mut v, "tail", tail, font, line, p.text_primary) }
+            // Each of the three pieces may round up by a pixel.
+            if b - a == n || v.measure_text(body.to_owned(), font) + 3.0 + bad_w > max_w {
+                bloodtoys.ui_kit.text_hug(mut v, "changed", peek_fit_name(mut v, body.to_owned(), font, max_w - bad_w), font, line, p.signal_amber_ink)
+            } else {
+                let head: view str = name[0u64..a]
+                let mid: view str = name[a..b]
+                let tail: view str = name[b..n]
+                if a > 0u64 { bloodtoys.ui_kit.text_hug(mut v, "head", head, font, line, p.text_primary) }
+                bloodtoys.ui_kit.text_hug(mut v, "changed", mid, font, line, p.signal_amber_ink)
+                if b < n { bloodtoys.ui_kit.text_hug(mut v, "tail", tail, font, line, p.text_primary) }
+            }
+            if bad.len() > 0u64 {
+                v.spacer("apart", .Fixed { pt: 2.0 }, .Fixed { pt: 1.0 })
+                draw_rename_bad_tail(bad.to_owned(), font, th, mut v)
+            }
         }
     }
 }
 
-priv fn draw_rename_row(item: bloodtoys.utilities.RenameItemPreview, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
+priv fn draw_rename_row(item: bloodtoys.utilities.RenameItemPreview, cols: RenameColumns, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
     let p = th.pal
     let (label, tone): (str, bloodtoys.ui_kit.Tone) = match item.status {
         .Unchanged => ("Unchanged", .Neutral)
@@ -478,16 +561,16 @@ priv fn draw_rename_row(item: bloodtoys.utilities.RenameItemPreview, th: bloodto
     let mono = bloodtoys.ui_kit.font_mono(bloodtoys.ui_kit.TYPE_CAPTION)
     let caption = bloodtoys.ui_kit.font_caption()
     v.row("row", ui.Box { w: .Fill, h: .Fixed { pt: RENAME_ROW_H }, gap: bloodtoys.ui_kit.SP_16, align: .Center }) { mut v =>
-        bloodtoys.ui_kit.text_line(mut v, "from", peek_fit_name(mut v, item.original_name, mono, RENAME_FROM_W), mono, bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
-        v.row("becomes", ui.Box { w: .Fixed { pt: RENAME_RIGHT_W }, h: .Hug, gap: bloodtoys.ui_kit.SP_16, align: .Center }) { mut v =>
+        bloodtoys.ui_kit.text_line(mut v, "from", peek_fit_name(mut v, item.original_name, mono, cols.from), mono, bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
+        v.row("becomes", ui.Box { w: .Fixed { pt: cols.right() }, h: .Hug, gap: bloodtoys.ui_kit.SP_16, align: .Center }) { mut v =>
             v.col("line", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                draw_rename_proposed(item, th, mut v)
+                draw_rename_proposed(item, cols.to, th, mut v)
                 if reason.len() > 0u64 {
                     let spoken_st = util_spoken_style(mut v)
                     v.stack("why", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION } }) { mut v =>
                         // Read in full, however much of it fits.
                         v.text_box("text", reason, .Fill, .Fill, spoken_st)
-                        bloodtoys.ui_kit.text_line(mut v, "shown", peek_fit_name(mut v, reason, caption, RENAME_TO_W), caption, bloodtoys.ui_kit.LINE_CAPTION, p.signal_rose)
+                        bloodtoys.ui_kit.text_line(mut v, "shown", peek_fit_name(mut v, reason, caption, cols.to), caption, bloodtoys.ui_kit.LINE_CAPTION, p.signal_rose)
                         v.decorative()
                     }
                 }
@@ -500,19 +583,18 @@ priv fn draw_rename_row(item: bloodtoys.utilities.RenameItemPreview, th: bloodto
     }
 }
 
-priv fn draw_rename_table(s: PowerRenameState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
+priv fn draw_rename_table(s: PowerRenameState, cols: RenameColumns, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
     let p = th.pal
     let caption = bloodtoys.ui_kit.font_caption_strong()
     let line = bloodtoys.ui_kit.LINE_CAPTION
     let gap = bloodtoys.ui_kit.SP_16
-    let well_st = util_well_style(mut v, th)
     let head_st = v.style(ui.Style { pad: ui.Insets.xy(gap, 0.0) })
     let note_st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_8, top: bloodtoys.ui_kit.SP_8, right: bloodtoys.ui_kit.SP_8, bottom: 0.0 } })
     let why = rename_pattern_error(s.plan)
-    v.col("table", ui.Box { w: .Fill, h: .Fill, style: well_st }) { mut v =>
+    v.col("table", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.row("columns", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, gap, align: .Center, style: head_st }) { mut v =>
             bloodtoys.ui_kit.text_line(mut v, "original", "Original", caption, line, p.text_secondary)
-            v.row("right", ui.Box { w: .Fixed { pt: RENAME_RIGHT_W }, h: .Hug, gap, align: .Center }) { mut v =>
+            v.row("right", ui.Box { w: .Fixed { pt: cols.right() }, h: .Hug, gap, align: .Center }) { mut v =>
                 bloodtoys.ui_kit.text_line(mut v, "proposed", "Proposed", caption, line, p.text_secondary)
                 v.row("state", ui.Box { w: .Fixed { pt: RENAME_STATUS_W }, h: .Hug, align: .Center }) { mut v =>
                     bloodtoys.ui_kit.text_line(mut v, "status", "Status", caption, line, p.text_secondary)
@@ -537,7 +619,7 @@ priv fn draw_rename_table(s: PowerRenameState, th: bloodtoys.ui_kit.Theme, mut v
                     bloodtoys.ui_kit.EmptyState { icon: .Folder, title: "No files in this folder", body: "Choose another folder to rename files in." }
                 }
                 bloodtoys.ui_kit.empty_state(mut v, th, "empty", prompt) { mut v =>
-                    draw_choose_folder(th, bloodtoys.ui_kit.CONTROL_32, mut v)
+                    bloodtoys.ui_kit.action_button(mut v, th, "choose", rename_choose_button(), .ChooseFolder)
                 }
             }
         } else {
@@ -546,7 +628,7 @@ priv fn draw_rename_table(s: PowerRenameState, th: bloodtoys.ui_kit.Theme, mut v
                 for i in 0u64..rows.len() {
                     v.col_ix(rows[i], ui.Box { w: .Fill, h: .Hug }) { mut v =>
                         if i > 0u64 { bloodtoys.ui_kit.divider_h(mut v, th, "rule") }
-                        draw_rename_row(s.plan.previews[rows[i]], th, mut v)
+                        draw_rename_row(s.plan.previews[rows[i]], cols, th, mut v)
                     }
                 }
                 if rows.len() < s.plan.previews.len() {
@@ -562,15 +644,14 @@ priv fn draw_rename_table(s: PowerRenameState, th: bloodtoys.ui_kit.Theme, mut v
 priv fn draw_rename_foot(s: PowerRenameState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
     let undo = s.last_batch_undo_count
     let ready = s.plan.ready_count
-    let inset_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_8, 0.0) })
     let hint_st = v.style(ui.Style {
         color: .Some(th.pal.text_secondary)
         font: ui.Font.aligned(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_REGULAR, .Right)
-        text_trim: .Cap
     })
-    v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_16, align: .Center, style: inset_st }) { mut v =>
+    bloodtoys.ui_kit.tool_footer(mut v, "foot") { mut v =>
         util_switch(mut v, th, "dry", .Hug, "Simulate only", s.dry_run_only, .ToggleDryRun)
-        v.text_box("hint", rename_hint(s), .Fill, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, hint_st)
+        // Takes a second line in a narrow window.
+        v.text_box("hint", rename_hint(s), .Fill, .Hug, hint_st)
         v.describe_live_polite()
         v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
             bloodtoys.ui_kit.action_button(mut v, th, "undo", bloodtoys.ui_kit.Button {
@@ -590,22 +671,20 @@ priv fn draw_rename_foot(s: PowerRenameState, th: bloodtoys.ui_kit.Theme, mut v:
     }
 }
 
-/// Draws PowerRename into a floating panel of `POWER_RENAME_PANEL_W x POWER_RENAME_PANEL_H`.
-/// Escape closes.
+/// Draws PowerRename over its whole window. Escape closes.
 pub fn draw_power_rename_view(s: PowerRenameState, mut v: ui.View<PowerRenameMsg>) {
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
+    let cols = rename_columns(v.vp().w)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
-    bloodtoys.ui_kit.overlay_panel(mut v, th, "rename", bloodtoys.ui_kit.OverlayPanel {
-        h: .Fill
-        pad: bloodtoys.ui_kit.SP_8
-        gap: bloodtoys.ui_kit.SP_8
-        acrylic: s.acrylic
-    }) { mut v =>
-        draw_rename_head(s, th, mut v)
-        v.row("work", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
-            draw_rename_rail(s, th, mut v)
-            draw_rename_table(s, th, mut v)
+    bloodtoys.ui_kit.tool_window(mut v, th, "rename", s.acrylic) { mut v =>
+        draw_rename_header(s, th, mut v)
+        v.row("work", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_rename_rail(s, cols.rail, th, mut v)
+            bloodtoys.ui_kit.content_sheet(mut v, th, "main") { mut v =>
+                draw_rename_table(s, cols, th, mut v)
+            }
         }
+        if s.status_note is .Some(note) { bloodtoys.ui_kit.tool_status(mut v, th, "status", note) }
         draw_rename_foot(s, th, mut v)
     }
 }
@@ -614,9 +693,23 @@ pub fn draw_power_rename_view(s: PowerRenameState, mut v: ui.View<PowerRenameMsg
 // Image Resizer: state
 // ---------------------------------------------------------------------------
 
-/// Panel size the host opens Image Resizer at.
-pub const RESIZER_PANEL_W: f32 = 660.0
-pub const RESIZER_PANEL_H: f32 = 512.0
+/// Size the host opens Image Resizer at, and the smallest one it is laid out for.
+pub const RESIZER_PANEL_W: f32 = 760.0
+pub const RESIZER_PANEL_H: f32 = 560.0
+pub const RESIZER_MIN_W: f32 = 720.0
+pub const RESIZER_MIN_H: f32 = 500.0
+
+/// "Add images…" in the header.
+priv const RESIZER_HEADER_WIDTHS: [f32; 1] = [128.0]
+
+/// Height of Image Resizer's header, for `blood_win_set_titlebar`.
+@budget(max_heap_allocs: 0)
+pub fn resizer_titlebar_h() -> f32 { bloodtoys.ui_kit.TOOL_HEADER_H }
+
+/// The header's button in a window `vp_w` points wide, as one `[x, y, w, h]` run.
+pub fn resizer_header_client_rects(vp_w: f32) -> Vec<f32> {
+    bloodtoys.ui_kit.header_client_rects(vp_w, RESIZER_HEADER_WIDTHS)
+}
 
 /// JPEG quality range and the change one press makes. Below 60 the blocks show.
 pub const RESIZER_MIN_QUALITY: u8 = 60u8
@@ -628,13 +721,21 @@ pub const RESIZER_MAX_SIDE: u32 = 16_384u32
 
 priv const RESIZER_MAX_ROWS: u64 = 100u64
 priv const RESIZER_SIZE_W: f32 = 88.0
-priv const RESIZER_FILE_W: f32 = 252.0
-/// First column: the table without its padding, three 12 pt gaps and the columns beside it.
-priv const RESIZER_IMAGE_W: f32 = RESIZER_PANEL_W - 64.0 - 36.0 - RESIZER_SIZE_W * 2.0 - RESIZER_FILE_W
 priv const RESIZER_CUSTOM: u64 = 4u64
-/// Columns of the options: the resize mode, and the format with its quality beside it.
-priv const RESIZER_MODE_W: f32 = 236.0
 priv const RESIZER_QUALITY_W: f32 = 120.0
+
+/// "Image" and "Saved as" columns in a window `vp_w` points wide: what the padding, three gaps and
+/// the two sizes leave. The new name is longer than the old one, so it gets more of it.
+@budget(max_heap_allocs: 0)
+priv fn resizer_columns(vp_w: f32) -> (f32, f32) {
+    let names = std.num.max<f32>(200.0, vp_w - bloodtoys.ui_kit.SP_16 * 4.0 - bloodtoys.ui_kit.SP_12 * 3.0 - RESIZER_SIZE_W * 2.0 - 2.0)
+    let image = std.f32.floor(names * 0.40)
+    (image, names - image)
+}
+
+/// Width of the resize mode in a window `vp_w` points wide. The format and its quality get the rest.
+@budget(max_heap_allocs: 0)
+priv fn resizer_mode_w(vp_w: f32) -> f32 { std.f32.clamp(std.f32.floor((vp_w - 56.0) * 0.36), 236.0, 420.0) }
 
 /// What Image Resizer asks the host to do. Text messages carry the whole new value.
 @derive(Eq, Show)
@@ -687,8 +788,10 @@ pub struct ResizerViewState {
     pub custom_height: str
     pub run: Option<ResizerRun>
     pub scale_milli: u32
-    /// The window has a live OS Acrylic backdrop, so the panel lets some of it through.
+    /// The window has a live OS Acrylic backdrop, so its chrome lets some of it through.
     pub acrylic: bool = false
+    /// Outcome of the last batch or file picker, shown above the bottom bar.
+    pub status_note: Option<str> = Option.None
 }
 
 /// Four photos: landscape, portrait, panorama and one already smaller than the target.
@@ -892,7 +995,7 @@ priv fn draw_resizer_quality(format: bloodtoys.utilities.OutputFormat, th: blood
 
 priv fn draw_resizer_options(s: ResizerViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ResizerMsg>) {
     v.row("options", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_24 }) { mut v =>
-        v.col("shape", ui.Box { w: .Fixed { pt: RESIZER_MODE_W }, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
+        v.col("shape", ui.Box { w: .Fixed { pt: resizer_mode_w(v.vp().w) }, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
             util_labelled(mut v, th, "mode", "Resize mode", "") { mut v =>
                 bloodtoys.ui_kit.segmented_bar(mut v, th, "bar", ["Fit", "Fill", "Stretch"], resizer_mode_index(s.opts.mode), |ix| ResizerMsg.SelectMode(ix))
             }
@@ -912,45 +1015,54 @@ priv fn draw_resizer_options(s: ResizerViewState, th: bloodtoys.ui_kit.Theme, mu
     }
 }
 
-/// The way to more images, in the title row and in the empty table.
-priv fn draw_add_images(th: bloodtoys.ui_kit.Theme, height: f32, disabled: bool, mut v: ui.View<ResizerMsg>) {
-    bloodtoys.ui_kit.action_button(mut v, th, "add", bloodtoys.ui_kit.Button {
-        label: "Add images…"
-        name: "Add images"
-        icon: .Some(bloodtoys.ui_kit.UiIcon.Plus)
-        height
-        disabled
-    }, .ChooseFiles)
+/// The way to more images, in the header and in the empty table.
+priv fn resizer_add_button(disabled: bool) -> bloodtoys.ui_kit.Button {
+    bloodtoys.ui_kit.Button { label: "Add images…", name: "Add images", icon: .Some(bloodtoys.ui_kit.UiIcon.Plus), disabled }
 }
 
-/// Prompt in place of the table. The custom size inputs leave room for only one line of it.
-priv fn draw_resizer_empty(brief: bool, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ResizerMsg>) {
-    let title = "Add images to resize"
-    v.col("none", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_12, align: .Center, justify: .Center }) { mut v =>
-        if brief {
-            bloodtoys.ui_kit.text_hug(mut v, "title", title, bloodtoys.ui_kit.font_subtitle(), bloodtoys.ui_kit.LINE_SUBTITLE, th.pal.text_primary)
+/// Height of everything around the table: header, presets, options, footer and the gaps.
+priv const RESIZER_AROUND_TABLE: f32 = 302.0
+/// Height the custom size inputs take from the table, with their error line.
+priv const RESIZER_CUSTOM_H: f32 = 100.0
+
+/// Height the table is left with, or a little less.
+priv fn resizer_table_h(s: ResizerViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ResizerMsg>) -> f32 {
+    let window = v.vp()
+    let custom = if resizer_preset_index(s.opts.preset) == RESIZER_CUSTOM { RESIZER_CUSTOM_H } else { 0.0 }
+    window.h - RESIZER_AROUND_TABLE - custom - bloodtoys.ui_kit.tool_status_h(mut v, th, window.w, s.status_note)
+}
+
+/// Prompt in place of the table. In a short window, or under the custom size inputs or a status
+/// line, there is room for one line and the button.
+priv fn draw_resizer_empty(s: ResizerViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ResizerMsg>) {
+    if resizer_table_h(s, th, mut v) < RESIZER_MIN_H - RESIZER_AROUND_TABLE {
+        v.row("none", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_16, align: .Center, justify: .Center }) { mut v =>
+            bloodtoys.ui_kit.text_hug(mut v, "title", "No images yet", bloodtoys.ui_kit.font_body_strong(), bloodtoys.ui_kit.LINE_BODY, th.pal.text_primary)
             v.describe_heading()
-            draw_add_images(th, bloodtoys.ui_kit.CONTROL_32, false, mut v)
-            return
+            bloodtoys.ui_kit.action_button(mut v, th, "add", resizer_add_button(false), .ChooseFiles)
         }
+        return
+    }
+    v.col("none", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         bloodtoys.ui_kit.empty_state(mut v, th, "empty", bloodtoys.ui_kit.EmptyState {
-            icon: .Image, title, body: "Each one is saved as a new file next to the original."
-        }) { mut v => draw_add_images(th, bloodtoys.ui_kit.CONTROL_32, false, mut v) }
+            icon: .Image, title: "Add images to resize", body: "Each one is saved as a new file next to the original."
+        }) { mut v => bloodtoys.ui_kit.action_button(mut v, th, "add", resizer_add_button(false), .ChooseFiles) }
     }
 }
 
 priv fn draw_resizer_table(s: ResizerViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ResizerMsg>) {
     let p = th.pal
     let caption = bloodtoys.ui_kit.font_caption_strong()
-    let cell = bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION)
     let line = bloodtoys.ui_kit.LINE_CAPTION
     let well_st = util_well_style(mut v, th)
     let row_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) })
+    let edge_st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_8, top: 0.0, right: bloodtoys.ui_kit.SP_8, bottom: th.hair } })
     let size_w: ui.Sizing = .Fixed { pt: RESIZER_SIZE_W }
-    let name_w: ui.Sizing = .Fixed { pt: RESIZER_FILE_W }
+    let (image_w, file_w) = resizer_columns(v.vp().w)
+    let name_w: ui.Sizing = .Fixed { pt: file_w }
     v.col("table", ui.Box { w: .Fill, h: .Fill, style: well_st }) { mut v =>
         if s.items.is_empty() {
-            draw_resizer_empty(resizer_preset_index(s.opts.preset) == RESIZER_CUSTOM, th, mut v)
+            draw_resizer_empty(s, th, mut v)
             return
         }
         v.row("columns", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_32 }, gap: bloodtoys.ui_kit.SP_12, align: .Center, style: row_st }) { mut v =>
@@ -960,24 +1072,51 @@ priv fn draw_resizer_table(s: ResizerViewState, th: bloodtoys.ui_kit.Theme, mut 
             v.col("file", ui.Box { w: name_w, h: .Hug }) { mut v => bloodtoys.ui_kit.text_line(mut v, "text", "Saved as", caption, line, p.text_secondary) }
         }
         bloodtoys.ui_kit.divider_h(mut v, th, "rule")
-        let shown = std.num.min<u64>(s.items.len(), RESIZER_MAX_ROWS)
-        bloodtoys.ui_kit.scroll_view(mut v, "rows", ui.Insets.xy(0.0, bloodtoys.ui_kit.SP_4), 0.0) { mut v =>
-            for i in 0u64..shown {
-                let item = s.items[i]
-                let (w, h, file) = item.output(s.opts)
-                let same = w == item.width && h == item.height
-                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, gap: bloodtoys.ui_kit.SP_12, align: .Center, style: row_st }) { mut v =>
-                    bloodtoys.ui_kit.text_line(mut v, "image", peek_fit_name(mut v, "${item.stem}.${item.ext}", cell, RESIZER_IMAGE_W), cell, line, p.text_primary)
-                    v.col("from", ui.Box { w: size_w, h: .Hug }) { mut v => bloodtoys.ui_kit.text_line(mut v, "text", "${item.width} × ${item.height}", cell, line, p.text_muted) }
-                    v.col("to", ui.Box { w: size_w, h: .Hug }) { mut v => bloodtoys.ui_kit.text_line(mut v, "text", "$w × $h", cell, line, if same { p.text_muted } else { p.text_primary }) }
-                    v.col("file", ui.Box { w: name_w, h: .Hug }) { mut v => bloodtoys.ui_kit.text_line(mut v, "text", peek_fit_name(mut v, file, cell, RESIZER_FILE_W), cell, line, p.text_secondary) }
+        // Short of room, the list sinks into the well instead of ending halfway through a name.
+        let folds = resizer_rows_h(s.items.len()) > resizer_table_h(s, th, mut v) - bloodtoys.ui_kit.CONTROL_32 - th.hair * 3.0
+        v.stack("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let bottom = if folds { bloodtoys.ui_kit.FADE_H } else { bloodtoys.ui_kit.SP_4 }
+            bloodtoys.ui_kit.scroll_view(mut v, "rows", ui.Insets { left: 0.0, top: bloodtoys.ui_kit.SP_4, right: 0.0, bottom }, 0.0) { mut v =>
+                draw_resizer_rows(s, (image_w, file_w), th, mut v)
+            }
+            if folds {
+                // Kept off the well's border and its rounded corners.
+                v.col("edge", ui.Box { w: .Fill, h: .Fill, style: edge_st }) { mut v =>
+                    bloodtoys.ui_kit.bottom_fade(mut v, "fold", p.bg_well)
                 }
             }
-            if shown < s.items.len() {
-                v.row("more", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, align: .Center, style: row_st }) { mut v =>
-                    bloodtoys.ui_kit.text_line(mut v, "text", "And ${peek_count_label(s.items.len() - shown, "more image", "more images")}", bloodtoys.ui_kit.font_caption(), line, p.text_muted)
-                }
-            }
+        }
+    }
+}
+
+/// Height of the rows for `count` images, with the padding above and below them.
+@budget(max_heap_allocs: 0)
+priv fn resizer_rows_h(count: u64) -> f32 {
+    bloodtoys.ui_kit.CONTROL_36 * std.num.min<u64>(count, RESIZER_MAX_ROWS + 1u64).to_f32() + bloodtoys.ui_kit.SP_4 * 2.0
+}
+
+priv fn draw_resizer_rows(s: ResizerViewState, names: (f32, f32), th: bloodtoys.ui_kit.Theme, mut v: ui.View<ResizerMsg>) {
+    let p = th.pal
+    let (image_w, file_w) = names
+    let cell = bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION)
+    let line = bloodtoys.ui_kit.LINE_CAPTION
+    let row_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) })
+    let size_w: ui.Sizing = .Fixed { pt: RESIZER_SIZE_W }
+    let shown = std.num.min<u64>(s.items.len(), RESIZER_MAX_ROWS)
+    for i in 0u64..shown {
+        let item = s.items[i]
+        let (w, h, file) = item.output(s.opts)
+        let same = w == item.width && h == item.height
+        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, gap: bloodtoys.ui_kit.SP_12, align: .Center, style: row_st }) { mut v =>
+            bloodtoys.ui_kit.text_line(mut v, "image", peek_fit_name(mut v, "${item.stem}.${item.ext}", cell, image_w), cell, line, p.text_primary)
+            v.col("from", ui.Box { w: size_w, h: .Hug }) { mut v => bloodtoys.ui_kit.text_line(mut v, "text", "${item.width} × ${item.height}", cell, line, p.text_muted) }
+            v.col("to", ui.Box { w: size_w, h: .Hug }) { mut v => bloodtoys.ui_kit.text_line(mut v, "text", "$w × $h", cell, line, if same { p.text_muted } else { p.text_primary }) }
+            v.col("file", ui.Box { w: .Fixed { pt: file_w }, h: .Hug }) { mut v => bloodtoys.ui_kit.text_line(mut v, "text", peek_fit_name(mut v, file, cell, file_w), cell, line, p.text_secondary) }
+        }
+    }
+    if shown < s.items.len() {
+        v.row("more", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, align: .Center, style: row_st }) { mut v =>
+            bloodtoys.ui_kit.text_line(mut v, "text", "And ${peek_count_label(s.items.len() - shown, "more image", "more images")}", bloodtoys.ui_kit.font_caption(), line, p.text_muted)
         }
     }
 }
@@ -992,7 +1131,7 @@ priv fn resizer_action_label(s: ResizerViewState) -> str {
 
 priv fn draw_resizer_foot(s: ResizerViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ResizerMsg>) {
     let count = s.items.len()
-    v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_32 }, gap: bloodtoys.ui_kit.SP_24, align: .Center }) { mut v =>
+    bloodtoys.ui_kit.tool_footer(mut v, "foot") { mut v =>
         if s.run is .Some(run) {
             bloodtoys.ui_kit.progress_bar(mut v, th, "progress", bloodtoys.ui_kit.Progress {
                 label: "Resizing"
@@ -1023,27 +1162,28 @@ priv fn draw_resizer_foot(s: ResizerViewState, th: bloodtoys.ui_kit.Theme, mut v
     }
 }
 
-/// Draws Image Resizer into a floating panel of `RESIZER_PANEL_W x RESIZER_PANEL_H`.
-/// Escape does what "Cancel" does.
+/// Draws Image Resizer over its whole window. Escape does what "Cancel" does.
 pub fn draw_resizer_view(s: ResizerViewState, mut v: ui.View<ResizerMsg>) {
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
+    let work_st = v.style(ui.Style { pad: ui.Insets.all(bloodtoys.ui_kit.SP_16) })
     v.key(ui.KeyIn.Escape, ui.Mods {}, if s.run is .Some(_) { .CancelResize } else { .Close })
-    bloodtoys.ui_kit.overlay_panel(mut v, th, "resizer", bloodtoys.ui_kit.OverlayPanel {
-        h: .Fill
-        pad: bloodtoys.ui_kit.SP_16
-        gap: bloodtoys.ui_kit.SP_16
-        acrylic: s.acrylic
-    }) { mut v =>
-        util_panel_head(mut v, th, "Image Resizer", bloodtoys.ui_kit.CONTROL_28, ResizerMsg.Close) { mut v =>
-            v.row("facts", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
-                bloodtoys.ui_kit.status_pill(mut v, th, "filter", "High-quality", .Ice)
-                if !s.items.is_empty() { bloodtoys.ui_kit.status_pill(mut v, th, "count", peek_count_label(s.items.len(), "image", "images"), .Neutral) }
+    bloodtoys.ui_kit.tool_window(mut v, th, "resizer", s.acrylic) { mut v =>
+        bloodtoys.ui_kit.tool_header(mut v, th, "header", .Resize, "Image Resizer") { mut v =>
+            bloodtoys.ui_kit.status_pill(mut v, th, "filter", "Lanczos3", .Neutral)
+            if !s.items.is_empty() { bloodtoys.ui_kit.status_pill(mut v, th, "count", peek_count_label(s.items.len(), "image", "images"), .Neutral) }
+            bloodtoys.ui_kit.header_gap(mut v)
+            bloodtoys.ui_kit.header_actions(mut v) { mut v =>
+                bloodtoys.ui_kit.header_button(mut v, th, "add", resizer_add_button(s.run is .Some(_)), RESIZER_HEADER_WIDTHS[0u64], .ChooseFiles)
             }
-            if !s.items.is_empty() { draw_add_images(th, bloodtoys.ui_kit.CONTROL_28, s.run is .Some(_), mut v) }
         }
-        draw_resizer_presets(s, th, mut v)
-        draw_resizer_options(s, th, mut v)
-        draw_resizer_table(s, th, mut v)
+        bloodtoys.ui_kit.content_sheet_edged(mut v, th, "main", bloodtoys.ui_kit.SheetEdges { rail: false }) { mut v =>
+            v.col("work", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_16, style: work_st }) { mut v =>
+                draw_resizer_presets(s, th, mut v)
+                draw_resizer_options(s, th, mut v)
+                draw_resizer_table(s, th, mut v)
+            }
+        }
+        if s.status_note is .Some(note) { bloodtoys.ui_kit.tool_status(mut v, th, "status", note) }
         draw_resizer_foot(s, th, mut v)
     }
 }
@@ -1072,6 +1212,7 @@ pub enum AwakeMsg {
 pub struct AwakePanelState {
     pub awake: bloodtoys.utilities.AwakeState
     /// Segment last picked. A timed mode counts down, so its length can't be read back from it.
+    /// `AWAKE_CUSTOM_MODE` picks none of them.
     pub selected_mode: u64
     /// Wall clock for deadline modes.
     pub now_epoch_ms: u64
@@ -1080,6 +1221,24 @@ pub struct AwakePanelState {
     pub until_display: str = ""
     /// The window has a live OS Acrylic backdrop, so the panel lets some of it through.
     pub acrylic: bool = false
+    /// Length of a running session that none of the segments offers, such as 45 minutes. `0`
+    /// otherwise. Lengths with a segment of their own count as `0`.
+    pub custom_minutes: u32 = 0u32
+}
+
+/// `selected_mode` while a session of a custom length runs.
+pub const AWAKE_CUSTOM_MODE: u64 = 5u64
+
+/// `minutes` when it is a length no segment offers, or `0` for 30 minutes, 1 hour and 2 hours.
+@budget(max_heap_allocs: 0)
+pub fn awake_custom_minutes(minutes: u32) -> u32 {
+    match minutes { 30u32 | 60u32 | 120u32 => 0u32, _ => minutes }
+}
+
+/// `45m`, `1h 30m` or `3h`, as the segments write them.
+pub fn awake_length_label(minutes: u32) -> str {
+    let (h, m) = (minutes / 60u32, minutes % 60u32)
+    if h == 0u32 { "${m}m" } else if m == 0u32 { "${h}h" } else { "${h}h ${m}m" }
 }
 
 /// A two-hour session with 1:24:18 left and the screen kept on.
@@ -1120,7 +1279,8 @@ priv fn awake_readout(s: AwakePanelState) -> (str, str) {
     if s.awake.is_active() { ("No time limit", "Ends when you release it") } else { ("Off", "Pick how long to stay awake") }
 }
 
-/// Segmented control whose tracks follow the labels, so "Indefinite" has room beside "1h".
+/// Segmented control whose tracks follow the labels, so "Indefinite" has room beside "1h". A
+/// `selected` past the last one picks none.
 /// Segment `i` is `modes/items/<label>`, as in `segmented_bar`.
 priv fn draw_awake_modes(selected: u64, th: bloodtoys.ui_kit.Theme, mut v: ui.View<AwakeMsg>) {
     let p = th.pal
@@ -1182,6 +1342,7 @@ pub fn draw_awake_view(s: AwakePanelState, mut v: ui.View<AwakeMsg>) {
     let (headline, detail) = awake_readout(s)
     let (doing, until) = awake_status(s)
     let timed = s.awake.remaining_ms(s.now_epoch_ms) is .Some(_)
+    let custom = awake_custom_minutes(s.custom_minutes)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
     bloodtoys.ui_kit.overlay_panel(mut v, th, "awake", bloodtoys.ui_kit.OverlayPanel {
         h: .Fill
@@ -1190,17 +1351,23 @@ pub fn draw_awake_view(s: AwakePanelState, mut v: ui.View<AwakeMsg>) {
         acrylic: s.acrylic
     }) { mut v =>
         util_panel_head(mut v, th, "Awake", bloodtoys.ui_kit.CONTROL_28, AwakeMsg.Close) { mut v =>
-            v.row("facts", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.row("facts", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
                 // Until Windows confirms a change, neither "Active" nor "Standby" is true.
                 bloodtoys.ui_kit.status_pill(mut v, th, "state",
                     if waiting { "Applying" } else if active { "Active" } else { "Standby" },
                     if waiting { .Amber } else if active { .Emerald } else { .Neutral })
+                if custom > 0u32 { bloodtoys.ui_kit.status_pill(mut v, th, "custom", "Custom ${awake_length_label(custom)}", .Neutral) }
             }
         }
-        draw_awake_modes(s.selected_mode, th, mut v)
+        draw_awake_modes(if custom > 0u32 { AWAKE_CUSTOM_MODE } else { s.selected_mode }, th, mut v)
         v.row("timer", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_16, align: .Center }) { mut v =>
             v.col("read", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                bloodtoys.ui_kit.text_line(mut v, "left", headline, if timed { bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_DISPLAY) } else { bloodtoys.ui_kit.font_display() }, bloodtoys.ui_kit.LINE_DISPLAY, if active { p.text_primary } else { p.text_muted })
+                let ink = if active { p.text_primary } else { p.text_muted }
+                if timed {
+                    bloodtoys.ui_kit.clock_text(mut v, th, "left", headline, bloodtoys.ui_kit.font_display(), bloodtoys.ui_kit.LINE_DISPLAY, ink)
+                } else {
+                    bloodtoys.ui_kit.text_line(mut v, "left", headline, bloodtoys.ui_kit.font_display(), bloodtoys.ui_kit.LINE_DISPLAY, ink)
+                }
                 bloodtoys.ui_kit.text_line(mut v, "detail", detail, caption, line, p.text_secondary)
             }
             bloodtoys.ui_kit.action_button(mut v, th, "release", bloodtoys.ui_kit.Button {

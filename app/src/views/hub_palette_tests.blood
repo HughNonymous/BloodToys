@@ -330,6 +330,79 @@ test "taskbar states come from the engine's own rules" {
     assert rule_label(bloodtoys.taskbar.StateRule.disabled_with(off)) == "Not set"
 }
 
+test "the taskbar table lists the engine's rules in the order it tries them" {
+    let rules = bloodtoys.taskbar.TaskbarRules.default()
+    assert taskbar_rule_displays(rules) == [
+        TaskbarRuleDisplay { label: "Fullscreen", look: "Windows default" },
+        TaskbarRuleDisplay { label: "Start, Search or Task view", look: "Windows default" },
+        TaskbarRuleDisplay { label: "Maximized window", look: "Acrylic, 80% tint" },
+        TaskbarRuleDisplay { label: "Visible window", look: "Not set" },
+        TaskbarRuleDisplay { label: "Battery saver", look: "Opaque" },
+        TaskbarRuleDisplay { label: "Desktop", look: "Clear" },
+    ]
+    // Imported rules keep their own order, and app rules are counted where they first apply.
+    rules.priority_order = [.Desktop, .StartOpened, .MaximizedWindow, .SearchOpened]
+    rules.overrides = [bloodtoys.taskbar.WindowOverrideRule { process_name: "game.exe" }, bloodtoys.taskbar.WindowOverrideRule { enabled: false }]
+    let labels: Vec<str> = []
+    for row in taskbar_rule_displays(rules) { labels.push(row.label.clone()) }
+    assert labels == ["Desktop", "Start open", "1 app rule", "Maximized window", "Search open"]
+}
+
+test "the taskbar page shows the host's rules when it has them" {
+    let s = hub_on(.Taskbar)
+    let rows = "${page_path(.Taskbar)}/styles/rules/table"
+    assert spoken_diff(open_hub(s, 1180.0, 760.0), [
+        ("$rows/#0/row/state/t", "Fullscreen, text"),
+        ("$rows/#5/row/look", "Clear, text"),
+    ]) == ""
+    s.taskbar_rule_rows = [TaskbarRuleDisplay { label: "Desktop", look: "Blur, 40% tint" }]
+    let scene = open_hub(s, 1180.0, 760.0)
+    assert view_findings(scene, "imported rules") == ""
+    assert spoken_diff(scene, [("$rows/#0/row/state/t", "Desktop, text"), ("$rows/#0/row/look", "Blur, 40% tint, text")]) == ""
+    assert scene.rect_of(view_id("$rows/#1")) is .None
+}
+
+test "the footer, Peek's chord and a custom Awake length come from the host" {
+    let s = hub_on(.Peek)
+    s.close_action_label = "Hide"
+    s.peek_shortcut = "Ctrl+Alt+Space"
+    let hints = footer_hints(s)
+    assert hints[0u64].keys == "Ctrl+Alt+Space" && hints[0u64].label == "Open Peek"
+    assert hints[hints.len() - 1u64].label == "Hide"
+    assert HubViewState.sample_showcase().close_action_label == "Quit"
+    // Until the host says otherwise, Peek has the configured chord.
+    s.peek_shortcut = ""
+    assert footer_hints(s)[0u64].keys == s.config.hotkeys.peek.label
+    let settings = open_hub(hub_on(.Settings), 1180.0, 1600.0)
+    assert spoken_diff(settings, [("${page_path(.Settings)}/shortcuts/card/body/peek/label", "Peek at a file, text")]) == ""
+    for (w, h) in HUB_SIZES { assert view_findings(open_hub(s, w, h), "Peek ${w}x$h") == "" }
+
+    let awake = hub_on(.Awake)
+    awake.awake_mode_idx = 2u64
+    awake.awake_custom_minutes = 90u32
+    let scene = open_hub(awake, 1180.0, 760.0)
+    assert view_findings(scene, "custom Awake") == ""
+    let card = "${page_path(.Awake)}/mode/card/body"
+    assert spoken_diff(scene, [
+        ("$card/pick/copy/desc/copy", "This PC stays awake for 90 minutes, then sleeps as usual., text"),
+        ("$card/custom/value", "1h 30m, custom, text"),
+    ]) == ""
+}
+
+test "zone shares say where the rest of the screen went" {
+    assert layout_gap_note(bloodtoys.zones.preset_big_left_two_small(), [50u64, 20u64, 19u64]) == "Gaps and edges take the other 11%"
+    assert layout_gap_note(bloodtoys.zones.preset_focus(), [54u64]) == "Edges take the other 46%"
+    assert layout_gap_note(bloodtoys.zones.preset_priority_grid(), [24u64, 48u64, 24u64]) == "16 px gaps take the other 4%"
+    assert layout_gap_note(bloodtoys.zones.preset_four_grid(), [25u64, 25u64, 25u64, 25u64]) == ""
+}
+
+test "the overview shows two whole rows of cards at its opening size" {
+    let scene = open_hub(hub_on(.Overview), 1180.0, 760.0)
+    let .Some(sheet) = scene.rect_of(view_id("hub/body/main/sheet")) else { assert false; return }
+    let .Some(card) = scene.rect_of(view_id("${page_path(.Overview)}/modules/grid/#5/card")) else { assert false; return }
+    assert card.bottom() <= sheet.bottom() - bloodtoys.ui_kit.FADE_H + bloodtoys.ui_kit.SP_12
+}
+
 // ---------------------------------------------------------------------------
 // Hub accessibility and input
 // ---------------------------------------------------------------------------
@@ -344,11 +417,11 @@ test "every overview control says its name, role and state" {
         ("hub/body/nav/awake/action", "Awake, button, Off"),
         ("hub/body/nav/settings/action", "Settings, button"),
         ("$page/header/title", "Overview, heading"),
-        ("$page/zones/body/feature/copy/head/title", "Window Zones, heading"),
+        ("$page/zones/body/feature/copy/head/name/title", "Window Zones, heading"),
         ("$page/zones/body/feature/copy/layouts/items/1 Big + 2 Small", "1 Big + 2 Small, button, selected"),
         ("$page/zones/body/feature/copy/layouts/items/4 Grid", "4 Grid, button"),
-        ("$page/zones/body/feature/copy/actions/edit/action", "Edit layout, button"),
-        ("$page/zones/body/feature/copy/actions/import/action", "Import PowerToys layouts, button"),
+        ("$page/zones/body/feature/copy/head/actions/edit/action", "Edit layout, button"),
+        ("$page/zones/body/feature/copy/head/actions/import/action", "Import PowerToys layouts, button"),
         ("$page/modules/grid/#0/card/body/head/toggle/action", "Taskbar, switch, checked"),
         ("$page/modules/grid/#6/card/body/head/toggle/action", "Awake, switch"),
         ("$page/modules/grid/#2/card/body/foot/open/action", "Configure Command Palette, button"),
@@ -402,13 +475,13 @@ priv fn pressed(section: HubSection, path: str) -> Option<HubMsg> {
 }
 
 test "every hub control sends its own message" {
-    let sends: [(HubSection, str, HubMsg); 41] = [
+    let sends: [(HubSection, str, HubMsg); 42] = [
         (HubSection.Overview, "hub/top/titlebar/search/action", HubMsg.OpenPalette),
         (HubSection.Overview, "hub/body/nav/zones/action", HubMsg.SelectSection(HubSection.Zones)),
         (HubSection.Overview, "hub/body/nav/settings/action", HubMsg.SelectSection(HubSection.Settings)),
         (HubSection.Overview, "zones/body/feature/copy/layouts/items/4 Grid", HubMsg.ZonesSelectLayout(2u64)),
-        (HubSection.Overview, "zones/body/feature/copy/actions/edit/action", HubMsg.ZonesOpenEditor),
-        (HubSection.Overview, "zones/body/feature/copy/actions/import/action", HubMsg.ZonesImportPowerToys),
+        (HubSection.Overview, "zones/body/feature/copy/head/actions/edit/action", HubMsg.ZonesOpenEditor),
+        (HubSection.Overview, "zones/body/feature/copy/head/actions/import/action", HubMsg.ZonesImportPowerToys),
         (HubSection.Overview, "modules/grid/#5/card/body/head/toggle/action", HubMsg.ToggleModule(HubSection.Peek)),
         (HubSection.Overview, "modules/grid/#5/card/body/foot/open/action", HubMsg.SelectSection(HubSection.Peek)),
         (HubSection.Taskbar, "module/body/enable/control/toggle/action", HubMsg.ToggleModule(HubSection.Taskbar)),
@@ -432,7 +505,8 @@ test "every hub control sends its own message" {
         (HubSection.AlwaysOnTop, "frame/card/body/accent/control/toggle/action", HubMsg.AotToggleAccentColor),
         (HubSection.AlwaysOnTop, "frame/card/body/games/control/toggle/action", HubMsg.AotToggleGameMode),
         (HubSection.ColorPicker, "launch/body/line/open/action", HubMsg.ColorPickerLaunch),
-        (HubSection.Peek, "launch/body/line/open/action", HubMsg.PeekOpenSample),
+        (HubSection.Peek, "launch/body/line/open/action", HubMsg.OpenPeekFile),
+        (HubSection.Peek, "launch/body/line/sample/action", HubMsg.PeekOpenSample),
         (HubSection.Awake, "module/body/enable/control/toggle/action", HubMsg.ToggleModule(HubSection.Awake)),
         (HubSection.Awake, "mode/card/body/pick/choice/items/Indefinite", HubMsg.AwakeSelectMode(1u64)),
         (HubSection.Awake, "mode/card/body/pick/choice/items/Timed", HubMsg.AwakeSelectMode(2u64)),
@@ -601,7 +675,13 @@ test "folders and files get their own icon" {
         assert hit_is_folder(hit) == folder
     }
     assert kind_icon(.FileFolder, false) == .File && kind_icon(.FileFolder, true) == .Folder
-    assert kind_icon(.App, false) == .App
+    // Every kind has an icon of its own.
+    let seen: Vec<bloodtoys.ui_kit.UiIcon> = [kind_icon(.FileFolder, false), kind_icon(.FileFolder, true)]
+    for kind in [bloodtoys.launcher.EntryKind.App, .Window, .SteamGame, .Action, .Calculator, .WebUrl] {
+        let icon = kind_icon(kind, false)
+        for other in seen { assert icon != other }
+        seen.push(icon)
+    }
 }
 
 test "the sample palette mixes apps, windows, games and commands" {
@@ -652,6 +732,7 @@ test "palette controls say their name, role and state" {
     let diff = spoken_diff(open_palette(s), [
         ("palette/body/search/field/line/input", "Search apps, windows, games and files, text field, > reload"),
         ("palette/body/search/field/line/clear/action", "Clear search, button"),
+        ("palette/body/search/field/line/scope/txt", "Commands, text"),
         ("palette/body/results/#0/row/action", "${hit.title}, button, Command, ${hit.subtitle}, selected"),
         ("palette/body/footer/calc", "= Calc, button"),
         ("palette/body/footer/commands", "> Commands, button, selected"),

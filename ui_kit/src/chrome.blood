@@ -1,5 +1,5 @@
-/// Window chrome: the titlebar, the content sheet that sits on it, the brand mark and the
-/// shortcut footer.
+/// Window chrome: the titlebar, tool window headers, the content sheet that sits on them, the brand
+/// mark, the status strip and the shortcut footer.
 namespace bloodtoys.ui_kit
 
 /// Titlebar height. The native caption buttons are 32 pt tall, so both read as one 36 pt band.
@@ -139,24 +139,183 @@ fn search_trigger<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, width: f32, sho
 }
 
 // ---------------------------------------------------------------------------
+// Tool windows
+// ---------------------------------------------------------------------------
+
+/// Height of a tool window's header, the same band as the Hub's titlebar.
+pub const TOOL_HEADER_H: f32 = TITLEBAR_HEIGHT
+/// Height of the buttons in a tool window's header. One this wide shows its icon alone.
+pub const HEADER_BUTTON: f32 = CONTROL_28
+/// Footer with a tool window's main action.
+pub const TOOL_FOOTER_H: f32 = 48.0
+/// Clear space between the last header button and the native caption buttons.
+const HEADER_EDGE: f32 = SP_8
+/// Clear space between header buttons.
+const HEADER_GAP: f32 = SP_8
+
+/// Where the header buttons of `widths` sit in a window `vp_w` points wide, as `[x, y, w, h]` runs
+/// from left to right. They end `HEADER_EDGE` before the native caption buttons. The host reports
+/// them as `HTCLIENT`; the rest of the header drags the window.
+pub fn header_client_rects(vp_w: f32, widths: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(widths.len() * 4u64)
+    let x = ui.nonneg_f32(vp_w) - WIN_CAPTION_RESERVE_W - HEADER_EDGE - header_actions_w(widths)
+    for w in widths {
+        out.push(x)
+        out.push((TOOL_HEADER_H - HEADER_BUTTON) * 0.5)
+        out.push(w)
+        out.push(HEADER_BUTTON)
+        x += w + HEADER_GAP
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+fn header_actions_w(widths: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0u64..widths.len() { sum += widths[i] + if i > 0u64 { HEADER_GAP } else { 0.0 } }
+    sum
+}
+
+/// Points left in a header for the title and metadata, once the icon, the buttons and the caption
+/// buttons have theirs.
+@budget(max_heap_allocs: 0)
+pub fn header_title_room(vp_w: f32, widths: [f32]) -> f32 {
+    ui.nonneg_f32(vp_w - SP_12 - ICON_16 - SP_4 - SP_8 - SP_16 - header_actions_w(widths) - HEADER_EDGE - WIN_CAPTION_RESERVE_W)
+}
+
+/// Surface of a tool window. Windows draws the frame, its corners and the caption buttons, so this
+/// has no edge of its own. Content lives under `<key>/body`.
+/// Set `acrylic` when the window has a live OS backdrop; the chrome then thins to let it through.
+@inline
+pub fn tool_window<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, acrylic: bool, body: |mut ui.View<Msg>| -> ()) {
+    let p = th.pal
+    let st = v.style(ui.Style { bg: .Some(if acrylic { p.bg_glass.with_alpha(0.72) } else { p.bg_void }), corners: .Sharp })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: st }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            body(mut v)
+        }
+    }
+}
+
+/// Header of a tool window: icon and title, then what `body` adds. `body` declares the metadata,
+/// `header_gap`, and an `actions` row of `header_button`s. Everything but the buttons drags the
+/// window.
+@inline
+pub fn tool_header<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, icon: UiIcon, title: str, body: |mut ui.View<Msg>| -> ()) {
+    let p = th.pal
+    let bar_st = v.style(ui.Style { pad: ui.Insets { left: SP_12, top: 0.0, right: WIN_CAPTION_RESERVE_W + HEADER_EDGE, bottom: 0.0 } })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TOOL_HEADER_H }, gap: SP_8, align: .Center, style: bar_st }) { mut v =>
+        ui_icon(mut v, "icon", icon, ICON_16, p.text_secondary)
+        text_hug(mut v, "title", title, font_body_strong(), LINE_BODY, p.text_primary)
+        v.describe_heading()
+        body(mut v)
+    }
+}
+
+/// Drag area between a header's metadata and its buttons.
+pub fn header_gap<Msg>(mut v: ui.View<Msg>) {
+    v.spacer("drag", .Fill, .Fixed { pt: 1.0 })
+}
+
+/// Row holding a header's buttons, spaced as `header_client_rects` expects.
+@inline
+pub fn header_actions<Msg>(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.row("actions", ui.Box { w: .Hug, h: .Fixed { pt: HEADER_BUTTON }, gap: HEADER_GAP, align: .Center }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Header button `width` points wide. At `HEADER_BUTTON` it is square and shows its icon alone, and
+/// its label is still what a screen reader says. The control is `<key>/action`.
+pub fn header_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Button, width: f32, move on_press: Msg) {
+    if width <= HEADER_BUTTON && button.icon is .Some(icon) {
+        icon_button(mut v, th, key, IconButton {
+            name: if button.name.len() > 0u64 { button.name.clone() } else { button.label.clone() }
+            icon
+            variant: button.variant
+            size: HEADER_BUTTON
+            disabled: button.disabled
+        }, move on_press)
+        return
+    }
+    action_button(mut v, th, key, Button { height: HEADER_BUTTON, width, ..button.clone() }, move on_press)
+}
+
+/// Outcome of the last action, shown in the window it happened in. A long one wraps. Announced
+/// politely.
+pub fn tool_status<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, note: str) {
+    let p = th.pal
+    let st = v.style(ui.Style { bg: .Some(p.bg_surface), corners: .Sharp })
+    let line_st = v.style(ui.Style { pad: ui.Insets.xy(SP_16, SP_8) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: st }) { mut v =>
+        v.describe_live_polite()
+        divider_h(mut v, th, "rule")
+        v.row("line", ui.Box { w: .Fill, h: .Hug, gap: SP_8, style: line_st }) { mut v =>
+            v.row("mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: LINE_CAPTION }, align: .Center, justify: .Center }) { mut v =>
+                ui_icon(mut v, "icon", .Info, ICON_12, p.accent_ice)
+            }
+            text_block(mut v, "text", note, font_caption(), LINE_CAPTION, p.text_primary)
+        }
+    }
+}
+
+/// Height `tool_status` takes in a window `vp_w` points wide, for views that fit their content to
+/// what is left. Rounds up when a line only just fits.
+pub fn tool_status_h<Msg>(mut v: ui.View<Msg>, th: Theme, vp_w: f32, note: Option<str>) -> f32 {
+    if note is .Some(text) {
+        let room = std.num.max<f32>(80.0, vp_w - SP_16 * 2.0 - 16.0 - SP_8)
+        let lines = std.f32.ceil(v.measure_text(text, font_caption()) * 1.06 / room)
+        return th.hair + SP_8 * 2.0 + LINE_CAPTION * std.num.max<f32>(1.0, lines)
+    }
+    0.0
+}
+
+/// Footer of a tool window, on the chrome under its sheet.
+@inline
+pub fn tool_footer<Msg>(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(SP_16, 0.0) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: TOOL_FOOTER_H }, gap: SP_16, align: .Center, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Content sheet
 // ---------------------------------------------------------------------------
+
+/// What a content sheet meets besides the titlebar above it.
+@derive(Copy, Eq, Show)
+pub struct SheetEdges {
+    /// A rail on its left.
+    pub rail: bool = true
+    /// Chrome below it. Without any, the sheet runs to the bottom of the window.
+    pub footer: bool = true
+}
 
 /// Sheet holding the current view. It rises one tonal step off the chrome with a rounded,
 /// one-pixel edge where the titlebar and rail meet it, so no divider lines are needed.
 /// Content lives under `<key>/sheet`, a stack, so a `bottom_fade` can lie over a scroll region.
 @inline
 pub fn content_sheet<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, body: |mut ui.View<Msg>| -> ()) {
+    content_sheet_edged(mut v, th, key, SheetEdges {}) { mut v =>
+        body(mut v)
+    }
+}
+
+/// `content_sheet` for windows without a rail or a footer.
+@inline
+pub fn content_sheet_edged<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, edges: SheetEdges, body: |mut ui.View<Msg>| -> ()) {
     let p = th.pal
+    let top = if edges.rail { RADIUS_LG } else { 0.0 }
+    let low = if edges.rail && edges.footer { RADIUS_LG } else { 0.0 }
     let edge_st = v.style(ui.Style {
         bg: .Some(p.border_subtle)
-        radii: .Some(ui.CornerRadii.new(RADIUS_LG, 0.0, 0.0, RADIUS_LG))
-        pad: ui.Insets { left: th.hair, top: th.hair, right: 0.0, bottom: th.hair }
+        radii: .Some(ui.CornerRadii.new(top, 0.0, 0.0, low))
+        pad: ui.Insets { left: if edges.rail { th.hair } else { 0.0 }, top: th.hair, right: 0.0, bottom: if edges.footer { th.hair } else { 0.0 } }
     })
-    let inner = RADIUS_LG - th.hair
     let sheet_st = v.style(ui.Style {
         bg: .Some(p.bg_base)
-        radii: .Some(ui.CornerRadii.new(inner, 0.0, 0.0, inner))
+        radii: .Some(ui.CornerRadii.new(ui.nonneg_f32(top - th.hair), 0.0, 0.0, ui.nonneg_f32(low - th.hair)))
         clip_children: true
     })
     v.col(key, ui.Box { w: .Fill, h: .Fill, style: edge_st }) { mut v =>

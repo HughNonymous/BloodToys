@@ -62,6 +62,7 @@ pub enum UiIcon {
     Lock
     Star
     Contrast
+    Game
     Play
     Pause
     Stop
@@ -70,8 +71,8 @@ pub enum UiIcon {
     Error
 }
 
-/// Symbol name understood by `View.icon` on Windows. Segoe Fluent has no split glyphs, so buttons
-/// draw `SplitColumns` and `SplitRows` themselves and only other callers see this stand-in.
+/// Symbol name understood by `View.icon` on Windows. It has no split, app grid or gamepad glyph, so
+/// buttons and `kind_icon_tile` draw those themselves and only other callers see these stand-ins.
 @budget(max_heap_allocs: 0)
 pub fn UiIcon.symbol(icon: UiIcon) -> str {
     match icon {
@@ -127,7 +128,7 @@ pub fn UiIcon.symbol(icon: UiIcon) -> str {
         UiIcon.Lock => "lock"
         UiIcon.Star => "star"
         UiIcon.Contrast => "circle.lefthalf.filled"
-        UiIcon.Play => "play.fill"
+        UiIcon.Game | UiIcon.Play => "play.fill"
         UiIcon.Pause => "pause.fill"
         UiIcon.Stop => "stop.fill"
         UiIcon.Info => "info.circle"
@@ -204,6 +205,56 @@ fn split_glyph<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, columns: bool, w: 
     }
 }
 
+/// Four solid tiles, as on the Start button.
+fn app_glyph<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, size: f32, ink: ui.Color) {
+    let gap = std.num.max<f32>(th.hair, th.snap(size * 0.12))
+    let tile = th.snap((size * 0.82 - gap) * 0.5)
+    let tile_st = v.style(ui.Style { bg: .Some(ink), radius: th.snap(1.6) })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap }) { mut v =>
+        v.decorative()
+        for r in 0u64..2u64 {
+            v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap }) { mut v =>
+                v.rect("a", ui.Box { w: .Fixed { pt: tile }, h: .Fixed { pt: tile }, style: tile_st })
+                v.rect("b", ui.Box { w: .Fixed { pt: tile }, h: .Fixed { pt: tile }, style: tile_st })
+            }
+        }
+    }
+}
+
+/// A gamepad: a rounded body with a direction pad on the left and two buttons on the right.
+fn game_glyph<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, size: f32, ink: ui.Color) {
+    let px = th.hair
+    let body_w = odd_px(th, size * 1.06) * px
+    let body_h = odd_px(th, size * 0.70) * px
+    let arm = odd_px(th, size * 0.26) * px
+    let dot = std.num.max<f32>(px * 2.0, th.snap(size * 0.13))
+    let mid = (body_h - px) * 0.5
+    let pad_x = th.snap(body_w * 0.20)
+    let far_x = body_w - pad_x - dot
+    let body_st = v.style(ui.Style { border_w: std.num.max<f32>(px, th.snap(size * 0.07)), border: .Some(ink), corners: .Capsule })
+    let line_st = v.style(ui.Style { bg: .Some(ink), corners: .Sharp })
+    let dot_st = v.style(ui.Style { bg: .Some(ink), corners: .Circle })
+    let across_st = v.style(ui.Style { pad: ui.Insets { left: pad_x, top: mid, right: 0.0, bottom: 0.0 } })
+    let down_st = v.style(ui.Style { pad: ui.Insets { left: pad_x + (arm - px) * 0.5, top: mid - (arm - px) * 0.5, right: 0.0, bottom: 0.0 } })
+    let low_st = v.style(ui.Style { pad: ui.Insets { left: far_x - dot, top: mid, right: 0.0, bottom: 0.0 } })
+    let high_st = v.style(ui.Style { pad: ui.Insets { left: far_x + px, top: mid - dot, right: 0.0, bottom: 0.0 } })
+    v.stack(key, ui.Box { w: .Fixed { pt: body_w }, h: .Fixed { pt: body_h }, style: body_st }) { mut v =>
+        v.decorative()
+        v.col("across", ui.Box { w: .Fill, h: .Fill, style: across_st }) { mut v =>
+            v.rect("m", ui.Box { w: .Fixed { pt: arm }, h: .Fixed { pt: px }, style: line_st })
+        }
+        v.col("down", ui.Box { w: .Fill, h: .Fill, style: down_st }) { mut v =>
+            v.rect("m", ui.Box { w: .Fixed { pt: px }, h: .Fixed { pt: arm }, style: line_st })
+        }
+        v.col("low", ui.Box { w: .Fill, h: .Fill, style: low_st }) { mut v =>
+            v.rect("m", ui.Box { w: .Fixed { pt: dot }, h: .Fixed { pt: dot }, style: dot_st })
+        }
+        v.col("high", ui.Box { w: .Fill, h: .Fill, style: high_st }) { mut v =>
+            v.rect("m", ui.Box { w: .Fixed { pt: dot }, h: .Fixed { pt: dot }, style: dot_st })
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Text
 // ---------------------------------------------------------------------------
@@ -228,6 +279,32 @@ pub fn text_line<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, l
 pub fn text_hug<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, line_h: f32, ink: ui.Color) {
     let st = line_style(mut v, font, ink)
     v.text_box(key, text, .Hug, .Fixed { pt: line_h }, st)
+}
+
+/// A running clock such as `1:24:18` in the proportional display face. Every digit gets a cell of
+/// one width, so the time never shifts as it counts, while the colons keep their own narrow width.
+/// It is read as one text, from `<key>/name`.
+pub fn clock_text<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, text: str, font: ui.Font, line_h: f32, ink: ui.Color) {
+    let digit_font = ui.Font { align: .Center, ..font }
+    let widest: f32 = 0.0
+    for d in ["0", "2", "4", "6", "8"] { widest = std.num.max<f32>(widest, v.measure_text(d, font)) }
+    let cell = std.f32.ceil(widest / th.hair) * th.hair
+    let digit_st = line_style(mut v, digit_font, ink)
+    let mark_st = line_style(mut v, font, ink)
+    let spoken_st = v.style(ui.Style { font: font_spoken_only() })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: line_h } }) { mut v =>
+        v.text_box("name", text, .Fill, .Fill, spoken_st)
+        v.row("cells", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            for i in 0u64..text.len() {
+                let is_digit = text.byte(i) >= '0' && text.byte(i) <= '9'
+                let glyph: view str = text[i..i + 1u64]
+                v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                    v.text_box("c", glyph, if is_digit { .Fixed { pt: cell } } else { .Hug }, .Fixed { pt: line_h }, if is_digit { digit_st } else { mark_st })
+                }
+            }
+        }
+    }
 }
 
 /// Wrapping copy in a block at least `min_h` tall, so neighbouring blocks stay aligned when one
@@ -333,6 +410,8 @@ pub struct OverlayPanel {
     pub gap: f32 = SP_4
     /// Set when the window has a live OS Acrylic backdrop; the fill then thins to let it through.
     pub acrylic: bool = false
+    /// Hides what is behind it completely, for a panel laid across bright edges.
+    pub solid: bool = false
 }
 
 /// Floating glass shell for the command palette, Peek, the color loupe and the zone editor bar.
@@ -340,7 +419,7 @@ pub struct OverlayPanel {
 @inline
 pub fn overlay_panel<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, spec: OverlayPanel, body: |mut ui.View<Msg>| -> ()) {
     let p = th.pal
-    let fill = if spec.acrylic { p.bg_glass.with_alpha(0.72) } else { p.bg_glass }
+    let fill = if spec.solid { p.bg_glass.with_alpha(1.0) } else if spec.acrylic { p.bg_glass.with_alpha(0.72) } else { p.bg_glass }
     let st = v.style(ui.Style {
         bg: .Some(fill)
         border_w: th.hair
@@ -372,7 +451,7 @@ pub fn scroll_view<Msg>(mut v: ui.View<Msg>, key: str, pad: ui.Insets, gap: f32,
 
 /// Height of a `bottom_fade`. A scroll region under one ends in at least this much padding, so the
 /// fade never covers its last row.
-pub const FADE_H: f32 = 52.0
+pub const FADE_H: f32 = 40.0
 /// Solid foot of a `bottom_fade`, which hides the line of text the edge would cut in half.
 const FADE_FOOT: f32 = 8.0
 
@@ -437,10 +516,18 @@ pub fn search_field<Msg>(
     move on_clear: Msg,
     send: |move str| -> Msg,
 ) {
-    search_field_sized(mut v, th, key, label, value, SearchSize { h: CONTROL_40, lead: 40.0, glyph: ICON_16, font: font_body() }, move on_clear, send)
+    search_field_sized(mut v, th, key, label, value, SearchSize { h: CONTROL_40, lead: 40.0, glyph: ICON_16, font: font_body() }, SearchScope {}, move on_clear, send)
 }
 
-/// `search_field` for the command palette: 48 pt tall with an 18 pt query.
+/// Pill at the end of a `query_field` that says where it looks. Without a label there is none.
+@derive(Eq, Show)
+pub struct SearchScope {
+    pub label: str = ""
+    pub tone: Tone = Tone.Neutral
+}
+
+/// `search_field` for the command palette: 48 pt tall with an 18 pt query, and a pill at its end that
+/// says where it looks. The pill's text is `<key>/line/scope/txt`.
 @inline
 pub fn query_field<Msg>(
     mut v: ui.View<Msg>,
@@ -448,10 +535,11 @@ pub fn query_field<Msg>(
     key: str,
     label: str,
     value: str,
+    scope: SearchScope,
     move on_clear: Msg,
     send: |move str| -> Msg,
 ) {
-    search_field_sized(mut v, th, key, label, value, SearchSize { h: CONTROL_48, lead: 48.0, glyph: ICON_20, font: font_query() }, move on_clear, send)
+    search_field_sized(mut v, th, key, label, value, SearchSize { h: CONTROL_48, lead: 48.0, glyph: ICON_20, font: font_query() }, scope, move on_clear, send)
 }
 
 /// Measurements that tell the two search boxes apart.
@@ -472,6 +560,7 @@ fn search_field_sized<Msg>(
     label: str,
     value: str,
     size: SearchSize,
+    scope: SearchScope,
     move on_clear: Msg,
     send: |move str| -> Msg,
 ) {
@@ -492,7 +581,8 @@ fn search_field_sized<Msg>(
         font: size.font
         pad: ui.Insets { left: size.lead, top: 0.0, right: SP_8, bottom: 0.0 }
     })
-    let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: (size.h - CONTROL_32) * 0.5, bottom: 0.0 } })
+    let scoped = scope.label.len() > 0u64
+    let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: if scoped { SP_12 } else { (size.h - CONTROL_32) * 0.5 }, bottom: 0.0 } })
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: size.h }, style: shell_st }) { mut v =>
         v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center, style: line_st }) { mut v =>
             v.field("input", label, value, ui.FieldSpec { w: .Fill, h: .Fill, style: input_st }, send)
@@ -500,6 +590,10 @@ fn search_field_sized<Msg>(
                 icon_button(mut v, th, "clear", IconButton { name: "Clear search", icon: .Close, size: CONTROL_32, glyph: ICON_12 }, move on_clear)
             } else {
                 let _ = move on_clear
+            }
+            if scoped {
+                v.spacer("gap", .Fixed { pt: SP_4 }, .Fixed { pt: 1.0 })
+                status_pill(mut v, th, "scope", scope.label, scope.tone)
             }
         }
         v.icon("glyph", UiIcon.Search.symbol(), ui.Size { w: size.lead, h: size.h }, ui.IconSpec {
@@ -702,8 +796,8 @@ pub struct ListRow {
     pub mono_detail: bool = false
 }
 
-/// Selectable 40 pt row for command palette results, files to rename and the like, with an Ice
-/// rail while selected. `detail` is quiet text after the title, such as a path or the new name.
+/// Selectable 40 pt row for command palette results, files to rename and the like, with a Crimson
+/// rail while selected, as in the navigation rail. `detail` is quiet text after the title, such as a path or the new name.
 /// `matches` lights the parts of the title the query hit, in order. The control is `<key>/action`.
 pub fn list_row<Msg>(
     mut v: ui.View<Msg>,
@@ -729,7 +823,7 @@ pub fn list_row<Msg>(
     let action_st = spoken_button_style(mut v)
     let line_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 } })
     let rail_st = v.style(ui.Style {
-        bg: .Some(if row.selected { p.accent_ice } else { ui.Color.clear() })
+        bg: .Some(if row.selected { p.accent_crimson } else { ui.Color.clear() })
         corners: .Capsule
     })
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_40 } }) { mut v =>
@@ -984,6 +1078,20 @@ pub fn empty_state<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, empty: EmptySt
     }
 }
 
+/// `icon_tile` for a list whose entries are told apart by kind. Apps and games get glyphs of their
+/// own instead of the closest stand-in.
+pub fn kind_icon_tile<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, icon: UiIcon, side: f32, fill: ui.Color, ink: ui.Color) {
+    if !(icon is UiIcon.App | UiIcon.Game) {
+        icon_tile(mut v, key, icon, side, fill, ink)
+        return
+    }
+    let st = v.style(ui.Style { bg: .Some(fill), radius: RADIUS_MD })
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.decorative()
+        if icon is UiIcon.App { app_glyph(mut v, th, "glyph", ICON_16, ink) } else { game_glyph(mut v, th, "glyph", ICON_16, ink) }
+    }
+}
+
 /// Square tile framing an icon.
 pub fn icon_tile<Msg>(mut v: ui.View<Msg>, key: str, icon: UiIcon, side: f32, fill: ui.Color, ink: ui.Color) {
     let glyph = if side >= CONTROL_48 { ICON_20 } else { ICON_16 }
@@ -1019,14 +1127,54 @@ pub fn toast_pill<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, ton
 // Color tools
 // ---------------------------------------------------------------------------
 
+/// Edge that keeps a swatch of `color` visible on any surface, darker or lighter than it.
+fn swatch_edge(p: OledPalette, color: ui.Color) -> ui.Color {
+    over_surface(color.with_alpha(1.0), p.text_on_accent, 0.22)
+}
+
+/// Ring that marks the picked color, around a `fill` it stands off from, so it shows even on a
+/// white or an Ice swatch. Fills the current `stack`; shades and history chips share it.
+pub fn color_ring<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, fill: ui.Color, edge: ui.Color) {
+    let p = th.pal
+    let ring_st = v.style(ui.Style {
+        bg: .Some(p.bg_void)
+        border_w: th.snap(2.0)
+        border: .Some(p.text_primary)
+        radius: RADIUS_MD
+        pad: ui.Insets.all(th.snap(4.0))
+    })
+    let core_st = v.style(ui.Style { bg: .Some(fill), border_w: th.hair, border: .Some(edge), radius: RADIUS_XS })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: ring_st }) { mut v =>
+        v.decorative()
+        v.rect("core", ui.Box { w: .Fill, h: .Fill, style: core_st })
+    }
+}
+
+/// Square sample of `color` in a line of text.
+fn swatch_mark<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, color: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(color.with_alpha(1.0))
+        border_w: th.hair
+        border: .Some(swatch_edge(th.pal, color))
+        radius: RADIUS_XS
+    })
+    v.rect(key, ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: st })
+}
+
+/// A color and its code as plain text, with nothing to press.
+pub fn swatch_label<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, color: ui.Color, code: str) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: LINE_BODY }, gap: SP_8, align: .Center }) { mut v =>
+        swatch_mark(mut v, th, "chip", color)
+        v.decorative()
+        text_hug(mut v, "code", code, font_tabular(TYPE_CAPTION), LINE_CAPTION, th.pal.text_primary)
+    }
+}
+
 /// Picked color in the history strip: swatch plus code. The control is `<key>/action`.
 pub fn swatch_chip<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, w: ui.Sizing, color: ui.Color, code: str, selected: bool, move on_pick: Msg) {
     let p = th.pal
     let action_id = v.scope_id().child(key).child("action")
-    let rest = button_style(p, .Secondary, false)
-    let face = if selected {
-        ButtonStyle { bg: p.bg_active, hover_bg: p.bg_active, border: p.accent_ice, hover_border: p.accent_ice, ..rest }
-    } else { rest }
+    let face = button_style(p, .Secondary, false)
     let action_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         color: .Some(p.text_primary)
@@ -1034,20 +1182,15 @@ pub fn swatch_chip<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, w: ui.Sizing, 
         text_trim: .Cap
         pad: ui.Insets { left: 32.0, top: 0.0, right: SP_8, bottom: 0.0 }
     })
-    let chip_st = v.style(ui.Style {
-        bg: .Some(color.with_alpha(1.0))
-        border_w: th.hair
-        border: .Some(over_surface(color.with_alpha(1.0), p.text_on_accent, 0.22))
-        radius: RADIUS_XS
-    })
     let lead_st = v.style(ui.Style { pad: ui.Insets.all(SP_8) })
     v.stack(key, ui.Box { w, h: .Fixed { pt: CONTROL_32 } }) { mut v =>
-        control_face(mut v, th, face, RADIUS_SM, action_id)
+        control_face(mut v, th, face, RADIUS_MD, action_id)
+        if selected { color_ring(mut v, th, "ring", p.bg_active, p.border_strong) }
         v.button_box("action", code, w, .Fill, action_st, move on_pick)
         v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
         v.col("lead", ui.Box { w: .Hug, h: .Fill, style: lead_st }) { mut v =>
             v.decorative()
-            v.rect("chip", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: chip_st })
+            swatch_mark(mut v, th, "chip", color)
         }
     }
 }

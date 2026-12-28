@@ -66,10 +66,11 @@ test "the zones overlay lights the hovered zone and names its size" {
     let scene = view_scene(s, ZONES_OVERLAY_SHOWCASE_SIZE, draw_zones_overlay)
     assert view_lint(scene, true) == ""
     let diff = view_speech(scene, [
-        ("overlay/target/badge/pill/size", "Zone 1  •  2026 × 2045, text"),
-        ("overlay/hud/host/pill/body/line/name", "1 Big + 2 Small, text"),
-        ("overlay/hud/host/pill/body/line/area", "3840 × 2160 • 125%, text"),
-        ("overlay/hud/host/pill/body/line/hint", "Drop to snap  •  Hold Ctrl to span, text"),
+        ("overlay/target/badge/pill/who", "Zone 1, text"),
+        ("overlay/target/badge/pill/size", "2026 × 2045, text"),
+        ("overlay/hud/pill/body/line/name", "1 Big + 2 Small, text"),
+        ("overlay/hud/pill/body/line/area", "3840 × 2160 • 125%, text"),
+        ("overlay/hud/pill/body/line/hint", "Drop to snap  •  Hold Ctrl to span, text"),
     ])
     assert diff == ""
     // The lit area is the zone at a third of its size, on whole pixels, and the zone is not drawn twice.
@@ -79,17 +80,21 @@ test "the zones overlay lights the hovered zone and names its size" {
     assert scene.rect_of(view_id("overlay/zones/#1/zone")) is .Some(_)
     let .Some(badge) = scene.rect_of(view_id("overlay/target/badge/pill")) else { assert false; return }
     assert (badge.x + badge.w * 0.5 - (lit.x + lit.w * 0.5)).abs() <= 0.8
-    // The information pill keeps clear of the badge and of every zone edge.
-    let .Some(hud) = scene.rect_of(view_id("overlay/hud/host/pill")) else { assert false; return }
-    assert hud.x > lit.x + 16.0 && hud.right() < lit.right() - 16.0
-    assert hud.y > badge.bottom() + 16.0 && hud.bottom() < lit.bottom() - 16.0
+    assert (badge.y + badge.h * 0.5 - (lit.y + lit.h * 0.5)).abs() <= 0.8
+    // The information pill is at the bottom centre of the screen, whichever zone is lit.
+    let .Some(hud) = scene.rect_of(view_id("overlay/hud/pill")) else { assert false; return }
+    assert (hud.x + hud.w * 0.5 - ZONES_OVERLAY_SHOWCASE_SIZE.w * 0.5).abs() <= 0.8
+    assert hud.y > badge.bottom() + 16.0 && hud.bottom() < ZONES_OVERLAY_SHOWCASE_SIZE.h - 8.0
+    let moved = view_scene(sample_span(), ZONES_OVERLAY_SHOWCASE_SIZE, draw_zones_overlay)
+    assert moved.rect_of(view_id("overlay/hud/pill")) is .Some(same) && same.x == hud.x && same.y == hud.y
 }
 
 test "a span lights the union and lists its zones" {
     let s = sample_span()
     let scene = view_scene(s, ZONES_OVERLAY_SHOWCASE_SIZE, draw_zones_overlay)
     assert view_lint(scene, true) == ""
-    assert scene.a11y.speak(view_id("overlay/target/badge/pill/size")) == spoken("Zones 2 + 3  •  1630 × 2045, text")
+    assert scene.a11y.speak(view_id("overlay/target/badge/pill/who")) == "Zones 2 + 3, text"
+    assert scene.a11y.speak(view_id("overlay/target/badge/pill/size")) == spoken("1630 × 2045, text")
     assert scene.rect_of(view_id("overlay/target/members/#1/zone")) is .Some(_)
     assert scene.rect_of(view_id("overlay/target/members/#2/zone")) is .Some(_)
 }
@@ -118,9 +123,9 @@ test "the badge stays on screen when its zone is narrow" {
 
 test "selection labels count a wide span instead of listing it" {
     let zones = [bloodtoys.zones.Rect.new(i.to_i32() * 100, 0, 100, 50) for i in 0..6]
-    assert selection_label(.None) == ""
-    assert selection_label(bloodtoys.zones.span_indices(zones, [3u64])) == "Zone 4  •  100 × 50"
-    assert selection_label(bloodtoys.zones.span_indices(zones, [0u64, 1u64, 2u64, 3u64, 4u64])) == "5 zones  •  500 × 50"
+    assert selection_label(.None) == ("", "")
+    assert selection_label(bloodtoys.zones.span_indices(zones, [3u64])) == ("Zone 4", "100 × 50")
+    assert selection_label(bloodtoys.zones.span_indices(zones, [0u64, 1u64, 2u64, 3u64, 4u64])) == ("5 zones", "500 × 50")
 }
 
 // ---------------------------------------------------------------------------
@@ -147,23 +152,22 @@ test "the zone editor is clean and says what every control does" {
     let diff = view_speech(scene, [
         ("editor/body/header/title", "Window Zones Editor, heading"),
         ("editor/body/header/monitor/txt", "3840 × 2160 • 125%, text"),
-        ("editor/body/header/import/action", "Import PowerToys, button"),
-        ("editor/body/header/apply/action", "Apply layout, button"),
-        ("editor/body/header/close/action", "Close editor, button"),
+        ("editor/body/header/actions/import/action", "Import PowerToys, button"),
+        ("editor/body/header/actions/apply/action", "Apply layout, button"),
         ("$main/gallery/list/#0/action", "1 Big + 2 Small, button, 3 zones"),
         ("$main/gallery/list/#3/action", "Priority Grid, button, 3 zones, selected"),
         ("$main/gallery/list/#5/action", "Focus, button, 1 zone"),
-        ("$main/workspace/strip/heading/name", "Priority Grid, heading"),
-        ("$main/workspace/stage/monitor/#0/zone/action", "Zone 1, button, 944 × 2128"),
-        ("$main/workspace/stage/monitor/#1/zone/action", "Zone 2, button, 1888 × 2128, selected"),
-        ("$main/workspace/bar/body/edit/split_h/action", "Split horizontal, button"),
-        ("$main/workspace/bar/body/edit/split_v/action", "Split vertical, button"),
-        ("$main/workspace/bar/body/edit/merge/action", "Merge, button"),
-        ("$main/workspace/bar/body/settings/spacing/inc/action", "Increase spacing, button"),
-        ("$main/workspace/bar/body/settings/spacing/value/num", "16, text"),
-        ("$main/workspace/bar/body/settings/reach/dec/action", "Decrease sensitivity, button"),
-        ("$main/workspace/bar/body/settings/reach/value/num", "20, text"),
-        ("$main/workspace/bar/body/settings/show/action", "Show spacing, switch, checked"),
+        ("$main/work/sheet/workspace/strip/heading/name", "Priority Grid, heading"),
+        ("$main/work/sheet/workspace/stage/monitor/#0/zone/action", "Zone 1, button, 944 × 2128"),
+        ("$main/work/sheet/workspace/stage/monitor/#1/zone/action", "Zone 2, button, 1888 × 2128, selected"),
+        ("$main/work/sheet/workspace/bar/body/edit/split_h/action", "Split horizontal, button"),
+        ("$main/work/sheet/workspace/bar/body/edit/split_v/action", "Split vertical, button"),
+        ("$main/work/sheet/workspace/bar/body/edit/merge/action", "Merge, button"),
+        ("$main/work/sheet/workspace/bar/body/settings/spacing/inc/action", "Increase spacing, button"),
+        ("$main/work/sheet/workspace/bar/body/settings/spacing/value/num", "16, text"),
+        ("$main/work/sheet/workspace/bar/body/settings/reach/dec/action", "Decrease sensitivity, button"),
+        ("$main/work/sheet/workspace/bar/body/settings/reach/value/num", "20, text"),
+        ("$main/work/sheet/workspace/bar/body/settings/show/action", "Show spacing, switch, checked"),
     ])
     assert diff == ""
 }
@@ -178,19 +182,58 @@ test "the editor stays clean for every layout, while merging and after a refusal
     apply_zone_editor(mut s, .Merge)
     let merging = view_scene(s, ZONE_EDITOR_SIZE, draw_zone_editor_view)
     assert view_lint(merging, true) == ""
-    assert merging.a11y.speak(view_id("$main/workspace/strip/heading/hint")) == "Pick the zone to merge with zone 1, text"
-    assert merging.a11y.speak(view_id("$main/workspace/bar/body/edit/merge/action")) == "Cancel merge, button"
-    let calm = merging.rect_of(view_id("$main/workspace/stage/monitor"))
+    assert merging.a11y.speak(view_id("$main/work/sheet/workspace/strip/heading/hint")) == "Pick the zone to merge with zone 1, text"
+    assert merging.a11y.speak(view_id("$main/work/sheet/workspace/bar/body/edit/merge/action")) == "Cancel merge, button"
+    let calm = merging.rect_of(view_id("$main/work/sheet/workspace/stage/monitor"))
 
     // Zones 1 and 4 sit on a diagonal.
     apply_zone_editor(mut s, .PickZone { ix: 3u64 })
     let refused = view_scene(s, ZONE_EDITOR_SIZE, draw_zone_editor_view)
     assert view_lint(refused, true) == ""
     assert s.error == "Zones 1 and 4 don't form a rectangle together."
-    assert refused.a11y.speak(view_id("$main/workspace/strip/refused/actions/dismiss/action")) == "Dismiss, button"
+    assert refused.a11y.speak(view_id("$main/work/sheet/workspace/strip/refused/actions/dismiss/action")) == "Dismiss, button"
     // The banner takes the heading's place, so the monitor does not move.
-    let kept = refused.rect_of(view_id("$main/workspace/stage/monitor"))
+    let kept = refused.rect_of(view_id("$main/work/sheet/workspace/stage/monitor"))
     assert calm is .Some(a) && kept is .Some(b) && a.y == b.y && a.h == b.h
+}
+
+test "the editor fits its smallest window and shows more in a larger one" {
+    let s = sample_import()
+    let widths: Vec<f32> = []
+    for size in [ZONE_EDITOR_MIN_SIZE, ZONE_EDITOR_SIZE, ui.Size { w: 1600.0, h: 1000.0 }] {
+        for note in [Option<str>.None, .Some("PowerToys layouts couldn't be read. Open FancyZones once, then import again.")] {
+            s.status_note = note.clone()
+            for ix in 0u64..s.layouts.len() {
+                apply_zone_editor(mut s, .PickLayout { ix })
+                assert view_lint(view_scene(s, size, draw_zone_editor_view), true) == ""
+            }
+            let scene = view_scene(s, size, draw_zone_editor_view)
+            assert (scene.rect_of(view_id("editor/body/status")) is .Some(_)) == note.is_some()
+            // Every card keeps one height, whatever its name.
+            let .Some(first) = scene.rect_of(view_id("editor/body/main/gallery/list/#0")) else { assert false; return }
+            for i in 1u64..s.layouts.len() {
+                assert scene.rect_of(view_id("editor/body/main/gallery/list/#$i")) is .Some(card) && near(card.h, first.h)
+            }
+            if note.is_none() && scene.rect_of(view_id("editor/body/main/work/sheet/workspace/stage/monitor")) is .Some(r) { widths.push(r.w) }
+        }
+    }
+    assert widths.len() == 3u64 && widths[0u64] < widths[1u64] && widths[1u64] < widths[2u64]
+}
+
+test "the editor's client rectangles are its header buttons" {
+    for w in [ZONE_EDITOR_MIN_SIZE.w, ZONE_EDITOR_SIZE.w, 1600.0f32] {
+        let scene = view_scene(zone_editor_showcase(), ui.Size { w, h: 700.0 }, draw_zone_editor_view)
+        let rects = zone_editor_header_client_rects(w)
+        let buttons: [str; 2] = ["editor/body/header/actions/import/action", "editor/body/header/actions/apply/action"]
+        assert rects.len() == buttons.len() * 4u64
+        for i in 0u64..buttons.len() {
+            let .Some(r) = scene.rect_of(view_id(buttons[i])) else { assert false; return }
+            assert (r.x - rects[i * 4u64]).abs() < 0.9 && (r.y - rects[i * 4u64 + 1u64]).abs() < 0.9
+            assert (r.w - rects[i * 4u64 + 2u64]).abs() < 0.9 && (r.h - rects[i * 4u64 + 3u64]).abs() < 0.9
+            // Windows draws its own buttons in the last 138 points.
+            assert r.right() <= w - 138.0 && r.bottom() <= zone_editor_titlebar_h()
+        }
+    }
 }
 
 test "the monitor keeps its proportions and leaves room for the taskbar" {
@@ -198,7 +241,7 @@ test "the monitor keeps its proportions and leaves room for the taskbar" {
     apply_zone_editor(mut s, .PickLayout { ix: 2u64 })
     let scene = view_scene(s, ZONE_EDITOR_SIZE, draw_zone_editor_view)
     assert view_lint(scene, true) == ""
-    let stage = "editor/body/main/workspace/stage/monitor"
+    let stage = "editor/body/main/work/sheet/workspace/stage/monitor"
     let .Some(frame) = scene.rect_of(view_id(stage)) else { assert false; return }
     assert (frame.w / frame.h - 3440.0 / 1440.0).abs() < 0.02
     // 60 px of taskbar plus 16 px of spacing at the bottom.
@@ -208,7 +251,7 @@ test "the monitor keeps its proportions and leaves room for the taskbar" {
 test "the editor widens gaps in the picture and keeps the glow inside its zone" {
     let s = zone_editor_showcase()
     let scene = view_scene(s, ZONE_EDITOR_SIZE, draw_zone_editor_view)
-    let stage = "editor/body/main/workspace/stage/monitor"
+    let stage = "editor/body/main/work/sheet/workspace/stage/monitor"
     let .Some(first) = scene.rect_of(view_id("$stage/#0/zone")) else { assert false; return }
     let .Some(active) = scene.rect_of(view_id("$stage/#1/zone")) else { assert false; return }
     let gap = active.x - first.right()
@@ -225,7 +268,7 @@ test "the editor widens gaps in the picture and keeps the glow inside its zone" 
 test "clicks in the editor edit the draft" {
     let app = zone_editor_showcase()
     let scene = view_scene(app, ZONE_EDITOR_SIZE, draw_zone_editor_view)
-    let work = "editor/body/main/workspace"
+    let work = "editor/body/main/work/sheet/workspace"
     scene.input_with(mut app, .Activate { id: view_id("$work/bar/body/edit/split_h/action") }, draw_zone_editor_view, on_editor)
     assert bloodtoys.zones.zone_count(app.draft) == 4u64 && app.edited
     scene.input_with(mut app, .Activate { id: view_id("$work/bar/body/settings/spacing/inc/action") }, draw_zone_editor_view, on_editor)
@@ -334,7 +377,7 @@ test "the loupe names the color and where it is" {
     assert view_lint(scene, true) == ""
     let diff = view_speech(scene, [
         ("loupe/lens", "Magnified pixels, centre #4CC9F0, image"),
-        ("loupe/readout/line/color/action", "#4CC9F0, button"),
+        ("loupe/readout/line/color/code", "#4CC9F0, text"),
         ("loupe/readout/line/at", "(1842, 614), text"),
         ("loupe/readout/keys/hint", "Click to pick  •  Esc to cancel, text"),
     ])

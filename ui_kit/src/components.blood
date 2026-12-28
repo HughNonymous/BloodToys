@@ -244,6 +244,9 @@ pub struct Button {
     /// Full accessible name when `label` alone is ambiguous on the page.
     pub name: str = ""
     pub height: f32 = CONTROL_32
+    /// Width in points, or `0` to hug the label. Window headers fix it, so the host knows where a
+    /// button is before anything is laid out.
+    pub width: f32 = 0.0
     /// Unavailable: keeps its place and its button role, but sends nothing.
     pub disabled: bool = false
 }
@@ -254,16 +257,23 @@ pub fn action_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Butt
     let action_id = v.scope_id().child(key).child("action")
     let face = if button.variant is ButtonVariant.Primary { FACE_SEMIBOLD } else { FACE_MEDIUM }
     let edge = if button.height < CONTROL_32 { SP_8 } else { SP_12 }
-    let slot = edge * 2.0 + ICON_16
     let label_font = ui.Font.sized(TYPE_BODY, face)
+    let before = if button.icon is .Some(_) { ICON_16 + SP_8 } else { 0.0 }
+    // A set width leaves room to spare. Half of it goes before the icon and label, so they sit in
+    // the middle together.
+    let spare = if button.width > 0.0 { button.width - edge * 2.0 - before - v.measure_text(button.label, label_font) } else { 0.0 }
+    let lead = edge + th.snap(ui.nonneg_f32(spare) * 0.5)
+    let slot = lead * 2.0 + ICON_16
     let pad = ui.Insets {
-        left: if button.icon is .Some(_) { edge + ICON_16 + SP_8 } else { edge }
+        left: lead + before
         top: 0.0
         right: if button.trailing is .Some(_) { edge + ICON_12 + SP_4 } else { edge }
         bottom: 0.0
     }
     // The painted label names the button. A longer name is spoken from a zero-size label instead.
     let renamed = button.name.len() > 0u64 && button.name != button.label
+    let set_w = button.width > 0.0
+    let label_w: ui.Sizing = if set_w { .Fill } else { .Hug }
     let action_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         color: .Some(s.ink)
@@ -272,12 +282,12 @@ pub fn action_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Butt
         text_trim: .Cap
         pad
     })
-    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: button.height } }) { mut v =>
+    v.stack(key, ui.Box { w: if set_w { .Fixed { pt: button.width } } else { .Hug }, h: .Fixed { pt: button.height } }) { mut v =>
         control_face(mut v, th, s, RADIUS_SM, action_id)
         if renamed {
             v.button_box("action", button.name, .Fill, .Fill, action_st, move on_press)
         } else {
-            v.button_box("action", button.label, .Hug, .Fill, action_st, move on_press)
+            v.button_box("action", button.label, label_w, .Fill, action_st, move on_press)
         }
         if button.disabled { v.describe(ui.DISABLED, "") }
         if renamed {
@@ -289,7 +299,7 @@ pub fn action_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Butt
                 text_trim: .Cap
                 pad
             })
-            v.text_box("label", button.label, .Hug, .Fill, label_st)
+            v.text_box("label", button.label, label_w, .Fill, label_st)
             v.decorative()
         }
         if button.icon is .Some(icon) {
@@ -655,13 +665,14 @@ pub struct ModuleCard {
 pub fn module_toggle_card<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, module: ModuleCard, move on_toggle: Msg, move on_open: Msg) {
     let p = th.pal
     let (card_st, _) = card_styles(mut v, th, SP_16)
+    // Tight enough that two rows of cards show whole in a window as tall as the hub opens.
     // The ghost button carries its own padding, so it sits closer to the edge than the rest and its
     // chevron still lines up under the switch.
-    let body_st = v.style(ui.Style { pad: ui.Insets { left: SP_16, top: SP_16, right: SP_4, bottom: SP_12 } })
+    let body_st = v.style(ui.Style { pad: ui.Insets { left: SP_16, top: SP_12, right: SP_4, bottom: SP_8 } })
     let inset_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 } })
     v.stack(key, ui.Box { w: .Fill, h: .Fill, style: card_st }) { mut v =>
         top_sheen(mut v, th, p.border_subtle, RADIUS_LG)
-        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: SP_12, style: body_st }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: SP_8, style: body_st }) { mut v =>
             v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_32 }, gap: SP_12, align: .Center, style: inset_st }) { mut v =>
                 icon_tile(mut v, "tile", module.icon, CONTROL_32,
                     if module.enabled { p.bg_active } else { p.bg_elevated },

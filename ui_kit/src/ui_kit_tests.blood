@@ -665,6 +665,21 @@ test "a narrow row never clips a keycap" {
     assert shift is .Some(a) && squeezed is .Some(b) && a.w == b.w && b.w > 20.0
 }
 
+test "header buttons keep clear of the caption buttons and each other" {
+    for w in [720.0f32, 1000.0f32, 1600.0f32] {
+        let rects = header_client_rects(w, [120.0, 28.0, 84.0])
+        assert rects.len() == 12u64
+        let edge: f32 = 0.0
+        for i in 0u64..3u64 {
+            let (x, y, h) = (rects[i * 4u64], rects[i * 4u64 + 1u64], rects[i * 4u64 + 3u64])
+            assert x > edge && y >= 0.0 && y + h <= TOOL_HEADER_H
+            edge = x + rects[i * 4u64 + 2u64]
+        }
+        assert edge < w - WIN_CAPTION_RESERVE_W
+    }
+    assert header_client_rects(720.0, []).is_empty()
+}
+
 // ---------------------------------------------------------------------------
 // Accessibility
 // ---------------------------------------------------------------------------
