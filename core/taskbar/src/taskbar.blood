@@ -1,0 +1,16 @@
+/// Pure taskbar composition state definitions (placeholder bootstrap).
+namespace bloodtoys.taskbar
+
+/// Taskbar accent policy target state.
+@derive(Copy, Eq, Show)
+pub enum AccentState {
+    Normal
+    Clear
+    Blur
+    Acrylic
+}
+
+/// Returns the default OLED-friendly desktop taskbar state.
+pub fn default_desktop_state() -> AccentState {
+    .Clear
+}

@@ -1,0 +1,8 @@
+/// Smoke tests for `bloodtoys.win32`.
+namespace bloodtoys.win32
+
+test "win32 safety mode blocks live taskbar mutation by default" {
+    assert !allows_live_taskbar(.DryRun)
+    assert !allows_live_taskbar(.SafeTest)
+    assert allows_live_taskbar(.Live)
+}

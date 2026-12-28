@@ -1,0 +1,82 @@
+/// BloodToys desktop application entry point (Phase 0 bootstrap + headless D3D12 PNG smoke).
+namespace bloodtoys.app
+
+@derive(Copy, Eq)
+priv enum AppMsg {
+    Quit
+}
+
+@derive(Copy)
+priv struct AppState {
+    ready: bool = true
+}
+
+priv fn draw_app(_s: AppState, mut v: ui.View<AppMsg>) {
+    let status = if bloodtoys.win32.allows_live_taskbar(.DryRun) { "LIVE" } else { "SAFE-BOOT" }
+    bloodtoys.ui_kit.draw_smoke_panel(
+        "BloodToys",
+        "Pure Blood native Windows 11 desktop suite (D3D12 + DirectWrite)",
+        status,
+        mut v,
+    )
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+}
+
+priv fn on_app(mut _s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) {
+    match move msg {
+        .Quit => cmds.quit()
+    }
+}
+
+priv fn run_headless_smoke(out_path: str) -> u8 needs { ui.WindowHost } {
+    let w: f32 = 640.0
+    let h: f32 = 360.0
+    let sh = ui.Window.open(w, h, "BloodToys Smoke", .Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() { return 2u8 }
+    let scene = ui.Scene.open<AppMsg>(64u64, w, h)
+    let state = AppState {}
+    let kind = scene.step_host_with(state, mut sh, draw_app)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present_offscreen(mut scene, kind, false)
+    }
+    let ok = sh.screenshot(out_path)
+    scene.close()
+    sh.close()
+    if ok { 0u8 } else { 3u8 }
+}
+
+priv fn workspace_wired_ok() -> bool {
+    let tb_ok = bloodtoys.taskbar.default_desktop_state() == bloodtoys.taskbar.AccentState.Clear
+    let z = bloodtoys.zones.ZoneRect { x: 0, y: 0, w: 100, h: 50 }
+    let z_ok = z.area() == 5000u64
+    let l_ok = bloodtoys.launcher.score_candidate("bt", "BloodToys").is_some()
+    let c = bloodtoys.color_peek.Srgb8 { r: 9u8, g: 10u8, b: 13u8 }
+    let c_ok = c.is_dark()
+    let u_ok = (bloodtoys.utilities.read_toml_str("k = 'v'\n", "k") ?? .None) == .Some("v")
+    let w_ok = !bloodtoys.win32.allows_live_taskbar(.DryRun)
+    tb_ok && z_ok && l_ok && c_ok && u_ok && w_ok
+}
+
+/// Main executable entry point (`blood build bloodtoys.app.main -o bloodtoys.exe`).
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        if args.len() >= 1u64 && args[0u64] == "--version" {
+            let wrote = try {
+                std.sys.Stdio.write_out("bloodtoys 0.1.0\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            return if wrote { 0u8 } else { 1u8 }
+        }
+        if args.len() >= 2u64 && args[0u64] == "--headless-smoke" {
+            if !workspace_wired_ok() { return 4u8 }
+            return run_headless_smoke(args[1u64])
+        }
+        if args.len() >= 1u64 && args[0u64] == "--check-wiring" {
+            return if workspace_wired_ok() { 0u8 } else { 4u8 }
+        }
+        ui.app.run("BloodToys", 960.0, 620.0, AppState {}, draw_app, on_app)
+    }
+}

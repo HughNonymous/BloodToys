@@ -1,0 +1,21 @@
+/// BloodToys main native Windows 11 desktop application binary.
+Package {
+    name: "bloodtoys.app"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodtoys.app.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bloodtoys.taskbar", caps: [] },
+        Dep { name: "bloodtoys.zones", caps: [] },
+        Dep { name: "bloodtoys.launcher", caps: [] },
+        Dep { name: "bloodtoys.color_peek", caps: [] },
+        Dep { name: "bloodtoys.utilities", caps: [] },
+        Dep { name: "bloodtoys.win32", caps: [.Clock, .Env, .Fs, .Process, .Stdio], allow_ffi: true },
+        Dep { name: "bloodtoys.ui_kit", caps: [], allow_ffi: true },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "motion", source: .Blood },
+    ]
+}

@@ -1,0 +1,12 @@
+/// BloodToys OLED design system tokens and shared native `pkg/ui` components.
+Package {
+    name: "bloodtoys.ui_kit"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "motion", source: .Blood },
+        Dep { name: "color", source: .Blood },
+    ]
+}

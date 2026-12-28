@@ -1,0 +1,9 @@
+/// Smoke tests for `bloodtoys.color_peek`.
+namespace bloodtoys.color_peek
+
+test "color_peek identifies OLED dark canvas" {
+    let oled = Srgb8 { r: 9u8, g: 10u8, b: 13u8 }
+    assert oled.is_dark()
+    let white = Srgb8 { r: 245u8, g: 246u8, b: 248u8 }
+    assert !white.is_dark()
+}

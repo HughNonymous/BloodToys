@@ -1,0 +1,16 @@
+/// Pure utility state machines and TOML config parser (placeholder bootstrap).
+namespace bloodtoys.utilities
+
+/// Awake keep-alive mode.
+@derive(Copy, Eq, Show)
+pub enum AwakeMode {
+    Off
+    Indefinite
+    Timed { minutes: u32 }
+}
+
+/// Reads an optional string key from a TOML document.
+pub fn read_toml_str(src: str, key: str) -> Option<str> fails { toml.Error } {
+    let doc = toml.parse(src)?
+    doc.get_str(key)
+}

@@ -1,0 +1,6 @@
+/// Smoke tests for `bloodtoys.taskbar`.
+namespace bloodtoys.taskbar
+
+test "taskbar default desktop state is Clear" {
+    assert default_desktop_state() == AccentState.Clear
+}

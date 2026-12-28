@@ -1,0 +1,10 @@
+/// Pure window zone geometry, DWM shadow math, and snap engine (FancyZones parity).
+Package {
+    name: "bloodtoys.zones"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ]
+}

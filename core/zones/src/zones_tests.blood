@@ -1,0 +1,9 @@
+/// Smoke tests for `bloodtoys.zones`.
+namespace bloodtoys.zones
+
+test "zone rect area computes width times height" {
+    let r = ZoneRect { x: 0, y: 0, w: 1920, h: 1080 }
+    assert r.area() == 2_073_600u64
+    let empty = ZoneRect { x: 0, y: 0, w: 0, h: 100 }
+    assert empty.area() == 0u64
+}

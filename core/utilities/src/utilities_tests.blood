@@ -1,0 +1,7 @@
+/// Smoke tests for `bloodtoys.utilities`.
+namespace bloodtoys.utilities
+
+test "utilities parses TOML config string" {
+    let name = read_toml_str("profile = 'oled-48'\n", "profile")?
+    assert name == .Some("oled-48")
+}

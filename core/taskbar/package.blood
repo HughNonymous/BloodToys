@@ -1,0 +1,10 @@
+/// Pure taskbar composition state machine (TranslucentTB parity, zero OS FFI).
+Package {
+    name: "bloodtoys.taskbar"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ]
+}

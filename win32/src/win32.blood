@@ -1,0 +1,15 @@
+/// Win32 OS adapter boundary and safety policy (placeholder bootstrap).
+namespace bloodtoys.win32
+
+/// Runtime execution mode guarding live desktop mutations.
+@derive(Copy, Eq, Show)
+pub enum SafetyMode {
+    DryRun
+    SafeTest
+    Live
+}
+
+/// Returns whether taskbar composition mutations are permitted in `mode`.
+pub fn allows_live_taskbar(mode: SafetyMode) -> bool {
+    mode is .Live
+}

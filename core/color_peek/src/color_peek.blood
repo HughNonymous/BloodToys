@@ -1,0 +1,16 @@
+/// Pure color math and Peek preview helpers (placeholder bootstrap).
+namespace bloodtoys.color_peek
+
+/// Packed 8-bit sRGB pixel sample.
+@derive(Copy, Eq, Show)
+pub struct Srgb8 {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Computes standard relative luminance (0.0..=1.0) in linear sRGB.
+pub fn Srgb8.is_dark(c: Srgb8) -> bool {
+    let luma = (c.r.to_u64() * 299u64 + c.g.to_u64() * 587u64 + c.b.to_u64() * 114u64) / 1000u64
+    luma < 128u64
+}

@@ -1,0 +1,26 @@
+/// Headless `ui.FakeShell` smoke tests for `bloodtoys.ui_kit`.
+namespace bloodtoys.ui_kit
+
+@derive(Copy, Eq)
+priv enum SmokeMsg {
+    Noop
+}
+
+@derive(Copy)
+priv struct SmokeState {
+    ready: bool = true
+}
+
+priv fn draw_test_panel(_s: SmokeState, mut v: ui.View<SmokeMsg>) {
+    draw_smoke_panel("BloodToys", "OLED native D3D12 smoke frame", "0.1.0", mut v)
+}
+
+test "ui_kit smoke panel lays out cleanly under FakeShell" {
+    let state = SmokeState {}
+    let scene = ui.Scene.open<SmokeMsg>(64u64, 640.0, 360.0)
+    let sh = ui.FakeShell {}
+    let kind = scene.step_with(state, mut sh, ui.OutlineText {}, draw_test_panel)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    let card_r = scene.rect_of(ui.key("bt_root").child("bt_card"))
+    assert card_r.is_some()
+}

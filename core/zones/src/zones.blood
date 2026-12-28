@@ -1,0 +1,17 @@
+/// Pure window zone geometry types (placeholder bootstrap).
+namespace bloodtoys.zones
+
+/// Logical integer rectangle in desktop screen coordinates.
+@derive(Copy, Eq, Show)
+pub struct ZoneRect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Area of a non-negative `ZoneRect` in pixels squared (`0` if degenerate).
+pub fn ZoneRect.area(r: ZoneRect) -> u64 {
+    if r.w <= 0 || r.h <= 0 { return 0u64 }
+    r.w.to_u64() * r.h.to_u64()
+}

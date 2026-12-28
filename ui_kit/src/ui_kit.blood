@@ -1,0 +1,68 @@
+/// BloodToys OLED design system palette and shared `pkg/ui` components (placeholder bootstrap).
+namespace bloodtoys.ui_kit
+
+/// Core OLED-native surface and accent colors.
+pub struct OledPalette {
+    pub canvas: ui.Color
+    pub surface: ui.Color
+    pub border: ui.Color
+    pub text_primary: ui.Color
+    pub text_muted: ui.Color
+    pub accent_crimson: ui.Color
+}
+
+/// Returns the default OLED-tuned BloodToys dark palette.
+pub fn OledPalette.default() -> OledPalette {
+    OledPalette {
+        canvas: ui.Color.srgb(9u8, 10u8, 13u8, 1.0)
+        surface: ui.Color.srgb(16u8, 18u8, 24u8, 1.0)
+        border: ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
+        text_primary: ui.Color.srgb(242u8, 244u8, 248u8, 1.0)
+        text_muted: ui.Color.srgb(152u8, 160u8, 179u8, 1.0)
+        accent_crimson: ui.Color.srgb(224u8, 56u8, 76u8, 1.0)
+    }
+}
+
+/// Draws a minimal BloodToys OLED smoke panel into `v`.
+pub fn draw_smoke_panel<Msg>(title: str, subtitle: str, badge: str, mut v: ui.View<Msg>) {
+    let p = OledPalette.default()
+    let root_st = v.style(ui.Style {
+        bg: .Some(p.canvas)
+        pad: ui.Insets.all(28.0)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 12.0
+        pad: ui.Insets.all(20.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary)
+        font: ui.Font { size_pt: 22.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR, explicit_face: true }
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(p.accent_crimson)
+        radius: 999.0
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let pill_text_st = v.style(ui.Style {
+        color: .Some(p.text_primary)
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MONO, explicit_face: true }
+    })
+    v.col("bt_root", ui.Box { w: .Fill, h: .Fill, style: root_st, justify: .Center }) { mut v =>
+        v.col("bt_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.row("bt_header", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.text("bt_title", title, title_st)
+                v.row("bt_pill", ui.Box { w: .Hug, h: .Hug, style: pill_st }) { mut v =>
+                    v.text("bt_badge", badge, pill_text_st)
+                }
+            }
+            v.text("bt_sub", subtitle, sub_st)
+        }
+    }
+}

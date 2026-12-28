@@ -1,0 +1,15 @@
+/// Pure utility engines: AlwaysOnTop policy, PowerRename, Image Resizer math, Awake state, and TOML config.
+Package {
+    name: "bloodtoys.utilities"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "regex", source: .Blood },
+        Dep { name: "image", source: .Blood },
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ]
+}
