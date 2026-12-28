@@ -56,7 +56,10 @@ pub const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFEu32
 pub const WCA_ACCENT_POLICY: u32 = 19u32
 
 // --- Messages, timers, hooks & errors ---
+pub const WM_CLOSE: u32 = 0x0010u32
 pub const WM_QUIT: u32 = 0x0012u32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const IDCANCEL: u64 = 2u64
 pub const WM_HOTKEY: u32 = 0x0312u32
 pub const WM_THEMECHANGED: u32 = 0x031Au32
 pub const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031Eu32
@@ -438,6 +441,11 @@ pub shareable extern service Win32Sys {
         @ptr window_name: Option<[u16]>,
     ) -> u64 = "FindWindowExW"
     fn enum_windows(cb: (u64, std.ffi.Ctx) -> i32, ctx: std.ffi.Ctx) -> i32 = "EnumWindows"
+    fn enum_thread_windows(
+        thread_id: u32,
+        cb: (u64, std.ffi.Ctx) -> i32,
+        ctx: std.ffi.Ctx,
+    ) -> i32 = "EnumThreadWindows"
     fn enum_display_monitors(
         hdc: u64,
         clip: Option<WinRect>,
@@ -508,6 +516,12 @@ pub shareable extern service Win32Sys {
         timeout_ms: u32,
         mut result: u64,
     ) -> i64 = "SendMessageTimeoutW"
+    fn post_message_w(
+        hwnd: u64,
+        msg: u32,
+        w_param: u64,
+        l_param: i64,
+    ) -> i32 = "PostMessageW"
     fn get_cursor_pos(mut pt: WinPoint) -> i32 = "GetCursorPos"
     fn get_async_key_state(vkey: i32) -> i16 = "GetAsyncKeyState"
     fn get_system_metrics(index: i32) -> i32 = "GetSystemMetrics"

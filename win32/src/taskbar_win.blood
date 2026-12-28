@@ -51,10 +51,12 @@ priv const SHELL_SECONDARY_TRAY_WND_WIDE: [u16; 23] = [
     97u16, 114u16, 121u16, 84u16, 114u16, 97u16, 121u16, 87u16, 110u16, 100u16, 0u16,
 ]
 
-/// Lightweight 4-call scalar desktop heartbeat for gating full taskbar `EnumWindows` probes.
+/// Lightweight scalar desktop heartbeat for gating full taskbar `EnumWindows` probes.
 @derive(Copy, Eq, Show)
 pub struct DesktopProbeHeartbeat {
     pub fg_hwnd: u64 = 0u64
+    pub fg_is_zoomed: bool = false
+    pub fg_monitor: u64 = 0u64
     pub notif_state: u32 = 0u32
     pub ac_status: u8 = 0u8
     pub battery_flag: u8 = 0u8
@@ -70,6 +72,11 @@ pub struct WcaProcCache {
     priv resolved: bool = false
 }
 
+/// Creates a fresh unresolved `WcaProcCache` for caching `SetWindowCompositionAttribute`.
+pub fn WcaProcCache.new() -> WcaProcCache {
+    WcaProcCache {}
+}
+
 /// Resolves and caches `user32!SetWindowCompositionAttribute` once in `cache`.
 pub fn WcaProcCache.resolve(mut cache: WcaProcCache) -> Option<u64> needs { WinUserDynSys } {
     if !cache.resolved {
@@ -79,13 +86,24 @@ pub fn WcaProcCache.resolve(mut cache: WcaProcCache) -> Option<u64> needs { WinU
     if cache.fp != 0u64 { .Some(cache.fp) } else { .None }
 }
 
-/// Probes 4 cheap scalar desktop signals (`GetForegroundWindow`, `SHQueryUserNotificationState`,
-/// `GetSystemPowerStatus`, `DwmGetColorizationColor`) without running `EnumWindows`.
+/// Probes cheap scalar desktop signals (`GetForegroundWindow`, `IsZoomed`, `MonitorFromWindow`,
+/// `SHQueryUserNotificationState`, `GetSystemPowerStatus`, `DwmGetColorizationColor`) without
+/// running `EnumWindows`.
 pub fn probe_desktop_heartbeat() -> DesktopProbeHeartbeat needs { Win32Sys } {
     if !(std.os.target() is .Windows) {
         return DesktopProbeHeartbeat {}
     }
     let fg_hwnd = Win32Sys.get_foreground_window()
+    let fg_is_zoomed = if fg_hwnd != 0u64 {
+        Win32Sys.is_zoomed(fg_hwnd) != 0i32
+    } else {
+        false
+    }
+    let fg_monitor = if fg_hwnd != 0u64 {
+        Win32Sys.monitor_from_window(fg_hwnd, MONITOR_DEFAULTTONEAREST)
+    } else {
+        0u64
+    }
     let notif_state: u32 = 0u32
     let _ = Win32Sys.sh_query_user_notification_state(mut notif_state)
     let ps = SystemPowerStatus {}
@@ -99,6 +117,8 @@ pub fn probe_desktop_heartbeat() -> DesktopProbeHeartbeat needs { Win32Sys } {
     }
     DesktopProbeHeartbeat {
         fg_hwnd
+        fg_is_zoomed
+        fg_monitor
         notif_state
         ac_status: ps.ac_line_status
         battery_flag: ps.battery_flag
@@ -718,7 +738,7 @@ pub fn execute_taskbar_commands(
     if cmds.is_empty() {
         return TaskbarExecReport {}
     }
-    let wca_cache = WcaProcCache {}
+    let wca_cache = WcaProcCache.new()
     execute_taskbar_commands_with(
         cmds,
         mode,
@@ -993,7 +1013,7 @@ pub fn execute_taskbar_commands_acked(
     cmds: [bloodtoys.taskbar.TaskbarCommand],
     mode: SafetyMode,
 ) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
-    let wca_cache = WcaProcCache {}
+    let wca_cache = WcaProcCache.new()
     execute_taskbar_commands_acked_with_cache(mut ctrl, cmds, mode, mut wca_cache)
 }
 
@@ -1031,7 +1051,7 @@ pub fn step_taskbar(
     mut ctrl: bloodtoys.taskbar.TaskbarController,
     mode: SafetyMode,
 ) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
-    let wca_cache = WcaProcCache {}
+    let wca_cache = WcaProcCache.new()
     step_taskbar_cached(mut ctrl, mode, mut wca_cache)
 }
 
@@ -1080,7 +1100,7 @@ priv fn shutdown_restore_taskbar_with_ops(
 pub fn shutdown_restore_taskbar(
     mut ctrl: bloodtoys.taskbar.TaskbarController,
 ) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
-    let wca_cache = WcaProcCache {}
+    let wca_cache = WcaProcCache.new()
     shutdown_restore_taskbar_with(
         mut ctrl,
         |h, pid| classify_window_identity(h, pid),

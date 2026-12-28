@@ -61,20 +61,101 @@ pub fn PickerHandle.pending_for_test(box_id: u64) -> PickerHandle {
     PickerHandle { box_id, immediate: .None }
 }
 
+/// Shared atomic state coordinating non-blocking shutdown cancellation of an in-flight STA
+/// file/folder dialog worker thread without blocking the UI thread.
+priv struct PickerControlState {
+    worker_tid: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    cancel_requested: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
 /// Owned request payload moved onto the dedicated STA picker worker thread.
-priv struct PickerRequest {
+priv linear struct PickerRequest {
     kind: PickerKind
     owner_hwnd: u64
     title: str
     initial_dir: str
     filter: FileFilter
+    control: std.sync.Shared<PickerControlState>
 }
 
 /// Linear thread-handle wrapper pre-allocated in a shared `std.hot` slot BEFORE spawning the OS
 /// thread so slot-allocation failure fails immediately without spawning or blocking the UI thread.
 priv linear enum PickerSlot {
     Empty
-    Active { thread: std.sys.Thread<PickerOutcome> }
+    Active {
+        thread: std.sys.Thread<PickerOutcome>
+        control: std.sync.Shared<PickerControlState>
+    }
+}
+
+/// Mockable boundary for thread-scoped dialog cancellation (`EnumThreadWindows` + `PostMessageW`)
+/// so shutdown cancellation logic can be tested deterministically without spawning GUI dialogs.
+priv service PickerCancelOps {
+    fn post_cancel_to_thread_windows(tid: u32) -> u64
+}
+
+priv layer LivePickerCancelOps: PickerCancelOps needs { Win32Sys } {
+    fn post_cancel_to_thread_windows(tid: u32) -> u64 {
+        if tid != 0u32 && (std.os.target() is .Windows) {
+            let hwnds: Vec<u64> = []
+            let _ = Win32Sys.enum_thread_windows(
+                tid,
+                |hwnd, _ctx| {
+                    if hwnd != 0u64 {
+                        hwnds.push(hwnd)
+                    }
+                    1i32
+                },
+                std.ffi.Ctx.null(),
+            )
+            let own_pid = Win32Sys.get_current_process_id()
+            let posted: u64 = 0u64
+            for hwnd in hwnds {
+                if Win32Sys.is_window(hwnd) == 0i32 {
+                    continue
+                }
+                let win_pid: u32 = 0u32
+                let win_tid = Win32Sys.get_window_thread_process_id(hwnd, mut win_pid)
+                if win_tid == tid && own_pid != 0u32 && win_pid == own_pid {
+                    let close_ok = Win32Sys.post_message_w(hwnd, WM_CLOSE, 0u64, 0i64) != 0i32
+                    let cmd_ok = Win32Sys.post_message_w(hwnd, WM_COMMAND, IDCANCEL, 0i64) != 0i32
+                    if close_ok || cmd_ok {
+                        posted += 1u64
+                    }
+                }
+            }
+            posted
+        } else {
+            0u64
+        }
+    }
+}
+
+/// Resets `worker_tid` to `0` right before the STA worker thread exits and releases `control`.
+priv fn clear_tid_and_release_picker_control(move control: std.sync.Shared<PickerControlState>) {
+    std.sync.Shared.with(control, |st| {
+        st.worker_tid.store(0u32, std.sync.Ordering.SeqCst)
+    })
+    std.sync.Shared.release(move control)
+}
+
+/// Pure helper invoked by tests and `request_cancel_file_picker_with_ops` to mark `control`
+/// cancelled and post thread-scoped cancel messages iff `worker_tid != 0`.
+priv fn request_cancel_picker_control_with_ops(
+    control: std.sync.Shared<PickerControlState>,
+) -> (u32, u64) needs { PickerCancelOps } {
+    std.sync.Shared.with(control, |st| {
+        st.cancel_requested.store(true, std.sync.Ordering.SeqCst)
+    })
+    let tid = std.sync.Shared.with(control, |st| {
+        st.worker_tid.load(std.sync.Ordering.SeqCst)
+    })
+    if tid != 0u32 {
+        let posted = PickerCancelOps.post_cancel_to_thread_windows(tid)
+        (tid, posted)
+    } else {
+        (0u32, 0u64)
+    }
 }
 
 /// Validates the raw Win32 `HRESULT` returned by `OleInitialize(NULL)` for a COM STA dialog call.
@@ -406,12 +487,24 @@ priv fn run_folder_dialog_outcome(
     }
 }
 
-/// Runs a requested dialog inside a dedicated STA thread after strictly verifying `OleInitialize(0)`
-/// returned `S_OK` (`0`) or `S_FALSE` (`1`). Refuses to invoke COM dialogs on `RPC_E_CHANGED_MODE`
-/// or any negative HRESULT.
+/// Runs a requested dialog inside a dedicated STA thread after publishing its Win32 thread ID
+/// into `req.control.worker_tid` (resetting it to `0` on exit via `defer`) and strictly verifying
+/// `OleInitialize(0)` returned `S_OK` (`0`) or `S_FALSE` (`1`). Refuses to invoke COM dialogs on
+/// `RPC_E_CHANGED_MODE` or any negative HRESULT, and exits immediately as `.Cancelled` if shutdown
+/// cancellation was requested before dialog entry.
 priv fn run_sta_picker_on_worker(move req: PickerRequest) -> PickerOutcome needs { Win32Sys } {
+    let PickerRequest { kind, owner_hwnd, title, initial_dir, filter, control } = move req
+    defer clear_tid_and_release_picker_control(move control)
     if !(std.os.target() is .Windows) {
         return .Failed("File picker is only available on Windows")
+    }
+    if std.sync.Shared.with(control, |st| st.cancel_requested.load(std.sync.Ordering.SeqCst)) {
+        return .Cancelled
+    }
+    let tid = Win32Sys.get_current_thread_id()
+    std.sync.Shared.with(control, |st| st.worker_tid.store(tid, std.sync.Ordering.SeqCst))
+    if std.sync.Shared.with(control, |st| st.cancel_requested.load(std.sync.Ordering.SeqCst)) {
+        return .Cancelled
     }
     let hr = Win32Sys.ole_initialize(0u64)
     if classify_ole_sta_init(hr) is .Err(msg) {
@@ -419,22 +512,22 @@ priv fn run_sta_picker_on_worker(move req: PickerRequest) -> PickerOutcome needs
     }
     defer { Win32Sys.ole_uninitialize() }
 
-    match req.kind {
+    match kind {
         .SingleFile => run_open_file_dialog_outcome(
             false,
-            req.owner_hwnd,
-            req.title,
-            req.initial_dir,
-            req.filter,
+            owner_hwnd,
+            title,
+            initial_dir,
+            filter,
         )
         .MultiFiles => run_open_file_dialog_outcome(
             true,
-            req.owner_hwnd,
-            req.title,
-            req.initial_dir,
-            req.filter,
+            owner_hwnd,
+            title,
+            initial_dir,
+            filter,
         )
-        .Folder => run_folder_dialog_outcome(req.owner_hwnd, req.title)
+        .Folder => run_folder_dialog_outcome(owner_hwnd, title)
     }
 }
 
@@ -462,7 +555,10 @@ pub fn spawn_file_picker_filtered(
         .Err(slot) => {
             match move slot {
                 .Empty => {}
-                .Active { thread } => { let _ = std.sys.Thread.join<PickerOutcome>(move thread) }
+                .Active { thread, control } => {
+                    let _ = std.sys.Thread.join<PickerOutcome>(move thread)
+                    std.sync.Shared.release(move control)
+                }
             }
             return PickerHandle {
                 box_id: 0u64
@@ -474,7 +570,10 @@ pub fn spawn_file_picker_filtered(
         .Claimed { value: (claimed_lease, empty_slot) } => {
             match move empty_slot {
                 .Empty => {}
-                .Active { thread } => { let _ = std.sys.Thread.join<PickerOutcome>(move thread) }
+                .Active { thread, control } => {
+                    let _ = std.sys.Thread.join<PickerOutcome>(move thread)
+                    std.sync.Shared.release(move control)
+                }
             }
             move claimed_lease
         }
@@ -485,12 +584,14 @@ pub fn spawn_file_picker_filtered(
             }
         }
     }
+    let control = std.sync.Shared.new<PickerControlState>(PickerControlState {})
     let req = PickerRequest {
         kind
         owner_hwnd
         title: title.clone()
         initial_dir: initial_dir.clone()
         filter: filter.clone()
+        control: std.sync.Shared.share(control)
     }
     let opts = std.sys.Thread.Options { name: .Some("bloodtoys-sta-picker") }
     let spawned = std.sys.Thread.spawn<PickerRequest, PickerOutcome>(
@@ -500,10 +601,16 @@ pub fn spawn_file_picker_filtered(
     )
     match move spawned {
         .Ok(thread) => {
-            std.hot.box_restore<PickerSlot>(move lease, PickerSlot.Active { thread: move thread })
+            std.hot.box_restore<PickerSlot>(
+                move lease,
+                PickerSlot.Active { thread: move thread, control: move control },
+            )
             PickerHandle { box_id, immediate: .None }
         }
         .Err(err) => {
+            let PickerRequest { control: unused_control, .. } = move err.arg
+            std.sync.Shared.release(move unused_control)
+            std.sync.Shared.release(move control)
             std.hot.box_retire<PickerSlot>(move lease)
             PickerHandle {
                 box_id: 0u64
@@ -524,6 +631,61 @@ pub fn spawn_file_picker(
     spawn_file_picker_filtered(kind, owner_hwnd, title, initial_dir, FileFilter {})
 }
 
+/// Internal testable cancellation helper for an in-flight `PickerHandle`.
+/// Sets `cancel_requested = true`, reads `worker_tid`, restores the `std.hot` slot BEFORE posting
+/// messages, and invokes `PickerCancelOps.post_cancel_to_thread_windows(tid)` iff `tid != 0`.
+priv fn request_cancel_file_picker_with_ops(handle: PickerHandle) -> bool needs { PickerCancelOps } {
+    if handle.immediate.is_some() || handle.box_id == 0u64 {
+        return false
+    }
+    let key = std.hot.box_key<PickerSlot>()
+    match std.hot.try_box_lease<PickerSlot>(handle.box_id, key) {
+        .Claimed { value: (lease, slot) } => {
+            match move slot {
+                .Empty => {
+                    std.hot.box_restore<PickerSlot>(move lease, PickerSlot.Empty)
+                    false
+                }
+                .Active { thread, control } => {
+                    std.sync.Shared.with(control, |st| {
+                        st.cancel_requested.store(true, std.sync.Ordering.SeqCst)
+                    })
+                    let tid = std.sync.Shared.with(control, |st| {
+                        st.worker_tid.load(std.sync.Ordering.SeqCst)
+                    })
+                    std.hot.box_restore<PickerSlot>(
+                        move lease,
+                        PickerSlot.Active { thread: move thread, control: move control },
+                    )
+                    if tid != 0u32 {
+                        let _ = PickerCancelOps.post_cancel_to_thread_windows(tid)
+                    }
+                    true
+                }
+            }
+        }
+        .Busy | .Invalid => false
+    }
+}
+
+/// Requests non-blocking shutdown cancellation of an in-flight STA file/folder picker (`handle`).
+/// Marks `cancel_requested = true` immediately and, when the STA worker thread has recorded a
+/// non-zero Win32 thread ID (`worker_tid != 0`), enumerates ONLY that thread's windows via
+/// `EnumThreadWindows` and posts `WM_CLOSE` (`0x0010`) and `WM_COMMAND` (`0x0111`, `IDCANCEL = 2`).
+/// Safe to call repeatedly across shutdown retries; returns `true` when signaled to an active picker.
+pub fn request_cancel_file_picker(handle: PickerHandle) -> bool needs { Win32Sys } {
+    if handle.immediate.is_some() || handle.box_id == 0u64 {
+        return false
+    }
+    if std.os.target() is .Windows {
+        provide { PickerCancelOps = LivePickerCancelOps } {
+            request_cancel_file_picker_with_ops(handle)
+        }
+    } else {
+        false
+    }
+}
+
 /// Non-blockingly polls an in-flight `PickerHandle`.
 /// Returns `PickerPoll.Pending` while the dedicated STA picker thread is still open, or
 /// `PickerPoll.Done(outcome)` once finished (reaping the OS thread handle and retiring the slot).
@@ -542,12 +704,16 @@ pub fn poll_file_picker(handle: PickerHandle) -> PickerPoll {
                     std.hot.box_retire<PickerSlot>(move lease)
                     .Done(.Failed("File picker state uninitialized"))
                 }
-                .Active { thread } => {
+                .Active { thread, control } => {
                     if !thread.is_finished() {
-                        std.hot.box_restore<PickerSlot>(move lease, PickerSlot.Active { thread: move thread })
+                        std.hot.box_restore<PickerSlot>(
+                            move lease,
+                            PickerSlot.Active { thread: move thread, control: move control },
+                        )
                         return .Pending
                     }
                     let outcome = std.sys.Thread.join<PickerOutcome>(move thread)
+                    std.sync.Shared.release(move control)
                     std.hot.box_retire<PickerSlot>(move lease)
                     .Done(move outcome)
                 }

@@ -38,6 +38,10 @@ test "repr(C) Win32 structs match Win64 x86_64 SDK sizes and alignments" {
     assert WM_APP_WINEVENT != (WM_APP + 1u32)
     assert (DELETE_ACCESS | SYNCHRONIZE_ACCESS) == 0x0011_0000u32
     assert (GENERIC_WRITE | DELETE_ACCESS) == 0x4001_0000u32
+    assert (GENERIC_WRITE | DELETE_ACCESS | SYNCHRONIZE_ACCESS) == 0x4011_0000u32
+    assert WM_CLOSE == 0x0010u32
+    assert WM_COMMAND == 0x0111u32
+    assert IDCANCEL == 2u64
     assert FILE_RENAME_INFO_CLASS == 3u32
     assert FILE_DISPOSITION_INFO_CLASS == 4u32
     assert ERROR_HOTKEY_NOT_REGISTERED == 1419u32
@@ -230,27 +234,29 @@ test "read-only live Windows probes: monitors, cursor, WCA proc, screen capture,
 
                 // Dynamic @indirect export check (strictly read-only GetProcAddress) + WcaProcCache.
                 assert has_set_window_composition_attribute()
-                let wca_cache = WcaProcCache {}
+                let wca_cache = WcaProcCache.new()
                 let fp1 = wca_cache.resolve()
                 let fp2 = wca_cache.resolve()
                 assert fp1.is_some()
                 assert fp1 == fp2
 
-                // Lightweight 4-call scalar desktop heartbeat (read-only).
+                // Lightweight scalar desktop heartbeat (read-only).
                 let hb = probe_desktop_heartbeat()
                 assert hb.colorization == hb.colorization
 
                 // Persistent CreateDIBSection LoupeCaptureSession open/capture/close (read-only).
                 if move LoupeCaptureSession.open(15u32, 15u32) is .Some(sess) {
-                    assert sess.active
-                    assert sess.width == 15u32 && sess.height == 15u32
+                    assert sess.is_active()
+                    assert sess.has_pending_handles()
+                    assert sess.width() == 15u32 && sess.height() == 15u32
                     let loupe_buf: Vec<u8> = []
                     assert sess.capture_into(0i32, 0i32, mut loupe_buf)
                     assert loupe_buf.len() == 900u64
                     assert sess.capture_into(1i32, 1i32, mut loupe_buf)
                     assert loupe_buf.len() == 900u64
-                    sess.close()
-                    assert !sess.active
+                    assert sess.close_checked()
+                    assert !sess.is_active()
+                    assert !sess.has_pending_handles()
                     assert !sess.capture_into(0i32, 0i32, mut loupe_buf)
                 } else {
                     assert false
@@ -402,16 +408,16 @@ test "non-blocking WinEventListener uses bounded ring queue, tracks overflows, a
             assert batch_out.is_empty()
 
             // Verify AoT locationchange filter suppresses unrelated windows and allows tracked HWND.
-            set_tracked_aot_hwnd(listener, 0u64)
+            assert set_tracked_aot_hwnd(listener, 0u64)
             dispatch_win_event(EVENT_OBJECT_LOCATIONCHANGE, 0x7001u64, OBJID_WINDOW, CHILDID_SELF)
             assert !poll_events_and_overflow(mut listener, mut batch_out)
             assert batch_out.is_empty()
-            set_tracked_aot_hwnd(listener, 0x7001u64)
+            assert set_tracked_aot_hwnd(listener, 0x7001u64)
             dispatch_win_event(EVENT_OBJECT_LOCATIONCHANGE, 0x7002u64, OBJID_WINDOW, CHILDID_SELF)
             dispatch_win_event(EVENT_OBJECT_LOCATIONCHANGE, 0x7001u64, OBJID_WINDOW, CHILDID_SELF)
             assert !poll_events_and_overflow(mut listener, mut batch_out)
             assert batch_out == [DesktopEvent.WinEvent { kind: .WindowLocationChanged, hwnd: 0x7001u64 }]
-            set_tracked_aot_hwnd(listener, 0u64)
+            assert set_tracked_aot_hwnd(listener, 0u64)
 
             let (removed, pub_ok) = listener.try_uninstall()
             assert removed == 2u64
@@ -1452,6 +1458,7 @@ priv struct MockHookState {
     next_hook: u64 = 101u64
     guard_tid: u32 = 0u32
     fail_init_queue: bool = false
+    fail_enqueue_box: bool = false
     fail_retained_load: bool = false
     fail_retained_add: bool = false
     fail_retained_sub: bool = false
@@ -1460,6 +1467,7 @@ priv struct MockHookState {
     set_hook_calls: u64 = 0u64
     unhook_calls: u64 = 0u64
     ring_state: Win32SharedRuntimeState = Win32SharedRuntimeState {}
+    loss_state: WinEventLossState = WinEventLossState {}
 }
 
 priv layer MockWinEventOps(box_id: u64): WinEventOps {
@@ -1495,6 +1503,7 @@ priv layer MockWinEventOps(box_id: u64): WinEventOps {
         })
     }
     fn state_box_id() -> u64 { box_id }
+    fn loss_box_id() -> u64 { box_id }
     fn tracked_aot_hwnd() -> u64 {
         std.hot.with_box<MockHookState, u64>(box_id, |st| {
             st.ring_state.tracked_aot_hwnd.load(std.sync.Ordering.Acquire)
@@ -1502,7 +1511,15 @@ priv layer MockWinEventOps(box_id: u64): WinEventOps {
     }
     fn enqueue_event(event: u32, hwnd: u64) -> bool {
         std.hot.with_box_mut<MockHookState, bool>(box_id, |mut st| {
-            enqueue_win_event_in_state(mut st.ring_state, event, hwnd, WINEVENT_RING_CAP)
+            if st.fail_enqueue_box {
+                let _ = st.loss_state.dropped_events.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                if event == EVENT_OBJECT_DESTROY {
+                    let _ = st.loss_state.dropped_destroys.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                }
+                false
+            } else {
+                enqueue_win_event_in_state(mut st.ring_state, event, hwnd, WINEVENT_RING_CAP)
+            }
         })
     }
     fn drain_events(max_events: u64) -> Vec<DesktopEvent> {
@@ -1512,6 +1529,9 @@ priv layer MockWinEventOps(box_id: u64): WinEventOps {
     }
     fn drain_events_and_overflow(mut out: Vec<DesktopEvent>) -> bool {
         std.hot.with_box_mut<MockHookState, bool>(box_id, |mut st| {
+            let lost_ev = st.loss_state.dropped_events.swap(0u64, std.sync.Ordering.AcqRel)
+            let lost_ds = st.loss_state.dropped_destroys.swap(0u64, std.sync.Ordering.AcqRel)
+            let _ = apply_contention_loss_in_state(mut st.ring_state, lost_ev, lost_ds)
             drain_win_events_and_overflow_in_state(mut st.ring_state, mut out)
         })
     }
@@ -2522,25 +2542,45 @@ test "fail-closed retained-hook counter, teardown publication failure, and insta
 }
 
 priv struct MockCreateNewState {
+    pid: u32 = 4321u32
+    tid: u32 = 8765u32
     create_err: u32 = 0u32
+    temp_collisions_before_ok: u64 = 0u64
+    temp_collision_code: u32 = ERROR_FILE_EXISTS
     max_bytes_per_write: u32 = 1_048_576u32
     fail_on_write_call: u64 = 0u64
     write_err: u32 = ERROR_WRITE_FAULT
     fail_flush: bool = false
+    rename_err: u32 = 0u32
     fail_disposition: bool = false
+    create_calls: u64 = 0u64
     write_calls: u64 = 0u64
     flush_calls: u64 = 0u64
+    rename_calls: u64 = 0u64
     disp_calls: u64 = 0u64
     close_calls: u64 = 0u64
     seq: u64 = 0u64
+    flush_seq: u64 = 0u64
+    rename_seq: u64 = 0u64
     disp_seq: u64 = 0u64
     close_seq: u64 = 0u64
+    last_temp_path: str = ""
+    last_dst_path: str = ""
     written_bytes: Vec<u8> = []
 }
 
 priv layer MockCreateNewOps(box_id: u64): CreateNewFileOps {
-    fn create_new(_path: str) -> Result<u64, u32> {
-        std.hot.with_box<MockCreateNewState, Result<u64, u32>>(box_id, |st| {
+    fn current_pid_tid() -> (u32, u32) {
+        std.hot.with_box<MockCreateNewState, (u32, u32)>(box_id, |st| (st.pid, st.tid))
+    }
+    fn create_temp_new(temp_path: str) -> Result<u64, u32> {
+        std.hot.with_box_mut<MockCreateNewState, Result<u64, u32>>(box_id, |mut st| {
+            st.create_calls += 1u64
+            st.last_temp_path = temp_path.clone()
+            if st.temp_collisions_before_ok > 0u64 {
+                st.temp_collisions_before_ok -= 1u64
+                return .Err(st.temp_collision_code)
+            }
             if st.create_err != 0u32 { .Err(st.create_err) } else { .Ok(77u64) }
         })
     }
@@ -2560,7 +2600,18 @@ priv layer MockCreateNewOps(box_id: u64): CreateNewFileOps {
     fn flush(_handle: u64) -> Result<(), u32> {
         std.hot.with_box_mut<MockCreateNewState, Result<(), u32>>(box_id, |mut st| {
             st.flush_calls += 1u64
+            st.seq += 1u64
+            st.flush_seq = st.seq
             if st.fail_flush { .Err(ERROR_WRITE_FAULT) } else { .Ok(()) }
+        })
+    }
+    fn rename_no_replace(_handle: u64, dst_path: str) -> Result<(), u32> {
+        std.hot.with_box_mut<MockCreateNewState, Result<(), u32>>(box_id, |mut st| {
+            st.rename_calls += 1u64
+            st.seq += 1u64
+            st.rename_seq = st.seq
+            st.last_dst_path = dst_path.clone()
+            if st.rename_err != 0u32 { .Err(st.rename_err) } else { .Ok(()) }
         })
     }
     fn mark_delete_on_close(_handle: u64) -> Result<(), u32> {
@@ -2581,30 +2632,120 @@ priv layer MockCreateNewOps(box_id: u64): CreateNewFileOps {
     }
 }
 
-test "mocked and live write_file_create_new: no-replace, partial-write loop, FileDispositionInfo before CloseHandle" {
-    // 1. Multi-chunk write loop completes cleanly with zero FileDispositionInfo calls.
-    let b_ok = std.hot.box_new<MockCreateNewState>(MockCreateNewState { max_bytes_per_write: 3u32 })
+test "mocked and live write_file_create_new: atomic sibling temp, FlushFileBuffers, FileRenameInfo(ReplaceIfExists=0), cancel, and disposition cleanup" {
+    // 0. Sibling temp path construction handles Windows dirs, drive roots, UNC, and rejects invalid inputs.
+    assert sibling_temp_path("C:\\Temp\\out.png", 10u32, 20u32, 0u32) == .Some("C:\\Temp\\.bt-tmp-10-20-0")
+    assert sibling_temp_path("C:\\out.png", 10u32, 20u32, 3u32) == .Some("C:\\.bt-tmp-10-20-3")
+    assert sibling_temp_path("\\\\srv\\share\\out.png", 1u32, 2u32, 4u32) == .Some("\\\\srv\\share\\.bt-tmp-1-2-4")
+    assert sibling_temp_path("out.png", 1u32, 2u32, 5u32) == .Some(".bt-tmp-1-2-5")
+    assert sibling_temp_path("", 1u32, 2u32, 0u32).is_none()
+    assert sibling_temp_path("C:\\Temp\\", 1u32, 2u32, 0u32).is_none()
+
+    // 1. Multi-chunk write loop + temp nonce retry -> FlushFileBuffers -> FileRenameInfo -> CloseHandle.
+    let b_ok = std.hot.box_new<MockCreateNewState>(MockCreateNewState {
+        max_bytes_per_write: 3u32
+        temp_collisions_before_ok: 2u64
+        temp_collision_code: ERROR_ALREADY_EXISTS
+    })
     defer std.hot.box_drop<MockCreateNewState>(b_ok)
     provide { CreateNewFileOps = MockCreateNewOps(b_ok) } {
-        let out = write_file_create_new_with_ops("C:\\Temp\\out.png", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8])
+        let out = write_file_create_new_with_ops(
+            "C:\\Temp\\out.png",
+            [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+            { => false },
+        )
         assert out == .Written
     }
-    let (wc, fc, cc, dc, bytes) =
-        std.hot.with_box<MockCreateNewState, (u64, u64, u64, u64, Vec<u8>)>(b_ok, |st| {
-            (st.write_calls, st.flush_calls, st.close_calls, st.disp_calls, st.written_bytes.clone())
+    let (cr, wc, fc, rc, cc, dc, fseq, rseq, cseq, tmp_p, dst_p, bytes) =
+        std.hot.with_box<MockCreateNewState, (u64, u64, u64, u64, u64, u64, u64, u64, u64, str, str, Vec<u8>)>(b_ok, |st| {
+            (
+                st.create_calls,
+                st.write_calls,
+                st.flush_calls,
+                st.rename_calls,
+                st.close_calls,
+                st.disp_calls,
+                st.flush_seq,
+                st.rename_seq,
+                st.close_seq,
+                st.last_temp_path.clone(),
+                st.last_dst_path.clone(),
+                st.written_bytes.clone(),
+            )
         })
-    assert wc == 3u64 && fc == 1u64 && cc == 1u64 && dc == 0u64
+    assert cr == 3u64 && wc == 3u64 && fc == 1u64 && rc == 1u64 && cc == 1u64 && dc == 0u64
+    assert fseq == 1u64 && rseq == 2u64 && cseq == 3u64
+    assert tmp_p == "C:\\Temp\\.bt-tmp-4321-8765-2"
+    assert dst_p == "C:\\Temp\\out.png"
     assert bytes == [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
 
-    // 2. ERROR_FILE_EXISTS (80) and ERROR_ALREADY_EXISTS (183) map to .AlreadyExists with ZERO disposition calls.
+    // 2. Destination collision on FileRenameInfo(ReplaceIfExists=0) (80 & 183) marks temp
+    //    FileDispositionInfo strictly BEFORE CloseHandle and returns .AlreadyExists!
     for code in [ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS] {
-        let b_ex = std.hot.box_new<MockCreateNewState>(MockCreateNewState { create_err: code })
+        let b_ex = std.hot.box_new<MockCreateNewState>(MockCreateNewState { rename_err: code })
         defer std.hot.box_drop<MockCreateNewState>(b_ex)
         provide { CreateNewFileOps = MockCreateNewOps(b_ex) } {
-            assert write_file_create_new_with_ops("C:\\Temp\\dup.png", [9u8]) == .AlreadyExists
+            assert write_file_create_new_with_ops("C:\\Temp\\dup.png", [9u8], { => false }) == .AlreadyExists
         }
-        assert std.hot.with_box<MockCreateNewState, u64>(b_ex, |st| st.disp_calls) == 0u64
+        let (dc_ex, ds_ex, cs_ex) = std.hot.with_box<MockCreateNewState, (u64, u64, u64)>(b_ex, |st| {
+            (st.disp_calls, st.disp_seq, st.close_seq)
+        })
+        assert dc_ex == 1u64 && ds_ex < cs_ex
     }
+
+    // 2b. Non-collision CreateFileW error (e.g. ERROR_ACCESS_DENIED = 5) fails immediately without retrying 32x.
+    let b_err = std.hot.box_new<MockCreateNewState>(MockCreateNewState { create_err: 5u32 })
+    defer std.hot.box_drop<MockCreateNewState>(b_err)
+    provide { CreateNewFileOps = MockCreateNewOps(b_err) } {
+        match write_file_create_new_with_ops("C:\\Temp\\denied.png", [9u8], { => false }) {
+            .IoError(msg) => assert msg.contains("5")
+            _ => assert false
+        }
+    }
+    assert std.hot.with_box<MockCreateNewState, u64>(b_err, |st| st.create_calls) == 1u64
+
+    // 2c. Cancellation mid-write and right-before-publish both mark FileDispositionInfo BEFORE CloseHandle
+    //     and NEVER call FileRenameInfo!
+    let b_cancel_mid = std.hot.box_new<MockCreateNewState>(MockCreateNewState { max_bytes_per_write: 2u32 })
+    defer std.hot.box_drop<MockCreateNewState>(b_cancel_mid)
+    let cancel_after_write = std.sync.Atomic.new(false)
+    provide { CreateNewFileOps = MockCreateNewOps(b_cancel_mid) } {
+        let res = write_file_create_new_with_ops(
+            "C:\\Temp\\cancel_mid.png",
+            [1u8, 2u8, 3u8, 4u8],
+            { =>
+                let wc_now = std.hot.with_box<MockCreateNewState, u64>(b_cancel_mid, |st| st.write_calls)
+                if wc_now >= 1u64 {
+                    cancel_after_write.store(true, std.sync.Ordering.Release)
+                }
+                cancel_after_write.load(std.sync.Ordering.Acquire)
+            },
+        )
+        assert res == .Cancelled
+    }
+    let (cm_wc, cm_fc, cm_rc, cm_dc, cm_ds, cm_cs) =
+        std.hot.with_box<MockCreateNewState, (u64, u64, u64, u64, u64, u64)>(b_cancel_mid, |st| {
+            (st.write_calls, st.flush_calls, st.rename_calls, st.disp_calls, st.disp_seq, st.close_seq)
+        })
+    assert cm_wc == 1u64 && cm_fc == 0u64 && cm_rc == 0u64 && cm_dc == 1u64 && cm_ds < cm_cs
+
+    let b_cancel_pub = std.hot.box_new<MockCreateNewState>(MockCreateNewState {})
+    defer std.hot.box_drop<MockCreateNewState>(b_cancel_pub)
+    provide { CreateNewFileOps = MockCreateNewOps(b_cancel_pub) } {
+        let res = write_file_create_new_with_ops(
+            "C:\\Temp\\cancel_pub.png",
+            [1u8, 2u8],
+            { =>
+                std.hot.with_box<MockCreateNewState, u64>(b_cancel_pub, |st| st.flush_calls) > 0u64
+            },
+        )
+        assert res == .Cancelled
+    }
+    let (cp_fc, cp_rc, cp_dc, cp_ds, cp_cs) =
+        std.hot.with_box<MockCreateNewState, (u64, u64, u64, u64, u64)>(b_cancel_pub, |st| {
+            (st.flush_calls, st.rename_calls, st.disp_calls, st.disp_seq, st.close_seq)
+        })
+    assert cp_fc == 1u64 && cp_rc == 0u64 && cp_dc == 1u64 && cp_ds < cp_cs
 
     // 3. Mid-write failure marks FileDispositionInfo STRICTLY BEFORE CloseHandle!
     let b_mid = std.hot.box_new<MockCreateNewState>(MockCreateNewState {
@@ -2614,7 +2755,7 @@ test "mocked and live write_file_create_new: no-replace, partial-write loop, Fil
     })
     defer std.hot.box_drop<MockCreateNewState>(b_mid)
     provide { CreateNewFileOps = MockCreateNewOps(b_mid) } {
-        match write_file_create_new_with_ops("C:\\Temp\\part.png", [1u8, 2u8, 3u8, 4u8]) {
+        match write_file_create_new_with_ops("C:\\Temp\\part.png", [1u8, 2u8, 3u8, 4u8], { => false }) {
             .IoError(msg) => assert msg.contains("112")
             _ => assert false
         }
@@ -2631,7 +2772,7 @@ test "mocked and live write_file_create_new: no-replace, partial-write loop, Fil
     })
     defer std.hot.box_drop<MockCreateNewState>(b_flush)
     provide { CreateNewFileOps = MockCreateNewOps(b_flush) } {
-        match write_file_create_new_with_ops("C:\\Temp\\flush.png", [5u8]) {
+        match write_file_create_new_with_ops("C:\\Temp\\flush.png", [5u8], { => false }) {
             .IoError(msg) => {
                 assert msg.contains("FlushFileBuffers")
                 assert msg.contains("cleanup failed")
@@ -2643,9 +2784,10 @@ test "mocked and live write_file_create_new: no-replace, partial-write loop, Fil
     let (fd_seq, fc_seq) = std.hot.with_box<MockCreateNewState, (u64, u64)>(b_flush, |st| {
         (st.disp_seq, st.close_seq)
     })
-    assert fd_seq == 1u64 && fc_seq == 2u64
+    assert fd_seq < fc_seq
 
-    // 5. Live TempDir check on Windows: creates atomically, refuses replace without clobbering.
+    // 5. Live TempDir check on Windows: creates atomically, refuses replace without clobbering,
+    //    and leaves zero orphan `.bt-tmp-*` files on either success or collision.
     provide { std.sys.Host, Win32Sys } {
         if std.os.target() is .Windows {
             let tmp = std.test.TempDir.new()?
@@ -2655,6 +2797,9 @@ test "mocked and live write_file_create_new: no-replace, partial-write loop, Fil
             assert std.sys.Fs.read(p)? == [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
             assert write_file_create_new(p, [1u8, 2u8]) == .AlreadyExists
             assert std.sys.Fs.read(p)? == [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+            let p_c = "${tmp.path()}\\cancelled_out.bin"
+            assert write_file_create_new_cancellable(p_c, [1u8, 2u8], { => true }) == .Cancelled
+            assert !std.sys.Fs.exists(p_c)?
         }
     }
 }
@@ -2976,7 +3121,10 @@ test "Pre-allocated empty PickerSlot retires cleanly without spawning" {
         .Err(slot) => {
             match move slot {
                 .Empty => {}
-                .Active { thread } => { let _ = std.sys.Thread.join<PickerOutcome>(move thread) }
+                .Active { thread, control } => {
+                    let _ = std.sys.Thread.join<PickerOutcome>(move thread)
+                    std.sync.Shared.release(move control)
+                }
             }
             assert false
         }
@@ -3118,6 +3266,17 @@ test "pure WinEvent pre-filter, stack title formatting, Steam ACF filter, and ta
     assert from_wide_len(buf, len_max) == "bt_win32_rt_state_4294967295"
     assert buf[len_max - 1u64] == 0u16
 
+    let lbuf: [u16; 40] = [0u16; 40]
+    let llen0 = format_runtime_loss_title_wide(0u32, mut lbuf)
+    assert from_wide_len(lbuf, llen0) == "bt_win32_rt_loss_0"
+    assert lbuf[llen0 - 1u64] == 0u16
+    let llen1 = format_runtime_loss_title_wide(42_949u32, mut lbuf)
+    assert from_wide_len(lbuf, llen1) == "bt_win32_rt_loss_42949"
+    assert lbuf[llen1 - 1u64] == 0u16
+    let llen_max = format_runtime_loss_title_wide(4_294_967_295u32, mut lbuf)
+    assert from_wide_len(lbuf, llen_max) == "bt_win32_rt_loss_4294967295"
+    assert lbuf[llen_max - 1u64] == 0u16
+
     // 3. Static UTF-16LE window class constants decode cleanly.
     assert from_wide_nul(STATIC_CLASS_WIDE) == "STATIC"
     assert from_wide_nul(SHELL_TRAY_WND_WIDE) == "Shell_TrayWnd"
@@ -3131,12 +3290,21 @@ test "pure WinEvent pre-filter, stack title formatting, Steam ACF filter, and ta
     assert !fg_class_needs_title_check("Notepad")
     assert !fg_class_needs_title_check("MultitaskingViewFrame")
 
-    // 5. Zero-alloc Steam appmanifest filename matcher.
+    // 5. Zero-alloc, UTF-8-safe Steam appmanifest filename matcher and 1 MiB manifest cap.
+    assert STEAM_ACF_MAX_BYTES == 1_048_576u64
     assert is_steam_appmanifest_filename("appmanifest_730.acf")
     assert is_steam_appmanifest_filename("APPMANIFEST_1245620.ACF")
     assert !is_steam_appmanifest_filename("appmanifest_.acf")
     assert !is_steam_appmanifest_filename("libraryfolders.vdf")
     assert !is_steam_appmanifest_filename("short.acf")
+    // Multi-byte UTF-8 and 4-byte emoji filenames spanning byte 12 or `n - 4` MUST NEVER trap!
+    assert !is_steam_appmanifest_filename("12345678901é.abcd")
+    assert is_steam_appmanifest_filename("appmanifest_1é.acf")
+    assert !is_steam_appmanifest_filename("ab猫.acf")
+    assert !is_steam_appmanifest_filename("appmanifest_12猫x")
+    assert is_steam_appmanifest_filename("appmanifest_🎮.acf")
+    assert !is_steam_appmanifest_filename("1234567890🎮.abcd")
+    assert !is_steam_appmanifest_filename("appmanifest_123🎮")
 }
 
 test "pure destroy_epochs batch eviction evicts 256 oldest non-pinned while protecting pinned and live HWNDs" {
@@ -3289,6 +3457,9 @@ priv struct MockDibState {
     fail_select_in: bool = false
     fail_unselect: bool = false
     fail_bit_blt: bool = false
+    fail_gdi_flush: bool = false
+    fail_delete_object: bool = false
+    fail_delete_dc: bool = false
     get_dc_calls: u64 = 0u64
     release_dc_calls: u64 = 0u64
     create_dc_calls: u64 = 0u64
@@ -3323,6 +3494,9 @@ priv layer MockDibLoupeOps(box_id: u64): DibLoupeOps {
     }
     fn delete_dc(_hdc: u64) -> i32 {
         std.hot.with_box_mut<MockDibState, i32>(box_id, |mut st| {
+            if st.fail_delete_dc {
+                return 0i32
+            }
             st.seq += 1u64
             st.delete_dc_seq = st.seq
             1i32
@@ -3362,6 +3536,9 @@ priv layer MockDibLoupeOps(box_id: u64): DibLoupeOps {
     }
     fn delete_object(_hobj: u64) -> i32 {
         std.hot.with_box_mut<MockDibState, i32>(box_id, |mut st| {
+            if st.fail_delete_object {
+                return 0i32
+            }
             st.seq += 1u64
             st.delete_obj_seq = st.seq
             1i32
@@ -3386,7 +3563,7 @@ priv layer MockDibLoupeOps(box_id: u64): DibLoupeOps {
     fn gdi_flush() -> i32 {
         std.hot.with_box_mut<MockDibState, i32>(box_id, |mut st| {
             st.gdi_flush_calls += 1u64
-            1i32
+            if st.fail_gdi_flush { 0i32 } else { 1i32 }
         })
     }
     fn copy_bits_to_vec(mut dst: [u8], _src_ptr: u64, byte_count: u64) {
@@ -3412,7 +3589,8 @@ test "mocked LoupeCaptureSession: persistent DIBSection, zero held GetDC, and st
             assert false
             return
         }
-        assert sess.active && sess.width == 4u32 && sess.height == 4u32
+        assert sess.is_active() && sess.width() == 4u32 && sess.height() == 4u32
+        assert sess.has_pending_handles()
         // GetDC(0) MUST already be released after open!
         let (g0, r0) = std.hot.with_box<MockDibState, (u64, u64)>(b1, |st| {
             (st.get_dc_calls, st.release_dc_calls)
@@ -3435,15 +3613,16 @@ test "mocked LoupeCaptureSession: persistent DIBSection, zero held GetDC, and st
         assert g1 == 4u64 && r1 == 4u64 && cdc == 1u64 && cdib == 1u64 && blts == 3u64 && copies == 3u64
 
         // Normal close: SelectObject succeeds -> DeleteObject (seq 1) then DeleteDC (seq 2).
-        close_loupe_capture_session_with_ops(mut sess)
-        assert !sess.active
+        assert close_loupe_capture_session_with_ops(mut sess)
+        assert !sess.is_active()
+        assert !sess.has_pending_handles()
         let (dc_seq, obj_seq) = std.hot.with_box<MockDibState, (u64, u64)>(b1, |st| {
             (st.delete_dc_seq, st.delete_obj_seq)
         })
         assert obj_seq == 1u64 && dc_seq == 2u64
 
-        // Double close is a safe no-op, and capture after close fails with zero GDI calls!
-        close_loupe_capture_session_with_ops(mut sess)
+        // Double close is a safe no-op returning true, and capture after close fails with zero GDI calls!
+        assert close_loupe_capture_session_with_ops(mut sess)
         assert !capture_loupe_into_with_ops(sess, 0i32, 0i32, mut buf)
         assert std.hot.with_box<MockDibState, u64>(b1, |st| st.bit_blt_calls) == 3u64
     }
@@ -3456,8 +3635,9 @@ test "mocked LoupeCaptureSession: persistent DIBSection, zero held GetDC, and st
             assert false
             return
         }
-        close_loupe_capture_session_with_ops(mut sess)
-        assert !sess.active
+        assert close_loupe_capture_session_with_ops(mut sess)
+        assert !sess.is_active()
+        assert !sess.has_pending_handles()
         let (dc_seq, obj_seq) = std.hot.with_box<MockDibState, (u64, u64)>(b2, |st| {
             (st.delete_dc_seq, st.delete_obj_seq)
         })
@@ -3473,6 +3653,110 @@ test "mocked LoupeCaptureSession: persistent DIBSection, zero held GetDC, and st
             (st.get_dc_calls, st.release_dc_calls, st.delete_dc_seq, st.delete_obj_seq)
         })
         assert g == 1u64 && r == 1u64 && dc_seq == 1u64 && obj_seq == 0u64
+    }
+}
+
+test "mocked LoupeCaptureSession enforces private alloc_bytes, rejects GdiFlush failure, and retains failed teardown handles for retry" {
+    // 1. Checked BGRA byte length math rejects zero, u32 overflow, and u64 multiplication overflow.
+    assert checked_loupe_bgra_bytes(0u32, 16u32).is_none()
+    assert checked_loupe_bgra_bytes(16u32, 0u32).is_none()
+    assert checked_loupe_bgra_bytes(4096u32, 4096u32) == .Some(67_108_864u64)
+    assert checked_loupe_bgra_bytes(65_536u32, 65_536u32).is_none()
+    assert checked_loupe_bgra_bytes(4_294_967_295u32, 4_294_967_295u32).is_none()
+
+    // 2. Private alloc_bytes mismatch rejects capture before BitBlt or pixel copy.
+    let b_alloc = std.hot.box_new<MockDibState>(MockDibState {})
+    defer std.hot.box_drop<MockDibState>(b_alloc)
+    provide { DibLoupeOps = MockDibLoupeOps(b_alloc) } {
+        let .Some(sess) = open_loupe_capture_session_with_ops(4u32, 4u32) else {
+            assert false
+            return
+        }
+        assert sess.alloc_bytes == 64u64
+        sess.alloc_bytes = 32u64
+        let buf: Vec<u8> = []
+        assert !capture_loupe_into_with_ops(sess, 0i32, 0i32, mut buf)
+        let (blts, copies) = std.hot.with_box<MockDibState, (u64, u64)>(b_alloc, |st| {
+            (st.bit_blt_calls, st.copy_calls)
+        })
+        assert blts == 0u64 && copies == 0u64
+        sess.alloc_bytes = 64u64
+        assert close_loupe_capture_session_with_ops(mut sess)
+    }
+
+    // 3. Failed GdiFlush() == 0 rejects capture without copying pixels and releases GetDC(0).
+    let b_flush = std.hot.box_new<MockDibState>(MockDibState { fail_gdi_flush: true })
+    defer std.hot.box_drop<MockDibState>(b_flush)
+    provide { DibLoupeOps = MockDibLoupeOps(b_flush) } {
+        let .Some(sess) = open_loupe_capture_session_with_ops(4u32, 4u32) else {
+            assert false
+            return
+        }
+        let buf: Vec<u8> = []
+        assert !capture_loupe_into_with_ops(sess, 5i32, 6i32, mut buf)
+        let (g, r, blts, flushes, copies) =
+            std.hot.with_box<MockDibState, (u64, u64, u64, u64, u64)>(b_flush, |st| {
+                (st.get_dc_calls, st.release_dc_calls, st.bit_blt_calls, st.gdi_flush_calls, st.copy_calls)
+            })
+        assert g == 2u64 && r == 2u64 && blts == 1u64 && flushes == 1u64 && copies == 0u64
+
+        // Once GdiFlush recovers, capture succeeds cleanly.
+        std.hot.with_box_mut<MockDibState, ()>(b_flush, |mut st| { st.fail_gdi_flush = false })
+        assert capture_loupe_into_with_ops(sess, 5i32, 6i32, mut buf)
+        assert buf.len() == 64u64
+        assert std.hot.with_box<MockDibState, u64>(b_flush, |st| st.copy_calls) == 1u64
+        assert close_loupe_capture_session_with_ops(mut sess)
+    }
+
+    // 4. Failed DeleteObject retains dib_bitmap for retry even though active is now false!
+    let b_delobj = std.hot.box_new<MockDibState>(MockDibState { fail_delete_object: true })
+    defer std.hot.box_drop<MockDibState>(b_delobj)
+    provide { DibLoupeOps = MockDibLoupeOps(b_delobj) } {
+        let .Some(sess) = open_loupe_capture_session_with_ops(4u32, 4u32) else {
+            assert false
+            return
+        }
+        assert !close_loupe_capture_session_with_ops(mut sess)
+        assert !sess.is_active()
+        assert sess.has_pending_handles()
+        assert sess.old_bitmap == 0u64 && sess.mem_dc == 0u64 && sess.dib_bitmap == 300u64
+
+        // Retry after DeleteObject recovers releases the retained DIB cleanly.
+        std.hot.with_box_mut<MockDibState, ()>(b_delobj, |mut st| { st.fail_delete_object = false })
+        assert close_loupe_capture_session_with_ops(mut sess)
+        assert !sess.has_pending_handles()
+        assert sess.dib_bitmap == 0u64 && sess.dib_bits == 0u64
+    }
+
+    // 5. Failed SelectObject + failed DeleteDC retains all handles (never calls DeleteObject
+    //    while still bound!), then retry deletes DC strictly before DeleteObject.
+    let b_deldc = std.hot.box_new<MockDibState>(MockDibState {
+        fail_unselect: true
+        fail_delete_dc: true
+    })
+    defer std.hot.box_drop<MockDibState>(b_deldc)
+    provide { DibLoupeOps = MockDibLoupeOps(b_deldc) } {
+        let .Some(sess) = open_loupe_capture_session_with_ops(4u32, 4u32) else {
+            assert false
+            return
+        }
+        assert !close_loupe_capture_session_with_ops(mut sess)
+        assert !sess.is_active()
+        assert sess.has_pending_handles()
+        assert sess.mem_dc == 200u64 && sess.dib_bitmap == 300u64 && sess.old_bitmap == 400u64
+        let (dc0, obj0) = std.hot.with_box<MockDibState, (u64, u64)>(b_deldc, |st| {
+            (st.delete_dc_seq, st.delete_obj_seq)
+        })
+        assert dc0 == 0u64 && obj0 == 0u64
+
+        // Retry after DeleteDC succeeds frees mem_dc first, then dib_bitmap.
+        std.hot.with_box_mut<MockDibState, ()>(b_deldc, |mut st| { st.fail_delete_dc = false })
+        assert close_loupe_capture_session_with_ops(mut sess)
+        assert !sess.has_pending_handles()
+        let (dc1, obj1) = std.hot.with_box<MockDibState, (u64, u64)>(b_deldc, |st| {
+            (st.delete_dc_seq, st.delete_obj_seq)
+        })
+        assert dc1 == 1u64 && obj1 == 2u64
     }
 }
 
@@ -3551,9 +3835,12 @@ test "pure build_verified_forward_steps uses keyed SecureMap, caches normalized 
     // Missing concrete identity fails closed.
     assert build_verified_forward_steps(multi_plan, [.Some(id_a), .Some(id_b), .None]).is_err()
 
-    // DesktopProbeHeartbeat equality distinguishes every scalar field including Battery Saver flag.
+    // DesktopProbeHeartbeat equality distinguishes every scalar field including fg_is_zoomed,
+    // fg_monitor, and Battery Saver flag; WcaProcCache.new() constructs cleanly.
     let hb0 = DesktopProbeHeartbeat {
         fg_hwnd: 0x10u64
+        fg_is_zoomed: false
+        fg_monitor: 0x100u64
         notif_state: QUNS_ACCEPTS_NOTIFICATIONS
         ac_status: 1u8
         battery_flag: 8u8
@@ -3561,12 +3848,274 @@ test "pure build_verified_forward_steps uses keyed SecureMap, caches normalized 
         colorization: 0xFF00_78D4u32
     }
     let hb1 = DesktopProbeHeartbeat { system_status_flag: SYSTEM_STATUS_FLAG_POWER_SAVER, ..hb0 }
+    let hb2 = DesktopProbeHeartbeat { fg_is_zoomed: true, ..hb0 }
+    let hb3 = DesktopProbeHeartbeat { fg_monitor: 0x200u64, ..hb0 }
     assert hb0 != hb1
+    assert hb0 != hb2
+    assert hb0 != hb3
     assert hb0 == DesktopProbeHeartbeat {
         fg_hwnd: 0x10u64
+        fg_is_zoomed: false
+        fg_monitor: 0x100u64
         notif_state: QUNS_ACCEPTS_NOTIFICATIONS
         ac_status: 1u8
         battery_flag: 8u8
         colorization: 0xFF00_78D4u32
+    }
+    assert WcaProcCache.new() == WcaProcCache {}
+}
+
+test "WinEvent lock-free contention loss flag bumps destroy_epoch_floor, invalidates generations, and set_tracked_aot_hwnd returns publish ack" {
+    // 1. Real contended `std.hot` runtime box: holding `rt_box` BUSY still records losses in `loss_box`.
+    let rt_box = std.hot.box_new_shared<Win32SharedRuntimeState>(Win32SharedRuntimeState {})
+    defer std.hot.box_drop<Win32SharedRuntimeState>(rt_box)
+    let loss_box = std.hot.box_new_shared<WinEventLossState>(WinEventLossState {})
+    defer std.hot.box_drop<WinEventLossState>(loss_box)
+
+    let h_meta: u64 = 0x5001u64
+    let h_live: u64 = 0x5002u64
+    std.hot.with_box_mut<Win32SharedRuntimeState, ()>(rt_box, |mut st| {
+        probe_meta_cache_store_in_state(mut st, h_meta, 500u32, "Notepad", "notepad.exe", true)
+    })
+    let .Some(ep0) = try_read_destroy_epoch_from_box(.Some(rt_box), h_live) else {
+        assert false
+        return
+    }
+    assert ep0 == 0u64
+    let gen0 = compute_window_generation_full(12_345u64, "Notepad", 7u32, 0x1000u64, 0u64, ep0)
+
+    // Lease `rt_box` via `with_box_mut` so it is genuinely BUSY under contention.
+    let contention_ran = false
+    let _ = std.hot.with_box_mut<Win32SharedRuntimeState, ()>(rt_box, |_held_st| {
+        contention_ran = true
+        assert !try_enqueue_win_event_with_loss_boxes(
+            .Some(rt_box),
+            .Some(loss_box),
+            EVENT_OBJECT_DESTROY,
+            0x7777u64,
+        )
+        assert !try_enqueue_win_event_with_loss_boxes(
+            .Some(rt_box),
+            .Some(loss_box),
+            EVENT_SYSTEM_FOREGROUND,
+            0x8888u64,
+        )
+        assert try_peek_contention_loss_from_box(.Some(loss_box)) == .Some((2u64, 1u64))
+        // `set_tracked_aot_hwnd` MUST report `false` when `rt_box` cannot be updated!
+        assert !try_store_tracked_aot_hwnd_in_box(.Some(rt_box), 0xABCDu64)
+        assert !set_tracked_aot_hwnd(
+            WinEventListener { state_box_id: rt_box, loss_box_id: loss_box },
+            0xABCDu64,
+        )
+    })
+    assert contention_ran
+
+    // Once uncontended, `set_tracked_aot_hwnd` returns `true` for a live box and `false` for empty listener.
+    assert !set_tracked_aot_hwnd(WinEventListener {}, 0x1234u64)
+    assert set_tracked_aot_hwnd(
+        WinEventListener { state_box_id: rt_box, loss_box_id: loss_box },
+        0x4321u64,
+    )
+    assert try_load_tracked_aot_hwnd_from_box(.Some(rt_box)) == .Some(0x4321u64)
+
+    // Draining observes contention loss: reports overflowed=true, flushes probe cache, clears loss_box,
+    // and bumps destroy_epoch_floor so previously observed window generations are invalidated!
+    let out: Vec<DesktopEvent> = []
+    assert try_drain_win_events_and_overflow_with_loss_boxes(.Some(rt_box), .Some(loss_box), mut out)
+    assert try_peek_contention_loss_from_box(.Some(loss_box)) == .Some((0u64, 0u64))
+    assert std.hot.with_box<Win32SharedRuntimeState, (Option<str>, Option<str>)>(rt_box, |st| {
+        probe_meta_cache_lookup_in_state(st, h_meta, 500u32, true)
+    }) == (.None, .None)
+
+    let .Some(ep1) = try_read_destroy_epoch_from_box(.Some(rt_box), h_live) else {
+        assert false
+        return
+    }
+    assert ep1 > ep0
+    let gen1 = compute_window_generation_full(12_345u64, "Notepad", 7u32, 0x1000u64, 0u64, ep1)
+    assert gen1 != gen0
+
+    // Subsequent idle drain reports no overflow; missing `loss_box` fails closed (`true` / `false`).
+    assert !try_drain_win_events_and_overflow_with_loss_boxes(.Some(rt_box), .Some(loss_box), mut out)
+    assert !try_sync_loss_box_into_runtime_box(.Some(rt_box), .None)
+    assert try_drain_win_events_and_overflow_with_loss_boxes(.Some(rt_box), .None, mut out)
+
+    // 2. Mocked `WinEventOps` contention loss path via `fail_enqueue_box`.
+    let h_box = std.hot.box_new<MockHookState>(MockHookState { fail_enqueue_box: true })
+    defer std.hot.box_drop<MockHookState>(h_box)
+    provide { WinEventOps = MockWinEventOps(h_box) } {
+        let listener = install_win_event_listener_with_ops()
+        assert listener.is_active()
+        assert !dispatch_win_event_with_ops(EVENT_OBJECT_DESTROY, 0x9999u64, OBJID_WINDOW, CHILDID_SELF)
+        let drained: Vec<DesktopEvent> = []
+        assert poll_events_and_overflow_with_ops(mut listener, mut drained)
+        assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.ring_state.destroy_epoch_floor) > 0u64
+        let _ = uninstall_win_event_listener_with_ops(mut listener)
+    }
+}
+
+test "pure drag-HWND epoch compaction protection survives >4096 distinct destroys and fresh Hub HWND helper" {
+    let st = Win32SharedRuntimeState {}
+    let drag_hwnd: u64 = 0xCAFEu64
+
+    // Pre-stamp an UNPINNED reused HWND with a non-zero prior destruction epoch.
+    let ep0 = record_destroy_epoch_in_state(mut st, drag_hwnd, DESTROY_EPOCH_MAP_CAP)
+    assert ep0 > 0u64
+    assert !st.pinned_hwnds.contains(drag_hwnd)
+    let gen0 = compute_window_generation_full(55_555u64, "Notepad", 12u32, 0x2000u64, 0u64, ep0)
+
+    // Protect `drag_hwnd` as the active drag target (zero handle is rejected).
+    assert !protect_drag_hwnd_in_state(mut st, 0u64)
+    assert protect_drag_hwnd_in_state(mut st, drag_hwnd)
+
+    // Record >4,096 distinct unrelated destroyed HWNDs to trigger multiple 256-entry batch evictions.
+    for i in 0u64..4500u64 {
+        let _ = record_destroy_epoch_in_state(mut st, 0x30_0000u64 + i, DESTROY_EPOCH_MAP_CAP)
+    }
+    assert st.destroy_epochs.len() <= DESTROY_EPOCH_MAP_CAP
+    // Active drag HWND's epoch and computed generation MUST remain completely unchanged!
+    assert read_destroy_epoch_in_state(st, drag_hwnd) == ep0
+    let gen_after_compaction = compute_window_generation_full(
+        55_555u64,
+        "Notepad",
+        12u32,
+        0x2000u64,
+        0u64,
+        read_destroy_epoch_in_state(st, drag_hwnd),
+    )
+    assert gen_after_compaction == gen0
+
+    // Destroying `drag_hwnd` itself still bumps its epoch and invalidates its generation.
+    let ep1 = record_destroy_epoch_in_state(mut st, drag_hwnd, DESTROY_EPOCH_MAP_CAP)
+    assert ep1 > ep0
+    assert compute_window_generation_full(55_555u64, "Notepad", 12u32, 0x2000u64, 0u64, ep1) != gen0
+
+    // Clearing drag protection resets `protected_drag_hwnd` to 0.
+    assert clear_drag_hwnd_in_state(mut st)
+    assert st.protected_drag_hwnd == 0u64
+
+    // Fresh Hub HWND validation helper rejects 0 everywhere and tracks live own-process windows on Windows.
+    provide { Win32Sys } {
+        assert !is_hwnd_alive_owned_by_current_process(0u64)
+        if std.os.target() is .Windows {
+            let hw = create_hidden_message_window("bt_test_hub_alive_helper")
+            assert hw != 0u64
+            assert is_hwnd_alive_owned_by_current_process(hw)
+            assert destroy_hidden_message_window(hw)
+            assert !is_hwnd_alive_owned_by_current_process(hw)
+        }
+    }
+}
+
+priv struct MockPickerCancelState {
+    target_tids: Vec<u32> = []
+    post_count: u64 = 0u64
+}
+
+priv layer MockPickerCancelOps(box_id: u64): PickerCancelOps {
+    fn post_cancel_to_thread_windows(tid: u32) -> u64 {
+        std.hot.with_box_mut<MockPickerCancelState, u64>(box_id, |mut st| {
+            st.target_tids.push(tid)
+            st.post_count += 1u64
+            1u64
+        })
+    }
+}
+
+test "mocked STA file picker cancellation targets only worker_tid and never posts when idle or exited" {
+    let c_box = std.hot.box_new<MockPickerCancelState>(MockPickerCancelState {})
+    defer std.hot.box_drop<MockPickerCancelState>(c_box)
+
+    provide { PickerCancelOps = MockPickerCancelOps(c_box) } {
+        // 1. Before worker starts (`worker_tid == 0`): sets `cancel_requested`, sends 0 posts.
+        let control = std.sync.Shared.new<PickerControlState>(PickerControlState {})
+        assert request_cancel_picker_control_with_ops(control) == (0u32, 0u64)
+        assert std.sync.Shared.with(control, |st| st.cancel_requested.load(std.sync.Ordering.SeqCst))
+        assert std.hot.with_box<MockPickerCancelState, u64>(c_box, |st| st.post_count) == 0u64
+
+        // 2. While worker runs (`worker_tid == 4242`): posts ONLY to thread 4242.
+        std.sync.Shared.with(control, |st| st.worker_tid.store(4242u32, std.sync.Ordering.SeqCst))
+        assert request_cancel_picker_control_with_ops(control) == (4242u32, 1u64)
+        let tids = std.hot.with_box<MockPickerCancelState, Vec<u32>>(c_box, |st| st.target_tids.clone())
+        assert tids == [4242u32]
+
+        // 3. On worker exit (`clear_tid_and_release_picker_control`): resets `worker_tid = 0`,
+        //    so subsequent cancel retries send 0 additional posts.
+        let worker_ref = std.sync.Shared.share(control)
+        clear_tid_and_release_picker_control(move worker_ref)
+        assert std.sync.Shared.with(control, |st| st.worker_tid.load(std.sync.Ordering.SeqCst)) == 0u32
+        assert request_cancel_picker_control_with_ops(control) == (0u32, 0u64)
+        assert std.hot.with_box<MockPickerCancelState, u64>(c_box, |st| st.post_count) == 1u64
+        std.sync.Shared.release(move control)
+
+        // 4. Immediate, zero, and empty-slot `PickerHandle`s return `false` with 0 posts.
+        assert !request_cancel_file_picker_with_ops(PickerHandle.immediate_for_test(.Cancelled))
+        assert !request_cancel_file_picker_with_ops(PickerHandle {})
+
+        let slot_key = std.hot.box_key<PickerSlot>()
+        match std.hot.try_box_new_shared_with_key<PickerSlot>(PickerSlot.Empty, slot_key) {
+            .Ok(empty_id) => {
+                assert !request_cancel_file_picker_with_ops(PickerHandle.pending_for_test(empty_id))
+                match std.hot.try_box_lease<PickerSlot>(empty_id, slot_key) {
+                    .Claimed { value: (lease, slot) } => {
+                        match move slot {
+                            .Empty => {}
+                            .Active { thread, control: c } => {
+                                let _ = std.sys.Thread.join<PickerOutcome>(move thread)
+                                std.sync.Shared.release(move c)
+                            }
+                        }
+                        std.hot.box_retire<PickerSlot>(move lease)
+                    }
+                    .Busy | .Invalid => assert false
+                }
+            }
+            .Err(slot) => {
+                match move slot {
+                    .Empty => {}
+                    .Active { thread, control: c } => {
+                        let _ = std.sys.Thread.join<PickerOutcome>(move thread)
+                        std.sync.Shared.release(move c)
+                    }
+                }
+                assert false
+            }
+        }
+        assert std.hot.with_box<MockPickerCancelState, u64>(c_box, |st| st.post_count) == 1u64
+    }
+}
+
+test "cancellable catalog scanners abort immediately and mid-walk on shutdown" {
+    provide { std.sys.Host, Win32Sys } {
+        // 1. Pre-cancelled calls return empty immediately without walking or reading disk.
+        assert index_start_menu_apps_cancellable({ => true }).is_empty()
+        assert index_steam_games_cancellable({ => true }).is_empty()
+        assert index_user_folders_cancellable(32u64, { => true }).is_empty()
+
+        // 2. Mid-walk cancellation stops directory enumeration early on a real TempDir.
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let desktop_dir = "${tmp.path()}/Desktop"
+        std.sys.Fs.make_dir_all(desktop_dir)?
+        for idx in 0u64..6u64 {
+            std.sys.Fs.write("${desktop_dir}/doc_${idx}.txt", [65u8])?
+        }
+
+        let env_full = std.sys.EnvMap.empty().set("USERPROFILE", "${tmp.path()}/")?
+        let all_entries = provide { std.sys.Env = std.sys.Env.Fixed(move env_full) } {
+            index_user_folders_cancellable(32u64, { => false })
+        }
+        assert all_entries.len() == 6u64
+
+        let env_cancel = std.sys.EnvMap.empty().set("USERPROFILE", "${tmp.path()}/")?
+        let checks = std.sync.Atomic.new(0u64)
+        let partial_entries = provide { std.sys.Env = std.sys.Env.Fixed(move env_cancel) } {
+            index_user_folders_cancellable(
+                32u64,
+                { => checks.fetch_add(1u64, std.sync.Ordering.AcqRel) >= 8u64 },
+            )
+        }
+        assert !partial_entries.is_empty()
+        assert partial_entries.len() < all_entries.len()
     }
 }
