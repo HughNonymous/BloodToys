@@ -362,6 +362,9 @@ pub fn TaskbarController.invalidate_cache(mut ctrl: TaskbarController) {
 }
 
 /// Confirms that Win32 successfully applied `policy` to `hwnd` (owned by `tray_pid`).
+/// When `policy.is_disabled()` is confirmed on a previously modified tray, only `needs_wca_restore`
+/// is cleared; `needs_theme_notify` remains pending until `ack_notify_ok` confirms Explorer
+/// received theme/DWM notifications.
 pub fn TaskbarController.ack_apply_ok(
     mut ctrl: TaskbarController,
     hwnd: u64,
@@ -372,15 +375,24 @@ pub fn TaskbarController.ack_apply_ok(
         return
     }
     let rec = ctrl.trays.get_cloned(hwnd) ?? TrayRecord {}
+    let had_live_mod =
+        rec.needs_wca_restore || rec.needs_theme_notify || ctrl.modified_set.contains(hwnd)
     if tray_pid != 0 {
         rec.tray_pid = tray_pid
     }
     rec.applied_policy = .Some(policy)
     if policy.is_disabled() {
         rec.needs_wca_restore = false
-        rec.needs_theme_notify = false
-        if ctrl.modified_set.remove(hwnd) {
-            ctrl.modified_hwnds.retain({ h => h != hwnd })
+        if had_live_mod {
+            rec.needs_theme_notify = true
+            if ctrl.modified_set.insert(hwnd) {
+                ctrl.modified_hwnds.push(hwnd)
+            }
+        } else {
+            rec.needs_theme_notify = false
+            if ctrl.modified_set.remove(hwnd) {
+                ctrl.modified_hwnds.retain({ h => h != hwnd })
+            }
         }
     } else {
         rec.needs_wca_restore = true

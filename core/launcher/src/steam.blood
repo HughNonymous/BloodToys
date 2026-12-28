@@ -236,8 +236,7 @@ pub fn parse_library_folders_vdf(text: str) -> Vec<str> {
                 block_stack.push(move block_name)
             }
             .RBrace => {
-                pending_key = .None
-                if block_stack.is_empty() {
+                if pending_key.is_some() || block_stack.is_empty() {
                     return []
                 }
                 block_stack.truncate(block_stack.len() - 1u64)
@@ -267,7 +266,7 @@ pub fn parse_library_folders_vdf(text: str) -> Vec<str> {
             }
         }
     }
-    if !block_stack.is_empty() {
+    if pending_key.is_some() || !block_stack.is_empty() {
         return []
     }
     paths
@@ -334,10 +333,7 @@ pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
                     .None => "",
                 }
                 pending_key = .None
-                if block_stack.is_empty() {
-                    if finished_app_state {
-                        break
-                    }
+                if block_stack.is_empty() && !finished_app_state {
                     if !std.text.eq_ignore_ascii_case(block_name, "AppState") {
                         return .None
                     }
@@ -346,8 +342,7 @@ pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
                 block_stack.push(move block_name)
             }
             .RBrace => {
-                pending_key = .None
-                if block_stack.is_empty() {
+                if pending_key.is_some() || block_stack.is_empty() {
                     return .None
                 }
                 block_stack.truncate(block_stack.len() - 1u64)
@@ -392,16 +387,19 @@ pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
                     }
                     pending_key = .None
                 } else {
-                    if block_stack.is_empty() && finished_app_state {
-                        break
-                    }
                     pending_key = .Some(move val)
                 }
             }
         }
     }
 
-    if !finished_app_state || !block_stack.is_empty() || invalid_appid || !has_appid || name.is_empty() {
+    if !finished_app_state
+        || pending_key.is_some()
+        || !block_stack.is_empty()
+        || invalid_appid
+        || !has_appid
+        || name.is_empty()
+    {
         return .None
     }
     let is_tool = is_steam_runtime_tool(appid, name)

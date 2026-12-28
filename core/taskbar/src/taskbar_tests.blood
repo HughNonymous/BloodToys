@@ -803,6 +803,47 @@ test "separate ack_wca_restored and ack_notify_ok emit only incomplete restore c
     assert plan_shutdown_restore(mut ctrl).is_empty()
 }
 
+test "ack_apply_ok with disabled policy retains needs_theme_notify for previously modified tray" {
+    let ctrl = TaskbarController.new_live(TaskbarRules.default())
+    let snap_clear = DesktopSnapshot { monitor_id: 1, tray_hwnd: 0x9200, tray_pid: 800 }
+    let snap_normal = DesktopSnapshot { start_open: true, ..snap_clear.clone() }
+
+    // Unmodified tray acked with disabled policy stays clean (no spurious notify).
+    ctrl.ack_apply_ok(0x9201, 800, AccentPolicySpec.disabled())
+    assert !ctrl.needs_wca_restore(0x9201)
+    assert !ctrl.needs_theme_notify(0x9201)
+    assert !ctrl.is_modified(0x9201)
+
+    // Modified tray receives disabled policy via ack_apply_ok -> clears WCA restore ONLY,
+    // retaining needs_theme_notify and modified tracking until ack_notify_ok confirms it!
+    let c1 = evaluate(mut ctrl, snap_clear)
+    assert c1.len() == 1
+    ack_all_commands(mut ctrl, 800, c1)
+    assert ctrl.needs_wca_restore(0x9200)
+    assert ctrl.needs_theme_notify(0x9200)
+
+    ctrl.ack_apply_ok(0x9200, 800, AccentPolicySpec.disabled())
+    assert !ctrl.needs_wca_restore(0x9200)
+    assert ctrl.needs_theme_notify(0x9200)
+    assert ctrl.is_modified(0x9200)
+    assert ctrl.modified_count() == 1
+
+    // Both evaluate(Normal) and plan_shutdown_restore emit ONLY NotifyThemeChanged (no RestoreTray).
+    assert evaluate(mut ctrl, snap_normal) == [TaskbarCommand.NotifyThemeChanged { hwnd: 0x9200 }]
+    assert plan_shutdown_restore(mut ctrl) == [TaskbarCommand.NotifyThemeChanged { hwnd: 0x9200 }]
+    clear_restored(mut ctrl)
+    assert ctrl.needs_theme_notify(0x9200)
+
+    // Confirming Explorer notification completes restore cleanly.
+    ctrl.ack_notify_ok(0x9200)
+    assert !ctrl.needs_wca_restore(0x9200)
+    assert !ctrl.needs_theme_notify(0x9200)
+    assert !ctrl.is_modified(0x9200)
+    assert ctrl.modified_count() == 0
+    assert evaluate(mut ctrl, snap_normal).is_empty()
+    assert plan_shutdown_restore(mut ctrl).is_empty()
+}
+
 test "built-in OLED presets resolve cleanly by name" {
     assert preset_names().len() == 5
     assert preset_by_name("oled-clear") is .Some(_)

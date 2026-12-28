@@ -26,6 +26,7 @@ priv enum TbAction {
     EvalNullHwnd
     ShutdownFail
     ShutdownWcaOnlyOk
+    AckDisabledApplyMon1
     ShutdownAckAll
 }
 
@@ -157,6 +158,7 @@ impl verify.Named<TbAction> for TbModel {
             .EvalNullHwnd => "eval_null_hwnd"
             .ShutdownFail => "shutdown_fail"
             .ShutdownWcaOnlyOk => "shutdown_wca_only_ok"
+            .AckDisabledApplyMon1 => "ack_disabled_apply_mon1"
             .ShutdownAckAll => "shutdown_ack_all"
         }
     }
@@ -218,6 +220,7 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
         out.push(.EvalNullHwnd)
         out.push(.ShutdownFail)
         out.push(.ShutdownWcaOnlyOk)
+        out.push(.AckDisabledApplyMon1)
         out.push(.ShutdownAckAll)
     }
 
@@ -359,6 +362,28 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
                 let expected_notify: u64 = (if s.ntf1 { 1 } else { 0 }) + (if s.ntf2 { 1 } else { 0 })
                 if retry.len() != expected_notify {
                     violated_restore_pairing = true
+                }
+            }
+            .AckDisabledApplyMon1 => {
+                if !s.dry_run {
+                    let had_mod = s.wca1 || s.ntf1
+                    ctrl.ack_apply_ok(MODEL_HWND_1, s.pid1, AccentPolicySpec.disabled())
+                    if ctrl.needs_wca_restore(MODEL_HWND_1) {
+                        violated_restore_pairing = true
+                    }
+                    if had_mod {
+                        if !ctrl.needs_theme_notify(MODEL_HWND_1) || !ctrl.is_modified(MODEL_HWND_1) {
+                            violated_restore_pairing = true
+                        }
+                        let shut = plan_shutdown_restore(mut ctrl)
+                        if contains_cmd(shut, .RestoreTray { hwnd: MODEL_HWND_1 })
+                            || !contains_cmd(shut, .NotifyThemeChanged { hwnd: MODEL_HWND_1 })
+                        {
+                            violated_restore_pairing = true
+                        }
+                    } else if ctrl.needs_theme_notify(MODEL_HWND_1) || ctrl.is_modified(MODEL_HWND_1) {
+                        violated_restore_pairing = true
+                    }
                 }
             }
             .ShutdownAckAll => {

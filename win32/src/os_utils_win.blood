@@ -702,14 +702,16 @@ pub fn index_user_folders(limit: u64) -> Vec<bloodtoys.launcher.LauncherEntry> n
 }
 
 /// Live directory watcher wrapper built on `pkg/watch` for hot-reloading folders and config files.
-/// Refuses zero attached roots and surfaces partial-attach or polling I/O errors via `degraded`
-/// and `poll_error_count`.
+/// Refuses zero attached roots and surfaces partial-attach, overflow, disarmed-root, backend
+/// `watch_errors()`, and polling I/O errors via `is_degraded()`.
 pub linear struct FolderWatch {
     priv inner: watch.Watch
     priv watched_roots: u64
     priv failed_roots: u64
     priv degraded: bool
     priv poll_error_count: u64
+    priv overflow_count: u64
+    priv watch_error_count: u64
 }
 
 /// Opens a live directory watcher attached to every existing path in `roots`.
@@ -743,12 +745,16 @@ pub fn FolderWatch.open(
         w.close()
         return .None
     }
+    let initial_watch_errors = w.watch_errors()
+    let initial_count = w.count()
     .Some(FolderWatch {
         inner: move w
         watched_roots: attached
         failed_roots: failed
-        degraded: failed > 0u64
+        degraded: failed > 0u64 || initial_watch_errors > 0u64 || initial_count < attached
         poll_error_count: 0u64
+        overflow_count: 0u64
+        watch_error_count: initial_watch_errors
     })
 }
 
@@ -762,9 +768,15 @@ pub fn FolderWatch.failed_root_count(fw: FolderWatch) -> u64 {
     fw.failed_roots
 }
 
-/// Returns `true` if any requested root failed to attach or any `poll_changes` call hit an I/O error.
+/// Returns `true` if any requested root failed to attach, any `poll_changes` call hit an I/O
+/// error, any overflow event was observed, `watch_errors()` became non-zero, or any watched root
+/// was disarmed/retired.
 pub fn FolderWatch.is_degraded(fw: FolderWatch) -> bool {
     fw.degraded
+        || fw.overflow_count > 0u64
+        || fw.watch_error_count > 0u64
+        || fw.inner.watch_errors() > 0u64
+        || fw.inner.count() < fw.watched_roots
 }
 
 /// Returns the cumulative number of `std.sys.IoError` failures observed during `poll_changes`.
@@ -772,8 +784,19 @@ pub fn FolderWatch.poll_error_count(fw: FolderWatch) -> u64 {
     fw.poll_error_count
 }
 
+/// Returns the cumulative number of `watch.Overflow` notifications observed during `poll_changes`.
+pub fn FolderWatch.overflow_count(fw: FolderWatch) -> u64 {
+    fw.overflow_count
+}
+
+/// Returns the cumulative backend `watch_errors()` count reported by `pkg/watch`.
+pub fn FolderWatch.watch_error_count(fw: FolderWatch) -> u64 {
+    std.num.max(fw.watch_error_count, fw.inner.watch_errors())
+}
+
 /// Polls up to one coalesced batch of filesystem events, waiting at most `wait_ms` milliseconds.
-/// Records any `std.sys.IoError` by marking `fw.degraded = true` and incrementing `poll_error_count`.
+/// Records any `std.sys.IoError`, drains `watch.Watch.take_overflow`, checks `watch_errors()`,
+/// and verifies live root count so overflowed or disarmed watchers always report `is_degraded()`.
 pub fn FolderWatch.poll_changes(
     mut fw: FolderWatch,
     wait_ms: u64,
@@ -788,6 +811,19 @@ pub fn FolderWatch.poll_changes(
             fw.poll_error_count += 1u64
             false
         }
+    }
+    let overflows: Vec<watch.Overflow> = []
+    let ov_count = fw.inner.take_overflow(mut overflows)
+    if ov_count > 0u64 {
+        fw.overflow_count += ov_count
+        fw.degraded = true
+    }
+    let watch_errs = fw.inner.watch_errors()
+    if watch_errs > fw.watch_error_count {
+        fw.watch_error_count = watch_errs
+    }
+    if watch_errs > 0u64 || fw.inner.count() < fw.watched_roots {
+        fw.degraded = true
     }
     out
 }
@@ -1063,6 +1099,21 @@ pub fn is_safe_rename_dir(dir: str) -> bool {
     true
 }
 
+/// Internal mockable Win32 filesystem boundary for PowerRename execution and fail-closed rollback.
+priv service RenameFsOps {
+    fn query_file_identity(path: str) -> Option<WinFileIdentity>
+    fn move_no_replace(from_path: str, to_path: str) -> Option<str>
+}
+
+priv layer LiveRenameFsOps: RenameFsOps needs { Win32Sys } {
+    fn query_file_identity(path: str) -> Option<WinFileIdentity> {
+        query_file_identity(path)
+    }
+    fn move_no_replace(from_path: str, to_path: str) -> Option<str> {
+        move_no_replace(from_path, to_path)
+    }
+}
+
 /// Record of one completed forward rename step paired with its pre-move on-disk file identity.
 priv struct ExecutedRenameStep {
     from_name: str
@@ -1072,29 +1123,29 @@ priv struct ExecutedRenameStep {
     file_id: Option<WinFileIdentity>
 }
 
-/// Rolls back `executed` in strict reverse order, verifying each destination file still exists
-/// with the same NTFS `(volume_serial, file_index)` before moving back via `MoveFileExW(..., 0)`.
-/// Returns `(rolled_back_count, unrecovered_step_labels)`.
-priv fn rollback_executed_rename_steps(
+/// Rolls back `executed` in strict reverse order via `RenameFsOps`, requiring an exact
+/// `(.Some(expected), .Some(actual))` NTFS `(volume_serial, file_index)` match before moving
+/// back via `MoveFileExW(..., 0)`. Any `.None` or mismatched identity refuses rollback for that
+/// step and appends it to `unrecovered_steps`.
+priv fn rollback_executed_rename_steps_with_ops(
     executed: [ExecutedRenameStep],
-) -> (u64, Vec<str>) needs { Win32Sys } {
+) -> (u64, Vec<str>) needs { RenameFsOps } {
     let rolled: u64 = 0u64
     let unrecovered: Vec<str> = []
     let rev = executed.len()
     while rev > 0u64 {
         rev -= 1u64
         let done = executed[rev]
-        let cur_id = query_file_identity(done.to_path)
+        let cur_id = RenameFsOps.query_file_identity(done.to_path)
         let identity_ok = match (done.file_id, cur_id) {
             (.Some(expected), .Some(actual)) => expected == actual
-            (.None, .Some(_)) => true
             _ => false
         }
         if !identity_ok {
             unrecovered.push("${done.to_name} -> ${done.from_name}")
             continue
         }
-        if move_no_replace(done.to_path, done.from_path).is_none() {
+        if RenameFsOps.move_no_replace(done.to_path, done.from_path).is_none() {
             rolled += 1u64
         } else {
             unrecovered.push("${done.to_name} -> ${done.from_name}")
@@ -1103,14 +1154,21 @@ priv fn rollback_executed_rename_steps(
     (rolled, move unrecovered)
 }
 
-/// Executes an ordered sequence of `RenameStep`s atomically with `MoveFileExW(..., 0)` (no overwrite).
-/// Validates every `step.dir` (absolute drive/UNC, zero `..`, zero NULs) and every leaf filename
-/// before touching disk. On mid-batch failure, rolls back ONLY the completed forward prefix in
-/// strict reverse order after verifying each file's NTFS `(volume_serial, file_index)` identity,
-/// recording any unrecovered steps in `RenameExecReport.unrecovered_steps`.
-pub fn execute_rename_steps(
+/// Rolls back `executed` in strict reverse order against the live Win32 filesystem.
+priv fn rollback_executed_rename_steps(
+    executed: [ExecutedRenameStep],
+) -> (u64, Vec<str>) needs { Win32Sys } {
+    provide { RenameFsOps = LiveRenameFsOps } {
+        rollback_executed_rename_steps_with_ops(executed)
+    }
+}
+
+/// Executes an ordered sequence of `RenameStep`s through `RenameFsOps`, requiring pre-move
+/// NTFS identity capture (`query_file_identity(from_path) -> .Some(id)`) BEFORE every forward
+/// `MoveFileExW` step and strictly matching `(.Some(expected), .Some(actual))` during rollback.
+priv fn execute_rename_steps_with_ops(
     steps: [bloodtoys.utilities.RenameStep],
-) -> RenameExecReport needs { Win32Sys } {
+) -> RenameExecReport needs { RenameFsOps } {
     for step in steps {
         if !is_safe_rename_dir(step.dir) {
             return RenameExecReport {
@@ -1137,9 +1195,20 @@ pub fn execute_rename_steps(
     for step in steps {
         let from_path = join_win_path(step.dir, step.from_name)
         let to_path = join_win_path(step.dir, step.to_name)
-        let src_id = query_file_identity(from_path)
-        if move_no_replace(from_path, to_path) is .Some(reason) {
-            let (rolled, unrecovered) = rollback_executed_rename_steps(executed.view_of())
+        let .Some(src_id) = RenameFsOps.query_file_identity(from_path) else {
+            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
+            return RenameExecReport {
+                completed_steps: executed.len()
+                rolled_back_steps: rolled
+                unrecovered_steps: move unrecovered
+                succeeded: false
+                error_message: .Some(
+                    "rename aborted (${step.from_name} -> ${step.to_name}): failed to capture source file identity",
+                )
+            }
+        }
+        if RenameFsOps.move_no_replace(from_path, to_path) is .Some(reason) {
+            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
             return RenameExecReport {
                 completed_steps: executed.len()
                 rolled_back_steps: rolled
@@ -1155,7 +1224,7 @@ pub fn execute_rename_steps(
             to_name: step.to_name.clone()
             from_path: move from_path
             to_path: move to_path
-            file_id: src_id
+            file_id: .Some(src_id)
         })
     }
     RenameExecReport {
@@ -1164,6 +1233,20 @@ pub fn execute_rename_steps(
         unrecovered_steps: []
         succeeded: true
         error_message: .None
+    }
+}
+
+/// Executes an ordered sequence of `RenameStep`s atomically with `MoveFileExW(..., 0)` (no overwrite).
+/// Validates every `step.dir` (absolute drive/UNC, zero `..`, zero NULs) and every leaf filename
+/// before touching disk, and requires NTFS `(volume_serial, file_index)` capture before every
+/// forward move. On mid-batch failure, rolls back ONLY the completed forward prefix in strict
+/// reverse order after exact `(.Some(expected), .Some(actual))` identity verification, recording
+/// any unrecovered steps in `RenameExecReport.unrecovered_steps`.
+pub fn execute_rename_steps(
+    steps: [bloodtoys.utilities.RenameStep],
+) -> RenameExecReport needs { Win32Sys } {
+    provide { RenameFsOps = LiveRenameFsOps } {
+        execute_rename_steps_with_ops(steps)
     }
 }
 

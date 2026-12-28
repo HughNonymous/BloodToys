@@ -22,8 +22,10 @@ pub const SW_SHOW: i32 = 5i32
 pub const SW_RESTORE: i32 = 9i32
 
 // --- Window styles & ancestor queries ---
+pub const GWLP_HINSTANCE: i32 = -6i32
 pub const GWL_EXSTYLE: i32 = -20i32
 pub const GWLP_USERDATA: i32 = -21i32
+pub const GW_OWNER: u32 = 4u32
 pub const WS_EX_TOPMOST: u32 = 0x0000_0008u32
 pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
 pub const WS_EX_APPWINDOW: u32 = 0x0004_0000u32
@@ -327,6 +329,7 @@ pub shareable extern service Win32Sys {
     fn get_window_text_w(hwnd: u64, @ptr mut buf: [u16], max_count: i32) -> i32 = "GetWindowTextW"
     fn get_class_name_w(hwnd: u64, @ptr mut buf: [u16], max_count: i32) -> i32 = "GetClassNameW"
     fn get_window_thread_process_id(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn get_window(hwnd: u64, cmd: u32) -> u64 = "GetWindow"
     fn get_ancestor(hwnd: u64, ga_flags: u32) -> u64 = "GetAncestor"
     fn get_last_active_popup(hwnd: u64) -> u64 = "GetLastActivePopup"
     fn get_shell_window() -> u64 = "GetShellWindow"
@@ -365,6 +368,7 @@ pub shareable extern service Win32Sys {
     fn translate_message(msg: WinMsg) -> i32 = "TranslateMessage"
     fn dispatch_message_w(msg: WinMsg) -> i64 = "DispatchMessageW"
     fn post_thread_message_w(thread_id: u32, msg: u32, w_param: u64, l_param: i64) -> i32 = "PostThreadMessageW"
+    fn post_quit_message(exit_code: i32) = "PostQuitMessage"
     fn open_clipboard(hwnd_owner: u64) -> i32 = "OpenClipboard"
     fn empty_clipboard() -> i32 = "EmptyClipboard"
     fn set_clipboard_data(format: u32, hmem: u64) -> u64 = "SetClipboardData"
