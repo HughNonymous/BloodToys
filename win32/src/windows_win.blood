@@ -2545,3 +2545,68 @@ pub fn get_system_accent_rgba() -> u32 needs { Win32Sys } {
         fallback
     }
 }
+
+/// Saturating `i32` addition for computing `right`/`bottom` virtual desktop bounds safely.
+priv fn sat_add_i32_win(a: i32, b: i32) -> i32 {
+    std.num.clamp<i64>(a.to_i64() + b.to_i64(), -2_147_483_648i64, 2_147_483_647i64).to_i32()
+}
+
+/// Pure helper converting `GetSystemMetrics` virtual-screen values into a `WinRect`, falling back
+/// to `primary_fallback` whenever width or height is non-positive.
+priv fn virtual_screen_rect_from_metrics(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    primary_fallback: Option<WinRect>,
+) -> WinRect {
+    if w > 0i32 && h > 0i32 {
+        WinRect {
+            left: x
+            top: y
+            right: sat_add_i32_win(x, w)
+            bottom: sat_add_i32_win(y, h)
+        }
+    } else {
+        primary_fallback ?? WinRect {}
+    }
+}
+
+/// Excludes an own-process native window from desktop screen capture (`WDA_EXCLUDEFROMCAPTURE`)
+/// so the ColorPicker loupe and overlays never sample themselves during `BitBlt(..., CAPTUREBLT)`.
+pub fn exclude_window_from_capture(hwnd: u64) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return false
+    }
+    if !is_window_valid(hwnd) {
+        return false
+    }
+    let own_pid = Win32Sys.get_current_process_id()
+    if own_pid == 0u32 || get_window_pid(hwnd) != own_pid {
+        return false
+    }
+    Win32Sys.set_window_display_affinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+}
+
+/// Returns the combined multi-monitor virtual desktop bounding rectangle in physical pixels
+/// (`SM_XVIRTUALSCREEN..SM_CYVIRTUALSCREEN`), falling back to the primary monitor's bounds
+/// whenever `GetSystemMetrics` reports non-positive dimensions.
+pub fn get_virtual_screen_rect() -> WinRect needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return WinRect {}
+    }
+    let x = Win32Sys.get_system_metrics(SM_XVIRTUALSCREEN)
+    let y = Win32Sys.get_system_metrics(SM_YVIRTUALSCREEN)
+    let w = Win32Sys.get_system_metrics(SM_CXVIRTUALSCREEN)
+    let h = Win32Sys.get_system_metrics(SM_CYVIRTUALSCREEN)
+    if w > 0i32 && h > 0i32 {
+        return virtual_screen_rect_from_metrics(x, y, w, h, .None)
+    }
+    let mons = list_monitors()
+    let fallback: Option<WinRect> = if !mons.is_empty() {
+        .Some(zone_rect_to_win_rect(mons[0u64].full_bounds))
+    } else {
+        .None
+    }
+    virtual_screen_rect_from_metrics(x, y, w, h, fallback)
+}

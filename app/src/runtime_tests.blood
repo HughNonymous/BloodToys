@@ -594,7 +594,7 @@ test "Resizer atomic CREATE_NEW publish retries safely and cancel captures summa
     let err_tries: u64 = 0u64
     let failed = publish_resized_file_with("C:\\Pics", "out.png", "C:\\Pics\\src.png", |_cand| {
         err_tries += 1u64
-        .IoError(5u32)
+        .IoError("access denied (Win32 error 5)")
     })
     assert failed is .None
     assert err_tries == 1u64

@@ -29,10 +29,23 @@ test "repr(C) Win32 structs match Win64 x86_64 SDK sizes and alignments" {
     assert std.mem.size_of<ByHandleFileInformation>() == 52u64
     assert std.mem.align_of<ByHandleFileInformation>() == 4u64
 
+    assert std.mem.size_of<FileDispositionInfo>() == 1u64
+    assert std.mem.align_of<FileDispositionInfo>() == 1u64
+
     // Win64 HKEY_CURRENT_USER sign-extension and non-colliding WM_APP_WINEVENT constants.
     assert HKEY_CURRENT_USER == 0xFFFF_FFFF_8000_0001u64
     assert WM_APP_WINEVENT == 0x8041u32
     assert WM_APP_WINEVENT != (WM_APP + 1u32)
+    assert (DELETE_ACCESS | SYNCHRONIZE_ACCESS) == 0x0011_0000u32
+    assert (GENERIC_WRITE | DELETE_ACCESS) == 0x4001_0000u32
+    assert FILE_RENAME_INFO_CLASS == 3u32
+    assert FILE_DISPOSITION_INFO_CLASS == 4u32
+    assert ERROR_HOTKEY_NOT_REGISTERED == 1419u32
+    assert WDA_EXCLUDEFROMCAPTURE == 0x0000_0011u32
+    assert SM_XVIRTUALSCREEN == 76i32
+    assert SM_YVIRTUALSCREEN == 77i32
+    assert SM_CXVIRTUALSCREEN == 78i32
+    assert SM_CYVIRTUALSCREEN == 79i32
 
     assert std.mem.size_of<AccentPolicy>() == 16u64
     assert std.mem.align_of<AccentPolicy>() == 4u64
@@ -563,12 +576,18 @@ test "execute_rename_plan swaps cycles safely, blocks overwrites, and rolls back
             std.sys.Fs.write(orig_src, [1u8, 2u8, 3u8])?
             let captured_id = query_file_identity(orig_src)
             assert captured_id.is_some()
-            assert move_no_replace(orig_src, moved_dst).is_none()
+            if captured_id is .Some(cid) {
+                assert rename_verified_handle(orig_src, moved_dst, cid).is_ok()
+            }
             // Simulate external replacement with a brand-new file at `moved_dst`.
             let replacement_src = "${dir}\\replacement.txt"
             std.sys.Fs.write(replacement_src, [9u8, 9u8, 9u8])?
+            let repl_id = query_file_identity(replacement_src)
+            assert repl_id.is_some()
             std.sys.Fs.remove(moved_dst)?
-            assert move_no_replace(replacement_src, moved_dst).is_none()
+            if repl_id is .Some(rid) {
+                assert rename_verified_handle(replacement_src, moved_dst, rid).is_ok()
+            }
             let replaced_id = query_file_identity(moved_dst)
             assert replaced_id.is_some()
             if captured_id != replaced_id {
@@ -1515,6 +1534,7 @@ priv struct MockHotkeyState {
     tid: u32 = 42u32
     valid_owner_hwnd: u64 = 0x1234u64
     fail_unreg_id: i32 = HOTKEY_ID_LAUNCHER
+    unreg_err_code: u32 = 5u32
     reg_calls: u64 = 0u64
     unreg_calls: u64 = 0u64
 }
@@ -1540,7 +1560,9 @@ priv layer MockHotkeyOps(box_id: u64): HotkeyOps {
             id != st.fail_unreg_id
         })
     }
-    fn last_error() -> u32 { 0u32 }
+    fn last_error() -> u32 {
+        std.hot.with_box<MockHotkeyState, u32>(box_id, |st| st.unreg_err_code)
+    }
 }
 
 test "mocked hooks and hotkeys: ring queue FIFO, single destroy epoch, zero-HWND refusal, and guard recovery" {
@@ -1626,12 +1648,13 @@ test "mocked hooks and hotkeys: ring queue FIFO, single destroy epoch, zero-HWND
         assert !fresh.is_active()
     }
 
-    // 2. GlobalHotkeyRegistry zero-HWND refusal, wrong-thread refusal & failed UnregisterHotKey retention.
+    // 2. GlobalHotkeyRegistry confirmed vs unresolved_removals, retry_unresolved_removals, and module filtering.
     let k_box = std.hot.box_new<MockHotkeyState>(MockHotkeyState {})
     defer std.hot.box_drop<MockHotkeyState>(k_box)
-    let zero_reg = GlobalHotkeyRegistry { owner_hwnd: 0u64, owner_thread_id: 42u32, active_ids: [] }
-    let reg = GlobalHotkeyRegistry { owner_hwnd: 0x1234u64, owner_thread_id: 42u32, active_ids: [] }
-    let binding = bloodtoys.utilities.HotkeyConfig.for_preset(.SafeTest).launcher
+    let zero_reg = GlobalHotkeyRegistry { owner_hwnd: 0u64, owner_thread_id: 42u32 }
+    let reg = GlobalHotkeyRegistry { owner_hwnd: 0x1234u64, owner_thread_id: 42u32 }
+    let safe_cfg = bloodtoys.utilities.HotkeyConfig.for_preset(.SafeTest)
+    let binding = safe_cfg.launcher
     provide { HotkeyOps = MockHotkeyOps(k_box) } {
         // Zero owner HWND MUST be refused with ERROR_INVALID_WINDOW_HANDLE and zero OS calls!
         assert hotkey_register_with_ops(mut zero_reg, HOTKEY_ID_LAUNCHER, binding)
@@ -1640,30 +1663,72 @@ test "mocked hooks and hotkeys: ring queue FIFO, single destroy epoch, zero-HWND
 
         assert hotkey_register_with_ops(mut reg, HOTKEY_ID_LAUNCHER, binding) == .Registered
         assert reg.is_registered(HOTKEY_ID_LAUNCHER)
+        assert is_hotkey_confirmed(reg, HOTKEY_ID_LAUNCHER, 0x1234u64, binding.modifiers, binding.vk)
+        assert !is_hotkey_confirmed(reg, HOTKEY_ID_LAUNCHER, 0u64, binding.modifiers, binding.vk)
 
-        // Wrong thread refuses register, unregister, and unregister_all!
+        // Wrong thread refuses register, unregister, retry, and unregister_all!
         std.hot.with_box_mut<MockHotkeyState, ()>(k_box, |mut st| { st.tid = 99u32 })
         assert hotkey_register_with_ops(mut reg, HOTKEY_ID_HUB, binding) == .Failed(ERROR_INVALID_THREAD_ID)
         assert !hotkey_unregister_with_ops(mut reg, HOTKEY_ID_LAUNCHER)
         assert hotkey_unregister_all_with_ops(mut reg) == 0u64
         assert reg.is_registered(HOTKEY_ID_LAUNCHER)
 
-        // Owner thread: UnregisterHotKey fails -> ID is RETAINED and re-registering it is REFUSED!
+        // Owner thread: UnregisterHotKey fails (error 5) -> moved OUT of confirmed INTO unresolved_removals!
         std.hot.with_box_mut<MockHotkeyState, ()>(k_box, |mut st| { st.tid = 42u32 })
         assert !hotkey_unregister_with_ops(mut reg, HOTKEY_ID_LAUNCHER)
-        assert reg.is_registered(HOTKEY_ID_LAUNCHER)
+        assert !reg.is_registered(HOTKEY_ID_LAUNCHER)
+        assert !is_hotkey_confirmed(reg, HOTKEY_ID_LAUNCHER, 0x1234u64, binding.modifiers, binding.vk)
+        assert reg.confirmed_count() == 0u64
+        assert reg.unresolved_removal_count() == 1u64
+        assert reg.unresolved_removals_view()[0u64].last_error == 5u32
+        assert reg.active_count() == 1u64
+
+        // Re-registering the stuck ID is refused, while OTHER enabled shortcuts still bind cleanly!
         let regs_before = std.hot.with_box<MockHotkeyState, u64>(k_box, |st| st.reg_calls)
         assert hotkey_register_with_ops(mut reg, HOTKEY_ID_LAUNCHER, binding) == .AlreadyRegistered
         assert std.hot.with_box<MockHotkeyState, u64>(k_box, |st| st.reg_calls) == regs_before
-        assert hotkey_unregister_all_with_ops(mut reg) == 0u64
-        assert reg.is_registered(HOTKEY_ID_LAUNCHER)
 
-        // Once UnregisterHotKey succeeds, removal succeeds and re-registration works again!
-        std.hot.with_box_mut<MockHotkeyState, ()>(k_box, |mut st| { st.fail_unreg_id = 0i32 })
-        assert hotkey_unregister_all_with_ops(mut reg) == 1u64
-        assert reg.active_count() == 0u64
+        let mask = HotkeyModuleMask {
+            palette: true
+            zones: false
+            aot: true
+            color_picker: false
+            peek: false
+            awake: false
+        }
+        let enabled_res = register_enabled_hotkeys_with_ops(mut reg, 0x1234u64, safe_cfg, true, mask)
+        assert enabled_res.len() == 4u64
+        assert is_emergency_exit_confirmed(
+            reg,
+            0x1234u64,
+            safe_cfg.emergency_exit.modifiers,
+            safe_cfg.emergency_exit.vk,
+        )
+        assert is_hotkey_confirmed(reg, HOTKEY_ID_HUB, 0x1234u64, safe_cfg.hub.modifiers, safe_cfg.hub.vk)
+        assert is_hotkey_confirmed(
+            reg,
+            HOTKEY_ID_ALWAYS_ON_TOP,
+            0x1234u64,
+            safe_cfg.always_on_top.modifiers,
+            safe_cfg.always_on_top.vk,
+        )
+        assert !reg.is_registered(HOTKEY_ID_PEEK)
+        assert !reg.is_registered(HOTKEY_ID_SNAP_LEFT)
+
+        // ERROR_HOTKEY_NOT_REGISTERED (1419) clears stuck unresolved removal on retry!
+        std.hot.with_box_mut<MockHotkeyState, ()>(k_box, |mut st| {
+            st.unreg_err_code = ERROR_HOTKEY_NOT_REGISTERED
+        })
+        assert retry_unresolved_removals_with_ops(mut reg).1 == 0u32
+        assert reg.unresolved_removal_count() == 0u64
         assert hotkey_register_with_ops(mut reg, HOTKEY_ID_LAUNCHER, binding) == .Registered
-        assert hotkey_unregister_all_with_ops(mut reg) == 1u64
+
+        std.hot.with_box_mut<MockHotkeyState, ()>(k_box, |mut st| {
+            st.fail_unreg_id = 0i32
+            st.unreg_err_code = 0u32
+        })
+        assert hotkey_unregister_all_with_ops(mut reg) == 4u64
+        assert reg.active_count() == 0u64
     }
 }
 
@@ -1793,14 +1858,49 @@ priv layer MockRenameFsOps(box_id: u64): RenameFsOps {
             }
         })
     }
-    fn move_no_replace(from_path: str, _to_path: str) -> Option<str> {
-        std.hot.with_box_mut<MockRenameFsState, Option<str>>(box_id, |mut st| {
+    fn rename_verified_handle(
+        src_path: str,
+        _dst_path: str,
+        expected_id: WinFileIdentity,
+    ) -> Result<(), str> {
+        let actual_opt = std.hot.with_box<MockRenameFsState, Option<WinFileIdentity>>(box_id, |st| {
+            if src_path.ends_with("\\a.txt") {
+                if st.id_a_present {
+                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 })
+                } else {
+                    .None
+                }
+            } else if src_path.ends_with("\\b.txt") {
+                if st.id_b_present {
+                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 20u32 })
+                } else {
+                    .None
+                }
+            } else if src_path.ends_with("\\a_new.txt") {
+                if !st.id_a_moved_present {
+                    .None
+                } else if st.id_a_moved_matches {
+                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 })
+                } else {
+                    .Some(WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 99u32 })
+                }
+            } else {
+                .None
+            }
+        })
+        let .Some(actual) = actual_opt else {
+            return .Err("mock source missing")
+        }
+        if actual != expected_id {
+            return .Err("source file identity changed before rename")
+        }
+        std.hot.with_box_mut<MockRenameFsState, ()>(box_id, |mut st| {
             st.move_calls += 1u64
-            if from_path.ends_with("\\a_new.txt") {
+            if src_path.ends_with("\\a_new.txt") {
                 st.rollback_move_calls += 1u64
             }
-            .None
         })
+        .Ok(())
     }
 }
 
@@ -2379,13 +2479,14 @@ priv struct MockCreateNewState {
     fail_on_write_call: u64 = 0u64
     write_err: u32 = ERROR_WRITE_FAULT
     fail_flush: bool = false
+    fail_disposition: bool = false
     write_calls: u64 = 0u64
     flush_calls: u64 = 0u64
+    disp_calls: u64 = 0u64
     close_calls: u64 = 0u64
-    delete_calls: u64 = 0u64
     seq: u64 = 0u64
+    disp_seq: u64 = 0u64
     close_seq: u64 = 0u64
-    delete_seq: u64 = 0u64
     written_bytes: Vec<u8> = []
 }
 
@@ -2414,6 +2515,14 @@ priv layer MockCreateNewOps(box_id: u64): CreateNewFileOps {
             if st.fail_flush { .Err(ERROR_WRITE_FAULT) } else { .Ok(()) }
         })
     }
+    fn mark_delete_on_close(_handle: u64) -> Result<(), u32> {
+        std.hot.with_box_mut<MockCreateNewState, Result<(), u32>>(box_id, |mut st| {
+            st.disp_calls += 1u64
+            st.seq += 1u64
+            st.disp_seq = st.seq
+            if st.fail_disposition { .Err(5u32) } else { .Ok(()) }
+        })
+    }
     fn close(_handle: u64) -> Result<(), u32> {
         std.hot.with_box_mut<MockCreateNewState, Result<(), u32>>(box_id, |mut st| {
             st.close_calls += 1u64
@@ -2422,18 +2531,10 @@ priv layer MockCreateNewOps(box_id: u64): CreateNewFileOps {
             .Ok(())
         })
     }
-    fn delete_file(_path: str) -> bool {
-        std.hot.with_box_mut<MockCreateNewState, bool>(box_id, |mut st| {
-            st.delete_calls += 1u64
-            st.seq += 1u64
-            st.delete_seq = st.seq
-            true
-        })
-    }
 }
 
-test "mocked and live write_file_create_new: no-replace, partial-write loop, close-before-delete cleanup" {
-    // 1. Multi-chunk write loop completes cleanly with zero DeleteFileW calls.
+test "mocked and live write_file_create_new: no-replace, partial-write loop, FileDispositionInfo before CloseHandle" {
+    // 1. Multi-chunk write loop completes cleanly with zero FileDispositionInfo calls.
     let b_ok = std.hot.box_new<MockCreateNewState>(MockCreateNewState { max_bytes_per_write: 3u32 })
     defer std.hot.box_drop<MockCreateNewState>(b_ok)
     provide { CreateNewFileOps = MockCreateNewOps(b_ok) } {
@@ -2442,22 +2543,22 @@ test "mocked and live write_file_create_new: no-replace, partial-write loop, clo
     }
     let (wc, fc, cc, dc, bytes) =
         std.hot.with_box<MockCreateNewState, (u64, u64, u64, u64, Vec<u8>)>(b_ok, |st| {
-            (st.write_calls, st.flush_calls, st.close_calls, st.delete_calls, st.written_bytes.clone())
+            (st.write_calls, st.flush_calls, st.close_calls, st.disp_calls, st.written_bytes.clone())
         })
     assert wc == 3u64 && fc == 1u64 && cc == 1u64 && dc == 0u64
     assert bytes == [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
 
-    // 2. ERROR_FILE_EXISTS (80) and ERROR_ALREADY_EXISTS (183) map to .AlreadyExists with ZERO deletes.
+    // 2. ERROR_FILE_EXISTS (80) and ERROR_ALREADY_EXISTS (183) map to .AlreadyExists with ZERO disposition calls.
     for code in [ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS] {
         let b_ex = std.hot.box_new<MockCreateNewState>(MockCreateNewState { create_err: code })
         defer std.hot.box_drop<MockCreateNewState>(b_ex)
         provide { CreateNewFileOps = MockCreateNewOps(b_ex) } {
             assert write_file_create_new_with_ops("C:\\Temp\\dup.png", [9u8]) == .AlreadyExists
         }
-        assert std.hot.with_box<MockCreateNewState, u64>(b_ex, |st| st.delete_calls) == 0u64
+        assert std.hot.with_box<MockCreateNewState, u64>(b_ex, |st| st.disp_calls) == 0u64
     }
 
-    // 3. Mid-write failure closes handle STRICTLY BEFORE deleting partial file!
+    // 3. Mid-write failure marks FileDispositionInfo STRICTLY BEFORE CloseHandle!
     let b_mid = std.hot.box_new<MockCreateNewState>(MockCreateNewState {
         max_bytes_per_write: 2u32
         fail_on_write_call: 2u64
@@ -2465,23 +2566,36 @@ test "mocked and live write_file_create_new: no-replace, partial-write loop, clo
     })
     defer std.hot.box_drop<MockCreateNewState>(b_mid)
     provide { CreateNewFileOps = MockCreateNewOps(b_mid) } {
-        assert write_file_create_new_with_ops("C:\\Temp\\part.png", [1u8, 2u8, 3u8, 4u8]) == .IoError(112u32)
+        match write_file_create_new_with_ops("C:\\Temp\\part.png", [1u8, 2u8, 3u8, 4u8]) {
+            .IoError(msg) => assert msg.contains("112")
+            _ => assert false
+        }
     }
-    let (c_seq, d_seq, d_cnt) = std.hot.with_box<MockCreateNewState, (u64, u64, u64)>(b_mid, |st| {
-        (st.close_seq, st.delete_seq, st.delete_calls)
+    let (d_seq, c_seq, d_cnt) = std.hot.with_box<MockCreateNewState, (u64, u64, u64)>(b_mid, |st| {
+        (st.disp_seq, st.close_seq, st.disp_calls)
     })
-    assert d_cnt == 1u64 && c_seq == 1u64 && d_seq == 2u64
+    assert d_cnt == 1u64 && d_seq == 1u64 && c_seq == 2u64
 
-    // 4. Flush failure also closes strictly before deleting partial file.
-    let b_flush = std.hot.box_new<MockCreateNewState>(MockCreateNewState { fail_flush: true })
+    // 4. Flush failure with failing FileDispositionInfo includes explicit cleanup failure notice in IoError(msg)!
+    let b_flush = std.hot.box_new<MockCreateNewState>(MockCreateNewState {
+        fail_flush: true
+        fail_disposition: true
+    })
     defer std.hot.box_drop<MockCreateNewState>(b_flush)
     provide { CreateNewFileOps = MockCreateNewOps(b_flush) } {
-        assert write_file_create_new_with_ops("C:\\Temp\\flush.png", [5u8]) == .IoError(ERROR_WRITE_FAULT)
+        match write_file_create_new_with_ops("C:\\Temp\\flush.png", [5u8]) {
+            .IoError(msg) => {
+                assert msg.contains("FlushFileBuffers")
+                assert msg.contains("cleanup failed")
+                assert msg.contains("FileDispositionInfo")
+            }
+            _ => assert false
+        }
     }
-    let (fc_seq, fd_seq) = std.hot.with_box<MockCreateNewState, (u64, u64)>(b_flush, |st| {
-        (st.close_seq, st.delete_seq)
+    let (fd_seq, fc_seq) = std.hot.with_box<MockCreateNewState, (u64, u64)>(b_flush, |st| {
+        (st.disp_seq, st.close_seq)
     })
-    assert fc_seq == 1u64 && fd_seq == 2u64
+    assert fd_seq == 1u64 && fc_seq == 2u64
 
     // 5. Live TempDir check on Windows: creates atomically, refuses replace without clobbering.
     provide { std.sys.Host, Win32Sys } {
@@ -2686,4 +2800,119 @@ test "native dialog filter builder, multi-select UTF-16 parser, and Peek hotkey 
     // Empty buffer returns [].
     assert parse_ofn_multi_select_wide([]).is_empty()
     assert parse_ofn_multi_select_wide([0u16, 0u16]).is_empty()
+}
+
+test "pure Win32 Gate 3 helpers: FILE_RENAME_INFO layout, OLE STA HRESULTs, virtual screen, module mask, strict ID verification" {
+    // 1. FILE_RENAME_INFO exact Win64 byte layout: ReplaceIfExists=0 @ 0, RootDirectory=0 @ 8,
+    //    FileNameLength @ 16 (excluding NUL), UTF-16LE FileName @ 20, trailing NUL, total >= 24.
+    assert build_file_rename_info_bytes("").is_none()
+    let .Some(ri_bytes) = build_file_rename_info_bytes("C:\\a.txt") else {
+        assert false
+        return
+    }
+    assert ri_bytes.len() == 38u64 // 20 + 8*2 + 2
+    assert ri_bytes[0u64] == 0u8
+    assert std.bytes.load_u64_le(ri_bytes.view_of(), 0u64) == 0u64
+    assert std.bytes.load_u64_le(ri_bytes.view_of(), 8u64) == 0u64
+    assert std.bytes.load_u32_le(ri_bytes.view_of(), 16u64) == 16u32
+    assert std.bytes.load_u16_le(ri_bytes.view_of(), 20u64) == 67u16 // 'C'
+    assert std.bytes.load_u16_le(ri_bytes.view_of(), 22u64) == 58u16 // ':'
+    assert std.bytes.load_u16_le(ri_bytes.view_of(), 24u64) == 92u16 // '\\'
+    assert std.bytes.load_u16_le(ri_bytes.view_of(), 36u64) == 0u16
+    let .Some((ri_words, ri_total)) = build_file_rename_info_words("C:\\a.txt") else {
+        assert false
+        return
+    }
+    assert ri_total == 38u32
+    assert ri_words.len() == 5u64
+    assert ri_words[0u64] == 0u64
+    assert ri_words[1u64] == 0u64
+    assert (ri_words[2u64] & 0xFFFF_FFFFu64) == 16u64
+
+    // 2. Strict OLE STA HRESULT checks: only S_OK (0) and S_FALSE (1) pass; RPC_E_CHANGED_MODE and
+    //    all negative HRESULTs fail closed!
+    assert classify_ole_sta_init(HRESULT_S_OK).is_ok()
+    assert classify_ole_sta_init(HRESULT_S_FALSE).is_ok()
+    assert classify_ole_sta_init(HRESULT_RPC_E_CHANGED_MODE).is_err()
+    assert classify_ole_sta_init(0x8007_000Eu32).is_err()
+    assert classify_ole_sta_init(0x8000_4005u32).is_err()
+    assert classify_ole_sta_init(2u32).is_err()
+
+    // 3. Virtual screen metrics with negative secondary-monitor left origin & fallback on <= 0.
+    let multi = virtual_screen_rect_from_metrics(-1920i32, 0i32, 5760i32, 2160i32, .None)
+    assert multi == WinRect { left: -1920i32, top: 0i32, right: 3840i32, bottom: 2160i32 }
+    let prim = WinRect { left: 0i32, top: 0i32, right: 3840i32, bottom: 2160i32 }
+    assert virtual_screen_rect_from_metrics(0i32, 0i32, 0i32, 0i32, .Some(prim)) == prim
+    assert virtual_screen_rect_from_metrics(0i32, 0i32, -10i32, 1080i32, .Some(prim)) == prim
+
+    // 4. Module-filtered hotkeys: disabled modules never reserve global shortcuts while Hub & Emergency Exit stay active.
+    let std_hk = bloodtoys.utilities.HotkeyConfig.for_preset(.Standard)
+    let none_mask = HotkeyModuleMask {
+        palette: false
+        zones: false
+        aot: false
+        color_picker: false
+        peek: false
+        awake: false
+    }
+    let minimal_desired = collect_enabled_hotkeys(std_hk, false, none_mask)
+    assert minimal_desired.len() == 2u64
+    assert minimal_desired[0u64].id == HOTKEY_ID_HUB
+    assert minimal_desired[1u64].id == HOTKEY_ID_EMERGENCY_EXIT
+
+    // safe_test=true overrides Standard preset so Ctrl+Space / Alt+Space are never reserved in SafeTest.
+    let full_mask = HotkeyModuleMask.from_modules(bloodtoys.utilities.ModulesConfig {})
+    let safe_desired = collect_enabled_hotkeys(std_hk, true, full_mask)
+    assert safe_desired.len() == 12u64
+    for d in safe_desired {
+        assert d.binding.modifiers == bloodtoys.utilities.MOD_SAFE_TEST
+    }
+
+    // 5. Confirmed vs unresolved hotkey confirmation predicate.
+    let reg = GlobalHotkeyRegistry {
+        owner_hwnd: 0x5555u64
+        owner_thread_id: 1u32
+        confirmed: [
+            ConfirmedHotkey {
+                id: HOTKEY_ID_EMERGENCY_EXIT
+                hwnd: 0x5555u64
+                mods: 0x4007u32
+                vk: 0x08u32
+            },
+        ]
+        unresolved_removals: []
+    }
+    assert is_emergency_exit_confirmed(reg, 0x5555u64, 0x4007u32, 0x08u32)
+    assert !is_emergency_exit_confirmed(reg, 0u64, 0x4007u32, 0x08u32)
+    assert !is_emergency_exit_confirmed(reg, 0x6666u64, 0x4007u32, 0x08u32)
+    assert !is_emergency_exit_confirmed(reg, 0x5555u64, 0x4001u32, 0x08u32)
+    assert !is_emergency_exit_confirmed(reg, 0x5555u64, 0x4007u32, 0x09u32)
+    reg.unresolved_removals.push(UnresolvedRemoval {
+        id: HOTKEY_ID_EMERGENCY_EXIT
+        hwnd: 0x5555u64
+        last_error: 5u32
+    })
+    assert !is_emergency_exit_confirmed(reg, 0x5555u64, 0x4007u32, 0x08u32)
+    assert !reg.is_registered(HOTKEY_ID_EMERGENCY_EXIT)
+
+    // 6. build_verified_forward_steps MUST fail closed when ANY executable step lacks a concrete WinFileIdentity!
+    let id_a = WinFileIdentity { volume_serial: 1u32, file_index_high: 0u32, file_index_low: 10u32 }
+    let two_items: Vec<bloodtoys.utilities.RenameItemInput> = [
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\SafeDir", original_name: "a.txt" },
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\SafeDir", original_name: "b.txt" },
+    ]
+    let two_plan = bloodtoys.utilities.plan_batch(
+        two_items.view_of(),
+        bloodtoys.utilities.RenameOptions { search: ".txt", replace: "_v2.txt" },
+    )
+    assert build_verified_forward_steps(two_plan, [.Some(id_a), .None]).is_err()
+}
+
+test "PickerHandle polling distinguishes Selected, Cancelled, and Failed outcomes" {
+    let h_cancel = PickerHandle { box_id: 0u64, immediate: .Some(.Cancelled) }
+    assert poll_file_picker(h_cancel) == .Done(.Cancelled)
+    let h_sel = PickerHandle { box_id: 0u64, immediate: .Some(.Selected(["C:\\demo.png"])) }
+    assert poll_file_picker(h_sel) == .Done(.Selected(["C:\\demo.png"]))
+    let h_fail = PickerHandle { box_id: 0u64, immediate: .Some(.Failed("COM STA initialization failed")) }
+    assert poll_file_picker(h_fail) == .Done(.Failed("COM STA initialization failed"))
 }

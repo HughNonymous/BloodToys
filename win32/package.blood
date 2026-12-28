@@ -4,6 +4,7 @@ Package {
     version: "0.1.0"
     src: "src"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bloodtoys.taskbar", caps: [] },
         Dep { name: "bloodtoys.zones", caps: [] },
@@ -55,6 +56,8 @@ Package {
             "SendMessageTimeoutW",
             "GetCursorPos",
             "GetAsyncKeyState",
+            "GetSystemMetrics",
+            "SetWindowDisplayAffinity",
             "RegisterHotKey",
             "UnregisterHotKey",
             "SetWinEventHook",
@@ -94,21 +97,21 @@ Package {
             "CreateFileW",
             "WriteFile",
             "FlushFileBuffers",
-            "DeleteFileW",
             "GetFileInformationByHandle",
+            "SetFileInformationByHandle",
             "CloseHandle",
             "GetLocalTime",
             "GetSystemPowerStatus",
             "SetThreadExecutionState",
-            "MoveFileExW",
             "memmove",
             "GetOpenFileNameW",
+            "CommDlgExtendedError",
             "SHQueryUserNotificationState",
             "SHBrowseForFolderW",
             "SHGetPathFromIDListW",
             "ShellExecuteW",
-            "CoInitializeEx",
-            "CoUninitialize",
+            "OleInitialize",
+            "OleUninitialize",
             "CoTaskMemFree",
             "RegGetValueW",
         ]

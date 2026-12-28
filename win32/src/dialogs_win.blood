@@ -1,4 +1,5 @@
-/// Native Windows common file and folder picker dialogs (`GetOpenFileNameW`, `SHBrowseForFolderW`).
+/// Native Windows common file and folder picker dialogs (`GetOpenFileNameW`, `SHBrowseForFolderW`)
+/// with non-blocking dedicated COM STA worker thread spawning and strict `OleInitialize` HRESULT checks.
 namespace bloodtoys.win32
 
 /// Capacity (in UTF-16 code units) of `OPENFILENAMEW.lpstrFile` buffers (64 KiB, large enough
@@ -10,6 +11,78 @@ priv const BROWSE_DISPLAY_BUF_UNITS: u64 = 1024u64
 
 /// Capacity (in UTF-16 code units) of the `SHGetPathFromIDListW` output buffer.
 priv const BROWSE_PATH_BUF_UNITS: u64 = 32_768u64
+
+/// Native Windows file or folder dialog mode.
+@derive(Copy, Eq, Show)
+pub enum PickerKind {
+    SingleFile
+    MultiFiles
+    Folder
+}
+
+/// Named file dialog filter pair (`label` shown in dropdown, Win32 semicolon `pattern`).
+@derive(Eq, Show)
+pub struct FileFilter {
+    pub label: str = "All Files (*.*)"
+    pub pattern: str = "*.*"
+}
+
+/// Terminal result of a native Windows file or folder dialog.
+@derive(Eq, Show)
+pub enum PickerOutcome {
+    Selected(Vec<str>)
+    Cancelled
+    Failed(str)
+}
+
+/// Non-blocking poll result for an in-flight dedicated STA file/folder picker thread.
+@derive(Eq, Show)
+pub enum PickerPoll {
+    Pending
+    Done(PickerOutcome)
+}
+
+/// Handle to an in-flight or immediately-resolved dedicated STA picker operation.
+/// Non-linear so callers (such as UI runtimes) can store `Option<PickerHandle>` cleanly while
+/// `poll_file_picker` reaps the underlying OS thread and releases its shared slot on completion.
+@derive(Eq, Show)
+pub struct PickerHandle {
+    priv box_id: u64 = 0u64
+    priv immediate: Option<PickerOutcome> = .None
+}
+
+/// Owned request payload moved onto the dedicated STA picker worker thread.
+priv struct PickerRequest {
+    kind: PickerKind
+    owner_hwnd: u64
+    title: str
+    initial_dir: str
+    filter: FileFilter
+}
+
+/// Linear thread-handle wrapper stored inside a shared `std.hot` slot until `poll_file_picker`
+/// observes `is_finished() == true`, joins the OS thread, and retires the slot.
+priv linear struct PickerSlot {
+    thread: std.sys.Thread<PickerOutcome>
+}
+
+/// Validates the raw Win32 `HRESULT` returned by `OleInitialize(NULL)` for a COM STA dialog call.
+/// Only `S_OK` (`0`) and `S_FALSE` (`1`) confirm STA initialization and require `OleUninitialize()`.
+/// `RPC_E_CHANGED_MODE` (`0x8001_0106`) or any negative HRESULT (`(hr & 0x8000_0000) != 0`) fails
+/// closed so `SHBrowseForFolderW` / COM dialogs are NEVER invoked on an MTA or uninitialized thread.
+priv fn classify_ole_sta_init(hr: u32) -> Result<(), str> {
+    if hr == HRESULT_S_OK || hr == HRESULT_S_FALSE {
+        .Ok(())
+    } else if hr == HRESULT_RPC_E_CHANGED_MODE {
+        .Err("COM STA initialization failed (RPC_E_CHANGED_MODE)")
+    } else if (hr & 0x8000_0000u32) != 0u32 {
+        let hex = std.text.fmt_hex_u64_upper(hr.to_u64(), 8u64)
+        .Err("COM STA initialization failed (HRESULT 0x${hex})")
+    } else {
+        let hex = std.text.fmt_hex_u64_upper(hr.to_u64(), 8u64)
+        .Err("COM STA initialization failed (unexpected HRESULT 0x${hex})")
+    }
+}
 
 /// Strips embedded NUL bytes from a caller-provided dialog label/pattern/title string so
 /// malformed input cannot truncate a double-NUL Win32 filter list prematurely.
@@ -152,34 +225,34 @@ priv fn sanitize_dialog_owner_hwnd(owner_hwnd: u64) -> u64 needs { Win32Sys } {
     }
 }
 
-/// Opens a native Windows single-file selection dialog (`GetOpenFileNameW` with
-/// `OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR`), returning `.None` if cancelled or
-/// unavailable.
-pub fn pick_single_file_dialog(
+/// Runs `GetOpenFileNameW` (single-file or multi-file) on an already-initialized COM STA thread,
+/// distinguishing `.Selected`, `.Cancelled` (`CommDlgExtendedError() == 0`), and `.Failed(msg)`.
+priv fn run_open_file_dialog_outcome(
+    multi: bool,
     owner_hwnd: u64,
     title: str,
-    filter_label: str,
-    filter_pattern: str,
-) -> Option<str> needs { Win32Sys } {
+    initial_dir: str,
+    filter: FileFilter,
+) -> PickerOutcome needs { Win32Sys } {
     if !(std.os.target() is .Windows) {
-        return .None
+        return .Failed("File dialog is only available on Windows")
     }
     let heap = Win32Sys.get_process_heap()
     if heap == 0u64 {
-        return .None
+        return .Failed("Could not acquire Windows process heap")
     }
 
     let file_raw = alloc_wide_heap_zeroed(heap, OFN_FILE_BUF_UNITS)
     if file_raw == 0u64 {
-        return .None
+        return .Failed("Could not allocate file dialog buffer")
     }
     defer { let _ = Win32Sys.heap_free(heap, 0u32, file_raw) }
 
-    let filter_w = build_ofn_filter_wide(filter_label, filter_pattern)
+    let filter_w = build_ofn_filter_wide(filter.label, filter.pattern)
     defer keep_buf(filter_w)
     let filter_raw = alloc_wide_heap_copy(heap, filter_w.view_of())
     if filter_raw == 0u64 {
-        return .None
+        return .Failed("Could not allocate file dialog filter buffer")
     }
     defer { let _ = Win32Sys.heap_free(heap, 0u32, filter_raw) }
 
@@ -197,132 +270,86 @@ pub fn pick_single_file_dialog(
         }
     }
 
-    let ofn = OpenFileNameW {
-        l_struct_size: 152u32
-        hwnd_owner: sanitize_dialog_owner_hwnd(owner_hwnd)
-        lpstr_filter: filter_raw
-        n_filter_index: 1u32
-        lpstr_file: file_raw
-        n_max_file: OFN_FILE_BUF_UNITS.to_u32()
-        lpstr_title: title_raw
-        flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
-    }
-    if Win32Sys.get_open_file_name_w(mut ofn) == 0 {
-        return .None
-    }
-
-    let out_wide = read_wide_heap_buf(file_raw, OFN_FILE_BUF_UNITS)
-    defer keep_buf(out_wide)
-    let selected = from_wide_nul(out_wide.view_of())
-    if selected.is_empty() {
-        .None
-    } else {
-        .Some(move selected)
-    }
-}
-
-/// Opens a native Windows multi-file selection dialog (`GetOpenFileNameW` with
-/// `OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR`),
-/// returning an empty `Vec` if cancelled or unavailable.
-pub fn pick_multi_files_dialog(
-    owner_hwnd: u64,
-    title: str,
-    filter_label: str,
-    filter_pattern: str,
-) -> Vec<str> needs { Win32Sys } {
-    if !(std.os.target() is .Windows) {
-        return []
-    }
-    let heap = Win32Sys.get_process_heap()
-    if heap == 0u64 {
-        return []
-    }
-
-    let file_raw = alloc_wide_heap_zeroed(heap, OFN_FILE_BUF_UNITS)
-    if file_raw == 0u64 {
-        return []
-    }
-    defer { let _ = Win32Sys.heap_free(heap, 0u32, file_raw) }
-
-    let filter_w = build_ofn_filter_wide(filter_label, filter_pattern)
-    defer keep_buf(filter_w)
-    let filter_raw = alloc_wide_heap_copy(heap, filter_w.view_of())
-    if filter_raw == 0u64 {
-        return []
-    }
-    defer { let _ = Win32Sys.heap_free(heap, 0u32, filter_raw) }
-
-    let title_clean = strip_embedded_nuls(title)
-    let title_raw: u64 = if !title_clean.is_empty() {
-        let title_w = to_wide_nul(title_clean)
-        defer keep_buf(title_w)
-        alloc_wide_heap_copy(heap, title_w.view_of())
+    let init_clean = strip_embedded_nuls(initial_dir).trim()
+    let init_raw: u64 = if !init_clean.is_empty() {
+        let init_w = to_wide_nul(init_clean)
+        defer keep_buf(init_w)
+        alloc_wide_heap_copy(heap, init_w.view_of())
     } else {
         0u64
     }
     defer {
-        if title_raw != 0u64 {
-            let _ = Win32Sys.heap_free(heap, 0u32, title_raw)
+        if init_raw != 0u64 {
+            let _ = Win32Sys.heap_free(heap, 0u32, init_raw)
         }
     }
 
-    let ofn = OpenFileNameW {
-        l_struct_size: 152u32
-        hwnd_owner: sanitize_dialog_owner_hwnd(owner_hwnd)
-        lpstr_filter: filter_raw
-        n_filter_index: 1u32
-        lpstr_file: file_raw
-        n_max_file: OFN_FILE_BUF_UNITS.to_u32()
-        lpstr_title: title_raw
-        flags: OFN_ALLOWMULTISELECT
+    let flags = if multi {
+        OFN_ALLOWMULTISELECT
             | OFN_EXPLORER
             | OFN_FILEMUSTEXIST
             | OFN_PATHMUSTEXIST
             | OFN_NOCHANGEDIR
+    } else {
+        OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    }
+
+    let ofn = OpenFileNameW {
+        l_struct_size: 152u32
+        hwnd_owner: sanitize_dialog_owner_hwnd(owner_hwnd)
+        lpstr_filter: filter_raw
+        n_filter_index: 1u32
+        lpstr_file: file_raw
+        n_max_file: OFN_FILE_BUF_UNITS.to_u32()
+        lpstr_initial_dir: init_raw
+        lpstr_title: title_raw
+        flags
     }
     if Win32Sys.get_open_file_name_w(mut ofn) == 0 {
-        return []
+        let cd_err = Win32Sys.comm_dlg_extended_error()
+        if cd_err == 0u32 {
+            return .Cancelled
+        }
+        let hex = std.text.fmt_hex_u64_upper(cd_err.to_u64(), 4u64)
+        return .Failed("GetOpenFileNameW failed (CommDlg error 0x${hex})")
     }
 
     let out_wide = read_wide_heap_buf(file_raw, OFN_FILE_BUF_UNITS)
     defer keep_buf(out_wide)
-    parse_ofn_multi_select_wide(out_wide.view_of())
+    if multi {
+        let paths = parse_ofn_multi_select_wide(out_wide.view_of())
+        if paths.is_empty() {
+            .Cancelled
+        } else {
+            .Selected(move paths)
+        }
+    } else {
+        let selected = from_wide_nul(out_wide.view_of())
+        if selected.is_empty() {
+            .Cancelled
+        } else {
+            .Selected([move selected])
+        }
+    }
 }
 
-/// Opens a native Windows folder selection dialog (`SHBrowseForFolderW` with
-/// `BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE` -> `SHGetPathFromIDListW`, releasing the returned
-/// `PIDLIST_ABSOLUTE` via `defer CoTaskMemFree`), returning `.None` if cancelled or unavailable.
-pub fn pick_folder_dialog(owner_hwnd: u64, title: str) -> Option<str> needs { Win32Sys } {
+/// Runs `SHBrowseForFolderW` on an already-initialized COM STA thread, releasing any returned
+/// `PIDLIST_ABSOLUTE` via `defer CoTaskMemFree`.
+priv fn run_folder_dialog_outcome(
+    owner_hwnd: u64,
+    title: str,
+) -> PickerOutcome needs { Win32Sys } {
     if !(std.os.target() is .Windows) {
-        return .None
+        return .Failed("Folder dialog is only available on Windows")
     }
     let heap = Win32Sys.get_process_heap()
     if heap == 0u64 {
-        return .None
-    }
-
-    // `BIF_NEWDIALOGSTYLE` requires COM STA initialization on the calling thread.
-    let com_hr = Win32Sys.co_initialize_ex(
-        0u64,
-        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
-    )
-    let com_needs_uninit = com_hr == 0i32 || com_hr == 1i32
-    defer {
-        if com_needs_uninit {
-            Win32Sys.co_uninitialize()
-        }
-    }
-    let browse_flags = if com_needs_uninit {
-        BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
-    } else if com_hr == RPC_E_CHANGED_MODE {
-        BIF_RETURNONLYFSDIRS
-    } else {
-        BIF_RETURNONLYFSDIRS
+        return .Failed("Could not acquire Windows process heap")
     }
 
     let display_raw = alloc_wide_heap_zeroed(heap, BROWSE_DISPLAY_BUF_UNITS)
     if display_raw == 0u64 {
-        return .None
+        return .Failed("Could not allocate folder dialog display buffer")
     }
     defer { let _ = Win32Sys.heap_free(heap, 0u32, display_raw) }
 
@@ -344,11 +371,11 @@ pub fn pick_folder_dialog(owner_hwnd: u64, title: str) -> Option<str> needs { Wi
         hwnd_owner: sanitize_dialog_owner_hwnd(owner_hwnd)
         psz_display_name: display_raw
         lpsz_title: title_raw
-        ul_flags: browse_flags
+        ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
     }
     let pidl = Win32Sys.sh_browse_for_folder_w(mut bi)
     if pidl == 0u64 {
-        return .None
+        return .Cancelled
     }
     defer { Win32Sys.co_task_mem_free(pidl) }
 
@@ -358,12 +385,189 @@ pub fn pick_folder_dialog(owner_hwnd: u64, title: str) -> Option<str> needs { Wi
     }
     defer keep_buf(path_buf)
     if Win32Sys.sh_get_path_from_id_list_w(pidl, mut path_buf) == 0 {
-        return .None
+        return .Failed("SHGetPathFromIDListW could not resolve selected folder path")
     }
     let folder = from_wide_nul(path_buf.view_of())
     if folder.is_empty() {
-        .None
+        .Cancelled
     } else {
-        .Some(move folder)
+        .Selected([move folder])
+    }
+}
+
+/// Runs a requested dialog inside a dedicated STA thread after strictly verifying `OleInitialize(0)`
+/// returned `S_OK` (`0`) or `S_FALSE` (`1`). Refuses to invoke COM dialogs on `RPC_E_CHANGED_MODE`
+/// or any negative HRESULT.
+priv fn run_sta_picker_on_worker(move req: PickerRequest) -> PickerOutcome needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .Failed("File picker is only available on Windows")
+    }
+    let hr = Win32Sys.ole_initialize(0u64)
+    if classify_ole_sta_init(hr) is .Err(msg) {
+        return .Failed(move msg)
+    }
+    defer { Win32Sys.ole_uninitialize() }
+
+    match req.kind {
+        .SingleFile => run_open_file_dialog_outcome(
+            false,
+            req.owner_hwnd,
+            req.title,
+            req.initial_dir,
+            req.filter,
+        )
+        .MultiFiles => run_open_file_dialog_outcome(
+            true,
+            req.owner_hwnd,
+            req.title,
+            req.initial_dir,
+            req.filter,
+        )
+        .Folder => run_folder_dialog_outcome(req.owner_hwnd, req.title)
+    }
+}
+
+/// Spawns a non-blocking dedicated COM STA OS thread (`OleInitialize(0)` -> `GetOpenFileNameW` /
+/// `SHBrowseForFolderW` -> `defer OleUninitialize()`) with an explicit `FileFilter` so UI ticks,
+/// Emergency Exit hotkeys, and Awake expiry keep running uninterrupted.
+pub fn spawn_file_picker_filtered(
+    kind: PickerKind,
+    owner_hwnd: u64,
+    title: str,
+    initial_dir: str,
+    filter: FileFilter,
+) -> PickerHandle needs { std.sys.Threads, Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return PickerHandle {
+            box_id: 0u64
+            immediate: .Some(.Failed("File picker is only available on Windows"))
+        }
+    }
+    let req = PickerRequest {
+        kind
+        owner_hwnd
+        title: title.clone()
+        initial_dir: initial_dir.clone()
+        filter: filter.clone()
+    }
+    let opts = std.sys.Thread.Options { name: .Some("bloodtoys-sta-picker") }
+    let spawned = std.sys.Thread.spawn<PickerRequest, PickerOutcome>(
+        move req,
+        opts,
+        { move r => run_sta_picker_on_worker(move r) },
+    )
+    match move spawned {
+        .Ok(thread) => {
+            let key = std.hot.box_key<PickerSlot>()
+            match std.hot.try_box_new_shared_with_key<PickerSlot>(
+                PickerSlot { thread: move thread },
+                key,
+            ) {
+                .Ok(box_id) => PickerHandle { box_id, immediate: .None }
+                .Err(slot) => {
+                    let PickerSlot { thread: th } = move slot
+                    let outcome = std.sys.Thread.join<PickerOutcome>(move th)
+                    PickerHandle { box_id: 0u64, immediate: .Some(move outcome) }
+                }
+            }
+        }
+        .Err(err) => {
+            PickerHandle {
+                box_id: 0u64
+                immediate: .Some(.Failed("Failed to spawn STA picker thread (${err.error.kind})"))
+            }
+        }
+    }
+}
+
+/// Spawns a non-blocking dedicated COM STA OS thread for `kind` (`SingleFile`, `MultiFiles`, or
+/// `Folder`) using the default `"All Files (*.*)"` filter. Poll with `poll_file_picker`.
+pub fn spawn_file_picker(
+    kind: PickerKind,
+    owner_hwnd: u64,
+    title: str,
+    initial_dir: str,
+) -> PickerHandle needs { std.sys.Threads, Win32Sys } {
+    spawn_file_picker_filtered(kind, owner_hwnd, title, initial_dir, FileFilter {})
+}
+
+/// Non-blockingly polls an in-flight `PickerHandle`.
+/// Returns `PickerPoll.Pending` while the dedicated STA picker thread is still open, or
+/// `PickerPoll.Done(outcome)` once finished (reaping the OS thread handle and retiring the slot).
+pub fn poll_file_picker(handle: PickerHandle) -> PickerPoll {
+    if handle.immediate is .Some(outcome) {
+        return .Done(outcome.clone())
+    }
+    if handle.box_id == 0u64 {
+        return .Done(.Failed("Invalid picker handle"))
+    }
+    let key = std.hot.box_key<PickerSlot>()
+    match std.hot.try_box_lease<PickerSlot>(handle.box_id, key) {
+        .Claimed { value: (lease, slot) } => {
+            if !slot.thread.is_finished() {
+                std.hot.box_restore<PickerSlot>(move lease, move slot)
+                return .Pending
+            }
+            let PickerSlot { thread } = move slot
+            let outcome = std.sys.Thread.join<PickerOutcome>(move thread)
+            std.hot.box_retire<PickerSlot>(move lease)
+            .Done(move outcome)
+        }
+        .Busy => .Pending
+        .Invalid => .Done(.Failed("File picker handle already completed or invalid"))
+    }
+}
+
+/// Synchronous wrapper opening a native Windows single-file selection dialog (`GetOpenFileNameW`).
+/// Prefer `spawn_file_picker` + `poll_file_picker` on interactive UI threads.
+pub fn pick_single_file_dialog(
+    owner_hwnd: u64,
+    title: str,
+    filter_label: str,
+    filter_pattern: str,
+) -> Option<str> needs { Win32Sys } {
+    let filter = FileFilter { label: filter_label.clone(), pattern: filter_pattern.clone() }
+    match run_open_file_dialog_outcome(false, owner_hwnd, title, "", filter) {
+        .Selected(paths) => {
+            if paths.is_empty() { .None } else { .Some(paths[0u64].clone()) }
+        }
+        .Cancelled | .Failed(_) => .None
+    }
+}
+
+/// Synchronous wrapper opening a native Windows multi-file selection dialog (`GetOpenFileNameW`).
+/// Prefer `spawn_file_picker_filtered` + `poll_file_picker` on interactive UI threads.
+pub fn pick_multi_files_dialog(
+    owner_hwnd: u64,
+    title: str,
+    filter_label: str,
+    filter_pattern: str,
+) -> Vec<str> needs { Win32Sys } {
+    let filter = FileFilter { label: filter_label.clone(), pattern: filter_pattern.clone() }
+    match run_open_file_dialog_outcome(true, owner_hwnd, title, "", filter) {
+        .Selected(paths) => move paths
+        .Cancelled | .Failed(_) => []
+    }
+}
+
+/// Synchronous wrapper opening a native Windows folder selection dialog (`SHBrowseForFolderW`)
+/// with strict `OleInitialize(0)` STA validation (refuses `RPC_E_CHANGED_MODE` or any negative
+/// HRESULT instead of calling `SHBrowseForFolderW` on MTA).
+/// Prefer `spawn_file_picker(.Folder, ...)` + `poll_file_picker` on interactive UI threads.
+pub fn pick_folder_dialog(owner_hwnd: u64, title: str) -> Option<str> needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    let hr = Win32Sys.ole_initialize(0u64)
+    if classify_ole_sta_init(hr) is .Err(_) {
+        return .None
+    }
+    defer { Win32Sys.ole_uninitialize() }
+
+    match run_folder_dialog_outcome(owner_hwnd, title) {
+        .Selected(paths) => {
+            if paths.is_empty() { .None } else { .Some(paths[0u64].clone()) }
+        }
+        .Cancelled | .Failed(_) => .None
     }
 }

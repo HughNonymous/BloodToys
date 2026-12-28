@@ -43,8 +43,8 @@ pub struct UndoStepWithId {
     pub expected_id: WinFileIdentity
 }
 
-/// One forward PowerRename step paired with an optional preview-time NTFS file identity
-/// verified before `MoveFileExW(..., 0)`.
+/// One forward PowerRename step paired with its preview-time NTFS file identity
+/// verified on the same open handle via `SetFileInformationByHandle(FileRenameInfo)`.
 @derive(Eq, Show)
 pub struct ForwardStepWithExpectedId {
     pub step: bloodtoys.utilities.RenameStep
@@ -52,11 +52,11 @@ pub struct ForwardStepWithExpectedId {
 }
 
 /// Outcome of an atomic no-replace file publish (`write_file_create_new`).
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum WriteNewOutcome {
     Written
     AlreadyExists
-    IoError(u32)
+    IoError(str)
 }
 
 /// Execution report returned by `execute_rename_plan`, `execute_rename_plan_verified`,
@@ -126,13 +126,56 @@ priv layer LiveHotkeyOps: HotkeyOps needs { Win32Sys } {
     }
 }
 
-/// Safe `RegisterHotKey` / `UnregisterHotKey` registry tracking `owner_hwnd`, `owner_thread_id`,
-/// and all active IDs (refusing `owner_hwnd == 0` thread-queue registration and retaining any ID
-/// whose `UnregisterHotKey` fails so re-registration is refused until removed).
+/// One OS-confirmed global hotkey registration bound to a verified non-zero `hwnd`.
+@derive(Copy, Eq, Show)
+pub struct ConfirmedHotkey {
+    pub id: i32
+    pub hwnd: u64
+    pub mods: u32
+    pub vk: u32
+}
+
+/// One hotkey whose `UnregisterHotKey` failed and must be retried before that ID can be reused.
+@derive(Copy, Eq, Show)
+pub struct UnresolvedRemoval {
+    pub id: i32
+    pub hwnd: u64
+    pub last_error: u32
+}
+
+/// Module enable mask controlling which global shortcuts are registered.
+/// `HOTKEY_ID_EMERGENCY_EXIT` and `HOTKEY_ID_HUB` stay active regardless of module toggles.
+@derive(Copy, Eq, Show)
+pub struct HotkeyModuleMask {
+    pub palette: bool = true
+    pub zones: bool = true
+    pub aot: bool = true
+    pub color_picker: bool = true
+    pub peek: bool = true
+    pub awake: bool = true
+}
+
+/// Builds a `HotkeyModuleMask` from `bloodtoys.utilities.ModulesConfig`.
+pub fn HotkeyModuleMask.from_modules(m: bloodtoys.utilities.ModulesConfig) -> HotkeyModuleMask {
+    HotkeyModuleMask {
+        palette: m.launcher
+        zones: m.zones
+        aot: m.always_on_top
+        color_picker: m.color_picker
+        peek: m.peek
+        awake: m.awake
+    }
+}
+
+/// Safe `RegisterHotKey` / `UnregisterHotKey` registry strictly separating OS-confirmed bindings
+/// (`confirmed`) from failed teardowns (`unresolved_removals`).
+/// Refuses `owner_hwnd == 0` thread-queue registration, captures `GetLastError()` whenever
+/// `UnregisterHotKey` fails, and never reports an unresolved removal as confirmed.
 pub struct GlobalHotkeyRegistry {
     priv owner_hwnd: u64 = 0u64
     priv owner_thread_id: u32 = 0u32
-    priv active_ids: Vec<i32> = []
+    priv confirmed: Vec<ConfirmedHotkey> = []
+    priv unresolved_removals: Vec<UnresolvedRemoval> = []
 }
 
 /// Creates a hotkey registry bound to a real own-process `owner_hwnd` on the calling Win32 thread.
@@ -143,7 +186,12 @@ pub fn GlobalHotkeyRegistry.new(owner_hwnd: u64) -> GlobalHotkeyRegistry needs {
     } else {
         0u32
     }
-    GlobalHotkeyRegistry { owner_hwnd, owner_thread_id: tid, active_ids: [] }
+    GlobalHotkeyRegistry {
+        owner_hwnd
+        owner_thread_id: tid
+        confirmed: []
+        unresolved_removals: []
+    }
 }
 
 /// Returns the Win32 `HWND` that owns `reg`.
@@ -156,23 +204,227 @@ pub fn GlobalHotkeyRegistry.owner_thread_id(reg: GlobalHotkeyRegistry) -> u32 {
     reg.owner_thread_id
 }
 
-/// Returns the number of currently registered hotkeys tracked by `reg`.
-pub fn GlobalHotkeyRegistry.active_count(reg: GlobalHotkeyRegistry) -> u64 {
-    reg.active_ids.len()
+/// Returns the count of currently OS-confirmed hotkeys tracked by `reg`.
+pub fn GlobalHotkeyRegistry.confirmed_count(reg: GlobalHotkeyRegistry) -> u64 {
+    reg.confirmed.len()
 }
 
-/// Returns `true` if hotkey `id` is currently tracked as registered in `reg`.
-pub fn GlobalHotkeyRegistry.is_registered(reg: GlobalHotkeyRegistry, id: i32) -> bool {
-    for active in reg.active_ids {
-        if active == id {
+/// Returns the count of hotkeys whose `UnregisterHotKey` failed and remain unresolved.
+pub fn GlobalHotkeyRegistry.unresolved_removal_count(reg: GlobalHotkeyRegistry) -> u64 {
+    reg.unresolved_removals.len()
+}
+
+/// Borrows the OS-confirmed hotkey registrations currently tracked by `reg`.
+pub fn GlobalHotkeyRegistry.confirmed_view(reg: GlobalHotkeyRegistry) -> [ConfirmedHotkey] {
+    reg.confirmed.view_of()
+}
+
+/// Borrows the unresolved failed-removal records awaiting retry in `reg`.
+pub fn GlobalHotkeyRegistry.unresolved_removals_view(reg: GlobalHotkeyRegistry) -> [UnresolvedRemoval] {
+    reg.unresolved_removals.view_of()
+}
+
+/// Returns total remaining tracked hotkeys (`confirmed + unresolved_removals`) so shutdown
+/// teardown checks remain fail-closed until every unresolved removal clears.
+pub fn GlobalHotkeyRegistry.active_count(reg: GlobalHotkeyRegistry) -> u64 {
+    reg.confirmed.len() + reg.unresolved_removals.len()
+}
+
+/// Returns `true` if `id` is present in `reg.unresolved_removals`.
+priv fn has_unresolved_removal(reg: GlobalHotkeyRegistry, id: i32) -> bool {
+    for entry in reg.unresolved_removals {
+        if entry.id == id {
             return true
         }
     }
     false
 }
 
-/// Internal thread-checked hotkey registration refusing zero/invalid `owner_hwnd` and retaining
-/// any ID whose prior removal failed.
+/// Records or updates `(id, hwnd, last_error)` in `reg.unresolved_removals`.
+priv fn record_unresolved_removal(
+    mut reg: GlobalHotkeyRegistry,
+    id: i32,
+    hwnd: u64,
+    last_error: u32,
+) {
+    for i in 0u64..reg.unresolved_removals.len() {
+        if reg.unresolved_removals[i].id == id && reg.unresolved_removals[i].hwnd == hwnd {
+            reg.unresolved_removals[i].last_error = last_error
+            return
+        }
+    }
+    reg.unresolved_removals.push(UnresolvedRemoval { id, hwnd, last_error })
+}
+
+/// Removes any confirmed entry matching `id` from `reg.confirmed`, returning it if present.
+priv fn take_confirmed_by_id(mut reg: GlobalHotkeyRegistry, id: i32) -> Option<ConfirmedHotkey> {
+    let found: Option<ConfirmedHotkey> = .None
+    let kept: Vec<ConfirmedHotkey> = Vec.with_capacity(reg.confirmed.len())
+    for entry in reg.confirmed {
+        if entry.id == id && found.is_none() {
+            found = .Some(entry)
+        } else {
+            kept.push(entry)
+        }
+    }
+    reg.confirmed = move kept
+    found
+}
+
+/// Returns `true` iff `id` is currently OS-confirmed in `reg.confirmed` (and NOT in
+/// `reg.unresolved_removals`).
+pub fn GlobalHotkeyRegistry.is_registered(reg: GlobalHotkeyRegistry, id: i32) -> bool {
+    if has_unresolved_removal(reg, id) {
+        return false
+    }
+    for entry in reg.confirmed {
+        if entry.id == id && entry.hwnd != 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `expected_hwnd != 0`, `id` has an exact `(expected_hwnd, expected_mods,
+/// expected_vk)` match in `reg.confirmed`, and `id` is NOT in `reg.unresolved_removals`.
+pub fn is_hotkey_confirmed(
+    reg: GlobalHotkeyRegistry,
+    id: i32,
+    expected_hwnd: u64,
+    expected_mods: u32,
+    expected_vk: u32,
+) -> bool {
+    if expected_hwnd == 0u64 || has_unresolved_removal(reg, id) {
+        return false
+    }
+    for entry in reg.confirmed {
+        if entry.id == id
+            && entry.hwnd == expected_hwnd
+            && entry.mods == expected_mods
+            && entry.vk == expected_vk
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `HOTKEY_ID_EMERGENCY_EXIT` is OS-confirmed on the exact expected
+/// `(expected_hwnd, expected_mods, expected_vk)` with zero unresolved removal on that ID.
+pub fn is_emergency_exit_confirmed(
+    reg: GlobalHotkeyRegistry,
+    expected_hwnd: u64,
+    expected_mods: u32,
+    expected_vk: u32,
+) -> bool {
+    is_hotkey_confirmed(reg, HOTKEY_ID_EMERGENCY_EXIT, expected_hwnd, expected_mods, expected_vk)
+}
+
+/// Internal thread-checked retry pass over `reg.unresolved_removals`.
+/// Drops entries whose `UnregisterHotKey` succeeds or fails with `ERROR_HOTKEY_NOT_REGISTERED` (1419).
+/// Returns `(newly_unregistered_count, remaining_unresolved_count)`.
+priv fn retry_unresolved_removals_with_ops(
+    mut reg: GlobalHotkeyRegistry,
+) -> (u64, u32) needs { HotkeyOps } {
+    if reg.unresolved_removals.is_empty() {
+        return (0u64, 0u32)
+    }
+    if reg.owner_thread_id != 0u32 && HotkeyOps.current_thread_id() != reg.owner_thread_id {
+        return (0u64, reg.unresolved_removals.len().to_u32())
+    }
+    let removed: u64 = 0u64
+    let still_stuck: Vec<UnresolvedRemoval> = []
+    for entry in reg.unresolved_removals {
+        if HotkeyOps.unregister_hot_key(entry.hwnd, entry.id) {
+            removed += 1u64
+        } else {
+            let err = HotkeyOps.last_error()
+            if err != ERROR_HOTKEY_NOT_REGISTERED {
+                still_stuck.push(UnresolvedRemoval {
+                    id: entry.id
+                    hwnd: entry.hwnd
+                    last_error: err
+                })
+            }
+        }
+    }
+    let remaining = still_stuck.len().to_u32()
+    reg.unresolved_removals = move still_stuck
+    (removed, remaining)
+}
+
+/// Retries `UnregisterHotKey` for every entry in `reg.unresolved_removals`, dropping entries that
+/// succeed or return `ERROR_HOTKEY_NOT_REGISTERED` (1419) and returning the count still unresolved.
+pub fn retry_unresolved_removals(mut reg: GlobalHotkeyRegistry) -> u32 needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        provide { HotkeyOps = LiveHotkeyOps } {
+            retry_unresolved_removals_with_ops(mut reg).1
+        }
+    } else {
+        reg.unresolved_removals.clear()
+        0u32
+    }
+}
+
+/// Retries a single `id` in `reg.unresolved_removals`, returning `true` when cleared.
+priv fn clear_unresolved_removal_for_id_with_ops(
+    mut reg: GlobalHotkeyRegistry,
+    id: i32,
+) -> bool needs { HotkeyOps } {
+    if !has_unresolved_removal(reg, id) {
+        return true
+    }
+    let kept: Vec<UnresolvedRemoval> = Vec.with_capacity(reg.unresolved_removals.len())
+    let cleared = true
+    for entry in reg.unresolved_removals {
+        if entry.id != id {
+            kept.push(entry)
+        } else if HotkeyOps.unregister_hot_key(entry.hwnd, entry.id) {
+            // Cleared cleanly.
+        } else {
+            let err = HotkeyOps.last_error()
+            if err != ERROR_HOTKEY_NOT_REGISTERED {
+                cleared = false
+                kept.push(UnresolvedRemoval {
+                    id: entry.id
+                    hwnd: entry.hwnd
+                    last_error: err
+                })
+            }
+        }
+    }
+    reg.unresolved_removals = move kept
+    cleared
+}
+
+/// Internal thread-checked hotkey removal moving any failed removal (`err != 1419`) out of
+/// `confirmed` and into `unresolved_removals` with captured `GetLastError()`.
+priv fn hotkey_unregister_with_ops(
+    mut reg: GlobalHotkeyRegistry,
+    id: i32,
+) -> bool needs { HotkeyOps } {
+    if reg.owner_thread_id != 0u32 && HotkeyOps.current_thread_id() != reg.owner_thread_id {
+        return false
+    }
+    if has_unresolved_removal(reg, id) {
+        return clear_unresolved_removal_for_id_with_ops(mut reg, id)
+    }
+    let .Some(entry) = take_confirmed_by_id(mut reg, id) else {
+        return false
+    }
+    if HotkeyOps.unregister_hot_key(entry.hwnd, entry.id) {
+        return true
+    }
+    let err = HotkeyOps.last_error()
+    if err == ERROR_HOTKEY_NOT_REGISTERED {
+        return true
+    }
+    record_unresolved_removal(mut reg, entry.id, entry.hwnd, err)
+    false
+}
+
+/// Internal thread-checked hotkey registration refusing zero/invalid `owner_hwnd`, retrying
+/// any unresolved removal on `id` first, and recording into `confirmed` ONLY on OS success.
 priv fn hotkey_register_with_ops(
     mut reg: GlobalHotkeyRegistry,
     id: i32,
@@ -184,13 +436,23 @@ priv fn hotkey_register_with_ops(
     if reg.owner_thread_id != 0u32 && HotkeyOps.current_thread_id() != reg.owner_thread_id {
         return .Failed(ERROR_INVALID_THREAD_ID)
     }
+    if has_unresolved_removal(reg, id) {
+        if !clear_unresolved_removal_for_id_with_ops(mut reg, id) {
+            return .AlreadyRegistered
+        }
+    }
     if reg.is_registered(id) {
         if !hotkey_unregister_with_ops(mut reg, id) {
             return .AlreadyRegistered
         }
     }
     if HotkeyOps.register_hot_key(reg.owner_hwnd, id, binding.modifiers, binding.vk) {
-        reg.active_ids.push(id)
+        reg.confirmed.push(ConfirmedHotkey {
+            id
+            hwnd: reg.owner_hwnd
+            mods: binding.modifiers
+            vk: binding.vk
+        })
         .Registered
     } else {
         let err = HotkeyOps.last_error()
@@ -202,55 +464,37 @@ priv fn hotkey_register_with_ops(
     }
 }
 
-/// Internal thread-checked hotkey removal retaining `id` whenever `UnregisterHotKey` fails.
-priv fn hotkey_unregister_with_ops(
-    mut reg: GlobalHotkeyRegistry,
-    id: i32,
-) -> bool needs { HotkeyOps } {
-    if !reg.is_registered(id) {
-        return false
-    }
-    if reg.owner_thread_id != 0u32 && HotkeyOps.current_thread_id() != reg.owner_thread_id {
-        return false
-    }
-    if !HotkeyOps.unregister_hot_key(reg.owner_hwnd, id) {
-        return false
-    }
-    let kept: Vec<i32> = Vec.with_capacity(reg.active_ids.len())
-    for active in reg.active_ids {
-        if active != id {
-            kept.push(active)
-        }
-    }
-    reg.active_ids = move kept
-    true
-}
-
-/// Internal thread-checked batch removal retaining every ID whose `UnregisterHotKey` fails.
+/// Internal thread-checked batch removal: retries unresolved removals, unregisters every
+/// confirmed hotkey, and records any failure (`err != 1419`) in `unresolved_removals`
+/// (removing it from `confirmed` so failed removals are never reported as confirmed).
 priv fn hotkey_unregister_all_with_ops(
     mut reg: GlobalHotkeyRegistry,
 ) -> u64 needs { HotkeyOps } {
-    if reg.active_ids.is_empty() {
+    if reg.confirmed.is_empty() && reg.unresolved_removals.is_empty() {
         return 0u64
     }
     if reg.owner_thread_id != 0u32 && HotkeyOps.current_thread_id() != reg.owner_thread_id {
         return 0u64
     }
-    let removed: u64 = 0u64
-    let retained: Vec<i32> = []
-    for id in reg.active_ids {
-        if HotkeyOps.unregister_hot_key(reg.owner_hwnd, id) {
+    let (removed_stuck, _) = retry_unresolved_removals_with_ops(mut reg)
+    let removed: u64 = removed_stuck
+    let old_confirmed = std.mem.replace(mut reg.confirmed, [])
+    for entry in move old_confirmed {
+        if HotkeyOps.unregister_hot_key(entry.hwnd, entry.id) {
             removed += 1u64
         } else {
-            retained.push(id)
+            let err = HotkeyOps.last_error()
+            if err != ERROR_HOTKEY_NOT_REGISTERED {
+                record_unresolved_removal(mut reg, entry.id, entry.hwnd, err)
+            }
         }
     }
-    reg.active_ids = move retained
     removed
 }
 
 /// Registers a single global hotkey binding on `reg.owner_thread_id`, degrading gracefully on
-/// `ERROR_HOTKEY_ALREADY_REGISTERED` and refusing re-registration if removing a prior `id` failed.
+/// `ERROR_HOTKEY_ALREADY_REGISTERED` and refusing re-registration while `id` is in
+/// `unresolved_removals`.
 pub fn GlobalHotkeyRegistry.register(
     mut reg: GlobalHotkeyRegistry,
     id: i32,
@@ -265,21 +509,192 @@ pub fn GlobalHotkeyRegistry.register(
     }
 }
 
-/// Helper registering one named binding and appending a `HotkeyRegistration` record.
-priv fn register_one_binding(
+/// Desired `(id, binding)` pair used by module-filtered hotkey registration.
+priv struct DesiredHotkey {
+    id: i32
+    binding: bloodtoys.utilities.HotkeyBinding
+}
+
+/// Resolves the enabled hotkey list for `(cfg, safe_test, mask)`.
+/// Disabled modules never reserve shortcuts (`Ctrl+Space`, etc.), while `HOTKEY_ID_EMERGENCY_EXIT`
+/// and `HOTKEY_ID_HUB` always stay active.
+priv fn collect_enabled_hotkeys(
+    cfg: bloodtoys.utilities.HotkeyConfig,
+    safe_test: bool,
+    mask: HotkeyModuleMask,
+) -> Vec<DesiredHotkey> {
+    let eff = if safe_test && !(cfg.preset is .SafeTest) {
+        bloodtoys.utilities.HotkeyConfig.for_preset(.SafeTest)
+    } else {
+        cfg.clone()
+    }
+    let out: Vec<DesiredHotkey> = Vec.with_capacity(12u64)
+    if mask.palette {
+        out.push(DesiredHotkey { id: HOTKEY_ID_LAUNCHER, binding: eff.launcher })
+    }
+    if mask.color_picker {
+        out.push(DesiredHotkey { id: HOTKEY_ID_COLOR_PICKER, binding: eff.color_picker })
+    }
+    if mask.aot {
+        out.push(DesiredHotkey { id: HOTKEY_ID_ALWAYS_ON_TOP, binding: eff.always_on_top })
+    }
+    if mask.zones {
+        out.push(DesiredHotkey { id: HOTKEY_ID_ZONE_EDITOR, binding: eff.zone_editor })
+        out.push(DesiredHotkey { id: HOTKEY_ID_SNAP_LEFT, binding: eff.snap_left })
+        out.push(DesiredHotkey { id: HOTKEY_ID_SNAP_RIGHT, binding: eff.snap_right })
+        out.push(DesiredHotkey { id: HOTKEY_ID_SNAP_NEXT, binding: eff.snap_next })
+        out.push(DesiredHotkey { id: HOTKEY_ID_SNAP_PREV, binding: eff.snap_prev })
+    }
+    if mask.awake {
+        out.push(DesiredHotkey { id: HOTKEY_ID_AWAKE_TOGGLE, binding: eff.awake_toggle })
+    }
+    // Control Hub and Emergency Exit ALWAYS stay active regardless of module toggles.
+    out.push(DesiredHotkey { id: HOTKEY_ID_HUB, binding: eff.hub })
+    out.push(DesiredHotkey { id: HOTKEY_ID_EMERGENCY_EXIT, binding: eff.emergency_exit })
+    if mask.peek {
+        out.push(DesiredHotkey { id: HOTKEY_ID_PEEK, binding: eff.peek })
+    }
+    out
+}
+
+/// Checks whether `desired` contains an exact match for confirmed binding `entry` on `target_hwnd`.
+priv fn desired_matches_confirmed(
+    desired: [DesiredHotkey],
+    target_hwnd: u64,
+    entry: ConfirmedHotkey,
+) -> bool {
+    if entry.hwnd != target_hwnd {
+        return false
+    }
+    for d in desired {
+        if d.id == entry.id
+            && d.binding.modifiers == entry.mods
+            && d.binding.vk == entry.vk
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Internal testable implementation of `register_enabled_hotkeys`.
+/// Reconciles `reg` against the enabled shortcuts on `hwnd`:
+/// - Retries any stuck entries in `unresolved_removals` first.
+/// - Unregisters any confirmed binding that is now disabled or changed (recording any failure in
+///   `unresolved_removals` without ever dropping unrelated shortcuts).
+/// - Keeps unchanged confirmed bindings active without an unnecessary unregister/re-register gap.
+/// - Binds every remaining non-conflicting enabled shortcut even when another ID is stuck in
+///   `unresolved_removals`.
+priv fn register_enabled_hotkeys_with_ops(
     mut reg: GlobalHotkeyRegistry,
-    mut out: Vec<HotkeyRegistration>,
-    id: i32,
-    binding: bloodtoys.utilities.HotkeyBinding,
-) needs { Win32Sys } {
-    let outcome = reg.register(id, binding)
-    out.push(HotkeyRegistration {
-        id
-        modifiers: binding.modifiers
-        vk: binding.vk
-        label: binding.label.clone()
-        outcome
-    })
+    hwnd: u64,
+    cfg: bloodtoys.utilities.HotkeyConfig,
+    safe_test: bool,
+    mask: HotkeyModuleMask,
+) -> Vec<HotkeyRegistration> needs { HotkeyOps } {
+    let desired = collect_enabled_hotkeys(cfg, safe_test, mask)
+    if hwnd == 0u64 || !HotkeyOps.is_valid_owner_hwnd(hwnd) {
+        let _ = retry_unresolved_removals_with_ops(mut reg)
+        let failed: Vec<HotkeyRegistration> = Vec.with_capacity(desired.len())
+        for d in desired {
+            failed.push(HotkeyRegistration {
+                id: d.id
+                modifiers: d.binding.modifiers
+                vk: d.binding.vk
+                label: d.binding.label.clone()
+                outcome: .Failed(ERROR_INVALID_WINDOW_HANDLE)
+            })
+        }
+        return failed
+    }
+    if reg.owner_thread_id != 0u32 && HotkeyOps.current_thread_id() != reg.owner_thread_id {
+        let failed: Vec<HotkeyRegistration> = Vec.with_capacity(desired.len())
+        for d in desired {
+            failed.push(HotkeyRegistration {
+                id: d.id
+                modifiers: d.binding.modifiers
+                vk: d.binding.vk
+                label: d.binding.label.clone()
+                outcome: .Failed(ERROR_INVALID_THREAD_ID)
+            })
+        }
+        return failed
+    }
+    if reg.owner_thread_id == 0u32 {
+        reg.owner_thread_id = HotkeyOps.current_thread_id()
+    }
+
+    // 1. Retry any previously unresolved removals before binding.
+    let _ = retry_unresolved_removals_with_ops(mut reg)
+
+    // 2. Unregister confirmed bindings that are disabled, moved to a different HWND, or rebound.
+    let prev_confirmed = std.mem.replace(mut reg.confirmed, [])
+    let kept_confirmed: Vec<ConfirmedHotkey> = Vec.with_capacity(prev_confirmed.len())
+    for entry in move prev_confirmed {
+        if !has_unresolved_removal(reg, entry.id)
+            && desired_matches_confirmed(desired.view_of(), hwnd, entry)
+        {
+            kept_confirmed.push(entry)
+        } else if HotkeyOps.unregister_hot_key(entry.hwnd, entry.id) {
+            // Unregistered cleanly.
+        } else {
+            let err = HotkeyOps.last_error()
+            if err != ERROR_HOTKEY_NOT_REGISTERED {
+                record_unresolved_removal(mut reg, entry.id, entry.hwnd, err)
+            }
+        }
+    }
+    reg.confirmed = move kept_confirmed
+    reg.owner_hwnd = hwnd
+
+    // 3. Register every desired enabled shortcut not already confirmed, skipping only stuck IDs.
+    let results: Vec<HotkeyRegistration> = Vec.with_capacity(desired.len())
+    for d in desired {
+        let outcome = if is_hotkey_confirmed(reg, d.id, hwnd, d.binding.modifiers, d.binding.vk) {
+            HotkeyRegOutcome.Registered
+        } else {
+            hotkey_register_with_ops(mut reg, d.id, d.binding)
+        }
+        results.push(HotkeyRegistration {
+            id: d.id
+            modifiers: d.binding.modifiers
+            vk: d.binding.vk
+            label: d.binding.label.clone()
+            outcome
+        })
+    }
+    results
+}
+
+/// Reconciles `reg` on verified non-zero `hwnd` so ONLY enabled modules' global shortcuts (plus
+/// always-active `HOTKEY_ID_HUB` and `HOTKEY_ID_EMERGENCY_EXIT`) are bound.
+/// Disabled modules never reserve global shortcuts (`Ctrl+Space`, etc.), and a partial unregister
+/// failure on one ID retries cleanly without dropping unrelated enabled shortcuts.
+pub fn register_enabled_hotkeys(
+    mut reg: GlobalHotkeyRegistry,
+    hwnd: u64,
+    cfg: bloodtoys.utilities.HotkeyConfig,
+    safe_test: bool,
+    mask: HotkeyModuleMask,
+) -> Vec<HotkeyRegistration> needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        provide { HotkeyOps = LiveHotkeyOps } {
+            register_enabled_hotkeys_with_ops(mut reg, hwnd, cfg, safe_test, mask)
+        }
+    } else {
+        let desired = collect_enabled_hotkeys(cfg, safe_test, mask)
+        let out: Vec<HotkeyRegistration> = Vec.with_capacity(desired.len())
+        for d in desired {
+            out.push(HotkeyRegistration {
+                id: d.id
+                modifiers: d.binding.modifiers
+                vk: d.binding.vk
+                label: d.binding.label.clone()
+                outcome: .UnsupportedPlatform
+            })
+        }
+        out
+    }
 }
 
 /// Registers every hotkey in `cfg`, recording per-binding outcomes without trapping on collisions.
@@ -287,24 +702,13 @@ pub fn GlobalHotkeyRegistry.register_config(
     mut reg: GlobalHotkeyRegistry,
     cfg: bloodtoys.utilities.HotkeyConfig,
 ) -> Vec<HotkeyRegistration> needs { Win32Sys } {
-    let results: Vec<HotkeyRegistration> = Vec.with_capacity(12u64)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_LAUNCHER, cfg.launcher)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_COLOR_PICKER, cfg.color_picker)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_ALWAYS_ON_TOP, cfg.always_on_top)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_ZONE_EDITOR, cfg.zone_editor)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_SNAP_LEFT, cfg.snap_left)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_SNAP_RIGHT, cfg.snap_right)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_SNAP_NEXT, cfg.snap_next)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_SNAP_PREV, cfg.snap_prev)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_AWAKE_TOGGLE, cfg.awake_toggle)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_HUB, cfg.hub)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_EMERGENCY_EXIT, cfg.emergency_exit)
-    register_one_binding(mut reg, mut results, HOTKEY_ID_PEEK, cfg.peek)
-    results
+    let hwnd = reg.owner_hwnd
+    register_enabled_hotkeys(mut reg, hwnd, cfg, false, HotkeyModuleMask {})
 }
 
 /// Unregisters a single tracked hotkey `id` on `reg.owner_thread_id`.
-/// Retains `id` in `reg` if called from the wrong thread or if `UnregisterHotKey` fails.
+/// Moves `id` into `unresolved_removals` (capturing `GetLastError()`) if `UnregisterHotKey` fails
+/// with any error other than `ERROR_HOTKEY_NOT_REGISTERED` (1419).
 pub fn GlobalHotkeyRegistry.unregister(
     mut reg: GlobalHotkeyRegistry,
     id: i32,
@@ -318,8 +722,8 @@ pub fn GlobalHotkeyRegistry.unregister(
     }
 }
 
-/// Unregisters every active hotkey tracked by `reg` on `reg.owner_thread_id`.
-/// Retains any ID whose `UnregisterHotKey` fails (or all IDs if called on the wrong thread).
+/// Unregisters every tracked hotkey on `reg.owner_thread_id` and retries any unresolved removals.
+/// Records any failure (`err != 1419`) in `unresolved_removals` instead of keeping it confirmed.
 pub fn GlobalHotkeyRegistry.unregister_all(
     mut reg: GlobalHotkeyRegistry,
 ) -> u64 needs { Win32Sys } {
@@ -328,7 +732,8 @@ pub fn GlobalHotkeyRegistry.unregister_all(
             hotkey_unregister_all_with_ops(mut reg)
         }
     } else {
-        reg.active_ids.clear()
+        reg.confirmed.clear()
+        reg.unresolved_removals.clear()
         0u64
     }
 }
@@ -908,10 +1313,13 @@ pub fn FolderWatch.close(move fw: FolderWatch) needs { std.sys.Fs } {
     inner.close()
 }
 
-/// Verifies whether `fw` stayed clean (no failed roots, poll errors, unreported overflows,
-/// backend `watch_errors()`, or retired roots) and closes the underlying `watch.Watch` handle.
-/// Returns `true` when teardown completed cleanly, or `false` if already degraded or watch errors
-/// were observed.
+/// Evaluates watcher health before consuming and closing the underlying `pkg/watch` handle.
+///
+/// Upstream `watch.Watch.close()` returns `()` and does not report an OS close status; the `bool`
+/// returned here specifically reports whether watcher health stayed clean throughout its lifetime
+/// (`true` iff at least one root attached with zero failed roots, zero poll I/O errors, zero
+/// observed or pending overflows, zero backend `watch_errors()`, and zero disarmed/retired roots;
+/// `false` if watcher health degraded prior to close).
 pub fn FolderWatch.close_checked(move fw: FolderWatch) -> bool needs { std.sys.Fs } {
     let overflows: Vec<watch.Overflow> = []
     let pending_ov = fw.inner.take_overflow(mut overflows)
@@ -922,14 +1330,15 @@ pub fn FolderWatch.close_checked(move fw: FolderWatch) -> bool needs { std.sys.F
 }
 
 /// Internal mockable Win32 boundary for atomic `CREATE_NEW` file publishing so short writes,
-/// `ERROR_FILE_EXISTS`/`ERROR_ALREADY_EXISTS`, flush failures, and `CloseHandle`-before-`DeleteFileW`
-/// cleanup order can be tested deterministically.
+/// `ERROR_FILE_EXISTS`/`ERROR_ALREADY_EXISTS`, flush failures, and handle-based
+/// `FileDispositionInfo` delete-on-close ordering (strictly BEFORE `CloseHandle`, zero path-based
+/// `DeleteFileW`) can be tested deterministically.
 priv service CreateNewFileOps {
     fn create_new(path: str) -> Result<u64, u32>
     fn write_chunk(handle: u64, chunk: [u8]) -> Result<u32, u32>
     fn flush(handle: u64) -> Result<(), u32>
+    fn mark_delete_on_close(handle: u64) -> Result<(), u32>
     fn close(handle: u64) -> Result<(), u32>
-    fn delete_file(path: str) -> bool
 }
 
 priv layer LiveCreateNewFileOps: CreateNewFileOps needs { Win32Sys } {
@@ -938,7 +1347,7 @@ priv layer LiveCreateNewFileOps: CreateNewFileOps needs { Win32Sys } {
         defer keep_buf(path_w)
         let h = Win32Sys.create_file_w(
             path_w.view_of(),
-            GENERIC_WRITE,
+            GENERIC_WRITE | DELETE_ACCESS,
             0u32,
             0u64,
             CREATE_NEW,
@@ -972,6 +1381,19 @@ priv layer LiveCreateNewFileOps: CreateNewFileOps needs { Win32Sys } {
             .Ok(())
         }
     }
+    fn mark_delete_on_close(handle: u64) -> Result<(), u32> {
+        let disp = FileDispositionInfo { delete_file: 1u8 }
+        if Win32Sys.set_file_disposition_by_handle(
+            handle,
+            FILE_DISPOSITION_INFO_CLASS,
+            disp,
+            1u32,
+        ) == 0 {
+            .Err(Win32Sys.get_last_error())
+        } else {
+            .Ok(())
+        }
+    }
     fn close(handle: u64) -> Result<(), u32> {
         if Win32Sys.close_handle(handle) == 0 {
             .Err(Win32Sys.get_last_error())
@@ -979,25 +1401,23 @@ priv layer LiveCreateNewFileOps: CreateNewFileOps needs { Win32Sys } {
             .Ok(())
         }
     }
-    fn delete_file(path: str) -> bool {
-        let path_w = to_wide_nul(path)
-        defer keep_buf(path_w)
-        Win32Sys.delete_file_w(path_w.view_of()) != 0
-    }
 }
 
 /// Core `CREATE_NEW` atomic write routine parameterized over `CreateNewFileOps`.
 /// Enforces:
-/// - `ERROR_FILE_EXISTS` (80) / `ERROR_ALREADY_EXISTS` (183) map to `.AlreadyExists` with zero delete.
+/// - Opens with `GENERIC_WRITE | DELETE` (`0x40010000`) and `CREATE_NEW` (`1`), exclusive share `0`.
+/// - `ERROR_FILE_EXISTS` (80) / `ERROR_ALREADY_EXISTS` (183) map to `.AlreadyExists`.
 /// - Loops `WriteFile` in <= 1 MiB chunks until every byte in `data` is written.
-/// - On mid-write, flush, or close error, guarantees `CloseHandle` runs BEFORE `DeleteFileW`
-///   (required on Windows because `CreateFileW` opened the file with `dwShareMode = 0`).
+/// - On any write failure, short/zero write, or flush failure: marks the STILL-OPEN handle for
+///   deletion via `SetFileInformationByHandle(FileDispositionInfo)` strictly BEFORE `CloseHandle`,
+///   and NEVER calls path-based `DeleteFileW(path)` after closing! If marking deletion fails,
+///   includes an explicit cleanup failure notice in the returned `.IoError(msg)`.
 priv fn write_file_create_new_with_ops(
     path: str,
     data: [u8],
 ) -> WriteNewOutcome needs { CreateNewFileOps } {
     if path.is_empty() {
-        return .IoError(ERROR_INVALID_PARAMETER)
+        return .IoError("CreateFileW refused empty path (Win32 error ${ERROR_INVALID_PARAMETER})")
     }
     let h = match CreateNewFileOps.create_new(path) {
         .Ok(handle) => handle
@@ -1005,24 +1425,11 @@ priv fn write_file_create_new_with_ops(
             if err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS {
                 return .AlreadyExists
             }
-            return .IoError(err)
+            return .IoError("CreateFileW(CREATE_NEW) failed (Win32 error ${err})")
         }
     }
 
-    // LIFO defer ordering guarantees `CloseHandle(h)` executes strictly BEFORE `DeleteFileW(path)`.
-    let cleanup_partial = true
-    defer {
-        if cleanup_partial {
-            let _ = CreateNewFileOps.delete_file(path)
-        }
-    }
-    let handle_closed = false
-    defer {
-        if !handle_closed {
-            let _ = CreateNewFileOps.close(h)
-        }
-    }
-
+    let primary_err: Option<str> = .None
     let offset: u64 = 0u64
     let max_chunk: u64 = 1_048_576u64
     while offset < data.len() {
@@ -1032,32 +1439,67 @@ priv fn write_file_create_new_with_ops(
         match CreateNewFileOps.write_chunk(h, chunk) {
             .Ok(written) => {
                 if written == 0u32 || written.to_u64() > chunk_len {
-                    return .IoError(ERROR_WRITE_FAULT)
+                    primary_err = .Some(
+                        "WriteFile short or invalid write (${written} of ${chunk_len} bytes; Win32 error ${ERROR_WRITE_FAULT})",
+                    )
+                    break
                 }
                 offset += written.to_u64()
             }
-            .Err(err) => return .IoError(if err == 0u32 { ERROR_WRITE_FAULT } else { err })
+            .Err(err) => {
+                let code = if err == 0u32 { ERROR_WRITE_FAULT } else { err }
+                primary_err = .Some("WriteFile failed (Win32 error ${code})")
+                break
+            }
         }
     }
 
-    if CreateNewFileOps.flush(h) is .Err(err) {
-        return .IoError(if err == 0u32 { ERROR_WRITE_FAULT } else { err })
+    if primary_err.is_none() {
+        if CreateNewFileOps.flush(h) is .Err(err) {
+            let code = if err == 0u32 { ERROR_WRITE_FAULT } else { err }
+            primary_err = .Some("FlushFileBuffers failed (Win32 error ${code})")
+        }
     }
-    handle_closed = true
+
+    if primary_err is .Some(msg) {
+        let disp_res = CreateNewFileOps.mark_delete_on_close(h)
+        let close_res = CreateNewFileOps.close(h)
+        match (disp_res, close_res) {
+            (.Err(d_err), .Err(c_err)) => {
+                return .IoError(
+                    "${msg}; cleanup failed: SetFileInformationByHandle(FileDispositionInfo) returned Win32 error ${d_err}, CloseHandle returned Win32 error ${c_err}",
+                )
+            }
+            (.Err(d_err), .Ok(_)) => {
+                return .IoError(
+                    "${msg}; cleanup failed: SetFileInformationByHandle(FileDispositionInfo) returned Win32 error ${d_err}",
+                )
+            }
+            (.Ok(_), .Err(c_err)) => {
+                return .IoError(
+                    "${msg}; cleanup incomplete: CloseHandle failed after FileDispositionInfo (Win32 error ${c_err})",
+                )
+            }
+            (.Ok(_), .Ok(_)) => return .IoError(move msg)
+        }
+    }
+
     if CreateNewFileOps.close(h) is .Err(err) {
-        return .IoError(if err == 0u32 { ERROR_WRITE_FAULT } else { err })
+        let code = if err == 0u32 { ERROR_WRITE_FAULT } else { err }
+        return .IoError("CloseHandle failed after flush (Win32 error ${code})")
     }
-    cleanup_partial = false
     .Written
 }
 
-/// Atomically creates and publishes a brand-new file at `path` using `CreateFileW(..., CREATE_NEW, ...)`
+/// Atomically creates and publishes a brand-new file at `path` using
+/// `CreateFileW(..., GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL)`
 /// so an existing file can NEVER be overwritten or raced.
-/// Writes all bytes in a loop, flushes and closes the handle, and deletes any partial file via
-/// `DeleteFileW` (after closing the exclusive handle) if writing or flushing fails mid-way.
+/// On any write/short-write/flush failure, marks the still-open handle for deletion via
+/// `SetFileInformationByHandle(FileDispositionInfo)` strictly BEFORE `CloseHandle` (zero
+/// post-close `DeleteFileW(path)` race) and surfaces any cleanup failure in `.IoError(msg)`.
 pub fn write_file_create_new(path: str, data: [u8]) -> WriteNewOutcome needs { Win32Sys } {
     if !(std.os.target() is .Windows) {
-        return .IoError(ERROR_NOT_SUPPORTED)
+        return .IoError("CreateFileW is only available on Windows (Win32 error ${ERROR_NOT_SUPPORTED})")
     }
     provide { CreateNewFileOps = LiveCreateNewFileOps } {
         write_file_create_new_with_ops(path, data)
@@ -1215,24 +1657,126 @@ pub fn query_path_file_identity(path: str) -> Option<WinFileIdentity> needs { Wi
     query_file_identity(path)
 }
 
-/// Performs one atomic non-replacing rename (`MoveFileExW(..., dwFlags = 0)` on Windows — NEVER
-/// passes `MOVEFILE_REPLACE_EXISTING` so unselected files on disk can never be silently overwritten).
-priv fn move_no_replace(from_path: str, to_path: str) -> Option<str> needs { Win32Sys } {
-    if std.os.target() is .Windows {
-        let from_w = to_wide_nul(from_path)
-        defer keep_buf(from_w)
-        let to_w = to_wide_nul(to_path)
-        defer keep_buf(to_w)
-        // dwFlags = 0: strictly refuses overwriting an existing distinct destination file.
-        if Win32Sys.move_file_ex_w(from_w.view_of(), to_w.view_of(), 0u32) != 0 {
-            .None
-        } else {
-            let err = Win32Sys.get_last_error()
-            .Some("MoveFileExW failed with Win32 error ${err}")
-        }
-    } else {
-        .Some("MoveFileExW is only available on Windows")
+/// Builds the exact Win64 `FILE_RENAME_INFO` byte layout for a strictly non-replacing rename
+/// (`ReplaceIfExists = 0`, `RootDirectory = 0`, `FileNameLength = dst_utf16_bytes_without_nul`
+/// at offset 16, UTF-16LE `FileName` at offset 20, plus trailing NUL, total size >= 24).
+priv fn build_file_rename_info_bytes(dst_path: str) -> Option<Vec<u8>> {
+    if dst_path.is_empty() {
+        return .None
     }
+    let wide = to_wide_nul(dst_path)
+    if wide.len() <= 1u64 {
+        return .None
+    }
+    let units_no_nul = wide.len() - 1u64
+    let name_bytes_u64 = units_no_nul * 2u64
+    if name_bytes_u64 == 0u64 || name_bytes_u64 > 65_530u64 {
+        return .None
+    }
+    let raw_total = 20u64 + name_bytes_u64 + 2u64
+    let total_len = std.num.max<u64>(24u64, raw_total)
+    let buf: Vec<u8> = Vec.filled<u8>(total_len, 0u8)
+    // Offset 0..8: ReplaceIfExists = 0 (+ padding); Offset 8..16: RootDirectory = 0.
+    // Offset 16..20: FileNameLength (bytes, excluding NUL, little-endian u32).
+    let name_bytes = name_bytes_u64.to_u32()
+    buf[16u64] = (name_bytes & 0xFFu32).to_u8()
+    buf[17u64] = ((name_bytes >> 8u32) & 0xFFu32).to_u8()
+    buf[18u64] = ((name_bytes >> 16u32) & 0xFFu32).to_u8()
+    buf[19u64] = ((name_bytes >> 24u32) & 0xFFu32).to_u8()
+    // Offset 20..20+FileNameLength: UTF-16LE full destination path (trailing NUL stays 0).
+    for i in 0u64..units_no_nul {
+        let u = wide[i]
+        let off = 20u64 + i * 2u64
+        buf[off] = (u & 0xFFu16).to_u8()
+        buf[off + 1u64] = ((u >> 8u16) & 0xFFu16).to_u8()
+    }
+    .Some(move buf)
+}
+
+/// Packs `FILE_RENAME_INFO` bytes into an 8-byte-aligned `Vec<u64>` along with exact `total_len`.
+priv fn build_file_rename_info_words(dst_path: str) -> Option<(Vec<u64>, u32)> {
+    let bytes = build_file_rename_info_bytes(dst_path)?
+    let total_len = bytes.len()
+    let word_count = (total_len + 7u64) / 8u64
+    let words: Vec<u64> = Vec.with_capacity(word_count)
+    for w in 0u64..word_count {
+        let acc: u64 = 0u64
+        for b in 0u64..8u64 {
+            let idx = w * 8u64 + b
+            if idx < total_len {
+                acc = acc | (bytes[idx].to_u64() << (b * 8u64))
+            }
+        }
+        words.push(acc)
+    }
+    .Some((move words, total_len.to_u32()))
+}
+
+/// Atomically renames `src_path` to `dst_path` strictly non-replacing (`ReplaceIfExists = 0`)
+/// while verifying `expected_id` on THAT SAME open Win32 handle (`ZERO` handle-close TOCTOU gap):
+/// 1. Opens `src_path` via `CreateFileW` (`DELETE | SYNCHRONIZE`, share `READ | WRITE | DELETE`,
+///    `OPEN_EXISTING`, `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`).
+/// 2. Calls `GetFileInformationByHandle` on the open handle and verifies `(volume_serial,
+///    file_index) == expected_id` (failing closed on mismatch or query failure).
+/// 3. Calls `SetFileInformationByHandle(h, FileRenameInfo (3), ...)` on that same open handle
+///    BEFORE `defer CloseHandle(h)`.
+pub fn rename_verified_handle(
+    src_path: str,
+    dst_path: str,
+    expected_id: WinFileIdentity,
+) -> Result<(), str> needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .Err("SetFileInformationByHandle(FileRenameInfo) is only available on Windows")
+    }
+    if src_path.is_empty() || dst_path.is_empty() {
+        return .Err("source or destination path is empty")
+    }
+    let .Some((rename_words, total_len)) = build_file_rename_info_words(dst_path) else {
+        return .Err("could not encode FILE_RENAME_INFO for destination path")
+    }
+    defer keep_buf(rename_words)
+
+    let src_w = to_wide_nul(src_path)
+    defer keep_buf(src_w)
+    let h = Win32Sys.create_file_w(
+        src_w.view_of(),
+        DELETE_ACCESS | SYNCHRONIZE_ACCESS,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        0u64,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        0u64,
+    )
+    if h == 0u64 || h == INVALID_HANDLE_VALUE {
+        let err = Win32Sys.get_last_error()
+        return .Err("CreateFileW failed opening source for rename (Win32 error ${err})")
+    }
+    defer { let _ = Win32Sys.close_handle(h) }
+
+    let info = ByHandleFileInformation {}
+    if Win32Sys.get_file_information_by_handle(h, mut info) == 0 {
+        let err = Win32Sys.get_last_error()
+        return .Err("GetFileInformationByHandle failed on rename handle (Win32 error ${err})")
+    }
+    let actual_id = WinFileIdentity {
+        volume_serial: info.dw_volume_serial_number
+        file_index_high: info.n_file_index_high
+        file_index_low: info.n_file_index_low
+    }
+    if actual_id != expected_id {
+        return .Err("source file identity changed before rename")
+    }
+
+    if Win32Sys.set_file_rename_info_by_handle(
+        h,
+        FILE_RENAME_INFO_CLASS,
+        rename_words.view_of(),
+        total_len,
+    ) == 0 {
+        let err = Win32Sys.get_last_error()
+        return .Err("SetFileInformationByHandle(FileRenameInfo) failed (Win32 error ${err})")
+    }
+    .Ok(())
 }
 
 /// Validates a single directory path segment (rejects `..`, `.`, forbidden Windows chars, and `:`).
@@ -1327,18 +1871,27 @@ pub fn is_safe_rename_dir(dir: str) -> bool {
     true
 }
 
-/// Internal mockable Win32 filesystem boundary for PowerRename execution and fail-closed rollback.
+/// Internal mockable Win32 filesystem boundary for handle-verified PowerRename execution and
+/// fail-closed rollback.
 priv service RenameFsOps {
     fn query_file_identity(path: str) -> Option<WinFileIdentity>
-    fn move_no_replace(from_path: str, to_path: str) -> Option<str>
+    fn rename_verified_handle(
+        src_path: str,
+        dst_path: str,
+        expected_id: WinFileIdentity,
+    ) -> Result<(), str>
 }
 
 priv layer LiveRenameFsOps: RenameFsOps needs { Win32Sys } {
     fn query_file_identity(path: str) -> Option<WinFileIdentity> {
         query_file_identity(path)
     }
-    fn move_no_replace(from_path: str, to_path: str) -> Option<str> {
-        move_no_replace(from_path, to_path)
+    fn rename_verified_handle(
+        src_path: str,
+        dst_path: str,
+        expected_id: WinFileIdentity,
+    ) -> Result<(), str> {
+        rename_verified_handle(src_path, dst_path, expected_id)
     }
 }
 
@@ -1353,10 +1906,10 @@ priv struct ExecutedRenameStep {
     file_id: Option<WinFileIdentity>
 }
 
-/// Rolls back `executed` in strict reverse order via `RenameFsOps`, requiring an exact
-/// `(.Some(expected), .Some(actual))` NTFS `(volume_serial, file_index)` match before moving
-/// back via `MoveFileExW(..., 0)`. Any `.None` or mismatched identity refuses rollback for that
-/// step and appends it to `unrecovered_steps`.
+/// Rolls back `executed` in strict reverse order via `RenameFsOps.rename_verified_handle`,
+/// requiring a concrete expected `WinFileIdentity` and verifying it on the SAME open handle
+/// before renaming back. Any missing ID, identity mismatch, or rename error refuses rollback for
+/// that step and appends it to `unrecovered_steps`.
 priv fn rollback_executed_rename_steps_with_ops(
     executed: [ExecutedRenameStep],
 ) -> (u64, Vec<str>) needs { RenameFsOps } {
@@ -1366,16 +1919,11 @@ priv fn rollback_executed_rename_steps_with_ops(
     while rev > 0u64 {
         rev -= 1u64
         let done = executed[rev]
-        let cur_id = RenameFsOps.query_file_identity(done.to_path)
-        let identity_ok = match (done.file_id, cur_id) {
-            (.Some(expected), .Some(actual)) => expected == actual
-            _ => false
-        }
-        if !identity_ok {
+        let .Some(expected) = done.file_id else {
             unrecovered.push("${done.to_name} -> ${done.from_name}")
             continue
         }
-        if RenameFsOps.move_no_replace(done.to_path, done.from_path).is_none() {
+        if RenameFsOps.rename_verified_handle(done.to_path, done.from_path, expected) is .Ok(_) {
             rolled += 1u64
         } else {
             unrecovered.push("${done.to_name} -> ${done.from_name}")
@@ -1393,9 +1941,8 @@ priv fn rollback_executed_rename_steps(
     }
 }
 
-/// Executes an ordered sequence of `RenameStep`s through `RenameFsOps`, requiring pre-move
-/// NTFS identity capture (`query_file_identity(from_path) -> .Some(id)`) BEFORE every forward
-/// `MoveFileExW` step and strictly matching `(.Some(expected), .Some(actual))` during rollback.
+/// Executes an ordered sequence of `RenameStep`s through `RenameFsOps`, capturing NTFS identity
+/// before each step and renaming atomically on a single handle via `rename_verified_handle`.
 /// On success, populates `undo_steps_with_ids` in reverse order with exact captured file IDs.
 priv fn execute_rename_steps_with_ops(
     steps: [bloodtoys.utilities.RenameStep],
@@ -1441,7 +1988,7 @@ priv fn execute_rename_steps_with_ops(
                 )
             }
         }
-        if RenameFsOps.move_no_replace(from_path, to_path) is .Some(reason) {
+        if RenameFsOps.rename_verified_handle(from_path, to_path, src_id) is .Err(reason) {
             let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
             return RenameExecReport {
                 completed_steps: executed.len()
@@ -1491,11 +2038,10 @@ priv fn execute_rename_steps_with_ops(
     }
 }
 
-/// Executes identity-verified reverse undo steps through `RenameFsOps`.
-/// Every step MUST match `query_file_identity(from_path) == .Some(entry.expected_id)` before
-/// calling `MoveFileExW(..., 0)`. On identity mismatch or move failure, rolls back the already-
-/// undone prefix in reverse order with exact identity verification and surfaces every unrecovered
-/// step in `RenameExecReport.unrecovered_steps`.
+/// Executes identity-verified reverse undo steps through `RenameFsOps.rename_verified_handle`.
+/// Every step verifies `entry.expected_id` on the SAME open handle before renaming back
+/// (zero TOCTOU gap). On identity mismatch or rename failure, rolls back the already-undone
+/// prefix in reverse order via `rename_verified_handle` and surfaces unrecovered steps.
 priv fn execute_undo_steps_with_ids_with_ops(
     steps: [UndoStepWithId],
 ) -> RenameExecReport needs { RenameFsOps } {
@@ -1529,26 +2075,7 @@ priv fn execute_undo_steps_with_ids_with_ops(
         let step = entry.step
         let from_path = join_win_path(step.dir, step.from_name)
         let to_path = join_win_path(step.dir, step.to_name)
-        let actual_id = RenameFsOps.query_file_identity(from_path)
-        let matches = match actual_id {
-            .Some(actual) => actual == entry.expected_id
-            .None => false
-        }
-        if !matches {
-            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
-            unrecovered.push("${step.from_name} -> ${step.to_name}")
-            return RenameExecReport {
-                completed_steps: executed.len()
-                rolled_back_steps: rolled
-                unrecovered_steps: move unrecovered
-                undo_steps_with_ids: []
-                succeeded: false
-                error_message: .Some(
-                    "undo aborted (${step.from_name} -> ${step.to_name}): file identity changed or missing on disk",
-                )
-            }
-        }
-        if RenameFsOps.move_no_replace(from_path, to_path) is .Some(reason) {
+        if RenameFsOps.rename_verified_handle(from_path, to_path, entry.expected_id) is .Err(reason) {
             let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
             unrecovered.push("${step.from_name} -> ${step.to_name}")
             return RenameExecReport {
@@ -1591,12 +2118,11 @@ pub fn execute_undo_steps_with_ids(
     }
 }
 
-/// Executes an ordered sequence of `RenameStep`s atomically with `MoveFileExW(..., 0)` (no overwrite).
+/// Executes an ordered sequence of `RenameStep`s atomically via single-handle verified renames
+/// (`SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=0)`).
 /// Validates every `step.dir` (absolute drive/UNC, zero `..`, zero NULs) and every leaf filename
-/// before touching disk, and requires NTFS `(volume_serial, file_index)` capture before every
-/// forward move. On mid-batch failure, rolls back ONLY the completed forward prefix in strict
-/// reverse order after exact `(.Some(expected), .Some(actual))` identity verification, recording
-/// any unrecovered steps in `RenameExecReport.unrecovered_steps`.
+/// before touching disk. On mid-batch failure, rolls back ONLY the completed forward prefix in
+/// strict reverse order via `rename_verified_handle`, recording any unrecovered steps.
 pub fn execute_rename_steps(
     steps: [bloodtoys.utilities.RenameStep],
 ) -> RenameExecReport needs { Win32Sys } {
@@ -1628,9 +2154,10 @@ priv fn normalize_rename_path_key(dir: str, name: str) -> str {
     "${dir_v.to_owned()}\n${folded_name}"
 }
 
-/// Pairs every step in `plan.ordered_steps` with its previewed NTFS `expected_src_id` from
-/// `expected_ids` (parallel to `plan.previews`), propagating expected identities across staging
-/// moves so cycle swaps verify BOTH the staging step (`orig -> __tmp`) and final step (`__tmp -> dst`).
+/// Pairs EVERY executable step in `plan.ordered_steps` with a concrete previewed NTFS
+/// `WinFileIdentity` from `expected_ids` (parallel to `plan.previews`), carrying `A`'s verified
+/// identity across staging moves (`A -> tmp` into `tmp -> B`).
+/// Fails closed immediately if ANY executable step lacks a concrete `WinFileIdentity`!
 priv fn build_verified_forward_steps(
     plan: bloodtoys.utilities.RenamePlan,
     expected_ids: [Option<WinFileIdentity>],
@@ -1651,29 +2178,32 @@ priv fn build_verified_forward_steps(
     let out: Vec<ForwardStepWithExpectedId> = Vec.with_capacity(plan.ordered_steps.len())
     for step in plan.ordered_steps {
         let from_key = normalize_rename_path_key(step.dir, step.from_name)
-        let expected_src_id: Option<WinFileIdentity> = match expected_by_key.lookup(from_key) {
+        let resolved_id: Option<WinFileIdentity> = match expected_by_key.lookup(from_key) {
             .Some(fid) => .Some(fid)
             .None => staged_by_key.lookup(from_key)
         }
+        let .Some(concrete_id) = resolved_id else {
+            return .Err(
+                "rename aborted (${step.from_name} -> ${step.to_name}): missing previewed source file identity",
+            )
+        }
         if step.is_staging {
-            if expected_src_id is .Some(fid) {
-                let to_key = normalize_rename_path_key(step.dir, step.to_name)
-                staged_by_key.insert(move to_key, fid)
-            }
+            let to_key = normalize_rename_path_key(step.dir, step.to_name)
+            staged_by_key.insert(move to_key, concrete_id)
         }
         out.push(ForwardStepWithExpectedId {
             step: step.clone()
-            expected_src_id
+            expected_src_id: .Some(concrete_id)
         })
     }
     .Ok(move out)
 }
 
 /// Executes an ordered sequence of `ForwardStepWithExpectedId` steps through `RenameFsOps`.
-/// Validates every directory and filename upfront, captures live NTFS `query_file_identity` before
-/// each move, and whenever `entry.expected_src_id` is `.Some(expected)` strictly verifies
-/// `src_id == expected` BEFORE calling `MoveFileExW(..., 0)` (aborting and rolling back the
-/// completed prefix in reverse order on mismatch or move failure).
+/// Fails closed upfront if ANY step has an unsafe dir/filename OR lacks a concrete
+/// `expected_src_id` (NEVER skips verification when an expected ID is absent!).
+/// Executes EVERY step via single-handle `rename_verified_handle` (zero TOCTOU gap) and rolls
+/// back any completed prefix via `rename_verified_handle` on failure.
 priv fn execute_forward_steps_verified_with_ops(
     steps: [ForwardStepWithExpectedId],
 ) -> RenameExecReport needs { RenameFsOps } {
@@ -1701,39 +2231,38 @@ priv fn execute_forward_steps_verified_with_ops(
                 error_message: .Some("rename step contains unsafe filename or path separator")
             }
         }
+        if entry.expected_src_id.is_none() {
+            return RenameExecReport {
+                completed_steps: 0u64
+                rolled_back_steps: 0u64
+                unrecovered_steps: []
+                undo_steps_with_ids: []
+                succeeded: false
+                error_message: .Some(
+                    "rename aborted (${step.from_name} -> ${step.to_name}): concrete expected source file identity is required",
+                )
+            }
+        }
     }
     let executed: Vec<ExecutedRenameStep> = Vec.with_capacity(steps.len())
     for entry in steps {
         let step = entry.step
+        let .Some(expected) = entry.expected_src_id else {
+            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
+            return RenameExecReport {
+                completed_steps: executed.len()
+                rolled_back_steps: rolled
+                unrecovered_steps: move unrecovered
+                undo_steps_with_ids: []
+                succeeded: false
+                error_message: .Some(
+                    "rename aborted (${step.from_name} -> ${step.to_name}): concrete expected source file identity is required",
+                )
+            }
+        }
         let from_path = join_win_path(step.dir, step.from_name)
         let to_path = join_win_path(step.dir, step.to_name)
-        let .Some(src_id) = RenameFsOps.query_file_identity(from_path) else {
-            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
-            return RenameExecReport {
-                completed_steps: executed.len()
-                rolled_back_steps: rolled
-                unrecovered_steps: move unrecovered
-                undo_steps_with_ids: []
-                succeeded: false
-                error_message: .Some(
-                    "rename aborted (${step.from_name} -> ${step.to_name}): failed to capture source file identity",
-                )
-            }
-        }
-        if entry.expected_src_id is .Some(expected) && src_id != expected {
-            let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
-            return RenameExecReport {
-                completed_steps: executed.len()
-                rolled_back_steps: rolled
-                unrecovered_steps: move unrecovered
-                undo_steps_with_ids: []
-                succeeded: false
-                error_message: .Some(
-                    "rename aborted (${step.from_name} -> ${step.to_name}): source file identity changed since preview",
-                )
-            }
-        }
-        if RenameFsOps.move_no_replace(from_path, to_path) is .Some(reason) {
+        if RenameFsOps.rename_verified_handle(from_path, to_path, expected) is .Err(reason) {
             let (rolled, unrecovered) = rollback_executed_rename_steps_with_ops(executed.view_of())
             return RenameExecReport {
                 completed_steps: executed.len()
@@ -1753,7 +2282,7 @@ priv fn execute_forward_steps_verified_with_ops(
             is_staging: step.is_staging
             from_path: move from_path
             to_path: move to_path
-            file_id: .Some(src_id)
+            file_id: .Some(expected)
         })
     }
     let undo_steps_with_ids: Vec<UndoStepWithId> = Vec.with_capacity(executed.len())
@@ -1783,8 +2312,8 @@ priv fn execute_forward_steps_verified_with_ops(
     }
 }
 
-/// Executes a validated `RenamePlan` through `RenameFsOps` while verifying every previewed
-/// source NTFS file identity in `expected_ids` (parallel to `plan.previews`) before moving.
+/// Executes a validated `RenamePlan` through `RenameFsOps` requiring a concrete previewed NTFS
+/// file identity for EVERY executable step in `plan.ordered_steps` (including cycle staging).
 priv fn execute_rename_plan_verified_with_ops(
     plan: bloodtoys.utilities.RenamePlan,
     expected_ids: [Option<WinFileIdentity>],
@@ -1813,7 +2342,8 @@ priv fn execute_rename_plan_verified_with_ops(
 }
 
 /// Executes an ordered sequence of `ForwardStepWithExpectedId` steps against the live Win32
-/// filesystem, verifying previewed NTFS source identities before each `MoveFileExW(..., 0)`.
+/// filesystem, requiring a concrete expected NTFS identity on EVERY step and renaming atomically
+/// on a single handle via `SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=0)`.
 pub fn execute_forward_steps_verified(
     steps: [ForwardStepWithExpectedId],
 ) -> RenameExecReport needs { Win32Sys } {
@@ -1822,11 +2352,10 @@ pub fn execute_forward_steps_verified(
     }
 }
 
-/// Executes a validated `bloodtoys.utilities.RenamePlan` while verifying every previewed source
-/// file's NTFS `(volume_serial, file_index)` identity in `expected_ids` (parallel to
-/// `plan.previews`, including propagation across cycle staging steps) BEFORE calling
-/// `MoveFileExW(..., 0)`. Aborts and rolls back the completed prefix in reverse order on any
-/// identity mismatch or move failure, and returns `RenameExecReport` (with `undo_steps_with_ids`).
+/// Executes a validated `bloodtoys.utilities.RenamePlan` requiring a concrete NTFS file identity
+/// in `expected_ids` (parallel to `plan.previews`, propagated across cycle staging steps) for
+/// EVERY executable step and executing each move via single-handle `rename_verified_handle`
+/// (`SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=0)`).
 pub fn execute_rename_plan_verified(
     plan: bloodtoys.utilities.RenamePlan,
     expected_ids: [Option<WinFileIdentity>],

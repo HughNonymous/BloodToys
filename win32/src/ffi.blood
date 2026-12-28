@@ -67,8 +67,16 @@ pub const QS_ALLINPUT: u32 = 0x1CFFu32
 pub const SMTO_ABORTIFHUNG: u32 = 0x0002u32
 pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400u32
 pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409u32
+pub const ERROR_HOTKEY_NOT_REGISTERED: u32 = 1419u32
 pub const ERROR_INVALID_THREAD_ID: u32 = 1444u32
 pub const ERROR_MORE_DATA: i32 = 234i32
+
+// --- Window display affinity & virtual screen metrics ---
+pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011u32
+pub const SM_XVIRTUALSCREEN: i32 = 76i32
+pub const SM_YVIRTUALSCREEN: i32 = 77i32
+pub const SM_CXVIRTUALSCREEN: i32 = 78i32
+pub const SM_CYVIRTUALSCREEN: i32 = 79i32
 
 // --- WinEvent hook constants (non-blocking out-of-context only) ---
 pub const WINEVENT_OUTOFCONTEXT: u32 = 0x0000u32
@@ -115,6 +123,8 @@ pub const RRF_RT_REG_SZ: u32 = 0x0000_0002u32
 pub const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004u32
 pub const SYSTEM_STATUS_FLAG_POWER_SAVER: u8 = 0x01u8
 pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const DELETE_ACCESS: u32 = 0x0001_0000u32
+pub const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000u32
 pub const GENERIC_WRITE: u32 = 0x4000_0000u32
 pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
 pub const FILE_SHARE_WRITE: u32 = 0x0000_0002u32
@@ -124,13 +134,15 @@ pub const OPEN_EXISTING: u32 = 3u32
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080u32
 pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000u32
 pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000u32
+pub const FILE_RENAME_INFO_CLASS: u32 = 3u32
+pub const FILE_DISPOSITION_INFO_CLASS: u32 = 4u32
 pub const ERROR_WRITE_FAULT: u32 = 29u32
 pub const ERROR_NOT_SUPPORTED: u32 = 50u32
 pub const ERROR_FILE_EXISTS: u32 = 80u32
 pub const ERROR_INVALID_PARAMETER: u32 = 87u32
 pub const ERROR_ALREADY_EXISTS: u32 = 183u32
 
-// --- Common file / folder dialog & COM STA constants ---
+// --- Common file / folder dialog & OLE STA constants ---
 pub const OFN_NOCHANGEDIR: u32 = 0x0000_0008u32
 pub const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200u32
 pub const OFN_PATHMUSTEXIST: u32 = 0x0000_0800u32
@@ -138,9 +150,9 @@ pub const OFN_FILEMUSTEXIST: u32 = 0x0000_1000u32
 pub const OFN_EXPLORER: u32 = 0x0008_0000u32
 pub const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001u32
 pub const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040u32
-pub const COINIT_APARTMENTTHREADED: u32 = 0x0000_0002u32
-pub const COINIT_DISABLE_OLE1DDE: u32 = 0x0000_0004u32
-pub const RPC_E_CHANGED_MODE: i32 = -2_147_417_850i32
+pub const HRESULT_S_OK: u32 = 0x0000_0000u32
+pub const HRESULT_S_FALSE: u32 = 0x0000_0001u32
+pub const HRESULT_RPC_E_CHANGED_MODE: u32 = 0x8001_0106u32
 
 /// Win32 `RECT` (16 bytes, align 4).
 @repr(C)
@@ -214,6 +226,13 @@ pub struct WinSystemTime {
 /// Converts a Win32 `FILETIME` into a single 64-bit count of 100-nanosecond intervals since 1601-01-01.
 pub fn WinFileTime.as_u64(ft: WinFileTime) -> u64 {
     (ft.dw_high_date_time.to_u64() << 32u64) | ft.dw_low_date_time.to_u64()
+}
+
+/// Win32 `FILE_DISPOSITION_INFO` (1 byte, align 1 per Windows SDK `fileapi.h`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct FileDispositionInfo {
+    pub delete_file: u8 = 0u8
 }
 
 /// Win32 `BY_HANDLE_FILE_INFORMATION` (52 bytes, align 4).
@@ -489,6 +508,8 @@ pub shareable extern service Win32Sys {
     ) -> i64 = "SendMessageTimeoutW"
     fn get_cursor_pos(mut pt: WinPoint) -> i32 = "GetCursorPos"
     fn get_async_key_state(vkey: i32) -> i16 = "GetAsyncKeyState"
+    fn get_system_metrics(index: i32) -> i32 = "GetSystemMetrics"
+    fn set_window_display_affinity(hwnd: u64, affinity: u32) -> i32 = "SetWindowDisplayAffinity"
     fn register_hot_key(hwnd: u64, id: i32, modifiers: u32, vk: u32) -> i32 = "RegisterHotKey"
     fn unregister_hot_key(hwnd: u64, id: i32) -> i32 = "UnregisterHotKey"
     fn set_win_event_hook(
@@ -592,29 +613,40 @@ pub shareable extern service Win32Sys {
         overlapped: u64,
     ) -> i32 = "WriteFile"
     fn flush_file_buffers(hfile: u64) -> i32 = "FlushFileBuffers"
-    fn delete_file_w(@ptr file_name: [u16]) -> i32 = "DeleteFileW"
     fn get_file_information_by_handle(
         hfile: u64,
         mut info: ByHandleFileInformation,
     ) -> i32 = "GetFileInformationByHandle"
+    fn set_file_rename_info_by_handle(
+        hfile: u64,
+        info_class: u32,
+        @ptr info: [u64],
+        buf_size: u32,
+    ) -> i32 = "SetFileInformationByHandle"
+    fn set_file_disposition_by_handle(
+        hfile: u64,
+        info_class: u32,
+        info: FileDispositionInfo,
+        buf_size: u32,
+    ) -> i32 = "SetFileInformationByHandle"
     fn close_handle(handle: u64) -> i32 = "CloseHandle"
     fn get_local_time(mut st: WinSystemTime) = "GetLocalTime"
     fn get_system_power_status(mut status: SystemPowerStatus) -> i32 = "GetSystemPowerStatus"
     fn set_thread_execution_state(flags: u32) -> u32 = "SetThreadExecutionState"
-    fn move_file_ex_w(@ptr existing: [u16], @ptr new_name: [u16], flags: u32) -> i32 = "MoveFileExW"
     fn memmove_u16_to_raw(dst: u64, @ptr src: [u16], bytes: std.ffi.CSize) -> u64 = "memmove"
     fn memmove_raw_to_u16(@ptr mut dst: [u16], src: u64, bytes: std.ffi.CSize) -> u64 = "memmove"
     fn memmove_accent_to_raw(dst: u64, src: AccentPolicy, bytes: std.ffi.CSize) -> u64 = "memmove"
 
     // --- comdlg32 ---
     fn get_open_file_name_w(mut ofn: OpenFileNameW) -> i32 = "GetOpenFileNameW"
+    fn comm_dlg_extended_error() -> u32 = "CommDlgExtendedError"
 
     // --- shell32 & ole32 ---
     fn sh_query_user_notification_state(mut state: u32) -> i32 = "SHQueryUserNotificationState"
     fn sh_browse_for_folder_w(mut bi: BrowseInfoW) -> u64 = "SHBrowseForFolderW"
     fn sh_get_path_from_id_list_w(pidl: u64, @ptr mut path_buf: [u16]) -> i32 = "SHGetPathFromIDListW"
-    fn co_initialize_ex(reserved: u64, co_init: u32) -> i32 = "CoInitializeEx"
-    fn co_uninitialize() = "CoUninitialize"
+    fn ole_initialize(reserved: u64) -> u32 = "OleInitialize"
+    fn ole_uninitialize() = "OleUninitialize"
     fn co_task_mem_free(pv: u64) = "CoTaskMemFree"
     fn shell_execute_w(
         hwnd: u64,
