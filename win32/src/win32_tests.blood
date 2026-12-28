@@ -1466,6 +1466,7 @@ priv struct MockHookState {
     retained_failed: u64 = 0u64
     set_hook_calls: u64 = 0u64
     unhook_calls: u64 = 0u64
+    hook_ranges: Vec<(u32, u32)> = []
     ring_state: Win32SharedRuntimeState = Win32SharedRuntimeState {}
     loss_state: WinEventLossState = WinEventLossState {}
 }
@@ -1474,9 +1475,10 @@ priv layer MockWinEventOps(box_id: u64): WinEventOps {
     fn current_thread_id() -> u32 {
         std.hot.with_box<MockHookState, u32>(box_id, |st| st.tid)
     }
-    fn set_win_event_hook(_event_min: u32, _event_max: u32) -> u64 {
+    fn set_win_event_hook(event_min: u32, event_max: u32) -> u64 {
         std.hot.with_box_mut<MockHookState, u64>(box_id, |mut st| {
             st.set_hook_calls += 1u64
+            st.hook_ranges.push((event_min, event_max))
             if st.fail_all_hooks {
                 0u64
             } else {
@@ -2553,6 +2555,7 @@ priv struct MockCreateNewState {
     fail_flush: bool = false
     rename_err: u32 = 0u32
     fail_disposition: bool = false
+    fail_close: bool = false
     create_calls: u64 = 0u64
     write_calls: u64 = 0u64
     flush_calls: u64 = 0u64
@@ -2627,7 +2630,7 @@ priv layer MockCreateNewOps(box_id: u64): CreateNewFileOps {
             st.close_calls += 1u64
             st.seq += 1u64
             st.close_seq = st.seq
-            .Ok(())
+            if st.fail_close { .Err(6u32) } else { .Ok(()) }
         })
     }
 }
@@ -4118,4 +4121,92 @@ test "cancellable catalog scanners abort immediately and mid-walk on shutdown" {
         assert !partial_entries.is_empty()
         assert partial_entries.len() < all_entries.len()
     }
+}
+
+test "WinEvent contention separates non-destroy loss from destroy epoch and never orphans live AoT pins" {
+    let st = Win32SharedRuntimeState {}
+    let h_pinned: u64 = 0xAA01u64
+    let h_unpinned: u64 = 0xAA02u64
+    st.pinned_hwnds.insert(h_pinned)
+
+    // 1. Non-destroy contention loss (e.g. foreground event) sets overflow and clears probe cache,
+    //    but NEVER advances `destroy_epoch_floor` or shifts pinned/unpinned generations!
+    probe_meta_cache_store_in_state(mut st, h_unpinned, 500u32, "Notepad", "notepad.exe", true)
+    assert apply_contention_loss_in_state(mut st, 3u64, 0u64)
+    assert st.ring_overflow_flag
+    assert st.destroy_epoch_floor == 0u64
+    assert read_destroy_epoch_in_state(st, h_pinned) == 0u64
+    assert read_destroy_epoch_in_state(st, h_unpinned) == 0u64
+    assert probe_meta_cache_lookup_in_state(st, h_unpinned, 500u32, true) == (.None, .None)
+
+    // 2. Actual lost `EVENT_OBJECT_DESTROY` advances `destroy_epoch_floor` for unpinned HWNDs,
+    //    while preserving the live pinned window's per-HWND epoch so shutdown still unpins it!
+    assert apply_contention_loss_in_state(mut st, 1u64, 1u64)
+    assert st.destroy_epoch_floor > 0u64
+    assert read_destroy_epoch_in_state(st, h_unpinned) == st.destroy_epoch_floor
+    assert read_destroy_epoch_in_state(st, h_pinned) == 0u64
+
+    // 3. Explicit destruction of the pinned HWND itself still advances its own per-HWND epoch.
+    let ep_destroyed = record_destroy_epoch_in_state(mut st, h_pinned, 64u64)
+    assert ep_destroyed > 0u64
+    assert read_destroy_epoch_in_state(st, h_pinned) == ep_destroyed
+}
+
+test "WinEvent native subscription and allowlist include MINIMIZESTART (0x0016) and MINIMIZEEND (0x0017)" {
+    let h_box = std.hot.box_new<MockHookState>(MockHookState {})
+    defer std.hot.box_drop<MockHookState>(h_box)
+    provide { WinEventOps = MockWinEventOps(h_box) } {
+        let listener = install_win_event_listener_with_ops()
+        assert listener.is_active()
+        let sys_covers_min = std.hot.with_box<MockHookState, bool>(h_box, |st| {
+            st.hook_ranges.len() == 2u64
+                && st.hook_ranges[0u64] == (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)
+                && EVENT_SYSTEM_MINIMIZESTART == 0x0016u32
+                && EVENT_SYSTEM_MINIMIZEEND == 0x0017u32
+        })
+        assert sys_covers_min
+        assert dispatch_win_event_with_ops(EVENT_SYSTEM_MINIMIZESTART, 0x3333u64, OBJID_WINDOW, CHILDID_SELF)
+        assert dispatch_win_event_with_ops(EVENT_SYSTEM_MINIMIZEEND, 0x4444u64, OBJID_WINDOW, CHILDID_SELF)
+        let drained: Vec<DesktopEvent> = []
+        assert !poll_events_and_overflow_with_ops(mut listener, mut drained)
+        assert drained.len() == 2u64
+        match drained[0u64] {
+            .WinEvent { kind: .Other(code), hwnd } => {
+                assert code == EVENT_SYSTEM_MINIMIZESTART && hwnd == 0x3333u64
+            }
+            _ => assert false
+        }
+        match drained[1u64] {
+            .WinEvent { kind: .Other(code), hwnd } => {
+                assert code == EVENT_SYSTEM_MINIMIZEEND && hwnd == 0x4444u64
+            }
+            _ => assert false
+        }
+        let _ = uninstall_win_event_listener_with_ops(mut listener)
+    }
+}
+
+test "write_file_create_new_with_ops propagates temp disposition and close failures on cancel and collision" {
+    // 1. Disposition failure on cancellation propagates `.IoError` instead of silently returning `.Cancelled`.
+    let b1 = std.hot.box_new<MockCreateNewState>(MockCreateNewState { fail_disposition: true })
+    defer std.hot.box_drop<MockCreateNewState>(b1)
+    let cancel_after_write: u64 = 0u64
+    let r1 = provide { CreateNewFileOps = MockCreateNewOps(b1) } {
+        write_file_create_new_with_ops("C:\\Out\\a.png", [1u8, 2u8], { =>
+            cancel_after_write += 1u64
+            cancel_after_write >= 4u64
+        })
+    }
+    assert r1 is .IoError(_)
+
+    // 2. CloseHandle failure on AlreadyExists collision propagates `.IoError` instead of returning `.AlreadyExists`.
+    let b2 = std.hot.box_new<MockCreateNewState>(MockCreateNewState {
+        rename_err: ERROR_ALREADY_EXISTS
+        fail_close: true
+    })
+    defer std.hot.box_drop<MockCreateNewState>(b2)
+    let r2 = provide { CreateNewFileOps = MockCreateNewOps(b2) } {
+        write_file_create_new_with_ops("C:\\Out\\b.png", [1u8, 2u8], { => false })
+    }
+    assert r2 is .IoError(_)
 }

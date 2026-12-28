@@ -3322,13 +3322,14 @@ priv struct MdCol {
     spare: u64
 }
 
-/// CommonMark fenced code block and enclosing blockquote state carried across the preview-to-tail cut.
+/// CommonMark fenced code block and enclosing blockquote/list state carried across the preview-to-tail cut.
 @derive(Copy)
 priv struct MdFenceState {
     in_fence: bool
     fence_char: u8
     fence_len: u64
     fence_quote_depth: u64
+    fence_list_col: u64
 }
 
 /// Outcome of evaluating one physical Markdown line against CommonMark fence & blockquote rules.
@@ -3407,7 +3408,62 @@ priv fn md_strip_quotes(line: [u8], max_quotes: u64) -> (u64, MdCol) {
     (depth, pos)
 }
 
-/// Evaluates CommonMark blockquote + fenced-code rules on `line`, updating `fence` in place.
+/// Strips zero or more CommonMark list item markers (`-`, `*`, `+`, or 1..=9 ASCII digits + `.`/`)`)
+/// starting from `start`, returning `(list_content_col, cursor)` where `list_content_col == 0` when
+/// no list marker was matched.
+@inline
+priv fn md_strip_list_markers(line: [u8], start: MdCol) -> (u64, MdCol) {
+    let n = line.len()
+    let pos = start
+    let list_col: u64 = 0u64
+    while true {
+        let q = md_advance_indent(line, pos, 3u64)
+        if q.spare > 0u64 || q.at >= n {
+            break
+        }
+        let b = line[q.at]
+        let after_marker_at: u64 = 0u64
+        let after_marker_col: u64 = 0u64
+        let matched = false
+        if b == '-' || b == '*' || b == '+' {
+            after_marker_at = q.at + 1u64
+            after_marker_col = q.col + 1u64
+            matched = true
+        } else if b >= '0' && b <= '9' {
+            let d = q.at
+            while d < n && d - q.at < 9u64 && line[d] >= '0' && line[d] <= '9' {
+                d += 1u64
+            }
+            if d > q.at && d < n && (line[d] == '.' || line[d] == ')') {
+                after_marker_at = d + 1u64
+                after_marker_col = q.col + (d - q.at) + 1u64
+                matched = true
+            }
+        }
+        if !matched {
+            break
+        }
+        // CommonMark requires EOL or at least one space/tab after a list marker.
+        if after_marker_at < n && line[after_marker_at] != ' ' && line[after_marker_at] != '\t' {
+            break
+        }
+        let marker_end = MdCol { at: after_marker_at, col: after_marker_col, spare: 0u64 }
+        let content = md_skip_all_indent(line, marker_end)
+        let spaces = content.col - marker_end.col
+        if content.at >= n || spaces >= 5u64 {
+            // Blank after marker or indented code inside list item: content column is marker_end + 1.
+            pos = md_advance_indent(line, marker_end, 1u64)
+            list_col = marker_end.col + 1u64
+        } else {
+            pos = content
+            list_col = content.col
+        }
+    }
+    (list_col, pos)
+}
+
+/// Evaluates CommonMark blockquote + list-container + fenced-code rules on `line`, updating `fence`
+/// in place.
 priv fn md_eval_fence_line(line: [u8], mut fence: MdFenceState) -> MdFenceLineKind {
     let n = line.len()
     if fence.in_fence {
@@ -3415,32 +3471,50 @@ priv fn md_eval_fence_line(line: [u8], mut fence: MdFenceState) -> MdFenceLineKi
         if matched_quotes < fence.fence_quote_depth {
             // Enclosing blockquote ended: close the fence immediately and re-evaluate outside it.
             fence.in_fence = false
+            fence.fence_list_col = 0u64
         } else {
             let first = md_skip_all_indent(line, after_fence_quotes)
-            let indent = first.col - after_fence_quotes.col
-            if first.at < n && indent <= 3u64 && line[first.at] == fence.fence_char {
-                let k = first.at
-                while k < n && line[k] == fence.fence_char {
-                    k += 1u64
+            if fence.fence_list_col > 0u64 && first.at < n && first.col < fence.fence_list_col {
+                // Enclosing list item ended: close the fence immediately and re-evaluate outside it.
+                fence.in_fence = false
+                fence.fence_list_col = 0u64
+            } else {
+                let container_col = if fence.fence_list_col > 0u64 {
+                    fence.fence_list_col
+                } else {
+                    after_fence_quotes.col
                 }
-                if k - first.at >= fence.fence_len {
-                    let rest = k
-                    while rest < n && (line[rest] == ' ' || line[rest] == '\t') {
-                        rest += 1u64
+                let indent = if first.col >= container_col {
+                    first.col - container_col
+                } else {
+                    0u64
+                }
+                if first.at < n && indent <= 3u64 && line[first.at] == fence.fence_char {
+                    let k = first.at
+                    while k < n && line[k] == fence.fence_char {
+                        k += 1u64
                     }
-                    if rest == n {
-                        fence.in_fence = false
-                        return .FenceDelim
+                    if k - first.at >= fence.fence_len {
+                        let rest = k
+                        while rest < n && (line[rest] == ' ' || line[rest] == '\t') {
+                            rest += 1u64
+                        }
+                        if rest == n {
+                            fence.in_fence = false
+                            fence.fence_list_col = 0u64
+                            return .FenceDelim
+                        }
                     }
                 }
+                return .FenceBody { content_start: after_fence_quotes.at }
             }
-            return .FenceBody { content_start: after_fence_quotes.at }
         }
     }
 
     let (quote_depth, after_quotes) = md_strip_quotes(line, std.u64.MAX)
-    let first = md_skip_all_indent(line, after_quotes)
-    let indent = first.col - after_quotes.col
+    let (list_col, after_containers) = md_strip_list_markers(line, after_quotes)
+    let first = md_skip_all_indent(line, after_containers)
+    let indent = first.col - after_containers.col
     if first.at < n && indent <= 3u64 {
         let b0 = line[first.at]
         if b0 == '`' || b0 == '~' {
@@ -3459,6 +3533,7 @@ priv fn md_eval_fence_line(line: [u8], mut fence: MdFenceState) -> MdFenceLineKi
                     fence.fence_char = b0
                     fence.fence_len = k - first.at
                     fence.fence_quote_depth = quote_depth
+                    fence.fence_list_col = list_col
                     return .FenceDelim
                 }
             }
@@ -3467,8 +3542,8 @@ priv fn md_eval_fence_line(line: [u8], mut fence: MdFenceState) -> MdFenceLineKi
     .Outside { content_start: first.at, indent }
 }
 
-/// Zero-allocation CommonMark fence & blockquote state tracker over the streamed preview prefix
-/// (`0..cut`) using the exact same `md_eval_fence_line` rules as `scan_md_tail`.
+/// Zero-allocation CommonMark fence, blockquote, and list-container state tracker over the streamed
+/// preview prefix (`0..cut`) using the exact same `md_eval_fence_line` rules as `scan_md_tail`.
 priv fn track_md_fence_state(prefix: [u8]) -> MdFenceState {
     let n = prefix.len()
     let pos: u64 = 0u64
@@ -3477,6 +3552,7 @@ priv fn track_md_fence_state(prefix: [u8]) -> MdFenceState {
         fence_char: 0u8
         fence_len: 0u64
         fence_quote_depth: 0u64
+        fence_list_col: 0u64
     }
     while pos < n {
         let b = prefix[pos]
@@ -3484,6 +3560,7 @@ priv fn track_md_fence_state(prefix: [u8]) -> MdFenceState {
             pos += 1u64
             if fence.in_fence && fence.fence_quote_depth > 0u64 {
                 fence.in_fence = false
+                fence.fence_list_col = 0u64
             }
             continue
         }
@@ -3491,6 +3568,7 @@ priv fn track_md_fence_state(prefix: [u8]) -> MdFenceState {
             pos += 2u64
             if fence.in_fence && fence.fence_quote_depth > 0u64 {
                 fence.in_fence = false
+                fence.fence_list_col = 0u64
             }
             continue
         }
@@ -3507,9 +3585,21 @@ priv fn track_md_fence_state(prefix: [u8]) -> MdFenceState {
         pos = if line_end < n { line_end + 1u64 } else { n }
 
         let need_eval = if fence.in_fence {
-            fence.fence_quote_depth > 0u64 || b == ' ' || b == fence.fence_char
+            fence.fence_quote_depth > 0u64
+                || fence.fence_list_col > 0u64
+                || b == ' '
+                || b == '\t'
+                || b == fence.fence_char
         } else {
-            b == ' ' || b == '>' || b == '`' || b == '~'
+            b == ' '
+                || b == '\t'
+                || b == '>'
+                || b == '`'
+                || b == '~'
+                || b == '-'
+                || b == '*'
+                || b == '+'
+                || (b >= '0' && b <= '9')
         }
         if need_eval {
             let _ = md_eval_fence_line(prefix[ls..le], mut fence)
@@ -3538,6 +3628,7 @@ priv fn scan_md_tail(tail: [u8], initial_fence: MdFenceState, mut st: MdPreviewS
             prev_para = false
             if fence.in_fence && fence.fence_quote_depth > 0u64 {
                 fence.in_fence = false
+                fence.fence_list_col = 0u64
             }
             continue
         }
@@ -3546,6 +3637,7 @@ priv fn scan_md_tail(tail: [u8], initial_fence: MdFenceState, mut st: MdPreviewS
             prev_para = false
             if fence.in_fence && fence.fence_quote_depth > 0u64 {
                 fence.in_fence = false
+                fence.fence_list_col = 0u64
             }
             continue
         }

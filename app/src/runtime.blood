@@ -5137,6 +5137,27 @@ pub fn load_power_rename_dir(
 /// Refreshes PowerRename strictly from a fresh live directory listing via
 /// `try_list_dir_rename_inputs(s.rename_dir)`. On any invalid path, missing directory, missing
 /// file identities, or I/O error, immediately invalidates `s.power_rename.plan` (fail-closed).
+/// Applies a freshly listed directory inventory to PowerRename, preserving any existing result or
+/// partial-rollback failure `status_note` when the inventory was already valid, and clearing stale
+/// invalid-inventory errors upon recovery.
+priv fn apply_power_rename_fresh_existing_pure(
+    mut s: AppRuntime,
+    move fresh_existing: Vec<bloodtoys.utilities.RenameItemInput>,
+) {
+    s.power_rename.existing_entries = move fresh_existing
+    if !s.rename_inventory_valid {
+        s.power_rename.status_note = .None
+    }
+    s.rename_inventory_valid = true
+    s.power_rename.plan = bloodtoys.utilities.plan_batch_with_existing(
+        s.power_rename.items.view_of(),
+        s.power_rename.existing_entries.view_of(),
+        s.power_rename.opts,
+    )
+}
+
+/// Rebuilds the live PowerRename preview against a fresh directory inventory (`Fs.read_dir`),
+/// failing closed whenever the directory cannot be listed or verified identities are missing.
 pub fn replan_power_rename_live(mut s: AppRuntime) needs { std.sys.Fs } {
     if s.rename_dir.is_empty() {
         invalidate_power_rename_plan(mut s, .None)
@@ -5155,14 +5176,7 @@ pub fn replan_power_rename_live(mut s: AppRuntime) needs { std.sys.Fs } {
     }
     match bloodtoys.win32.try_list_dir_rename_inputs(s.rename_dir) {
         .Ok(fresh_existing) => {
-            s.power_rename.existing_entries = move fresh_existing
-            s.rename_inventory_valid = true
-            s.power_rename.status_note = .None
-            s.power_rename.plan = bloodtoys.utilities.plan_batch_with_existing(
-                s.power_rename.items.view_of(),
-                s.power_rename.existing_entries.view_of(),
-                s.power_rename.opts,
-            )
+            apply_power_rename_fresh_existing_pure(mut s, move fresh_existing)
         }
         .Err(err) => {
             invalidate_power_rename_plan(mut s, .Some(move err))
@@ -6224,6 +6238,38 @@ priv fn cancel_resizer_pool_live(mut s: AppRuntime) {
     }
     if s.vis_hub {
         mark_window_dirty(mut s, .Hub)
+    }
+}
+
+/// Signals cancellation and synchronously joins every remaining Image Resizer worker thread so
+/// process exit can NEVER abandon a worker mid-encode or mid-write.
+priv fn join_resizer_pool_handle_blocking(handle: ResizerPoolHandle) -> bool {
+    if handle.box_id == 0u64 {
+        return true
+    }
+    let key = std.hot.box_key<ResizerPoolSlot>()
+    match std.hot.try_box_lease<ResizerPoolSlot>(handle.box_id, key) {
+        .Claimed { value: (lease, slot) } => {
+            match move slot {
+                .Empty => {
+                    std.hot.box_retire<ResizerPoolSlot>(move lease)
+                    true
+                }
+                .Active { workers, shared } => {
+                    std.sync.Shared.with(shared, |st| {
+                        st.cancelled.store(true, std.sync.Ordering.Release)
+                    })
+                    for w in move workers {
+                        let _ = std.sys.Thread.join<()>(move w)
+                    }
+                    std.sync.Shared.release(move shared)
+                    std.hot.box_retire<ResizerPoolSlot>(move lease)
+                    true
+                }
+            }
+        }
+        .Busy => false
+        .Invalid => true
     }
 }
 
@@ -7709,9 +7755,11 @@ priv fn run_shutdown_os_restore_attempt(mut s: AppRuntime) -> Vec<str>
 }
 
 /// Phase 3 of shutdown: drains and joins ALL background workers (parallel Image Resizer pool,
-/// async startup catalog indexer, and any active COM STA picker) with bounded sleep+poll retries
-/// so no worker is abandoned mid-write before process exit. Executes zero sleeps when idle.
-priv fn reap_background_workers_bounded_live(mut s: AppRuntime) -> Vec<str>
+/// async startup catalog indexer, and any active COM STA picker) with bounded sleep+poll retries.
+/// When `force_join_resizer` is `true` (authoritative final shutdown before process exit), blocks
+/// on `Thread.join()` for any remaining Resizer workers after cancelling so no file-writing worker
+/// can ever be abandoned by `ExitProcess`. Executes zero sleeps when idle.
+priv fn reap_background_workers_bounded_live(mut s: AppRuntime, force_join_resizer: bool) -> Vec<str>
     needs { std.sys.Clock, bloodtoys.win32.Win32Sys }
 {
     let resizer_done = s.resizer_pool.is_none()
@@ -7743,6 +7791,14 @@ priv fn reap_background_workers_bounded_live(mut s: AppRuntime) -> Vec<str>
             std.sys.Clock.sleep(std.time.millis(SHUTDOWN_WORKER_REAP_SLEEP_MS))
         }
     }
+    if !resizer_done && force_join_resizer {
+        if s.resizer_pool is .Some(handle) && join_resizer_pool_handle_blocking(handle) {
+            s.resizer_pool = .None
+            s.resizer_pool_cancelling = false
+            s.resizer.run = .None
+            resizer_done = true
+        }
+    }
     let unresolved: Vec<str> = []
     if !resizer_done {
         unresolved.push("resizer_workers")
@@ -7751,6 +7807,57 @@ priv fn reap_background_workers_bounded_live(mut s: AppRuntime) -> Vec<str>
         unresolved.push("catalog_indexer")
     }
     if !picker_done {
+        unresolved.push("file_picker")
+    }
+    unresolved
+}
+
+/// Physically hides every verified/excluded ColorPicker shield HWND immediately during Phase 2
+/// shutdown (BEFORE clearing backdrop tracking fields or draining background workers) so
+/// mouse-intercepting topmost shields never linger on the desktop during shutdown.
+priv fn hide_color_backdrop_hwnds_live(s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    for i in 0u64..MAX_COLOR_BACKDROPS {
+        let vh = s.color_backdrop_verified_hwnds[i]
+        let eh = s.color_backdrop_excluded_hwnds[i]
+        if vh != 0u64 {
+            let _ = bloodtoys.win32.hide_owned_window_hwnd(vh)
+        }
+        if eh != 0u64 && eh != vh {
+            let _ = bloodtoys.win32.hide_owned_window_hwnd(eh)
+        }
+    }
+}
+
+/// Freshly resolves and physically hides any runner-hosted ColorPicker shield HWNDs right before
+/// final runner-owned teardown (closing any frame-0 gap before `color_backdrop_*_hwnds` populated).
+priv fn hide_runner_color_backdrop_hwnds_live(r: ui.app.Runner<WinId, AppMsg>)
+    needs { AppWinHostSys, bloodtoys.win32.Win32Sys }
+{
+    let wids: [WinId; 4] = [
+        .ColorPickBackdrop0,
+        .ColorPickBackdrop1,
+        .ColorPickBackdrop2,
+        .ColorPickBackdrop3,
+    ]
+    for wid in wids {
+        let hwnd = resolve_host_hwnd_fresh(r.window_handle(wid))
+        if hwnd != 0u64 {
+            let _ = bloodtoys.win32.hide_owned_window_hwnd(hwnd)
+        }
+    }
+}
+
+/// Returns pending worker names without sleeping when watchless shutdown defers Phase 3 worker
+/// draining to the runner-owned `shutdown_runtime_with_watch` path.
+priv fn pending_background_worker_labels(s: AppRuntime) -> Vec<str> {
+    let unresolved: Vec<str> = []
+    if s.resizer_pool.is_some() {
+        unresolved.push("resizer_workers")
+    }
+    if s.catalog_indexer.is_some() {
+        unresolved.push("catalog_indexer")
+    }
+    if s.active_picker.is_some() {
         unresolved.push("file_picker")
     }
     unresolved
@@ -7838,7 +7945,8 @@ pub fn shutdown_runtime_with_watch(
     // Phase 1: signal cancellation to ALL background workers FIRST (non-blocking).
     signal_cancel_all_workers_live(mut s)
 
-    // Phase 2: immediately restore ALL desktop OS effects + close FolderWatch FIRST.
+    // Phase 2: physically hide shield HWNDs and immediately restore ALL desktop OS effects + close FolderWatch FIRST.
+    hide_color_backdrop_hwnds_live(s)
     reset_shutdown_ui_flags(mut s)
     let os_unresolved: Vec<str> = []
     for _attempt in 0u64..3u64 {
@@ -7851,8 +7959,8 @@ pub fn shutdown_runtime_with_watch(
         }
     }
 
-    // Phase 3: THEN reap and drain ALL background workers with bounded sleep+poll retries.
-    let worker_unresolved = reap_background_workers_bounded_live(mut s)
+    // Phase 3: THEN reap and drain ALL background workers (blocking join on Resizer workers).
+    let worker_unresolved = reap_background_workers_bounded_live(mut s, true)
     let combined: Vec<str> = Vec.with_capacity(os_unresolved.len() + worker_unresolved.len())
     for item in move os_unresolved {
         combined.push(move item)
@@ -7884,10 +7992,17 @@ pub fn shutdown_runtime(mut s: AppRuntime) -> bool
     defer { s.shutdown_in_progress = false }
 
     enter_quitting_mode(mut s)
+    // When the runner still owns an active `FolderWatch`, do NOT block inside `update()` waiting on
+    // workers before the runner can close `FolderWatch`; run Phase 1 (cancel signals) and Phase 2
+    // (physically hide shield HWNDs + restore all OS effects immediately with 0 ms sleep) here,
+    // and let the single runner-owned `shutdown_runtime_with_watch` close `FolderWatch` FIRST and
+    // centrally drain all workers!
+    let defer_worker_drain = s.folder_watch_attached
     let ok = run_shutdown_phases_with(
         mut s,
         |mut rt| signal_cancel_all_workers_live(mut rt),
         |mut rt| {
+            hide_color_backdrop_hwnds_live(rt)
             reset_shutdown_ui_flags(mut rt)
             let os_unresolved: Vec<str> = []
             for _attempt in 0u64..3u64 {
@@ -7900,7 +8015,13 @@ pub fn shutdown_runtime(mut s: AppRuntime) -> bool
             }
             move os_unresolved
         },
-        |mut rt| reap_background_workers_bounded_live(mut rt),
+        |mut rt| {
+            if defer_worker_drain {
+                pending_background_worker_labels(rt)
+            } else {
+                reap_background_workers_bounded_live(mut rt, true)
+            }
+        },
     )
     sync_hub_mirrors(mut s)
     ok
@@ -9874,6 +9995,7 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
                 && state.active_picker.is_none()
                 && !state.quit_requested
             {
+                hide_runner_color_backdrop_hwnds_live(r)
                 let _ = shutdown_runtime_with_watch(mut state, mut folder_watch)
                 state.quit_requested = true
                 r.request_quit()
@@ -9900,6 +10022,7 @@ pub fn run_desktop_app(opts: LaunchOptions) -> u8
     }
 
     // Explicit pre-HWND-destruction shutdown & verified FolderWatch.close_checked() teardown.
+    hide_runner_color_backdrop_hwnds_live(r)
     if !shutdown_runtime_with_watch(mut state, mut folder_watch) {
         for item in state.shutdown_unresolved {
             write_stderr_line("error: unresolved shutdown resource: ${item}")

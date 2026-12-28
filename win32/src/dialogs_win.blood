@@ -310,11 +310,20 @@ priv fn read_wide_heap_buf(raw: u64, units: u64) -> Vec<u16> needs { Win32Sys } 
 
 /// Validates an optional Win32 dialog owner HWND, falling back to `0` if invalid.
 priv fn sanitize_dialog_owner_hwnd(owner_hwnd: u64) -> u64 needs { Win32Sys } {
-    if owner_hwnd != 0u64 && is_window_valid(owner_hwnd) {
-        owner_hwnd
-    } else {
-        0u64
+    if owner_hwnd == 0u64 || !is_window_valid(owner_hwnd) {
+        return 0u64
     }
+    // Never pass a cross-thread owner HWND to modal Win32 common dialogs on a dedicated STA
+    // worker thread: Win32 attaches input queues and sends synchronous `WM_ENABLE` to the owner
+    // thread, which can deadlock shutdown cancellation when the UI thread is waiting/joining.
+    if std.os.target() is .Windows {
+        let owner_pid: u32 = 0u32
+        let owner_tid = Win32Sys.get_window_thread_process_id(owner_hwnd, mut owner_pid)
+        if owner_tid == 0u32 || owner_tid != Win32Sys.get_current_thread_id() {
+            return 0u64
+        }
+    }
+    owner_hwnd
 }
 
 /// Runs `GetOpenFileNameW` (single-file or multi-file) on an already-initialized COM STA thread,

@@ -326,19 +326,25 @@ priv fn record_destroy_epoch_in_state(
     next
 }
 
-/// Pure lookup returning the stamped destruction epoch for `hwnd` (`max(stamped, floor)`;
-/// `0` for un-destroyed windows when no contention-loss floor has been raised).
+/// Pure lookup returning the stamped destruction epoch for `hwnd`.
+/// Pinned windows read strictly their per-HWND stamped epoch so an unrelated contention-loss
+/// floor bump never classifies an unchanged live pinned window as recycled and orphans its
+/// `WS_EX_TOPMOST` state; unpinned windows return `max(stamped, destroy_epoch_floor)`.
 priv fn read_destroy_epoch_in_state(st: Win32SharedRuntimeState, hwnd: u64) -> u64 {
     if hwnd == 0u64 {
         return 0u64
     }
     let stamped = st.destroy_epochs.lookup(hwnd) ?? 0u64
+    if st.pinned_hwnds.contains(hwnd) {
+        return stamped
+    }
     std.num.max<u64>(stamped, st.destroy_epoch_floor)
 }
 
 /// Records out-of-band contention losses into `st`: increments `ring_overflow_count`, sets
-/// `ring_overflow_flag = true`, flushes `probe_meta_cache`, and advances `destroy_epoch_floor`
-/// (`global_destroy_seq += 1`) so any previously observed window generation is invalidated.
+/// `ring_overflow_flag = true`, and flushes `probe_meta_cache`.
+/// Advances `destroy_epoch_floor` (`global_destroy_seq += 1`) ONLY when `dropped_destroys > 0`
+/// (actual lost `EVENT_OBJECT_DESTROY` evidence), NEVER on ordinary non-destroy event contention.
 priv fn apply_contention_loss_in_state(
     mut st: Win32SharedRuntimeState,
     dropped_events: u64,
@@ -351,8 +357,10 @@ priv fn apply_contention_loss_in_state(
     st.ring_overflow_count = st.ring_overflow_count.saturating_add(bump)
     st.ring_overflow_flag = true
     st.probe_meta_cache.clear()
-    st.global_destroy_seq = st.global_destroy_seq.saturating_add(1u64)
-    st.destroy_epoch_floor = st.global_destroy_seq
+    if dropped_destroys > 0u64 {
+        st.global_destroy_seq = st.global_destroy_seq.saturating_add(1u64)
+        st.destroy_epoch_floor = st.global_destroy_seq
+    }
     true
 }
 
@@ -1650,13 +1658,15 @@ pub fn take_overflow_flag() -> bool needs { Win32Sys } {
     flag || !synced
 }
 
-/// Returns `true` ONLY for the 9 handled WinEvent IDs processed by BloodToys so noisy Windows
+/// Returns `true` ONLY for the 11 handled WinEvent IDs processed by BloodToys so noisy Windows
 /// events (`NAMECHANGE`, `STATECHANGE`, `VALUECHANGE`, `CAPTURE*`, etc.) are rejected immediately
 /// before any box lookup, lock, or ring-queue insertion.
 priv fn is_handled_win_event(event: u32) -> bool {
     event == EVENT_SYSTEM_FOREGROUND
         || event == EVENT_SYSTEM_MOVESIZESTART
         || event == EVENT_SYSTEM_MOVESIZEEND
+        || event == EVENT_SYSTEM_MINIMIZESTART
+        || event == EVENT_SYSTEM_MINIMIZEEND
         || event == EVENT_OBJECT_DESTROY
         || event == EVENT_OBJECT_SHOW
         || event == EVENT_OBJECT_HIDE
@@ -1777,7 +1787,7 @@ priv fn install_win_event_listener_with_ops() -> WinEventListener needs { WinEve
     let hooks: Vec<u64> = []
     let h_sys = WinEventOps.set_win_event_hook(
         EVENT_SYSTEM_FOREGROUND,
-        EVENT_SYSTEM_MOVESIZEEND,
+        EVENT_SYSTEM_MINIMIZEEND,
     )
     if h_sys != 0u64 {
         hooks.push(h_sys)
@@ -2458,6 +2468,20 @@ pub fn is_hwnd_alive_owned_by_current_process(hwnd: u64) -> bool needs { Win32Sy
         return false
     }
     classify_window_identity(hwnd, own_pid) is .Matches
+}
+
+/// Physically hides an owned BloodToys window (`SWP_HIDEWINDOW`) after freshly verifying that
+/// `hwnd` is alive and owned by the current process. Used during Phase 2 shutdown to remove
+/// mouse-intercepting ColorPicker shield windows immediately before any background worker drain.
+pub fn hide_owned_window_hwnd(hwnd: u64) -> bool needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    if !is_hwnd_alive_owned_by_current_process(hwnd) {
+        return false
+    }
+    let flags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+    Win32Sys.set_window_pos(hwnd, 0u64, 0i32, 0i32, 0i32, 0i32, flags) != 0
 }
 
 /// Returns `true` if Windows considers `hwnd` hung/unresponsive (`IsHungAppWindow(hwnd) != 0`).

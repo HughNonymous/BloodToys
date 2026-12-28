@@ -366,4 +366,40 @@ test "Markdown past-400-line scanner preserves fence across cut, 4-space code, a
         },
         _ => assert false,
     }
+
+    // (d) List-contained fences (`- ~~~`, `1. ``` `, `> - ~~~`) spanning the 400-line cut AND
+    //     in the tail, including list-item termination closing the fence without a closing delim.
+    let doc_d = std.text.Builder.new()
+    doc_d.push_str("# List Fence Doc\n\n")
+    for i in 0u64..398u64 {
+        doc_d.push_str("Paragraph line ${i} before list fence.\n\n")
+    }
+    // Line 400 opens a list-contained fence whose closing `  ~~~` is past line 400!
+    doc_d.push_str("- ~~~\n")
+    doc_d.push_str("  # fake heading inside bullet fence across cut\n\n")
+    doc_d.push_str("  ~~~\n\n")
+    doc_d.push_str("## Real Heading After Bullet Fence\n\n")
+    doc_d.push_str("1. ```\n")
+    doc_d.push_str("   # fake heading inside ordered list fence\n")
+    doc_d.push_str("   ```\n\n")
+    doc_d.push_str("### Real Heading After Ordered Fence\n\n")
+    doc_d.push_str("> - ~~~\n")
+    doc_d.push_str(">   # fake heading inside quoted bullet fence\n")
+    doc_d.push_str(">   ~~~\n")
+    doc_d.push_str("> #### Real Heading After Quoted Bullet Fence\n\n")
+    doc_d.push_str("- ~~~\n")
+    doc_d.push_str("  # fake heading inside unclosed bullet fence\n")
+    doc_d.push_str("##### Real Heading Ending Unclosed List Item\n")
+    let bytes_d = std.bytes.of_str(doc_d.finish())
+    let (ref_h_d, ref_w_d) = md_reference_counts_exact(bytes_d.view_of())
+    match build_preview("list_fence_tail.md", bytes_d.view_of(), 1280u32) {
+        .MarkdownPreview { title, plain_lines, heading_count, word_count } => {
+            assert title == "List Fence Doc"
+            assert plain_lines.len() == PEEK_MAX_PREVIEW_LINES
+            assert heading_count == 5u32
+            assert heading_count == ref_h_d
+            assert word_count == ref_w_d
+        },
+        _ => assert false,
+    }
 }

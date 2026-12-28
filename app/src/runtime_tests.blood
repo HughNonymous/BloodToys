@@ -2887,3 +2887,42 @@ test "Pre-tick Hub HWND change downgrades Live, 3-phase shutdown orders cancel->
     assert s_sib.peek.sibling_index == 1u64
     assert s_sib.peek.sibling_total == 2u64
 }
+
+test "PowerRename failure or result note with valid inventory survives FolderWatch replan" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.rename_dir = "C:\\Docs"
+    s.power_rename.items = [
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\Docs", original_name: "alpha.txt" },
+    ]
+    s.rename_inventory_valid = true
+    let partial_msg = "PowerRename batch failed. Partial rollback. Unrecovered: alpha.txt"
+    s.power_rename.status_note = .Some(partial_msg.clone())
+
+    // FolderWatch replan after Apply/Undo MUST preserve `status_note` when inventory was already valid!
+    let fresh1: Vec<bloodtoys.utilities.RenameItemInput> = [
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\Docs", original_name: "alpha.txt" },
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\Docs", original_name: "beta.txt" },
+    ]
+    apply_power_rename_fresh_existing_pure(mut s, move fresh1)
+    assert s.rename_inventory_valid
+    assert s.power_rename.status_note == .Some(move partial_msg)
+
+    // When recovering from an invalid inventory (`rename_inventory_valid == false`), stale error clears!
+    s.rename_inventory_valid = false
+    s.power_rename.status_note = .Some("Could not read folder")
+    let fresh2: Vec<bloodtoys.utilities.RenameItemInput> = [
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\Docs", original_name: "alpha.txt" },
+    ]
+    apply_power_rename_fresh_existing_pure(mut s, move fresh2)
+    assert s.rename_inventory_valid
+    assert s.power_rename.status_note.is_none()
+}
+
+test "Watchless shutdown defers worker drain when FolderWatch is runner-owned" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.folder_watch_attached = true
+    s.resizer_pool = .Some(ResizerPoolHandle { box_id: 0u64, total: 1u64 })
+    let labels = pending_background_worker_labels(s)
+    assert labels.len() == 1u64
+    assert labels[0u64] == "resizer_workers"
+}
