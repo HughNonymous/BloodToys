@@ -87,15 +87,18 @@ test "Image Resizer ignores all option edits while a batch run is active" {
     assert s.resizer.opts.mode == .Fill
 }
 
-test "WindowSpec enforces Activating floating panels and click-through overlays" {
+test "WindowSpec enforces Standard tool windows, Activating floating panels, and click-through overlays" {
     let s = AppRuntime.new_offline(LaunchOptions {})
 
     assert window_spec_for(s, .Hub).kind is .Standard { toolbar: .Unified { .. }, .. }
 
-    let interactive: [WinId; 7] = [
-        .Palette, .ZoneEditor, .ColorInspector, .Peek, .PowerRename, .ImageResizer, .Awake,
-    ]
-    for wid in interactive {
+    let standard_tools: [WinId; 4] = [.ZoneEditor, .Peek, .PowerRename, .ImageResizer]
+    for wid in standard_tools {
+        assert window_spec_for(s, wid).kind is .Standard { toolbar: .None, .. }
+    }
+
+    let compact_floating: [WinId; 3] = [.Palette, .ColorInspector, .Awake]
+    for wid in compact_floating {
         assert window_spec_for(s, wid).kind is .FloatingPanel {
             focus: ui.PanelFocus.Activating
             ignores_mouse: false
@@ -315,7 +318,7 @@ test "reconcile_module_effects releases Taskbar, Zones, AlwaysOnTop, and Awake c
             s.config.modules.always_on_top = false
             s.config.modules.color_picker = false
             s.config.modules.awake = false
-            reconcile_module_effects(mut s)
+            assert reconcile_module_effects(mut s)
 
             assert !bloodtoys.win32.allows_live_taskbar(s.safety_mode)
             assert !s.hub.taskbar_live_mode
@@ -351,12 +354,442 @@ test "PowerRename inventory failure invalidates plan and Resizer avoids clobberi
         assert s.power_rename.plan.previews.is_empty()
         assert s.power_rename.status_note.is_some()
 
-        // 2. Resizer non-colliding output picker skips existing files cleanly.
-        let existing_out = "${dir}\\photo (Large).png"
-        std.sys.Fs.write(existing_out, [1u8, 2u8, 3u8])?
+        // 2. Resizer atomic CREATE_NEW publish skips existing files cleanly via AlreadyExists retries.
         let src_file = "${dir}\\photo.png"
-        std.sys.Fs.write(src_file, [4u8, 5u8, 6u8])?
-        let picked = pick_non_colliding_output_path(dir, "photo (Large).png", src_file)
+        let existing_out = "${dir}\\photo (Large).png"
+        let picked = publish_resized_file_with(dir, "photo (Large).png", src_file, |cand| {
+            if std.text.eq_ignore_ascii_case(cand, existing_out) {
+                .AlreadyExists
+            } else {
+                .Written
+            }
+        })
         assert picked == .Some("${dir}\\photo (Large)_2.png")
     }
+}
+
+test "overflow drag backlog discards queued MoveSizeStart and MoveSizeEnd across entire batch" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.dragging_target = .Some(bloodtoys.win32.WindowIdentity { hwnd: 0x101u64, pid: 40u32, generation: 5u64 })
+    s.drag_overlay_active = true
+    s.vis_zones_overlay = true
+
+    let start_calls: u64 = 0u64
+    let end_calls: u64 = 0u64
+    let destroy_calls: u64 = 0u64
+    let batch: [bloodtoys.win32.DesktopEvent; 5] = [
+        .WinEvent { kind: .MoveSizeStart, hwnd: 0x201u64 },
+        .WinEvent { kind: .MoveSizeEnd, hwnd: 0x201u64 },
+        .WinEvent { kind: .ForegroundChanged, hwnd: 0x301u64 },
+        .WinEvent { kind: .WindowDestroyed, hwnd: 0x401u64 },
+        .WinEvent { kind: .MoveSizeStart, hwnd: 0x501u64 },
+    ]
+    let tb_dirty = process_win_event_batch_with(
+        mut s,
+        true,
+        batch,
+        |mut rt, hwnd| {
+            start_calls += 1u64
+            rt.dragging_target = .Some(bloodtoys.win32.WindowIdentity { hwnd, pid: 1u32, generation: 1u64 })
+        },
+        |_rt, _drag, _hwnd| { end_calls += 1u64 },
+        |_rt, _hwnd| { destroy_calls += 1u64 },
+        |_rt, _hwnd| {},
+    )
+    assert tb_dirty
+    assert start_calls == 0u64
+    assert end_calls == 0u64
+    assert destroy_calls == 1u64
+    assert s.last_foreground_hwnd == 0x301u64
+    assert s.dragging_target is .None
+    assert !s.drag_overlay_active
+    assert !s.vis_zones_overlay
+
+    // Non-overflow batch processes MoveSizeStart and MoveSizeEnd normally.
+    let normal_batch: [bloodtoys.win32.DesktopEvent; 2] = [
+        .WinEvent { kind: .MoveSizeStart, hwnd: 0x601u64 },
+        .WinEvent { kind: .MoveSizeEnd, hwnd: 0x601u64 },
+    ]
+    let _ = process_win_event_batch_with(
+        mut s,
+        false,
+        normal_batch,
+        |mut rt, hwnd| {
+            start_calls += 1u64
+            rt.dragging_target = .Some(bloodtoys.win32.WindowIdentity { hwnd, pid: 1u32, generation: 1u64 })
+        },
+        |_rt, _drag, _hwnd| { end_calls += 1u64 },
+        |_rt, _hwnd| {},
+        |_rt, _hwnd| {},
+    )
+    assert start_calls == 1u64
+    assert end_calls == 1u64
+    assert s.dragging_target is .None
+
+    // Ctrl-to-span: allow_multi_zone=false selects a single zone, true spans adjacent zones.
+    let zones = bloodtoys.zones.resolve_zones(
+        bloodtoys.zones.default_layout(),
+        bloodtoys.zones.Rect.new(0, 0, 1920, 1080),
+    )
+    assert zones.len() >= 2u64
+    let boundary = bloodtoys.zones.Point { x: zones[0u64].right() + 4, y: 540 }
+    assert bloodtoys.zones.hit_test(zones.view_of(), boundary, 32, false) is .Single { .. }
+    assert bloodtoys.zones.hit_test(zones.view_of(), boundary, 32, true) is .Multi { .. }
+}
+
+test "Emergency Exit recovery on partial hotkey unregister enforces live taskbar safety" {
+    assert evaluate_partial_unregister_recovery(2u64, true, .None)
+        == .KeptWithEmergencyExit { stuck_count: 2u64 }
+    assert evaluate_partial_unregister_recovery(2u64, false, .Some(.Registered))
+        == .RestoredEmergencyExit { stuck_count: 2u64 }
+    assert evaluate_partial_unregister_recovery(2u64, false, .Some(.AlreadyRegistered))
+        is .EmergencyExitLost { stuck_count: 2u64, .. }
+
+    let s = AppRuntime.new_offline(LaunchOptions {
+        safe_test: false
+        live_taskbar: true
+        standard_hotkeys: false
+        peek_path: .None
+    })
+    assert can_enable_live_taskbar(s) is .Ok(_)
+
+    // Recovery succeeds -> Emergency Exit stays available.
+    let restored_needs_tb = apply_partial_unregister_recovery_pure(
+        mut s,
+        .RestoredEmergencyExit { stuck_count: 1u64 },
+    )
+    assert !restored_needs_tb
+    assert !s.emergency_exit_missing
+    assert can_enable_live_taskbar(s) is .Ok(_)
+
+    // Recovery fails -> drops out of Live taskbar, requests live restore, and refuses Live re-entry!
+    let lost_needs_tb = apply_partial_unregister_recovery_pure(
+        mut s,
+        .EmergencyExitLost { stuck_count: 1u64, reason: "Win32 error 1409" },
+    )
+    assert lost_needs_tb
+    assert s.emergency_exit_missing
+    assert !bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+    assert s.taskbar_ctrl.mode() is .ObserveOnly
+    assert s.hub.status_banner is .Some(_)
+    assert can_enable_live_taskbar(s) is .Err(_)
+}
+
+test "PowerRename failed directory switch clears prior items, inventory, plan, and preview IDs" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.power_rename.opts.search = "old"
+    s.power_rename.opts.replace = "new"
+    s.power_rename.dry_run_only = false
+
+    let ok_entries: Vec<bloodtoys.utilities.RenameItemInput> = [
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\Work\\Photos", original_name: "old_1.png" },
+        bloodtoys.utilities.RenameItemInput { dir: "C:\\Work\\Photos", original_name: "old_2.png" },
+    ]
+    let fid1 = bloodtoys.win32.WinFileIdentity { volume_serial: 7u32, file_index_high: 0u32, file_index_low: 101u32 }
+    let fid2 = bloodtoys.win32.WinFileIdentity { volume_serial: 7u32, file_index_high: 0u32, file_index_low: 102u32 }
+    let loaded = apply_power_rename_dir_load_result(
+        mut s,
+        "C:\\Work\\Photos",
+        [],
+        move Result.Ok(move ok_entries),
+        |p| if p.ends_with("old_1.png") { .Some(fid1) } else { .Some(fid2) },
+    )
+    assert loaded
+    assert s.rename_dir == "C:\\Work\\Photos"
+    assert s.power_rename.folder_display == "C:\\Work\\Photos"
+    assert s.power_rename.items.len() == 2u64
+    assert s.power_rename.existing_entries.len() == 2u64
+    assert s.rename_preview_ids.len() == 2u64
+    assert s.rename_preview_ids[0u64] == .Some(fid1)
+    assert s.rename_preview_ids[1u64] == .Some(fid2)
+    assert s.rename_inventory_valid
+    assert s.power_rename.can_apply()
+
+    // Failing switch to another folder MUST clear ALL prior state (zero stale items mixed in).
+    let err_res: Result<Vec<bloodtoys.utilities.RenameItemInput>, str> = .Err("directory unreadable")
+    let failed = apply_power_rename_dir_load_result(
+        mut s,
+        "C:\\Work\\Missing",
+        [],
+        move err_res,
+        |_p| .None,
+    )
+    assert !failed
+    assert s.rename_dir.is_empty()
+    assert s.power_rename.folder_display.is_empty()
+    assert s.power_rename.items.is_empty()
+    assert s.power_rename.existing_entries.is_empty()
+    assert s.power_rename.plan.previews.is_empty()
+    assert s.rename_preview_ids.is_empty()
+    assert !s.rename_inventory_valid
+    assert !s.power_rename.can_apply()
+    assert s.power_rename.status_note == .Some("directory unreadable")
+}
+
+test "WinEventListener retention keeps inactive listener when teardown_published is false" {
+    assert should_retain_win_event_listener(WinEventRetentionStatus { is_active: true, teardown_published: true })
+    assert should_retain_win_event_listener(WinEventRetentionStatus { is_active: true, teardown_published: false })
+    assert should_retain_win_event_listener(WinEventRetentionStatus { is_active: false, teardown_published: false })
+    assert !should_retain_win_event_listener(WinEventRetentionStatus { is_active: false, teardown_published: true })
+}
+
+test "finish_user_window_hide quits cleanly when Palette hides after launch as last user window" {
+    // Hub closed, Palette was the only visible user window, background_mode = false.
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.vis_hub = false
+    s.vis_palette = false
+    let shutdown_called = false
+    let cmds = ui.Cmds.new<AppMsg>()
+    let exited = finish_user_window_hide_with(mut s, mut cmds, |mut rt| {
+        shutdown_called = true
+        rt.shutdown_complete = true
+        true
+    })
+    assert exited
+    assert shutdown_called
+    assert s.quit_requested
+    assert !cmds.is_empty()
+
+    // When Hub is still visible, hiding Palette must NOT quit.
+    let s2 = AppRuntime.new_offline(LaunchOptions {})
+    s2.vis_hub = true
+    s2.vis_palette = false
+    let shutdown2 = false
+    let cmds2 = ui.Cmds.new<AppMsg>()
+    assert !finish_user_window_hide_with(mut s2, mut cmds2, |_rt| {
+        shutdown2 = true
+        true
+    })
+    assert !shutdown2
+    assert !s2.quit_requested
+    assert cmds2.is_empty()
+
+    // Explicit background mode stays alive when all user windows hide.
+    let s3 = AppRuntime.new_offline(LaunchOptions {})
+    s3.background_mode = true
+    s3.vis_hub = false
+    let cmds3 = ui.Cmds.new<AppMsg>()
+    assert !finish_user_window_hide_with(mut s3, mut cmds3, |_rt| true)
+    assert !s3.quit_requested
+    assert cmds3.is_empty()
+}
+
+test "Resizer atomic CREATE_NEW publish retries safely and cancel captures summary before clearing job" {
+    let attempts: Vec<str> = []
+    let out = publish_resized_file_with("C:\\Pics", "shot.png", "C:\\Pics\\shot.png", |cand| {
+        attempts.push(cand.clone())
+        if cand == "C:\\Pics\\shot_2.png" {
+            .AlreadyExists
+        } else {
+            .Written
+        }
+    })
+    // Skipped src_path (`shot.png`), hit AlreadyExists on `shot_2.png`, published `shot_3.png`.
+    assert out == .Some("C:\\Pics\\shot_3.png")
+    assert attempts.len() == 2u64
+    assert attempts[0u64] == "C:\\Pics\\shot_2.png"
+    assert attempts[1u64] == "C:\\Pics\\shot_3.png"
+
+    // Real IoError fails closed immediately without retrying further suffixes.
+    let err_tries: u64 = 0u64
+    let failed = publish_resized_file_with("C:\\Pics", "out.png", "C:\\Pics\\src.png", |_cand| {
+        err_tries += 1u64
+        .IoError(5u32)
+    })
+    assert failed is .None
+    assert err_tries == 1u64
+
+    // Cancelling a running job captures `"Cancelled (2 done, 3 remaining)"` BEFORE clearing resizer_job.
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.resizer_paths = ["a.png", "b.png", "c.png", "d.png", "e.png"]
+    s.resizer.items = [
+        ResizerItem { stem: "a", ext: "png", width: 800u32, height: 600u32 },
+        ResizerItem { stem: "b", ext: "png", width: 800u32, height: 600u32 },
+        ResizerItem { stem: "c", ext: "png", width: 800u32, height: 600u32 },
+        ResizerItem { stem: "d", ext: "png", width: 800u32, height: 600u32 },
+        ResizerItem { stem: "e", ext: "png", width: 800u32, height: 600u32 },
+    ]
+    assert start_resizer_job_snapshot(mut s)
+    if move std.mem.replace(mut s.resizer_job, .None) is .Some(job) {
+        job.next_idx = 2u64
+        job.succeeded = 2u64
+        s.resizer_job = .Some(move job)
+    }
+    s.resizer.run = .Some(ResizerRun { done: 2u64, total: 5u64 })
+    apply_resizer_msg_pure(mut s, .CancelResize)
+    assert s.resizer_job is .None
+    assert s.resizer.run is .None
+    assert s.hub.status_banner == .Some("Cancelled (2 done, 3 remaining)")
+}
+
+test "disabled modules block Awake locks, ZoneEditor, Palette, Resizer and surface reconcile errors" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.config.modules.awake = false
+    s.config.modules.zones = false
+    s.config.modules.launcher = false
+    s.config.modules.image_resizer = false
+    s.config.modules.taskbar = false
+
+    assert !apply_awake_hub_selection_pure(mut s, 1u64)
+    assert !apply_awake_hub_selection_pure(mut s, 2u64)
+    assert !apply_awake_panel_selection_pure(mut s, 3u64)
+    assert !s.awake_state.is_active()
+    assert s.awake_state.desired_flags == bloodtoys.utilities.ExecutionFlags.release()
+
+    apply_hub_msg_pure(mut s, .ZonesOpenEditor)
+    assert !s.vis_zone_editor
+
+    apply_hub_msg_pure(mut s, .OpenPalette)
+    assert !s.vis_palette
+
+    s.resizer_paths = ["a.png"]
+    s.resizer.items = [ResizerItem { stem: "a", ext: "png", width: 100u32, height: 100u32 }]
+    assert !start_resizer_job_snapshot(mut s)
+    assert can_enable_live_taskbar(s) is .Err(_)
+
+    // Reconcile failure surfaces explicit banner and retains retry flags.
+    assert !finalize_module_reconcile_pure(
+        mut s,
+        ModuleReconcileFailures {
+            taskbar_restore_failed: true
+            aot_unpin_failed: true
+            awake_release_failed: false
+        },
+    )
+    assert s.taskbar_restore_retry_needed
+    assert s.aot_unpin_retry_needed
+    assert s.hub.status_banner is .Some(_)
+}
+
+test "config reload transitioning Live to ObserveOnly restores taskbar before switching mode" {
+    let s = AppRuntime.new_offline(LaunchOptions {
+        safe_test: true
+        live_taskbar: false
+        standard_hotkeys: false
+        peek_path: .None
+    })
+    s.safety_mode = .Live
+    s.taskbar_ctrl.set_mode(.Live)
+    s.taskbar_ctrl.ack_apply_ok(
+        0xAA01u64,
+        1234u32,
+        bloodtoys.taskbar.TaskbarAppearance.acrylic(0x090A_0DC8u32).to_policy_spec(0x4CC9_F0FFu32),
+    )
+    assert s.taskbar_ctrl.modified_count() == 1u64
+
+    let next_cfg = bloodtoys.utilities.BloodToysConfig.default()
+    assert will_transition_live_to_observe_on_reload(s, next_cfg)
+
+    let restored_while_still_live = false
+    let ok = apply_reloaded_config_with(
+        mut s,
+        next_cfg,
+        |mut rt| {
+            restored_while_still_live = bloodtoys.win32.allows_live_taskbar(rt.safety_mode)
+                && (rt.taskbar_ctrl.mode() is .Live)
+            rt.taskbar_ctrl.ack_wca_restored(0xAA01u64)
+            rt.taskbar_ctrl.ack_notify_ok(0xAA01u64)
+            true
+        },
+        |_rt| true,
+    )
+    assert ok
+    assert restored_while_still_live
+    assert s.taskbar_ctrl.modified_count() == 0u64
+    assert !bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+    assert s.taskbar_ctrl.mode() is .ObserveOnly
+}
+
+test "mixed-DPI AoT thickness and Palette acrylic state survive refreshes cleanly" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.config.aot.frame_thickness_px = 6i32
+    s.vis_aot_frame = true
+    s.aot_active_hwnd = 0x777u64
+    s.aot_frame.scale_milli = 1000u32
+    s.aot_frame.thickness_pt = px_to_pt(6i32, 1000u32)
+
+    // Hub DPI changes to 150%, but pinned window's 100% monitor thickness (6.0 pt) is preserved!
+    sync_scale_milli(mut s, 1500u32)
+    sync_hub_mirrors(mut s)
+    assert s.aot_frame.scale_milli == 1000u32
+    assert s.aot_frame.thickness_pt == 6.0
+
+    // Failed glass on Palette must NOT be reset back to true on search query refresh.
+    let pal_idx = WinId.Palette.index()
+    s.glass_attempted[pal_idx] = true
+    s.glass_applied[pal_idx] = false
+    s.palette.acrylic = false
+    refresh_palette_search(mut s, "calc", 1000u64)
+    assert !s.palette.acrylic
+}
+
+test "config diff applies zone spacing, sensitivity, taskbar tint; Palette clears on reopen; ZoneEditor Apply refreshes gallery" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    let next = s.config.clone()
+    next.zones.active_layout_name = "4 Grid"
+    next.zones.spacing = 8i32
+    next.zones.sensitivity_radius = 44i32
+    next.taskbar.default_style = "acrylic"
+    next.taskbar.tint_rgba = 0x1122_33CCu32
+    apply_config_diff(mut s, next)
+
+    assert s.taskbar_ctrl.rules.desktop.color_rgba == 0x1122_33CCu32
+    let active_layout = s.hub.zone_presets[s.hub.active_layout_idx]
+    assert active_layout.name == "4 Grid"
+    assert active_layout.sensitivity_radius == 44i32
+    assert active_layout.kind is .Grid { spacing: 8i32, .. }
+
+    // Reopening Palette clears stale query and requests focus.
+    apply_palette_msg_pure(mut s, .QueryChanged("stale query"), 1000u64)
+    assert s.palette.query == "stale query"
+    apply_hub_msg_pure(mut s, .OpenPalette)
+    assert s.palette.query.is_empty()
+    assert s.needs_palette_focus
+
+    // Applying edits in ZoneEditor refreshes BOTH hub.zone_presets AND zone_editor.layouts!
+    apply_hub_msg_pure(mut s, .ZonesOpenEditor)
+    apply_zone_editor(mut s.zone_editor, .SetSpacing { px: 24i32 })
+    assert s.zone_editor.edited
+    apply_zone_editor_draft_to_runtime(mut s)
+    assert !s.zone_editor.edited
+    let picked = s.zone_editor.picked
+    assert s.hub.zone_presets[picked] == s.zone_editor.layouts[picked]
+    assert s.zone_editor.layouts[picked].kind is .Grid { spacing: 24i32, .. }
+}
+
+test "Awake Hub timed presets pass duration, reset segment on expiry, and Peek siblings sort cleanly" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    assert apply_awake_panel_selection_pure(mut s, 3u64)
+    assert s.config.awake.default_duration_minutes == 60u32
+    assert apply_awake_hub_selection_pure(mut s, 0u64)
+    assert apply_awake_hub_selection_pure(mut s, 2u64)
+    assert s.awake_state.mode == .Timed { remaining_ms: 3_600_000u64 }
+    assert s.awake.selected_mode == 3u64
+
+    // Countdown expiry resets both Hub and Awake panel segments back to Off (0).
+    let _ = s.awake_state.tick(3_600_000u64, 0u64)
+    sync_hub_mirrors(mut s)
+    assert !s.awake_state.is_active()
+    assert s.hub.awake_mode_idx == 0u64
+    assert s.awake.selected_mode == 0u64
+
+    // Peek sibling sorting is deterministic and ASCII case-insensitive.
+    let sibs: Vec<str> = ["C:\\Docs\\zeta.md", "C:\\Docs\\Alpha.md", "C:\\Docs\\beta.md"]
+    sort_paths_case_insensitive(mut sibs)
+    assert sibs[0u64] == "C:\\Docs\\Alpha.md"
+    assert sibs[1u64] == "C:\\Docs\\beta.md"
+    assert sibs[2u64] == "C:\\Docs\\zeta.md"
+
+    // FolderWatch close_checked failure counts as unresolved teardown and invalidates shutdown_complete.
+    s.folder_watch_attached = true
+    assert folder_watch_teardown_unresolved(s) == .Some("folder_watch(pending)")
+    s.shutdown_complete = true
+    record_folder_watch_close_outcome(mut s, false)
+    assert !s.folder_watch_attached
+    assert s.folder_watch_close_failed
+    assert !s.shutdown_complete
+    assert folder_watch_teardown_unresolved(s) == .Some("folder_watch")
+    record_folder_watch_close_outcome(mut s, true)
+    assert !s.folder_watch_close_failed
+    assert folder_watch_teardown_unresolved(s) is .None
 }
