@@ -1,0 +1,740 @@
+/// Peek, PowerRename, Image Resizer and Awake laid out by a fake shell: strict layout and contrast
+/// lint, what a screen reader says, what each control sends, and the pure helpers underneath.
+namespace bloodtoys.app
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+/// A view's state plus every message it sent.
+priv struct ToolsApp<S, Msg> {
+    state: S
+    sent: Vec<Msg>
+}
+
+priv fn tools_log<S, Msg>(mut app: ToolsApp<S, Msg>, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    app.sent.push(move msg)
+    cmds
+}
+
+priv fn tools_peek(app: ToolsApp<PeekViewState, PeekMsg>, mut v: ui.View<PeekMsg>) { draw_peek_view(app.state, mut v) }
+priv fn tools_rename(app: ToolsApp<PowerRenameState, PowerRenameMsg>, mut v: ui.View<PowerRenameMsg>) { draw_power_rename_view(app.state, mut v) }
+priv fn tools_resizer(app: ToolsApp<ResizerViewState, ResizerMsg>, mut v: ui.View<ResizerMsg>) { draw_resizer_view(app.state, mut v) }
+priv fn tools_awake(app: ToolsApp<AwakePanelState, AwakeMsg>, mut v: ui.View<AwakeMsg>) { draw_awake_view(app.state, mut v) }
+
+/// Lays out one frame without a GPU.
+priv fn tools_open<S, Msg: std.Storable>(state: S, w: f32, h: f32, draw: |S, mut ui.View<Msg>| -> ()) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(1024u64, w, h)
+    let sh = ui.FakeShell {}
+    let kind = scene.step_with(state, mut sh, ui.OutlineText {}, draw)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    scene
+}
+
+/// Every strict layout and WCAG contrast finding, with the design system's 24 pt hit target.
+priv fn tools_findings<Msg: std.Storable>(scene: ui.Scene<Msg>) -> str {
+    let found = ui.lint_layout(scene, ui.LayoutLintConfig { min_hit_pt: 24.0, ..ui.LayoutLintConfig.strict() })
+    ui.lint_contrast(scene, ui.ContrastConfig { theme: .Dark, min_text: 4.5, min_ui: 3.0 }, mut found)
+    let report = ""
+    for f in found {
+        report.push("\n${f.detail}, ${f.measured} against ${f.limit} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}")
+    }
+    report
+}
+
+priv fn tools_lint_peek(s: PeekViewState) -> str { tools_findings(tools_open(s, PEEK_PANEL_W, PEEK_PANEL_H, draw_peek_view)) }
+priv fn tools_lint_rename(s: PowerRenameState) -> str { tools_findings(tools_open(s, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, draw_power_rename_view)) }
+priv fn tools_lint_resizer(s: ResizerViewState) -> str { tools_findings(tools_open(s, RESIZER_PANEL_W, RESIZER_PANEL_H, draw_resizer_view)) }
+priv fn tools_lint_awake(s: AwakePanelState) -> str { tools_findings(tools_open(s, AWAKE_PANEL_W, AWAKE_PANEL_H, draw_awake_view)) }
+
+/// Resolves `root/nav/#2/action`, where `#2` is the third indexed child.
+priv fn tools_id(path: str) -> ui.Id {
+    let id = ui.Id.root()
+    let start: u64 = 0u64
+    let n = path.len()
+    for i in 0u64..(n + 1u64) {
+        if i < n && path.byte(i) != '/' { continue }
+        let part: view str = path[start..i]
+        id = if part.byte(0u64) == '#' { id.index((part.byte(1u64) - '0').to_u64()) } else { id.child(part) }
+        start = i + 1u64
+    }
+    id
+}
+
+/// `speak` writes `?` for each byte outside ASCII, so expected text is folded the same way.
+priv fn tools_fold(text: str) -> str {
+    let out = ""
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b < 128u8 { out.push_byte(b) } else { out.push("?") }
+    }
+    out
+}
+
+/// Every node that does not say what `want` says, as `path: what it says`. Plain text may leave out
+/// its ", text" role.
+priv fn tools_speech<Msg: std.Storable>(scene: ui.Scene<Msg>, want: [(str, str)]) -> str {
+    let out = ""
+    for (path, text) in want {
+        let said = scene.a11y.speak(tools_id(path))
+        let expected = tools_fold(text)
+        if said != expected && said != "$expected, text" { out.push("\n$path: $said") }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Peek
+// ---------------------------------------------------------------------------
+
+priv fn tools_flac_without_waveform() -> bloodtoys.color_peek.PeekPreview {
+    .FlacPreview {
+        sample_rate: 192_000u32
+        channels: 6u8
+        bits_per_sample: 24u8
+        total_samples: 713_664_000u64
+        duration_ms: 3_717_000u64
+        title: ""
+        artist: ""
+        album: ""
+        waveform_available: false
+        waveform_peaks: []
+    }
+}
+
+test "strict layout lint is clean for the three Peek showcases" {
+    let strict = ui.LayoutLintConfig { min_hit_pt: 24.0, ..ui.LayoutLintConfig.strict() }
+    for s in [PeekViewState.sample_code_showcase(), PeekViewState.sample_flac_showcase(), PeekViewState.sample_image_showcase()] {
+        let scene = tools_open(s, PEEK_PANEL_W, PEEK_PANEL_H, draw_peek_view)
+        assert tools_findings(scene) == ""
+        assert ui.lint_layout(scene, strict).len() == 0u64
+    }
+}
+
+test "every other Peek preview is lint clean, also with a very long name" {
+    let long_name = "a very long recording name that keeps going well past the end of the title bar and then some more of it.txt"
+    let markdown = "# Notes\n\nFirst paragraph.\n\n## Install\n\n- one\n- two\n\n1. first\n2. second\n\n- [x] done\n- [ ] open\n\n```\nlet x = 1\nlet y = 2\n```\n\n---\n\nThe end.\n"
+    let previews: Vec<bloodtoys.color_peek.PeekPreview> = [
+        tools_flac_without_waveform(),
+        bloodtoys.color_peek.build_preview("notes.md", markdown, 1024u32),
+        .MarkdownPreview { title: "", plain_lines: [], heading_count: 0u32, word_count: 0u32 },
+        .TextPreview { lines: ["plain", "", "a line that is long enough to wrap because plain text keeps every word instead of cutting the line at the edge of the stage"], total_lines: 9000u32, truncated: true },
+        .BinaryPreview { byte_len: 0u64, hex_head: [], magic_label: "Empty file" },
+        .BinaryPreview { byte_len: 73_802u64, hex_head: ["0000: 4D 5A 90 00 03 00 00 00 04 00 00 00 FF FF 00 00  |MZ..............|", "0010: B8 00 00 00                                      |....|"], magic_label: "Windows executable" },
+        .SvgPreview { rgba: [], width: 512u32, height: 512u32, viewbox_label: "0 0 512 512" },
+        .ImagePreview { rgba: [], width: 16u32, height: 16u32, orig_width: 16u32, orig_height: 16u32, format_label: "PNG" },
+        .ImagePreview { rgba: [], width: 8u32, height: 1024u32, orig_width: 90u32, orig_height: 12_000u32, format_label: "PNG" },
+        .CodePreview { language: "generic", lines: [], total_lines: 0u32, truncated: false },
+    ]
+    for i in 0u64..previews.len() {
+        let s = PeekViewState { filename: long_name.clone(), full_path: "D:\\Archive\\2026\\$long_name", preview: previews[i].clone(), ..PeekViewState.sample_code_showcase() }
+        assert tools_lint_peek(s) == ""
+    }
+}
+
+test "a long text file draws every line in blocks of 32" {
+    let lines: Vec<str> = []
+    for i in 0u64..70u64 { lines.push(if i % 3u64 == 0u64 { "" } else { "line $i" }) }
+    let s = PeekViewState { preview: .TextPreview { lines, total_lines: 70u32, truncated: false }, ..PeekViewState.sample_code_showcase() }
+    let scene = tools_open(s, PEEK_PANEL_W, PEEK_PANEL_H, draw_peek_view)
+    assert tools_findings(scene) == ""
+    let scroll = tools_id("peek/body/stage/scroll")
+    let .Some(first) = scene.rect_of(scroll.index(0u64)) else { assert false; return }
+    let .Some(last) = scene.rect_of(scroll.index(2u64)) else { assert false; return }
+    assert scene.rect_of(scroll.index(3u64)) is .None
+    // 32 lines against 6, blank ones included.
+    assert std.f32.abs(first.h / last.h - 32.0 / 6.0) < 0.05
+}
+
+test "an uploaded image draws its texture instead of the placeholder" {
+    let slot = ui.ExternalSlot.new(3u32)
+    assert slot is .Some(_)
+    let scene = tools_open(PeekViewState { image_slot: slot, ..PeekViewState.sample_image_showcase() }, PEEK_PANEL_W, PEEK_PANEL_H, draw_peek_view)
+    assert tools_findings(scene) == ""
+    let picture = tools_id("peek/body/stage/frame/picture")
+    assert scene.rect_of(picture) is .Some(r) && std.f32.abs(r.w / r.h - 16.0 / 9.0) < 0.01
+    assert scene.rect_of(picture.child("tile")) is .None
+}
+
+test "Peek says what its bar, picture and footer are" {
+    let code = tools_open(PeekViewState.sample_code_showcase(), PEEK_PANEL_W, PEEK_PANEL_H, draw_peek_view)
+    let diff = tools_speech(code, [
+        ("peek/body/bar/kind/txt", "Blood"),
+        ("peek/body/bar/file/name", "snap.blood, heading"),
+        ("peek/body/bar/actions/open/action", "Open in default app, button"),
+        ("peek/body/bar/actions/reveal/action", "Reveal in Explorer, button"),
+        ("peek/body/bar/actions/copy/action", "Copy path, button"),
+        ("peek/body/bar/actions/close/action", "Close Peek, button"),
+        ("peek/body/foot/siblings/prev/action", "Previous file, button"),
+        ("peek/body/foot/siblings/at", "3 of 14"),
+        ("peek/body/foot/siblings/next/action", "Next file, button"),
+    ])
+    assert diff == ""
+    let image = tools_open(PeekViewState.sample_image_showcase(), PEEK_PANEL_W, PEEK_PANEL_H, draw_peek_view)
+    let diff2 = tools_speech(image, [
+        ("peek/body/bar/kind/txt", "PNG"),
+        ("peek/body/stage/frame/picture", "harbor-dawn.png, 3840 by 2160 pixels, image"),
+        ("peek/body/stage/facts/text", "3840 × 2160  •  PNG"),
+    ])
+    assert diff2 == ""
+    let flac = tools_open(PeekViewState.sample_flac_showcase(), PEEK_PANEL_W, PEEK_PANEL_H, draw_peek_view)
+    let diff3 = tools_speech(flac, [
+        ("peek/body/bar/kind/txt", "FLAC"),
+        ("peek/body/stage/audio/card/tags/title", "Tape Loop, heading"),
+        ("peek/body/stage/audio/card/tags/byline", "Halden Quartet  •  Slow Tides"),
+        ("peek/body/stage/audio/card/wave/bars", "Waveform, image"),
+        ("peek/body/stage/audio/card/wave/axis/to", "1:31"),
+        ("peek/body/stage/audio/card/specs/rate/body/read/value", "44.1"),
+        ("peek/body/stage/audio/card/specs/depth/body/read/value", "16"),
+        ("peek/body/stage/audio/card/specs/channels/body/read/unit", "stereo"),
+        ("peek/body/stage/audio/card/specs/duration/body/read/value", "1:31"),
+    ])
+    assert diff3 == ""
+}
+
+test "a track without a waveform explains why" {
+    let s = PeekViewState { preview: tools_flac_without_waveform(), ..PeekViewState.sample_flac_showcase() }
+    let scene = tools_open(s, PEEK_PANEL_W, PEEK_PANEL_H, draw_peek_view)
+    let diff = tools_speech(scene, [
+        ("peek/body/stage/audio/card/skipped/copy/title", "Waveform skipped — track exceeds bounded preview cap"),
+        ("peek/body/stage/audio/card/tags/title", "04 Tape Loop.flac, heading"),
+        ("peek/body/stage/audio/card/tags/byline", "Unknown artist"),
+    ])
+    assert diff == ""
+    assert scene.rect_of(tools_id("peek/body/stage/audio/card/wave")) is .None
+}
+
+test "the waveform spans the card with pixel-aligned bars" {
+    let scene = tools_open(PeekViewState.sample_flac_showcase(), PEEK_PANEL_W, PEEK_PANEL_H, draw_peek_view)
+    let bars = tools_id("peek/body/stage/audio/card/wave/bars")
+    assert scene.rect_of(bars.index(96u64)) is .None
+    let .Some(all) = scene.rect_of(bars) else { assert false; return }
+    let .Some(first) = scene.rect_of(bars.index(0u64)) else { assert false; return }
+    let .Some(last) = scene.rect_of(bars.index(95u64)) else { assert false; return }
+    assert std.f32.abs(first.x - all.x) < 0.01
+    assert std.f32.abs(last.right() - all.right()) < 0.05
+    // 1.25 pixels per point.
+    assert std.f32.abs(first.w * 1.25 - std.f32.round(first.w * 1.25)) < 0.001
+}
+
+test "Peek sends one message per control and key" {
+    let app = ToolsApp<PeekViewState, PeekMsg> { state: PeekViewState.sample_code_showcase(), sent: [] }
+    let scene = tools_open(app, PEEK_PANEL_W, PEEK_PANEL_H, tools_peek)
+    let controls: [(str, PeekMsg); 6] = [
+        ("peek/body/bar/actions/open/action", .OpenDefault),
+        ("peek/body/bar/actions/reveal/action", .RevealExplorer),
+        ("peek/body/bar/actions/copy/action", .CopyPath),
+        ("peek/body/bar/actions/close/action", .Close),
+        ("peek/body/foot/siblings/prev/action", .PrevSibling),
+        ("peek/body/foot/siblings/next/action", .NextSibling),
+    ]
+    for (path, want) in controls {
+        app.sent = []
+        scene.input_with(mut app, .Activate { id: tools_id(path) }, tools_peek, tools_log)
+        assert app.sent == [want]
+    }
+    let keys: [(ui.KeyIn, PeekMsg); 4] = [(.Left, .PrevSibling), (.Right, .NextSibling), (.Space, .Close), (.Escape, .Close)]
+    for (key, want) in keys {
+        app.sent = []
+        scene.input_with(mut app, .Key { key }, tools_peek, tools_log)
+        assert app.sent == [want]
+    }
+}
+
+test "Peek stops at both ends of the folder" {
+    for (index, blocked) in [(0u64, ui.KeyIn.Left), (13u64, ui.KeyIn.Right)] {
+        let app = ToolsApp<PeekViewState, PeekMsg> { state: PeekViewState { sibling_index: index, ..PeekViewState.sample_code_showcase() }, sent: [] }
+        let scene = tools_open(app, PEEK_PANEL_W, PEEK_PANEL_H, tools_peek)
+        assert tools_findings(scene) == ""
+        scene.input_with(mut app, .Key { key: blocked }, tools_peek, tools_log)
+        let path = if index == 0u64 { "peek/body/foot/siblings/prev/action" } else { "peek/body/foot/siblings/next/action" }
+        scene.input_with(mut app, .Activate { id: tools_id(path) }, tools_peek, tools_log)
+        assert app.sent.is_empty()
+    }
+}
+
+test "sizes, counts, durations and paths read naturally" {
+    assert peek_format_bytes(0u64) == "0 bytes"
+    assert peek_format_bytes(1u64) == "1 byte"
+    assert peek_format_bytes(1023u64) == "1023 bytes"
+    assert peek_format_bytes(25_395u64) == "24.8 KB"
+    assert peek_format_bytes(655_360u64) == "640 KB"
+    assert peek_format_bytes(1_048_575u64) == "1.0 MB"
+    assert peek_format_bytes(18_769_510u64) == "17.9 MB"
+    assert peek_group_digits(0u64) == "0"
+    assert peek_group_digits(999u64) == "999"
+    assert peek_group_digits(1_234_567u64) == "1,234,567"
+    assert peek_count_label(1u64, "line", "lines") == "1 line"
+    assert peek_count_label(1284u64, "line", "lines") == "1,284 lines"
+    assert peek_format_duration(0u64) == "0:00"
+    assert peek_format_duration(91_200u64) == "1:31"
+    assert peek_format_duration(3_723_000u64) == "1:02:03"
+    assert peek_format_khz(44_100u32) == "44.1"
+    assert peek_format_khz(96_000u32) == "96"
+    assert peek_extension_label("a.tar.gz") == "GZ"
+    assert peek_extension_label("Makefile") == ""
+    assert peek_extension_label(".gitignore") == ""
+    assert peek_fit_path("D:\\Photos", 20u64) == "D:\\Photos"
+    assert peek_fit_path("D:\\Projects\\zones\\src\\snap.blood", 16u64) == "…\\src\\snap.blood"
+    assert peek_fit_path("D:\\Projects\\zones\\src\\snap.blood", 14u64) == "…\\snap.blood"
+    assert peek_elide_middle("holiday recording.flac", 10u64) == "holida…flac"
+    assert peek_elide_middle("éééééé.txt", 5u64) == "ééé…xt"
+    assert peek_elide_middle("short.md", 40u64) == "short.md"
+}
+
+test "code rows keep their indent, join one ink and end long lines in an ellipsis" {
+    let line = bloodtoys.color_peek.HighlightedLine {
+        line_number: 7u32
+        spans: [
+            bloodtoys.color_peek.HighlightedSpan { text: "\t  ", kind: .Space },
+            bloodtoys.color_peek.HighlightedSpan { text: "let", kind: .Keyword },
+            bloodtoys.color_peek.HighlightedSpan { text: " ", kind: .Space },
+            bloodtoys.color_peek.HighlightedSpan { text: "zone", kind: .Variable },
+            bloodtoys.color_peek.HighlightedSpan { text: " ", kind: .Space },
+            bloodtoys.color_peek.HighlightedSpan { text: "snap", kind: .Function },
+        ]
+    }
+    let row = peek_code_row(line, 80u64)
+    assert row.indent == 6u64
+    assert row.spans == [
+        bloodtoys.ui_kit.CodeSpan { text: "let", ink: .Keyword },
+        bloodtoys.ui_kit.CodeSpan { text: " zone snap", ink: .Plain },
+    ]
+    let cut = peek_code_row(line, 14u64)
+    assert cut.spans[1u64].text == " zon…"
+    let tabbed = peek_code_row(bloodtoys.color_peek.HighlightedLine {
+        line_number: 1u32
+        spans: [
+            bloodtoys.color_peek.HighlightedSpan { text: "é\tb\t", kind: .Plain },
+            bloodtoys.color_peek.HighlightedSpan { text: "// c ", kind: .Comment },
+        ]
+    }, 80u64)
+    assert tabbed.spans[0u64].text == "é    b" && tabbed.spans[1u64].text == "    // c"
+    let blank = peek_code_row(bloodtoys.color_peek.HighlightedLine { line_number: 1u32, spans: [] }, 80u64)
+    assert blank.spans.is_empty()
+}
+
+test "the code showcase loses no text on its way to the stage" {
+    let .CodePreview { lines, truncated, .. } = PeekViewState.sample_code_showcase().preview else { assert false; return }
+    assert !truncated
+    let src = PEEK_SAMPLE_SOURCE
+    let start: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let end = start
+        while end < src.len() && src.byte(end) != '\n' { end += 1u64 }
+        let want: view str = src[start..end]
+        let row = peek_code_row(lines[i], 200u64)
+        let got = ""
+        if row.spans.len() > 0u64 { for _ in 0u64..row.indent { got.push(" ") } }
+        for sp in row.spans { got.push(sp.text) }
+        assert got == want
+        start = std.num.min<u64>(end + 1u64, src.len())
+    }
+}
+
+test "Markdown lines group into blocks without repeating the title" {
+    let blocks = peek_markdown_blocks("Notes", ["Notes", "Intro", "- a", "2. b", "[x] c", "    let x", "    let y", "---", "3.5 is a number"])
+    assert blocks == [
+        PeekMdBlock.Para { text: "Intro" },
+        PeekMdBlock.Item { marker: "•", text: "a" },
+        PeekMdBlock.Item { marker: "2.", text: "b" },
+        PeekMdBlock.Task { done: true, text: "c" },
+        PeekMdBlock.Code { lines: ["let x", "let y"] },
+        PeekMdBlock.Rule,
+        PeekMdBlock.Para { text: "3.5 is a number" },
+    ]
+}
+
+test "pictures keep their shape and never grow past their pixels" {
+    let th = bloodtoys.ui_kit.Theme.dark(1250u64)
+    let wide = peek_fit(th, 3840u32, 2160u32, 896.0, 490.0, false)
+    assert wide.w <= 896.0 && wide.h <= 490.0 && std.f32.abs(wide.w / wide.h - 16.0 / 9.0) < 0.01
+    let icon = peek_fit(th, 32u32, 32u32, 896.0, 490.0, false)
+    assert std.f32.abs(icon.w - 25.6) < 0.01 && icon.w == icon.h
+    let vector = peek_fit(th, 32u32, 32u32, 896.0, 490.0, true)
+    assert vector.w > 480.0
+    let zero = peek_fit(th, 0u32, 0u32, 896.0, 490.0, false)
+    assert zero.w > 0.0 && zero.h > 0.0
+}
+
+test "hex rows and waveform peaks survive odd input" {
+    assert peek_split_hex_row("0010: B8 00  |..|") == ("0010", "B8 00", "|..|")
+    assert peek_split_hex_row("no columns") == ("", "no columns", "")
+    let loud: Vec<f32> = []
+    for i in 0u64..200u64 { loud.push(if i == 120u64 { 4.0 } else { 0.25 }) }
+    let bars = peek_waveform_bars(loud)
+    assert bars.len() == 96u64
+    let top: f32 = 0.0
+    for b in bars { top = std.num.max<f32>(top, b) }
+    assert top == 1.0
+    assert peek_waveform_bars([]).is_empty()
+    assert peek_band_color([1u8, 2u8], 40u32, 40u32, 0.0, 1.0) is .None
+}
+
+// ---------------------------------------------------------------------------
+// PowerRename
+// ---------------------------------------------------------------------------
+
+/// The showcase replanned with other options.
+priv fn tools_replanned(opts: bloodtoys.utilities.RenameOptions) -> PowerRenameState {
+    let base = PowerRenameState.sample_showcase()
+    let plan = bloodtoys.utilities.plan_batch_with_existing(base.items, base.existing_entries, opts)
+    PowerRenameState { opts: opts.clone(), plan, ..base }
+}
+
+test "the PowerRename showcase has every status and lints clean" {
+    let s = PowerRenameState.sample_showcase()
+    assert s.plan.ready_count == 5u64
+    assert s.plan.error_count == 2u64
+    assert rename_unchanged_count(s.plan) == 2u64
+    assert s.plan.previews[0u64].proposed_name == "Lisbon 2026-06-14 071203.jpg"
+    assert s.plan.previews[2u64].status is .Collision(_)
+    assert s.plan.previews[5u64].status is .InvalidName(_)
+    assert s.plan.previews[8u64].status is .Unchanged
+    assert !s.can_apply()
+    let scene = tools_open(s, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, draw_power_rename_view)
+    assert tools_findings(scene) == ""
+    assert ui.lint_layout(scene, ui.LayoutLintConfig { min_hit_pt: 24.0, ..ui.LayoutLintConfig.strict() }).len() == 0u64
+}
+
+test "PowerRename says its counts, fields, options and rows" {
+    let scene = tools_open(PowerRenameState.sample_showcase(), POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, draw_power_rename_view)
+    let diff = tools_speech(scene, [
+        ("rename/body/top/head/title", "PowerRename, heading"),
+        ("rename/body/top/head/where/folder/path", "D:\\Photos\\Lisbon"),
+        ("rename/body/top/head/counts/ready/txt", "5 ready"),
+        ("rename/body/top/head/counts/conflicts/txt", "2 conflicts"),
+        ("rename/body/top/head/counts/unchanged/txt", "2 unchanged"),
+        ("rename/body/top/head/close/action", "Close PowerRename, button"),
+        ("rename/body/work/rail/scroll/find/search/box/input", "Search for, text field, ^IMG_(\\d{4})(\\d{2})(\\d{2})_?"),
+        ("rename/body/work/rail/scroll/options/regex/action", "Regular expressions, switch, checked"),
+        ("rename/body/work/rail/scroll/options/enumerate/action", "Enumerate items, switch"),
+        ("rename/body/work/rail/scroll/scope/bar/items/Both", "Both, button, selected"),
+        ("rename/body/work/rail/scroll/casing/bar/items/UPPER", "UPPER, button"),
+        ("rename/body/work/rail/scroll/safety/copy/body/copy", "Atomic no-replace moves with NTFS identity-verified rollback"),
+        ("rename/body/work/table/rows/#0/row/was/from", "IMG_20260614_071203.jpg"),
+        ("rename/body/work/table/rows/#0/row/becomes/line/to/name", "Lisbon 2026-06-14 071203.jpg"),
+        ("rename/body/work/table/rows/#0/row/becomes/line/state/pill/txt", "Ready"),
+        ("rename/body/work/table/rows/#2/row/becomes/line/state/pill/txt", "Collision"),
+        ("rename/body/work/table/rows/#2/row/becomes/why/text/copy", "Collides with existing file"),
+        ("rename/body/work/table/rows/#5/row/becomes/line/state/pill/txt", "Invalid"),
+        ("rename/body/work/table/rows/#5/row/becomes/why/text/copy", "Filename cannot end with a space or dot"),
+        ("rename/body/work/table/rows/#8/row/becomes/line/state/pill/txt", "Unchanged"),
+        ("rename/body/foot/dry/switch/action", "Dry-run preview, switch"),
+        ("rename/body/foot/hint", "Fix 2 conflicts to apply"),
+        ("rename/body/foot/actions/undo/action", "Undo last batch, 12 files, button"),
+        ("rename/body/foot/actions/apply/action", "Apply 5 renames, button, dimmed"),
+    ])
+    assert diff == ""
+}
+
+test "a broken pattern is explained once and blocks Apply" {
+    let s = tools_replanned(bloodtoys.utilities.RenameOptions { search: "IMG_(", replace: "x", use_regex: true })
+    assert rename_pattern_error(s.plan).len() > 0u64
+    assert !s.can_apply()
+    let scene = tools_open(s, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, draw_power_rename_view)
+    assert tools_findings(scene) == ""
+    let diff = tools_speech(scene, [
+        ("rename/body/top/head/counts/pattern/txt", "Pattern error"),
+        ("rename/body/work/table/broken/note/copy/title", "The search pattern can't be used"),
+        ("rename/body/foot/hint", "Fix the search pattern to continue"),
+    ])
+    assert diff == ""
+    assert scene.rect_of(tools_id("rename/body/work/rail/scroll/find/search/error/txt")) is .Some(_)
+    assert scene.rect_of(tools_id("rename/body/work/rail/scroll/find/replace/error/txt")) is .None
+    assert scene.rect_of(tools_id("rename/body/work/table/rows/#0/row/becomes/why")) is .None
+}
+
+test "an unknown capture group is reported under the replacement" {
+    let s = tools_replanned(bloodtoys.utilities.RenameOptions { search: "IMG_", replace: "$$7", use_regex: true })
+    let scene = tools_open(s, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, draw_power_rename_view)
+    assert tools_findings(scene) == ""
+    let diff = tools_speech(scene, [
+        ("rename/body/work/rail/scroll/find/replace/error/txt", "Unknown regex capture group index: 7"),
+        ("rename/body/work/table/broken/note/copy/title", "The replacement can't be used"),
+        ("rename/body/foot/hint", "Fix the replacement to continue"),
+    ])
+    assert diff == ""
+    assert scene.rect_of(tools_id("rename/body/work/rail/scroll/find/search/error/txt")) is .None
+}
+
+test "Apply needs a ready name, no conflict and the dry run off" {
+    let clean = bloodtoys.utilities.RenameOptions { search: "IMG", replace: "Photo", case_sensitive: true }
+    let ready = tools_replanned(clean)
+    assert ready.plan.error_count == 0u64 && ready.can_apply()
+    assert rename_hint(ready) == ""
+    let dry = PowerRenameState { dry_run_only: true, ..tools_replanned(clean) }
+    assert !dry.can_apply() && rename_hint(dry) == "Turn off the dry run to apply"
+    let idle = tools_replanned(bloodtoys.utilities.RenameOptions { search: "nothing matches this" })
+    assert !idle.can_apply() && rename_hint(idle) == "No names change yet"
+    let noted = PowerRenameState { status_note: .Some("Renamed 7 files"), ..tools_replanned(clean) }
+    assert rename_hint(noted) == "Renamed 7 files"
+    let none = PowerRenameState { items: [], existing_entries: [], plan: bloodtoys.utilities.plan_batch_with_existing([], [], clean), last_batch_undo_count: 0u64, ..PowerRenameState.sample_showcase() }
+    for s in [ready, dry, idle, noted, none] { assert tools_lint_rename(s) == "" }
+}
+
+test "long names and numbered batches stay inside their columns" {
+    let dir = "D:\\Archive\\Field recordings\\2026\\Coastal survey, second season\\Raw transfers\\Card 4"
+    let items: Vec<bloodtoys.utilities.RenameItemInput> = []
+    for i in 0u64..3u64 {
+        items.push(bloodtoys.utilities.RenameItemInput { dir: dir.clone(), original_name: "Coastal survey second season tape number $i side A unedited.wav" })
+    }
+    let opts = bloodtoys.utilities.RenameOptions { search: "Coastal", replace: "$${} Coast", enumerate_items: true }
+    let plan = bloodtoys.utilities.plan_batch_with_existing(items, items, opts)
+    assert plan.ready_count == 3u64
+    assert tools_lint_rename(PowerRenameState { folder_display: dir, items, opts, plan, ..PowerRenameState.sample_showcase() }) == ""
+}
+
+test "a huge batch draws a bounded table with its conflicts on top" {
+    let items: Vec<bloodtoys.utilities.RenameItemInput> = []
+    for i in 0u64..450u64 { items.push(bloodtoys.utilities.RenameItemInput { dir: "D:\\Big", original_name: "a$i.txt" }) }
+    let taken: Vec<bloodtoys.utilities.RenameItemInput> = [bloodtoys.utilities.RenameItemInput { dir: "D:\\Big", original_name: "b440.txt" }]
+    let opts = bloodtoys.utilities.RenameOptions { search: "a", replace: "b" }
+    let plan = bloodtoys.utilities.plan_batch_with_existing(items, taken, opts)
+    let rows = rename_visible_rows(plan, RENAME_MAX_ROWS)
+    assert rows.len() == RENAME_MAX_ROWS
+    assert rows[0u64] == 440u64 && rows[1u64] == 0u64
+    assert rename_visible_rows(plan, 450u64)[440u64] == 440u64
+    let scene = tools_open(PowerRenameState { items, existing_entries: taken, opts, plan, ..PowerRenameState.sample_showcase() }, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, draw_power_rename_view)
+    let diff = tools_speech(scene, [("rename/body/work/table/rows/more/text", "Showing 200 of 450 files, conflicts first")])
+    assert diff == ""
+}
+
+test "PowerRename sends one message per control" {
+    let opts = bloodtoys.utilities.RenameOptions { search: "IMG", replace: "Photo", case_sensitive: true }
+    let app = ToolsApp<PowerRenameState, PowerRenameMsg> { state: tools_replanned(opts), sent: [] }
+    let scene = tools_open(app, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, tools_rename)
+    let rail = "rename/body/work/rail/scroll"
+    let controls: Vec<(str, PowerRenameMsg)> = [
+        ("$rail/options/regex/action", .ToggleRegex),
+        ("$rail/options/case/action", .ToggleCaseSensitive),
+        ("$rail/options/all/action", .ToggleMatchAll),
+        ("$rail/options/enumerate/action", .ToggleEnumerate),
+        ("$rail/scope/bar/items/Extension", .SelectScope(2u64)),
+        ("$rail/casing/bar/items/Title", .SelectCaseMode(3u64)),
+        ("rename/body/foot/dry/switch/action", .ToggleDryRun),
+        ("rename/body/foot/actions/undo/action", .UndoLastBatch),
+        ("rename/body/foot/actions/cancel/action", .Close),
+        ("rename/body/foot/actions/apply/action", .ApplyRenames),
+        ("rename/body/top/head/close/action", .Close),
+    ]
+    for (path, want) in controls {
+        app.sent = []
+        scene.input_with(mut app, .Activate { id: tools_id(path) }, tools_rename, tools_log)
+        assert app.sent.len() == 1u64 && app.sent[0u64] == want
+    }
+    app.sent = []
+    scene.input_with(mut app, .Key { key: .Escape }, tools_rename, tools_log)
+    assert app.sent == [PowerRenameMsg.Close]
+}
+
+test "typing sends the whole search text and a dimmed Apply sends nothing" {
+    let app = ToolsApp<PowerRenameState, PowerRenameMsg> { state: PowerRenameState.sample_showcase(), sent: [] }
+    let scene = tools_open(app, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, tools_rename)
+    scene.input_with(mut app, .Activate { id: tools_id("rename/body/foot/actions/apply/action") }, tools_rename, tools_log)
+    assert app.sent.is_empty()
+    let sh = ui.FakeShell {}
+    scene.input_with(mut app, .Focus { id: tools_id("rename/body/work/rail/scroll/find/replace/box/input") }, tools_rename, tools_log)
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, tools_rename)
+    app.sent = []
+    scene.input_with(mut app, .Commit { text: "x" }, tools_rename, tools_log)
+    assert app.sent.len() == 1u64
+    assert app.sent[0u64] is .ReplaceChanged(text) && text.contains("x") && text.len() == app.state.opts.replace.len() + 1u64
+}
+
+test "the changed part of a name is exact and never splits a character" {
+    let (a, b) = rename_changed_range("IMG_071203.jpg", "Lisbon 071203.jpg")
+    assert (a, b) == (0u64, 6u64)
+    // A pure removal has no new text to mark, so the whole name is.
+    assert rename_changed_range("Copy of map.pdf", "map.pdf") == (0u64, 7u64)
+    assert rename_changed_range("a.txt", "a.md") == (2u64, 4u64)
+    // `é` and `è` share their first byte.
+    assert rename_changed_range("café.txt", "cafè.txt") == (3u64, 5u64)
+    assert rename_changed_range("same", "same") == (0u64, 4u64)
+    assert rename_changed_range("aa", "aaa") == (2u64, 3u64)
+}
+
+test "scope and case segments map both ways" {
+    for ix in 0u64..3u64 { assert rename_scope_index(rename_scope_at(ix)) == ix }
+    for ix in 0u64..4u64 { assert rename_case_index(rename_case_at(ix)) == ix }
+    assert rename_scope_at(9u64) == .NameAndExt
+    assert rename_case_at(9u64) == .None
+}
+
+// ---------------------------------------------------------------------------
+// Image Resizer
+// ---------------------------------------------------------------------------
+
+priv fn tools_custom(width: str, height: str) -> ResizerViewState {
+    ResizerViewState {
+        opts: bloodtoys.utilities.ResizeJobOptions { preset: .Custom { w: 1600u32, h: 1200u32 }, mode: .Fill, format: .Webp }
+        custom_width: width.clone()
+        custom_height: height.clone()
+        ..ResizerViewState.sample_showcase()
+    }
+}
+
+test "Image Resizer lints clean when idle, running, custom, wrong and empty" {
+    let scene = tools_open(ResizerViewState.sample_showcase(), RESIZER_PANEL_W, RESIZER_PANEL_H, draw_resizer_view)
+    assert tools_findings(scene) == ""
+    assert ui.lint_layout(scene, ui.LayoutLintConfig { min_hit_pt: 24.0, ..ui.LayoutLintConfig.strict() }).len() == 0u64
+    assert tools_lint_resizer(ResizerViewState { run: .Some(ResizerRun { done: 2u64, total: 4u64 }), ..ResizerViewState.sample_showcase() }) == ""
+    assert tools_lint_resizer(tools_custom("1600", "1200")) == ""
+    assert tools_lint_resizer(tools_custom("", "20000")) == ""
+    assert tools_lint_resizer(ResizerViewState { items: [], ..ResizerViewState.sample_showcase() }) == ""
+}
+
+test "Image Resizer previews exact sizes and filenames" {
+    let scene = tools_open(ResizerViewState.sample_showcase(), RESIZER_PANEL_W, RESIZER_PANEL_H, draw_resizer_view)
+    let diff = tools_speech(scene, [
+        ("resizer/body/head/title", "Image Resizer, heading"),
+        ("resizer/body/head/facts/filter/txt", "Lanczos3"),
+        ("resizer/body/head/facts/count/txt", "4 images"),
+        ("resizer/body/presets/#0/card/action", "Small, 854 × 480, button"),
+        ("resizer/body/presets/#1/card/action", "Medium, 1366 × 768, button"),
+        ("resizer/body/presets/#2/card/action", "Large, 1920 × 1080, button, selected"),
+        ("resizer/body/presets/#3/card/action", "4K Fit, 3840 × 2160, button"),
+        ("resizer/body/presets/#4/card/action", "Custom, Any size, button"),
+        ("resizer/body/options/shape/mode/bar/items/Fit", "Fit, button, selected"),
+        ("resizer/body/options/shape/shrink/switch/action", "Shrink only, switch, checked"),
+        ("resizer/body/options/save/format/bar/items/JPEG", "JPEG, button, selected"),
+        ("resizer/body/options/save/turn/switch/action", "Ignore orientation, switch, checked"),
+        ("resizer/body/table/rows/#0/to/text", "1920 × 1080"),
+        ("resizer/body/table/rows/#0/file/text", "harbor-dawn_Large_1920x1080.jpg"),
+        ("resizer/body/table/rows/#1/to/text", "1080 × 1440"),
+        ("resizer/body/table/rows/#2/to/text", "1920 × 480"),
+        ("resizer/body/table/rows/#3/to/text", "1280 × 960"),
+        ("resizer/body/table/rows/#3/file/text", "tile-detail_Large_1280x960.jpg"),
+        ("resizer/body/foot/hint", "3 of 4 images change size"),
+        ("resizer/body/foot/actions/resize/action", "Resize 4 images, button"),
+    ])
+    assert diff == ""
+}
+
+test "Image Resizer sends one message per control and Escape follows Cancel" {
+    let app = ToolsApp<ResizerViewState, ResizerMsg> { state: ResizerViewState.sample_showcase(), sent: [] }
+    let scene = tools_open(app, RESIZER_PANEL_W, RESIZER_PANEL_H, tools_resizer)
+    let controls: Vec<(str, ResizerMsg)> = [
+        ("resizer/body/presets/#4/card/action", .SelectPreset(4u64)),
+        ("resizer/body/options/shape/mode/bar/items/Stretch", .SelectMode(2u64)),
+        ("resizer/body/options/save/format/bar/items/WebP", .SelectFormat(2u64)),
+        ("resizer/body/options/shape/shrink/switch/action", .ToggleShrinkOnly),
+        ("resizer/body/options/save/turn/switch/action", .ToggleIgnoreOrientation),
+        ("resizer/body/foot/actions/cancel/action", .Close),
+        ("resizer/body/foot/actions/resize/action", .StartResize),
+        ("resizer/body/head/close/action", .Close),
+    ]
+    for (path, want) in controls {
+        app.sent = []
+        scene.input_with(mut app, .Activate { id: tools_id(path) }, tools_resizer, tools_log)
+        assert app.sent.len() == 1u64 && app.sent[0u64] == want
+    }
+    app.state.run = .Some(ResizerRun { done: 1u64, total: 4u64 })
+    let busy = tools_open(app, RESIZER_PANEL_W, RESIZER_PANEL_H, tools_resizer)
+    assert tools_speech(busy, [("resizer/body/foot/progress/head/detail", "1 of 4")]) == ""
+    app.sent = []
+    busy.input_with(mut app, .Activate { id: tools_id("resizer/body/foot/actions/resize/action") }, tools_resizer, tools_log)
+    busy.input_with(mut app, .Activate { id: tools_id("resizer/body/foot/actions/cancel/action") }, tools_resizer, tools_log)
+    busy.input_with(mut app, .Key { key: .Escape }, tools_resizer, tools_log)
+    assert app.sent == [ResizerMsg.CancelResize, ResizerMsg.CancelResize]
+}
+
+test "custom sizes accept whole pixels in range and nothing else" {
+    assert resizer_custom_preset("1600", "1200") is .Some(p) && p == .Custom { w: 1600u32, h: 1200u32 }
+    assert resizer_custom_preset("16384", "1") is .Some(_)
+    for bad in ["", "0", "16385", "12.5", "-4", " 12", "99999999999999999999"] {
+        assert resizer_custom_preset(bad, "10") is .None
+        assert !tools_custom(bad, "10").can_start()
+    }
+    assert tools_custom("1600", "1200").can_start()
+}
+
+test "preset, mode and format choices map both ways" {
+    for ix in 0u64..5u64 { assert resizer_preset_index(resizer_preset_at(ix, 10u32, 20u32)) == ix }
+    for ix in 0u64..3u64 {
+        assert resizer_mode_index(resizer_mode_at(ix)) == ix
+        assert resizer_format_index(resizer_format_at(ix, 85u8)) == ix
+    }
+    assert resizer_format_at(1u64, 85u8) == .Jpeg { quality: 85u8 }
+    assert resizer_mode_at(9u64) == .Fit
+}
+
+// ---------------------------------------------------------------------------
+// Awake
+// ---------------------------------------------------------------------------
+
+priv fn tools_awake_in(mode: bloodtoys.utilities.AwakeMode, selected: u64, applied: bool) -> AwakePanelState {
+    let awake = bloodtoys.utilities.AwakeState.new(true)
+    if awake.set_mode(mode, true) is .Some(flags) {
+        if applied { awake.ack_applied(flags) }
+    }
+    AwakePanelState { awake, selected_mode: selected, now_epoch_ms: 1000u64, scale_milli: 1250u32 }
+}
+
+test "Awake lints clean in every mode" {
+    let scene = tools_open(AwakePanelState.sample_showcase(), AWAKE_PANEL_W, AWAKE_PANEL_H, draw_awake_view)
+    assert tools_findings(scene) == ""
+    assert ui.lint_layout(scene, ui.LayoutLintConfig { min_hit_pt: 24.0, ..ui.LayoutLintConfig.strict() }).len() == 0u64
+    for ix in 0u64..5u64 {
+        assert tools_lint_awake(tools_awake_in(awake_mode_at(ix), ix, true)) == ""
+        assert tools_lint_awake(tools_awake_in(awake_mode_at(ix), ix, false)) == ""
+    }
+}
+
+test "Awake reports what Windows confirmed, not what was asked for" {
+    let on = tools_open(AwakePanelState.sample_showcase(), AWAKE_PANEL_W, AWAKE_PANEL_H, draw_awake_view)
+    let diff = tools_speech(on, [
+        ("awake/body/head/title", "Awake, heading"),
+        ("awake/body/head/facts/state/txt", "Active"),
+        ("awake/body/modes/items/Indefinite", "Indefinite, button"),
+        ("awake/body/modes/items/2h", "2h, button, selected"),
+        ("awake/body/timer/read/left", "1:24:18"),
+        ("awake/body/timer/release/action", "Release now, button"),
+        ("awake/body/screen/switch/action", "Keep screen on, switch, checked"),
+        ("awake/body/mask/head/raw", "0x80000003"),
+        ("awake/body/mask/flags/copy", "ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED"),
+    ])
+    assert diff == ""
+    let waiting = tools_open(tools_awake_in(.Indefinite, 1u64, false), AWAKE_PANEL_W, AWAKE_PANEL_H, draw_awake_view)
+    let diff2 = tools_speech(waiting, [
+        ("awake/body/head/facts/state/txt", "Applying"),
+        ("awake/body/timer/read/left", "No time limit"),
+        ("awake/body/mask/flags/copy", "ES_CONTINUOUS"),
+    ])
+    assert diff2 == ""
+    let off = tools_open(tools_awake_in(.Off, 0u64, true), AWAKE_PANEL_W, AWAKE_PANEL_H, draw_awake_view)
+    let diff3 = tools_speech(off, [
+        ("awake/body/head/facts/state/txt", "Standby"),
+        ("awake/body/timer/read/left", "Off"),
+        ("awake/body/timer/release/action", "Release now, button, dimmed"),
+    ])
+    assert diff3 == ""
+}
+
+test "a deadline counts down from the wall clock" {
+    let (headline, _) = awake_readout(tools_awake_in(.ExpireAt { deadline_epoch_ms: 1_801_000u64 }, 2u64, true))
+    assert headline == "30:00"
+}
+
+test "Awake sends one message per control" {
+    let app = ToolsApp<AwakePanelState, AwakeMsg> { state: AwakePanelState.sample_showcase(), sent: [] }
+    let scene = tools_open(app, AWAKE_PANEL_W, AWAKE_PANEL_H, tools_awake)
+    let controls: [(str, AwakeMsg); 8] = [
+        ("awake/body/modes/items/Off", .SelectMode(0u64)),
+        ("awake/body/modes/items/Indefinite", .SelectMode(1u64)),
+        ("awake/body/modes/items/30m", .SelectMode(2u64)),
+        ("awake/body/modes/items/1h", .SelectMode(3u64)),
+        ("awake/body/modes/items/2h", .SelectMode(4u64)),
+        ("awake/body/screen/switch/action", .ToggleKeepScreenOn),
+        ("awake/body/timer/release/action", .ReleaseNow),
+        ("awake/body/head/close/action", .Close),
+    ]
+    for (path, want) in controls {
+        app.sent = []
+        scene.input_with(mut app, .Activate { id: tools_id(path) }, tools_awake, tools_log)
+        assert app.sent == [want]
+    }
+    app.sent = []
+    scene.input_with(mut app, .Key { key: .Escape }, tools_awake, tools_log)
+    assert app.sent == [AwakeMsg.Close]
+}
