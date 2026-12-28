@@ -596,6 +596,63 @@ test "build_preview streams whole-track multi-frame FLAC waveform and raises med
     }
 }
 
+test "build_preview handles truncated FLAC with max_frame > file_len and valid FLAC with trailing ID3v1" {
+    // 1. Truncated FLAC whose STREAMINFO declares min_frame/max_frame larger than the file length
+    //    MUST NOT underflow `n - meta.max_frame` and MUST degrade cleanly to BinaryPreview.
+    let raw = make_streaming_multi_frame_flac(2u64, true)
+    assert raw.len() > 64u64
+    let trunc_len: u64 = 60u64
+    let truncated: Vec<u8> = Vec.with_capacity<u8>(trunc_len)
+    for i in 0u64..trunc_len {
+        truncated.push(raw[i])
+    }
+    // Patch STREAMINFO min_frame (bytes 12..15) = 0x004000 (16384) and max_frame (bytes 15..18) = 0x010000 (65536),
+    // both far larger than `truncated.len() == 60`.
+    truncated[12u64] = 0x00u8
+    truncated[13u64] = 0x40u8
+    truncated[14u64] = 0x00u8
+    truncated[15u64] = 0x01u8
+    truncated[16u64] = 0x00u8
+    truncated[17u64] = 0x00u8
+    match build_preview("truncated_huge_max_frame.flac", truncated.view_of(), 512u32) {
+        .BinaryPreview { byte_len, magic_label, .. } => {
+            assert byte_len == trunc_len
+            assert magic_label == "Corrupt FLAC audio"
+        },
+        _ => assert false,
+    }
+
+    // 2. Valid FLAC with a trailing 128-byte ID3v1 tag (`"TAG" + 125 bytes`) decodes cleanly!
+    let valid = make_streaming_multi_frame_flac(6u64, true)
+    let with_id3v1 = std.bytes.Bytes.with_capacity(valid.len() + 128u64)
+    with_id3v1.push_bytes(valid.view_of())
+    with_id3v1.push_bytes(b"TAG")
+    for _ in 0u64..125u64 {
+        with_id3v1.push_byte(0u8)
+    }
+    match build_preview("trailing_id3v1.flac", with_id3v1.view_of(), 1280u32) {
+        .FlacPreview {
+            sample_rate,
+            channels,
+            bits_per_sample,
+            total_samples,
+            waveform_available,
+            waveform_peaks,
+            ..
+        } => {
+            assert sample_rate == 48_000u32
+            assert channels == 8u8
+            assert bits_per_sample == 32u8
+            assert total_samples == 6_144u64
+            assert waveform_available
+            assert waveform_peaks.len() == FLAC_WAVEFORM_BARS
+            assert waveform_peaks[0u64] >= 0.95f32
+            assert waveform_peaks[95u64] >= 0.95f32
+        },
+        _ => assert false,
+    }
+}
+
 test "build_preview handles plain text and degrades corrupt or binary files gracefully" {
     let txt = "line one\r\nline two\nline three"
     let tp = build_preview("readme.txt", std.bytes.of_str(txt).view_of(), 1280u32)

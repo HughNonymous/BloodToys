@@ -416,3 +416,81 @@ test "config persists custom Canvas and Grid ZoneLayouts across TOML round-trip"
     ]
     assert !validate_config(bad_cfg).is_empty()
 }
+
+test "config persists taskbar overrides, priority_order, and zones.show_spacing across TOML round-trip" {
+    let ttb_json = """
+    {
+        "desktop_appearance": { "accent": "clear", "color": "#00000000", "show_line": false },
+        "visible_window_appearance": {
+            "enabled": true,
+            "accent": "blur",
+            "color": "#112233AA",
+            "rules": {
+                "process_name": {
+                    "code.exe": { "accent": "acrylic", "color": "#101218EE", "show_line": true }
+                },
+                "window_class": {
+                    "Chrome_WidgetWin_1": { "accent": "opaque", "color": "#0A0C10FF", "show_line": false }
+                }
+            }
+        },
+        "maximized_window_appearance": {
+            "enabled": true,
+            "accent": "opaque",
+            "color": "#090A0DFF",
+            "rules": {
+                "process_name": {
+                    "WindowsTerminal.exe": { "accent": "clear", "color": "#00000000", "show_line": false }
+                }
+            }
+        }
+    }
+    """
+    let imported = bloodtoys.taskbar.import_translucent_tb_json(ttb_json)?
+    assert imported.overrides.len() == 3u64
+
+    // Reorder priority_order so BatterySaver outranks VisibleWindow & MaximizedWindow.
+    imported.priority_order = [
+        .Fullscreen,
+        .StartOpened,
+        .SearchOpened,
+        .TaskViewOpened,
+        .BatterySaver,
+        .MaximizedWindow,
+        .VisibleWindow,
+        .Desktop,
+    ]
+
+    let cfg = BloodToysConfig.default()
+    cfg.taskbar.apply_taskbar_rules(imported)
+    cfg.zones.show_spacing = false
+    assert validate_config(cfg).is_empty()
+
+    let encoded = serialize_config_toml(cfg)
+    assert encoded.contains("[[taskbar.rules.overrides]]")
+    assert encoded.contains("priority_order = [")
+    assert encoded.contains("show_spacing = false")
+
+    let decoded = parse_config_toml(encoded)?
+    assert decoded == cfg
+    assert decoded.zones.show_spacing == false
+    assert decoded.taskbar.rules.priority_order == imported.priority_order
+    assert decoded.taskbar.rules.overrides == imported.overrides
+
+    // Materializing back to pure TaskbarRules preserves all overrides and custom priority_order!
+    let round_tripped = decoded.taskbar.to_taskbar_rules()
+    assert round_tripped.priority_order == imported.priority_order
+    assert round_tripped.overrides == imported.overrides
+
+    // Older TOML files without priority_order, overrides, or zones.show_spacing default cleanly.
+    let legacy = parse_config_toml("[zones]\nspacing = 12\n[taskbar.rules]\nignored_processes = [\"obs64.exe\"]\n")?
+    assert legacy.zones.show_spacing
+    assert legacy.taskbar.rules.priority_order == bloodtoys.taskbar.default_priority_order()
+    assert legacy.taskbar.rules.overrides.is_empty()
+
+    // Reject unknown/duplicate priority_order states and empty-matcher overrides.
+    assert (try parse_config_toml("[taskbar.rules]\npriority_order = [\"fullscreen\", \"bogus\"]\n")) is .Err(ConfigError.InvalidValue { .. })
+    assert (try parse_config_toml("[taskbar.rules]\npriority_order = [\"fullscreen\", \"fullscreen\"]\n")) is .Err(ConfigError.InvalidValue { .. })
+    assert (try parse_config_toml("[[taskbar.rules.overrides]]\naccent = \"clear\"\n")) is .Err(ConfigError.InvalidValue { .. })
+    assert (try parse_config_toml("[[taskbar.rules.overrides]]\nprocess_name = \"a.exe\"\nscope = \"invalid\"\n")) is .Err(ConfigError.InvalidValue { .. })
+}

@@ -621,7 +621,7 @@ priv fn parse_flac_coded_number(data: [u8], pos: u64, allow_7_bytes: bool) -> Op
     if n < 2u64 || n > 7u64 || (!allow_7_bytes && n > 6u64) {
         return .None
     }
-    if pos + n > data.len() {
+    if n > data.len() - pos {
         return .None
     }
     let val = first & ((1u64 << (7u64 - n)) - 1u64)
@@ -641,7 +641,7 @@ priv fn parse_flac_coded_number(data: [u8], pos: u64, allow_7_bytes: bool) -> Op
 
 /// Parses and CRC-8-validates a candidate RFC 9639 FLAC frame header starting at `pos`.
 priv fn parse_flac_frame_header(data: [u8], pos: u64, meta: FlacHeaderMeta) -> Option<FlacFrameHeader> {
-    if pos + 6u64 > data.len() {
+    if pos >= data.len() || data.len() - pos < 6u64 {
         return .None
     }
     if data[pos] != 0xFFu8 || (data[pos + 1u64] & 0xFEu8) != 0xF8u8 {
@@ -688,7 +688,7 @@ priv fn parse_flac_frame_header(data: [u8], pos: u64, meta: FlacHeaderMeta) -> O
         at += 1u64
         v
     } else if size_code == 7u8 {
-        if at + 2u64 > data.len() { return .None }
+        if at >= data.len() || data.len() - at < 2u64 { return .None }
         let v = std.bytes.load_u16_be(data, at).to_u64() + 1u64
         at += 2u64
         v
@@ -709,12 +709,12 @@ priv fn parse_flac_frame_header(data: [u8], pos: u64, meta: FlacHeaderMeta) -> O
         at += 1u64
         r
     } else if rate_code == 13u8 {
-        if at + 2u64 > data.len() { return .None }
+        if at >= data.len() || data.len() - at < 2u64 { return .None }
         let r = std.bytes.load_u16_be(data, at).to_u32()
         at += 2u64
         r
     } else {
-        if at + 2u64 > data.len() { return .None }
+        if at >= data.len() || data.len() - at < 2u64 { return .None }
         let r = std.bytes.load_u16_be(data, at).to_u32() * 10u32
         at += 2u64
         r
@@ -894,7 +894,7 @@ priv fn stream_flac_waveform_peaks(
         if hdr.number != expected_num {
             return (.Corrupt, samples_decoded, [])
         }
-        if known_total && samples_decoded + hdr.block > meta.total_samples {
+        if known_total && hdr.block > meta.total_samples - samples_decoded {
             return (.Corrupt, samples_decoded, [])
         }
         let this_pcm_bytes = hdr.block * frame_bytes
@@ -907,13 +907,19 @@ priv fn stream_flac_waveform_peaks(
         } else {
             frames_decoded + 1u64
         }
-        let min_end = pos + std.num.max<u64>(hdr.header_len + 2u64, meta.min_frame)
-        let max_end = if meta.max_frame > 0u64 && pos <= n - meta.max_frame {
+        let remaining = n - pos
+        let min_frame_len = std.num.max<u64>(hdr.header_len.saturating_add(2u64), meta.min_frame)
+        let min_end = if min_frame_len < remaining {
+            pos + min_frame_len
+        } else {
+            n
+        }
+        let max_end = if meta.max_frame > 0u64 && meta.max_frame <= remaining {
             pos + meta.max_frame
         } else {
             n
         }
-        let scan_limit = std.num.min<u64>(max_end + 1u64, n)
+        let scan_limit = if max_end < n { max_end + 1u64 } else { n }
         let scan = min_end
         let matched_end: Option<u64> = .None
 
@@ -1044,10 +1050,9 @@ priv fn build_flac_preview(bytes: [u8]) -> PeekPreview {
     build_flac_preview_with_cap(bytes, PEEK_MAX_FLAC_PCM_BYTES)
 }
 
-priv fn build_flac_preview_with_cap(bytes: [u8], max_pcm_bytes: u64) -> PeekPreview {
-    let flac_bytes = strip_leading_id3v2(bytes)
+priv fn try_decode_flac_preview(flac_bytes: [u8], max_pcm_bytes: u64) -> Option<PeekPreview> {
     if flac_bytes.len() < 42u64 {
-        return build_binary_preview(bytes, "Corrupt FLAC audio")
+        return .None
     }
     let info = try {
         flac.probe(flac_bytes)?
@@ -1057,10 +1062,10 @@ priv fn build_flac_preview_with_cap(bytes: [u8], max_pcm_bytes: u64) -> PeekPrev
         | flac.Error.ChecksumMismatch
         | flac.Error.Unsupported
         | flac.Error.OutputTooLarge
-        | flac.Error.InvalidInput => return build_binary_preview(bytes, "Corrupt FLAC audio")
+        | flac.Error.InvalidInput => return .None
     }
     let .Some(meta) = parse_flac_stream_header_meta(flac_bytes) else {
-        return build_binary_preview(bytes, "Corrupt FLAC audio")
+        return .None
     }
 
     let (title, artist, album) = parse_flac_vorbis_tags(flac_bytes)
@@ -1083,7 +1088,7 @@ priv fn build_flac_preview_with_cap(bytes: [u8], max_pcm_bytes: u64) -> PeekPrev
             waveform_available = true
         }
         .ExceedsCap => {}
-        .Corrupt => return build_binary_preview(bytes, "Corrupt FLAC audio")
+        .Corrupt => return .None
     }
 
     let sr = info.format.sample_rate.to_u64()
@@ -1093,7 +1098,7 @@ priv fn build_flac_preview_with_cap(bytes: [u8], max_pcm_bytes: u64) -> PeekPrev
         0u64
     }
 
-    PeekPreview.FlacPreview {
+    .Some(PeekPreview.FlacPreview {
         sample_rate: info.format.sample_rate,
         channels: info.format.channels,
         bits_per_sample: info.format.bits_per_sample,
@@ -1104,7 +1109,21 @@ priv fn build_flac_preview_with_cap(bytes: [u8], max_pcm_bytes: u64) -> PeekPrev
         album,
         waveform_available,
         waveform_peaks,
+    })
+}
+
+priv fn build_flac_preview_with_cap(bytes: [u8], max_pcm_bytes: u64) -> PeekPreview {
+    let raw_flac = strip_leading_id3v2(bytes)
+    let without_id3v1 = strip_trailing_id3v1(raw_flac)
+    if without_id3v1.len() < raw_flac.len() {
+        if try_decode_flac_preview(without_id3v1, max_pcm_bytes) is .Some(preview) {
+            return preview
+        }
     }
+    if try_decode_flac_preview(raw_flac, max_pcm_bytes) is .Some(preview) {
+        return preview
+    }
+    build_binary_preview(bytes, "Corrupt FLAC audio")
 }
 
 priv fn build_text_preview(bytes: [u8]) -> PeekPreview {
@@ -1250,6 +1269,15 @@ priv fn strip_leading_id3v2(b: [u8]) -> [u8] from { b } {
     let skip = 10u64 + body_size + footer
     if skip >= b.len() { return b }
     b[skip..b.len()]
+}
+
+priv fn strip_trailing_id3v1(b: [u8]) -> [u8] from { b } {
+    let n = b.len()
+    if n >= 128u64 && std.bytes.eq(b[n - 128u64..n - 125u64], b"TAG") {
+        b[0u64..n - 128u64]
+    } else {
+        b
+    }
 }
 
 priv fn looks_like_svg_header(b: [u8]) -> bool {

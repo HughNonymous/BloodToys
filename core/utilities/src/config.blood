@@ -231,6 +231,17 @@ pub struct TaskbarRulesConfig {
         show_line: false
         use_system_accent: false
     },
+    pub priority_order: Vec<bloodtoys.taskbar.RuleState> = [
+        .Fullscreen,
+        .StartOpened,
+        .SearchOpened,
+        .TaskViewOpened,
+        .MaximizedWindow,
+        .VisibleWindow,
+        .BatterySaver,
+        .Desktop,
+    ],
+    pub overrides: Vec<bloodtoys.taskbar.WindowOverrideRule> = [],
     pub ignored_processes: Vec<str> = [],
     pub ignored_classes: Vec<str> = [],
 }
@@ -239,6 +250,11 @@ pub struct TaskbarRulesConfig {
 pub fn TaskbarRulesConfig.from_taskbar_rules(
     rules: bloodtoys.taskbar.TaskbarRules,
 ) -> TaskbarRulesConfig {
+    let priority_order = if rules.priority_order.is_empty() {
+        bloodtoys.taskbar.default_priority_order()
+    } else {
+        rules.priority_order.clone()
+    }
     TaskbarRulesConfig {
         desktop: taskbar_rule_from_appearance(true, rules.desktop)
         visible_window: taskbar_rule_from_appearance(
@@ -269,6 +285,8 @@ pub fn TaskbarRulesConfig.from_taskbar_rules(
             rules.fullscreen.enabled,
             rules.fullscreen.appearance,
         )
+        priority_order
+        overrides: rules.overrides.clone()
         ignored_processes: rules.ignored_processes.clone()
         ignored_classes: rules.ignored_classes.clone()
     }
@@ -283,6 +301,11 @@ pub fn TaskbarRulesConfig.to_taskbar_rules(
         taskbar_rule_to_appearance(cfg.desktop)
     } else {
         bloodtoys.taskbar.TaskbarAppearance.normal()
+    }
+    let priority_order = if cfg.priority_order.is_empty() {
+        bloodtoys.taskbar.default_priority_order()
+    } else {
+        cfg.priority_order.clone()
     }
     bloodtoys.taskbar.TaskbarRules {
         desktop: desktop_app
@@ -314,6 +337,8 @@ pub fn TaskbarRulesConfig.to_taskbar_rules(
             enabled: cfg.fullscreen.enabled
             appearance: taskbar_rule_to_appearance(cfg.fullscreen)
         }
+        priority_order
+        overrides: cfg.overrides.clone()
         ignored_processes: cfg.ignored_processes.clone()
         ignored_classes: cfg.ignored_classes.clone()
         ..base
@@ -364,6 +389,7 @@ pub fn TaskbarConfig.apply_taskbar_rules(
 pub struct ZonesConfig {
     pub active_layout_name: str = "1 Big + 2 Small",
     pub spacing: i32 = 16,
+    pub show_spacing: bool = true,
     pub sensitivity_radius: i32 = 20,
     pub shift_drag: bool = true,
     pub custom_layouts: Vec<bloodtoys.zones.ZoneLayout> = [],
@@ -525,6 +551,19 @@ pub fn validate_config(cfg: BloodToysConfig) -> Vec<str> {
     validate_taskbar_rule_accent(mut errors, "task_view", cfg.taskbar.rules.task_view)
     validate_taskbar_rule_accent(mut errors, "battery_saver", cfg.taskbar.rules.battery_saver)
     validate_taskbar_rule_accent(mut errors, "fullscreen", cfg.taskbar.rules.fullscreen)
+    for i in 0u64..cfg.taskbar.rules.priority_order.len() {
+        for j in (i + 1u64)..cfg.taskbar.rules.priority_order.len() {
+            if cfg.taskbar.rules.priority_order[i] == cfg.taskbar.rules.priority_order[j] {
+                errors.push("taskbar.rules.priority_order contains duplicate state '${cfg.taskbar.rules.priority_order[i].as_name()}'")
+            }
+        }
+    }
+    for i in 0u64..cfg.taskbar.rules.overrides.len() {
+        let ov = cfg.taskbar.rules.overrides[i]
+        if ov.process_name.trim().is_empty() && ov.window_class.trim().is_empty() {
+            errors.push("taskbar.rules.overrides[${i}] must specify process_name or window_class")
+        }
+    }
 
     if cfg.zones.spacing < 0 || cfg.zones.spacing > MAX_ZONES_SPACING {
         errors.push("zones.spacing must be within 0..=512")
@@ -712,6 +751,70 @@ priv fn parse_taskbar_rule_subtable(
         out.use_system_accent = v
     }
     out
+}
+
+/// Parses one `[[taskbar.rules.overrides]]` TOML table into a `bloodtoys.taskbar.WindowOverrideRule`.
+priv fn parse_taskbar_override_rule(
+    tbl: toml.Value,
+    idx: u64,
+) -> bloodtoys.taskbar.WindowOverrideRule fails { ConfigError } {
+    let prefix = "taskbar.rules.overrides[${idx}]"
+    let enabled = read_opt_bool(tbl, "enabled", "${prefix}.enabled")? ?? true
+    let scope = match read_opt_str(tbl, "scope", "${prefix}.scope")? {
+        .Some(raw) => match bloodtoys.taskbar.OverrideScope.from_name(raw) {
+            .Some(sc) => sc
+            .None => fail ConfigError.InvalidValue {
+                key: "${prefix}.scope",
+                detail: "expected any_window, visible_window, or maximized_window",
+            }
+        }
+        .None => bloodtoys.taskbar.OverrideScope.AnyWindow
+    }
+    let process_name = read_opt_str(tbl, "process_name", "${prefix}.process_name")? ?? ""
+    let window_class = read_opt_str(tbl, "window_class", "${prefix}.window_class")? ?? ""
+    if process_name.trim().is_empty() && window_class.trim().is_empty() {
+        fail ConfigError.InvalidValue {
+            key: prefix,
+            detail: "must specify non-empty process_name or window_class",
+        }
+    }
+    let style = match read_opt_str(tbl, "accent", "${prefix}.accent")? {
+        .Some(raw) => match bloodtoys.taskbar.AccentStyle.from_name(raw) {
+            .Some(st) => st
+            .None => fail ConfigError.InvalidValue {
+                key: "${prefix}.accent",
+                detail: "expected normal, opaque, clear, blur, or acrylic",
+            }
+        }
+        .None => bloodtoys.taskbar.AccentStyle.Clear
+    }
+    let color_rgba: u32 = if read_opt_str(tbl, "tint_hex", "${prefix}.tint_hex")? is .Some(v) {
+        let .Some(rgba) = parse_hex_rgba(v, 255u8) else {
+            fail ConfigError.InvalidValue {
+                key: "${prefix}.tint_hex",
+                detail: "expected #RRGGBB or #RRGGBBAA hex color",
+            }
+        }
+        rgba
+    } else if read_opt_u32(tbl, "tint_rgba", "${prefix}.tint_rgba", 0i64, 0xFFFF_FFFFi64)? is .Some(v) {
+        v
+    } else {
+        0u32
+    }
+    let show_line = read_opt_bool(tbl, "show_line", "${prefix}.show_line")? ?? false
+    let use_system_accent = read_opt_bool(tbl, "use_system_accent", "${prefix}.use_system_accent")? ?? false
+    bloodtoys.taskbar.WindowOverrideRule {
+        enabled
+        scope
+        process_name
+        window_class
+        appearance: bloodtoys.taskbar.TaskbarAppearance {
+            style
+            color_rgba
+            show_line
+            use_system_accent
+        }
+    }
 }
 
 /// Parses one Canvas rectangle from either `[x, y, w, h]` or `{ x, y, w, h }`.
@@ -971,6 +1074,49 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
             base_rules.task_view = parse_taskbar_rule_subtable(rt, "task_view", base_rules.task_view)?
             base_rules.battery_saver = parse_taskbar_rule_subtable(rt, "battery_saver", base_rules.battery_saver)?
             base_rules.fullscreen = parse_taskbar_rule_subtable(rt, "fullscreen", base_rules.fullscreen)?
+            if read_opt_str_list(rt, "priority_order", "taskbar.rules.priority_order")? is .Some(raw_order) {
+                if !raw_order.is_empty() {
+                    let parsed_order: Vec<bloodtoys.taskbar.RuleState> = Vec.with_capacity(raw_order.len())
+                    for i in 0u64..raw_order.len() {
+                        let .Some(st) = bloodtoys.taskbar.RuleState.from_name(raw_order[i]) else {
+                            fail ConfigError.InvalidValue {
+                                key: "taskbar.rules.priority_order[${i}]",
+                                detail: "unknown taskbar rule state '${raw_order[i]}'",
+                            }
+                        }
+                        for prev in parsed_order {
+                            if prev == st {
+                                fail ConfigError.InvalidValue {
+                                    key: "taskbar.rules.priority_order[${i}]",
+                                    detail: "duplicate taskbar rule state '${st.as_name()}'",
+                                }
+                            }
+                        }
+                        parsed_order.push(st)
+                    }
+                    base_rules.priority_order = move parsed_order
+                }
+            }
+            if rt.get("overrides") is .Some(raw_ovs) {
+                let toml.Value.Array { items } = raw_ovs else {
+                    fail ConfigError.InvalidValue {
+                        key: "taskbar.rules.overrides",
+                        detail: "expected array of override tables ([[taskbar.rules.overrides]])",
+                    }
+                }
+                let parsed_ovs: Vec<bloodtoys.taskbar.WindowOverrideRule> = Vec.with_capacity(items.len())
+                for i in 0u64..items.len() {
+                    let item = items[i]
+                    if !(item is toml.Value.Table { .. }) {
+                        fail ConfigError.InvalidValue {
+                            key: "taskbar.rules.overrides[${i}]",
+                            detail: "expected override table",
+                        }
+                    }
+                    parsed_ovs.push(parse_taskbar_override_rule(item, i)?)
+                }
+                base_rules.overrides = move parsed_ovs
+            }
             if read_opt_str_list(rt, "ignored_processes", "taskbar.rules.ignored_processes")? is .Some(v) {
                 base_rules.ignored_processes = move v
             }
@@ -987,6 +1133,9 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
         }
         if read_opt_i32(t, "spacing", "zones.spacing", 0i64, MAX_ZONES_SPACING.to_i64())? is .Some(v) {
             cfg.zones.spacing = v
+        }
+        if read_opt_bool(t, "show_spacing", "zones.show_spacing")? is .Some(v) {
+            cfg.zones.show_spacing = v
         }
         if read_opt_i32(
             t,
@@ -1218,6 +1367,19 @@ priv fn push_taskbar_rule_table(mut out: std.bytes.Bytes, slot: str, r: TaskbarR
     push_toml_bool_kv(mut out, "use_system_accent", r.use_system_accent)
 }
 
+/// Appends one `[[taskbar.rules.overrides]]` table block into `out`.
+priv fn push_taskbar_override_toml(mut out: std.bytes.Bytes, ov: bloodtoys.taskbar.WindowOverrideRule) {
+    out.push_str("\n[[taskbar.rules.overrides]]\n")
+    push_toml_bool_kv(mut out, "enabled", ov.enabled)
+    push_toml_str_kv(mut out, "scope", ov.scope.as_name())
+    push_toml_str_kv(mut out, "process_name", ov.process_name)
+    push_toml_str_kv(mut out, "window_class", ov.window_class)
+    push_toml_str_kv(mut out, "accent", ov.appearance.style.as_name())
+    push_toml_str_kv(mut out, "tint_hex", format_hex_rgba(ov.appearance.color_rgba))
+    push_toml_bool_kv(mut out, "show_line", ov.appearance.show_line)
+    push_toml_bool_kv(mut out, "use_system_accent", ov.appearance.use_system_accent)
+}
+
 /// Appends one `[[zones.custom_layouts]]` table block into `out`.
 priv fn push_custom_zone_layout_toml(mut out: std.bytes.Bytes, layout: bloodtoys.zones.ZoneLayout) {
     out.push_str("\n[[zones.custom_layouts]]\n")
@@ -1305,6 +1467,16 @@ pub fn serialize_config_toml(cfg: BloodToysConfig) -> str {
     push_toml_bool_kv(mut out, "dynamic_maximized", cfg.taskbar.dynamic_maximized)
 
     out.push_str("\n[taskbar.rules]\n")
+    let order_states = if cfg.taskbar.rules.priority_order.is_empty() {
+        bloodtoys.taskbar.default_priority_order()
+    } else {
+        cfg.taskbar.rules.priority_order.clone()
+    }
+    let order_names: Vec<str> = Vec.with_capacity(order_states.len())
+    for st in order_states {
+        order_names.push(st.as_name())
+    }
+    push_toml_str_array_kv(mut out, "priority_order", order_names.view_of())
     push_toml_str_array_kv(mut out, "ignored_processes", cfg.taskbar.rules.ignored_processes.view_of())
     push_toml_str_array_kv(mut out, "ignored_classes", cfg.taskbar.rules.ignored_classes.view_of())
     push_taskbar_rule_table(mut out, "desktop", cfg.taskbar.rules.desktop)
@@ -1315,10 +1487,14 @@ pub fn serialize_config_toml(cfg: BloodToysConfig) -> str {
     push_taskbar_rule_table(mut out, "task_view", cfg.taskbar.rules.task_view)
     push_taskbar_rule_table(mut out, "battery_saver", cfg.taskbar.rules.battery_saver)
     push_taskbar_rule_table(mut out, "fullscreen", cfg.taskbar.rules.fullscreen)
+    for ov in cfg.taskbar.rules.overrides {
+        push_taskbar_override_toml(mut out, ov)
+    }
 
     out.push_str("\n[zones]\n")
     push_toml_str_kv(mut out, "active_layout_name", cfg.zones.active_layout_name)
     push_toml_i64_kv(mut out, "spacing", cfg.zones.spacing.to_i64())
+    push_toml_bool_kv(mut out, "show_spacing", cfg.zones.show_spacing)
     push_toml_i64_kv(mut out, "sensitivity_radius", cfg.zones.sensitivity_radius.to_i64())
     push_toml_bool_kv(mut out, "shift_drag", cfg.zones.shift_drag)
     for layout in cfg.zones.custom_layouts {

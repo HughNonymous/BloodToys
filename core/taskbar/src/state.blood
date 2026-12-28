@@ -29,6 +29,30 @@ pub fn RuleState.as_name(state: RuleState) -> str {
     }
 }
 
+/// Parses a `RuleState` from its canonical name or friendly alias (ASCII case-insensitive).
+pub fn RuleState.from_name(name: str) -> Option<RuleState> {
+    let clean = name.trim()
+    if ascii_eq_ignore_case(clean, "fullscreen") {
+        .Some(.Fullscreen)
+    } else if ascii_eq_ignore_case(clean, "start_opened") || ascii_eq_ignore_case(clean, "start_menu") {
+        .Some(.StartOpened)
+    } else if ascii_eq_ignore_case(clean, "search_opened") || ascii_eq_ignore_case(clean, "search") {
+        .Some(.SearchOpened)
+    } else if ascii_eq_ignore_case(clean, "task_view_opened") || ascii_eq_ignore_case(clean, "task_view") {
+        .Some(.TaskViewOpened)
+    } else if ascii_eq_ignore_case(clean, "maximized_window") {
+        .Some(.MaximizedWindow)
+    } else if ascii_eq_ignore_case(clean, "visible_window") {
+        .Some(.VisibleWindow)
+    } else if ascii_eq_ignore_case(clean, "battery_saver") {
+        .Some(.BatterySaver)
+    } else if ascii_eq_ignore_case(clean, "desktop") {
+        .Some(.Desktop)
+    } else {
+        .None
+    }
+}
+
 /// Scope restricting when a custom process/class override rule applies.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum OverrideScope {
@@ -38,6 +62,29 @@ pub enum OverrideScope {
     VisibleWindow
     /// Applies when `has_maximized_window` is true and the maximized window matches.
     MaximizedWindow
+}
+
+/// Returns the canonical TOML/config name for `scope`.
+pub fn OverrideScope.as_name(scope: OverrideScope) -> str {
+    match scope {
+        .AnyWindow => "any_window"
+        .VisibleWindow => "visible_window"
+        .MaximizedWindow => "maximized_window"
+    }
+}
+
+/// Parses an `OverrideScope` from its canonical name (ASCII case-insensitive).
+pub fn OverrideScope.from_name(name: str) -> Option<OverrideScope> {
+    let clean = name.trim()
+    if ascii_eq_ignore_case(clean, "any_window") || ascii_eq_ignore_case(clean, "any") {
+        .Some(.AnyWindow)
+    } else if ascii_eq_ignore_case(clean, "visible_window") || ascii_eq_ignore_case(clean, "visible") {
+        .Some(.VisibleWindow)
+    } else if ascii_eq_ignore_case(clean, "maximized_window") || ascii_eq_ignore_case(clean, "maximized") {
+        .Some(.MaximizedWindow)
+    } else {
+        .None
+    }
 }
 
 /// Toggleable appearance rule for a dynamic desktop state.
