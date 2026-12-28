@@ -510,10 +510,54 @@ priv fn collect_named_hotkeys(hk: HotkeyConfig) -> Vec<NamedHotkey> {
     ]
 }
 
+/// Returns the canonical lowercase taskbar accent name (zero-allocation static `str`) if valid.
+priv fn canonical_taskbar_accent(s: str) -> Option<str> {
+    if std.text.eq_ignore_ascii_case(s, "normal") {
+        .Some("normal")
+    } else if std.text.eq_ignore_ascii_case(s, "opaque") {
+        .Some("opaque")
+    } else if std.text.eq_ignore_ascii_case(s, "clear") {
+        .Some("clear")
+    } else if std.text.eq_ignore_ascii_case(s, "blur") {
+        .Some("blur")
+    } else if std.text.eq_ignore_ascii_case(s, "acrylic") {
+        .Some("acrylic")
+    } else {
+        .None
+    }
+}
+
 /// Returns `true` if `s` is one of the 5 supported taskbar accent names (ASCII case-insensitive).
 priv fn is_valid_taskbar_accent(s: str) -> bool {
-    let low = ascii_lower_str(s)
-    low == "normal" || low == "opaque" || low == "clear" || low == "blur" || low == "acrylic"
+    canonical_taskbar_accent(s).is_some()
+}
+
+/// Returns the canonical lowercase Awake mode (zero-allocation static `str`) if valid.
+priv fn canonical_awake_mode(s: str) -> Option<str> {
+    if std.text.eq_ignore_ascii_case(s, "off") {
+        .Some("off")
+    } else if std.text.eq_ignore_ascii_case(s, "indefinite") {
+        .Some("indefinite")
+    } else if std.text.eq_ignore_ascii_case(s, "timed") {
+        .Some("timed")
+    } else {
+        .None
+    }
+}
+
+/// Returns the canonical lowercase Color Picker format (zero-allocation static `str`) if valid.
+priv fn canonical_color_format(s: str) -> Option<str> {
+    if std.text.eq_ignore_ascii_case(s, "hex") {
+        .Some("hex")
+    } else if std.text.eq_ignore_ascii_case(s, "rgb") {
+        .Some("rgb")
+    } else if std.text.eq_ignore_ascii_case(s, "hsl") {
+        .Some("hsl")
+    } else if std.text.eq_ignore_ascii_case(s, "oklch") {
+        .Some("oklch")
+    } else {
+        .None
+    }
 }
 
 /// Appends a validation error if `rule.accent` is not a supported taskbar accent name.
@@ -587,16 +631,14 @@ pub fn validate_config(cfg: BloodToysConfig) -> Vec<str> {
         errors.push("aot.frame_thickness_px must be within 0..=200")
     }
 
-    let aw_mode = ascii_lower_str(cfg.awake.default_mode)
-    if aw_mode != "off" && aw_mode != "indefinite" && aw_mode != "timed" {
+    if canonical_awake_mode(cfg.awake.default_mode).is_none() {
         errors.push("awake.default_mode must be off, indefinite, or timed")
     }
     if cfg.awake.default_duration_minutes < 1u32 || cfg.awake.default_duration_minutes > 10_080u32 {
         errors.push("awake.default_duration_minutes must be within 1..=10080")
     }
 
-    let cp_fmt = ascii_lower_str(cfg.color_picker.default_format)
-    if cp_fmt != "hex" && cp_fmt != "rgb" && cp_fmt != "hsl" && cp_fmt != "oklch" {
+    if canonical_color_format(cfg.color_picker.default_format).is_none() {
         errors.push("color_picker.default_format must be hex, rgb, hsl, or oklch")
     }
     if cfg.color_picker.history_limit < 1u32 || cfg.color_picker.history_limit > 256u32 {
@@ -635,174 +677,392 @@ pub fn validate_config(cfg: BloodToysConfig) -> Vec<str> {
     errors
 }
 
-/// Parses an integer within `[lo, hi]` from a TOML table if the key exists.
-priv fn read_opt_i32(tbl: toml.Value, key: str, full_key: str, lo: i64, hi: i64) -> Option<i32> fails { ConfigError } {
-    let .Some(raw) = tbl.get(key) else { return .None }
-    let toml.Value.Int { v } = raw else {
-        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected integer" }
+/// Checks cross-field effective hotkey collisions across all 12 bindings with zero allocations
+/// on valid configurations.
+priv fn validate_hotkey_collisions(hk: HotkeyConfig) -> () fails { ConfigError } {
+    let names: [str; 12] = [
+        "launcher",
+        "color_picker",
+        "always_on_top",
+        "zone_editor",
+        "snap_left",
+        "snap_right",
+        "snap_next",
+        "snap_prev",
+        "awake_toggle",
+        "hub",
+        "emergency_exit",
+        "peek",
+    ]
+    let effs: [u32; 12] = [
+        hk.launcher.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+        hk.color_picker.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+        hk.always_on_top.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+        hk.zone_editor.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+        hk.snap_left.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+        hk.snap_right.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+        hk.snap_next.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+        hk.snap_prev.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+        hk.awake_toggle.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+        hk.hub.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+        hk.emergency_exit.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+        hk.peek.modifiers & EFFECTIVE_HOTKEY_MODIFIER_MASK,
+    ]
+    let vks: [u32; 12] = [
+        hk.launcher.vk,
+        hk.color_picker.vk,
+        hk.always_on_top.vk,
+        hk.zone_editor.vk,
+        hk.snap_left.vk,
+        hk.snap_right.vk,
+        hk.snap_next.vk,
+        hk.snap_prev.vk,
+        hk.awake_toggle.vk,
+        hk.hub.vk,
+        hk.emergency_exit.vk,
+        hk.peek.vk,
+    ]
+    for i in 0u64..12u64 {
+        let vk_a = vks[i]
+        if vk_a == 0u32 || vk_a > 0xFFu32 {
+            continue
+        }
+        let eff_a = effs[i]
+        for j in (i + 1u64)..12u64 {
+            let vk_b = vks[j]
+            if vk_b == 0u32 || vk_b > 0xFFu32 {
+                continue
+            }
+            if eff_a == effs[j] && vk_a == vk_b {
+                fail ConfigError.InvalidValue {
+                    key: "hotkeys",
+                    detail: "hotkeys.${names[i]} collides with hotkeys.${names[j]} (duplicate effective modifiers+vk)",
+                }
+            }
+        }
     }
-    if v < lo || v > hi {
-        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "value out of range" }
-    }
-    .Some(v.to_i32())
 }
 
-/// Parses an unsigned 32-bit integer within `[lo, hi]` from a TOML table if the key exists.
-priv fn read_opt_u32(tbl: toml.Value, key: str, full_key: str, lo: i64, hi: i64) -> Option<u32> fails { ConfigError } {
-    let .Some(raw) = tbl.get(key) else { return .None }
-    let toml.Value.Int { v } = raw else {
-        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected non-negative integer" }
-    }
-    if v < lo || v > hi {
-        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "value out of range" }
-    }
-    .Some(v.to_u32())
+/// Lazily builds a `"<prefix>.<field>"` error key only when failing.
+priv fn fail_field(prefix: str, field: str, detail: str) -> ConfigError {
+    ConfigError.InvalidValue { key: "${prefix}.${field}", detail: detail.clone() }
 }
 
-/// Parses an optional boolean key from a TOML table, rejecting wrong types cleanly.
-priv fn read_opt_bool(tbl: toml.Value, key: str, full_key: str) -> Option<bool> fails { ConfigError } {
-    let .Some(raw) = tbl.get(key) else { return .None }
+/// Lazily builds a `"<prefix>[<idx>].<field>"` error key only when failing.
+priv fn fail_indexed_field(prefix: str, idx: u64, field: str, detail: str) -> ConfigError {
+    ConfigError.InvalidValue { key: "${prefix}[${idx}].${field}", detail: detail.clone() }
+}
+
+/// Extracts an `i32` within `[lo, hi]` from a borrowed `toml.Value`, formatting the key only on error.
+priv fn expect_i32(raw: toml.Value, prefix: str, field: str, lo: i64, hi: i64) -> i32 fails { ConfigError } {
+    let toml.Value.Int { v } = raw else {
+        fail fail_field(prefix, field, "expected integer")
+    }
+    if v < lo || v > hi {
+        fail fail_field(prefix, field, "value out of range")
+    }
+    v.to_i32()
+}
+
+/// Extracts an `i32` within `[lo, hi]` for an indexed table item (`prefix[idx].field`).
+priv fn expect_indexed_i32(raw: toml.Value, prefix: str, idx: u64, field: str, lo: i64, hi: i64) -> i32 fails { ConfigError } {
+    let toml.Value.Int { v } = raw else {
+        fail fail_indexed_field(prefix, idx, field, "expected integer")
+    }
+    if v < lo || v > hi {
+        fail fail_indexed_field(prefix, idx, field, "value out of range")
+    }
+    v.to_i32()
+}
+
+/// Extracts a `u32` within `[lo, hi]` from a borrowed `toml.Value`.
+priv fn expect_u32(raw: toml.Value, prefix: str, field: str, lo: i64, hi: i64) -> u32 fails { ConfigError } {
+    let toml.Value.Int { v } = raw else {
+        fail fail_field(prefix, field, "expected non-negative integer")
+    }
+    if v < lo || v > hi {
+        fail fail_field(prefix, field, "value out of range")
+    }
+    v.to_u32()
+}
+
+/// Extracts a `u32` within `[lo, hi]` for an indexed table item (`prefix[idx].field`).
+priv fn expect_indexed_u32(raw: toml.Value, prefix: str, idx: u64, field: str, lo: i64, hi: i64) -> u32 fails { ConfigError } {
+    let toml.Value.Int { v } = raw else {
+        fail fail_indexed_field(prefix, idx, field, "expected non-negative integer")
+    }
+    if v < lo || v > hi {
+        fail fail_indexed_field(prefix, idx, field, "value out of range")
+    }
+    v.to_u32()
+}
+
+/// Extracts a `bool` from a borrowed `toml.Value`.
+priv fn expect_bool(raw: toml.Value, prefix: str, field: str) -> bool fails { ConfigError } {
     let toml.Value.Bool { v } = raw else {
-        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected boolean" }
+        fail fail_field(prefix, field, "expected boolean")
     }
-    .Some(v)
+    v
 }
 
-/// Parses an optional string key from a TOML table, rejecting wrong types cleanly.
-priv fn read_opt_str(tbl: toml.Value, key: str, full_key: str) -> Option<str> fails { ConfigError } {
-    let .Some(raw) = tbl.get(key) else { return .None }
+/// Extracts a `bool` for an indexed table item (`prefix[idx].field`).
+priv fn expect_indexed_bool(raw: toml.Value, prefix: str, idx: u64, field: str) -> bool fails { ConfigError } {
+    let toml.Value.Bool { v } = raw else {
+        fail fail_indexed_field(prefix, idx, field, "expected boolean")
+    }
+    v
+}
+
+/// Extracts a `str` from a borrowed `toml.Value`.
+priv fn expect_str(raw: toml.Value, prefix: str, field: str) -> str fails { ConfigError } {
     let toml.Value.Str { v } = raw else {
-        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected string" }
+        fail fail_field(prefix, field, "expected string")
     }
-    .Some(v)
+    v.clone()
 }
 
-/// Parses an optional string array from a TOML table, rejecting non-string items cleanly.
-priv fn read_opt_str_list(tbl: toml.Value, key: str, full_key: str) -> Option<Vec<str>> fails { ConfigError } {
-    let .Some(raw) = tbl.get(key) else { return .None }
+/// Extracts a `str` for an indexed table item (`prefix[idx].field`).
+priv fn expect_indexed_str(raw: toml.Value, prefix: str, idx: u64, field: str) -> str fails { ConfigError } {
+    let toml.Value.Str { v } = raw else {
+        fail fail_indexed_field(prefix, idx, field, "expected string")
+    }
+    v.clone()
+}
+
+/// Extracts a `Vec<str>` from a borrowed `toml.Value`.
+priv fn expect_str_list(raw: toml.Value, prefix: str, field: str) -> Vec<str> fails { ConfigError } {
     let toml.Value.Array { items } = raw else {
-        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected array of strings" }
+        fail fail_field(prefix, field, "expected array of strings")
     }
     let out: Vec<str> = Vec.with_capacity(items.len())
     for elem in items {
         let toml.Value.Str { v } = elem else {
-            fail ConfigError.InvalidValue { key: full_key.clone(), detail: "array elements must be strings" }
+            fail fail_field(prefix, field, "array elements must be strings")
         }
         out.push(v.clone())
     }
-    .Some(move out)
+    out
 }
 
-/// Parses an array of unsigned 32-bit integers from a TOML value.
-priv fn parse_toml_u32_vec(raw: toml.Value, full_key: str) -> Vec<u32> fails { ConfigError } {
+/// Extracts an array of unsigned 32-bit integers from a borrowed `toml.Value`.
+priv fn parse_toml_u32_vec(raw: toml.Value, prefix: str, idx: u64, field: str) -> Vec<u32> fails { ConfigError } {
     let toml.Value.Array { items } = raw else {
-        fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected array of integers" }
+        fail fail_indexed_field(prefix, idx, field, "expected array of integers")
     }
     let out: Vec<u32> = Vec.with_capacity(items.len())
     for elem in items {
         let toml.Value.Int { v } = elem else {
-            fail ConfigError.InvalidValue { key: full_key.clone(), detail: "array elements must be non-negative integers" }
+            fail fail_indexed_field(prefix, idx, field, "array elements must be non-negative integers")
         }
         if v < 0i64 || v > 0xFFFF_FFFFi64 {
-            fail ConfigError.InvalidValue { key: full_key.clone(), detail: "integer element out of u32 range" }
+            fail fail_indexed_field(prefix, idx, field, "integer element out of u32 range")
         }
         out.push(v.to_u32())
     }
     out
 }
 
-/// Parses one `[taskbar.rules.<slot>]` sub-table layered over `base`.
-priv fn parse_taskbar_rule_subtable(
-    rules_tbl: toml.Value,
-    slot: str,
-    base: TaskbarRuleConfig,
-) -> TaskbarRuleConfig fails { ConfigError } {
-    let .Some(sub) = rules_tbl.get_table(slot) else { return base.clone() }
-    let out = base.clone()
-    let prefix = "taskbar.rules.${slot}"
-    if read_opt_bool(sub, "enabled", "${prefix}.enabled")? is .Some(v) {
-        out.enabled = v
+/// Extracts one row of a 2D `Vec<u32>` (`prefix[idx].cell_child_map[row_idx]`).
+priv fn parse_toml_u32_row(raw: toml.Value, idx: u64, row_idx: u64) -> Vec<u32> fails { ConfigError } {
+    let toml.Value.Array { items } = raw else {
+        fail ConfigError.InvalidValue {
+            key: "zones.custom_layouts[${idx}].cell_child_map[${row_idx}]",
+            detail: "expected array of integers",
+        }
     }
-    if read_opt_str(sub, "accent", "${prefix}.accent")? is .Some(v) {
-        let low = ascii_lower_str(v)
-        if !is_valid_taskbar_accent(low) {
+    let out: Vec<u32> = Vec.with_capacity(items.len())
+    for elem in items {
+        let toml.Value.Int { v } = elem else {
             fail ConfigError.InvalidValue {
-                key: "${prefix}.accent",
-                detail: "expected normal, opaque, clear, blur, or acrylic",
+                key: "zones.custom_layouts[${idx}].cell_child_map[${row_idx}]",
+                detail: "array elements must be non-negative integers",
             }
         }
-        out.accent = move low
-    }
-    if read_opt_str(sub, "tint_hex", "${prefix}.tint_hex")? is .Some(v) {
-        let .Some(rgba) = parse_hex_rgba(v, 255u8) else {
+        if v < 0i64 || v > 0xFFFF_FFFFi64 {
             fail ConfigError.InvalidValue {
-                key: "${prefix}.tint_hex",
-                detail: "expected #RRGGBB or #RRGGBBAA hex color",
+                key: "zones.custom_layouts[${idx}].cell_child_map[${row_idx}]",
+                detail: "integer element out of u32 range",
             }
         }
-        out.tint_rgba = rgba
-    } else if read_opt_u32(sub, "tint_rgba", "${prefix}.tint_rgba", 0i64, 0xFFFF_FFFFi64)? is .Some(v) {
-        out.tint_rgba = v
-    }
-    if read_opt_bool(sub, "show_line", "${prefix}.show_line")? is .Some(v) {
-        out.show_line = v
-    }
-    if read_opt_bool(sub, "use_system_accent", "${prefix}.use_system_accent")? is .Some(v) {
-        out.use_system_accent = v
+        out.push(v.to_u32())
     }
     out
 }
 
-/// Parses one `[[taskbar.rules.overrides]]` TOML table into a `bloodtoys.taskbar.WindowOverrideRule`.
-priv fn parse_taskbar_override_rule(
-    tbl: toml.Value,
-    idx: u64,
-) -> bloodtoys.taskbar.WindowOverrideRule fails { ConfigError } {
-    let prefix = "taskbar.rules.overrides[${idx}]"
-    let enabled = read_opt_bool(tbl, "enabled", "${prefix}.enabled")? ?? true
-    let scope = match read_opt_str(tbl, "scope", "${prefix}.scope")? {
-        .Some(raw) => match bloodtoys.taskbar.OverrideScope.from_name(raw) {
-            .Some(sc) => sc
-            .None => fail ConfigError.InvalidValue {
-                key: "${prefix}.scope",
-                detail: "expected any_window, visible_window, or maximized_window",
+/// Parses one `[taskbar.rules.<slot>]` sub-table in a single borrowed pass layered over `base`.
+/// Returns `(rule, all_five_fields_specified)`.
+priv fn parse_taskbar_rule_entries(
+    entries: [toml.Entry],
+    slot: str,
+    base: TaskbarRuleConfig,
+) -> (TaskbarRuleConfig, bool) fails { ConfigError } {
+    let out = base.clone()
+    let seen_mask: u8 = 0u8
+    let tint_hex_idx: Option<u64> = .None
+    let tint_rgba_idx: Option<u64> = .None
+
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        match e.key {
+            "enabled" => {
+                let toml.Value.Bool { v } = e.value else {
+                    fail ConfigError.InvalidValue {
+                        key: "taskbar.rules.${slot}.enabled",
+                        detail: "expected boolean",
+                    }
+                }
+                out.enabled = v
+                seen_mask |= 1u8
+            }
+            "accent" => {
+                let toml.Value.Str { v } = e.value else {
+                    fail ConfigError.InvalidValue {
+                        key: "taskbar.rules.${slot}.accent",
+                        detail: "expected string",
+                    }
+                }
+                let .Some(canon) = canonical_taskbar_accent(v) else {
+                    fail ConfigError.InvalidValue {
+                        key: "taskbar.rules.${slot}.accent",
+                        detail: "expected normal, opaque, clear, blur, or acrylic",
+                    }
+                }
+                out.accent = canon
+                seen_mask |= 2u8
+            }
+            "tint_hex" => tint_hex_idx = .Some(i),
+            "tint_rgba" => tint_rgba_idx = .Some(i),
+            "show_line" => {
+                let toml.Value.Bool { v } = e.value else {
+                    fail ConfigError.InvalidValue {
+                        key: "taskbar.rules.${slot}.show_line",
+                        detail: "expected boolean",
+                    }
+                }
+                out.show_line = v
+                seen_mask |= 8u8
+            }
+            "use_system_accent" => {
+                let toml.Value.Bool { v } = e.value else {
+                    fail ConfigError.InvalidValue {
+                        key: "taskbar.rules.${slot}.use_system_accent",
+                        detail: "expected boolean",
+                    }
+                }
+                out.use_system_accent = v
+                seen_mask |= 16u8
+            }
+            _ => (),
+        }
+    }
+
+    if tint_hex_idx is .Some(hi) {
+        let toml.Value.Str { v } = entries[hi].value else {
+            fail ConfigError.InvalidValue {
+                key: "taskbar.rules.${slot}.tint_hex",
+                detail: "expected string",
             }
         }
-        .None => bloodtoys.taskbar.OverrideScope.AnyWindow
-    }
-    let process_name = read_opt_str(tbl, "process_name", "${prefix}.process_name")? ?? ""
-    let window_class = read_opt_str(tbl, "window_class", "${prefix}.window_class")? ?? ""
-    if process_name.trim().is_empty() && window_class.trim().is_empty() {
-        fail ConfigError.InvalidValue {
-            key: prefix,
-            detail: "must specify non-empty process_name or window_class",
-        }
-    }
-    let style = match read_opt_str(tbl, "accent", "${prefix}.accent")? {
-        .Some(raw) => match bloodtoys.taskbar.AccentStyle.from_name(raw) {
-            .Some(st) => st
-            .None => fail ConfigError.InvalidValue {
-                key: "${prefix}.accent",
-                detail: "expected normal, opaque, clear, blur, or acrylic",
-            }
-        }
-        .None => bloodtoys.taskbar.AccentStyle.Clear
-    }
-    let color_rgba: u32 = if read_opt_str(tbl, "tint_hex", "${prefix}.tint_hex")? is .Some(v) {
         let .Some(rgba) = parse_hex_rgba(v, 255u8) else {
             fail ConfigError.InvalidValue {
-                key: "${prefix}.tint_hex",
+                key: "taskbar.rules.${slot}.tint_hex",
                 detail: "expected #RRGGBB or #RRGGBBAA hex color",
             }
         }
-        rgba
-    } else if read_opt_u32(tbl, "tint_rgba", "${prefix}.tint_rgba", 0i64, 0xFFFF_FFFFi64)? is .Some(v) {
-        v
-    } else {
-        0u32
+        out.tint_rgba = rgba
+        seen_mask |= 4u8
+    } else if tint_rgba_idx is .Some(ri) {
+        let toml.Value.Int { v } = entries[ri].value else {
+            fail ConfigError.InvalidValue {
+                key: "taskbar.rules.${slot}.tint_rgba",
+                detail: "expected non-negative integer",
+            }
+        }
+        if v < 0i64 || v > 0xFFFF_FFFFi64 {
+            fail ConfigError.InvalidValue {
+                key: "taskbar.rules.${slot}.tint_rgba",
+                detail: "value out of range",
+            }
+        }
+        out.tint_rgba = v.to_u32()
+        seen_mask |= 4u8
     }
-    let show_line = read_opt_bool(tbl, "show_line", "${prefix}.show_line")? ?? false
-    let use_system_accent = read_opt_bool(tbl, "use_system_accent", "${prefix}.use_system_accent")? ?? false
+
+    (move out, seen_mask == 31u8)
+}
+
+/// Parses one `[[taskbar.rules.overrides]]` TOML table in a single borrowed pass.
+priv fn parse_taskbar_override_entries(
+    entries: [toml.Entry],
+    idx: u64,
+) -> bloodtoys.taskbar.WindowOverrideRule fails { ConfigError } {
+    let pfx = "taskbar.rules.overrides"
+    let enabled = true
+    let scope = bloodtoys.taskbar.OverrideScope.AnyWindow
+    let process_name: str = ""
+    let window_class: str = ""
+    let style = bloodtoys.taskbar.AccentStyle.Clear
+    let color_rgba: u32 = 0u32
+    let show_line = false
+    let use_system_accent = false
+    let tint_hex_idx: Option<u64> = .None
+    let tint_rgba_idx: Option<u64> = .None
+
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        match e.key {
+            "enabled" => enabled = expect_indexed_bool(e.value, pfx, idx, "enabled")?,
+            "scope" => {
+                let raw = expect_indexed_str(e.value, pfx, idx, "scope")?
+                let .Some(sc) = bloodtoys.taskbar.OverrideScope.from_name(raw) else {
+                    fail fail_indexed_field(
+                        pfx,
+                        idx,
+                        "scope",
+                        "expected any_window, visible_window, or maximized_window",
+                    )
+                }
+                scope = sc
+            }
+            "process_name" => process_name = expect_indexed_str(e.value, pfx, idx, "process_name")?,
+            "window_class" => window_class = expect_indexed_str(e.value, pfx, idx, "window_class")?,
+            "accent" => {
+                let raw = expect_indexed_str(e.value, pfx, idx, "accent")?
+                let .Some(st) = bloodtoys.taskbar.AccentStyle.from_name(raw) else {
+                    fail fail_indexed_field(
+                        pfx,
+                        idx,
+                        "accent",
+                        "expected normal, opaque, clear, blur, or acrylic",
+                    )
+                }
+                style = st
+            }
+            "tint_hex" => tint_hex_idx = .Some(i),
+            "tint_rgba" => tint_rgba_idx = .Some(i),
+            "show_line" => show_line = expect_indexed_bool(e.value, pfx, idx, "show_line")?,
+            "use_system_accent" => use_system_accent = expect_indexed_bool(e.value, pfx, idx, "use_system_accent")?,
+            _ => (),
+        }
+    }
+
+    if process_name.trim().is_empty() && window_class.trim().is_empty() {
+        fail ConfigError.InvalidValue {
+            key: "taskbar.rules.overrides[${idx}]",
+            detail: "must specify non-empty process_name or window_class",
+        }
+    }
+
+    if tint_hex_idx is .Some(hi) {
+        let v = expect_indexed_str(entries[hi].value, pfx, idx, "tint_hex")?
+        let .Some(rgba) = parse_hex_rgba(v, 255u8) else {
+            fail fail_indexed_field(pfx, idx, "tint_hex", "expected #RRGGBB or #RRGGBBAA hex color")
+        }
+        color_rgba = rgba
+    } else if tint_rgba_idx is .Some(ri) {
+        color_rgba = expect_indexed_u32(entries[ri].value, pfx, idx, "tint_rgba", 0i64, 0xFFFF_FFFFi64)?
+    }
+
     bloodtoys.taskbar.WindowOverrideRule {
         enabled
         scope
@@ -817,127 +1077,296 @@ priv fn parse_taskbar_override_rule(
     }
 }
 
-/// Parses one Canvas rectangle from either `[x, y, w, h]` or `{ x, y, w, h }`.
-priv fn parse_toml_zone_rect(raw: toml.Value, full_key: str) -> bloodtoys.zones.Rect fails { ConfigError } {
+/// Parses one Canvas rectangle from either `[x, y, w, h]` or `{ x, y, w, h }` with zero clones.
+priv fn parse_toml_zone_rect(raw: toml.Value, layout_idx: u64, zone_idx: u64) -> bloodtoys.zones.Rect fails { ConfigError } {
     match raw {
         toml.Value.Array { items } => {
             if items.len() != 4u64 {
-                fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected [x, y, w, h] 4-element array" }
+                fail ConfigError.InvalidValue {
+                    key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}]",
+                    detail: "expected [x, y, w, h] 4-element array",
+                }
             }
             let vals: [i32; 4] = [0i32; 4]
             for i in 0u64..4u64 {
                 let toml.Value.Int { v } = items[i] else {
-                    fail ConfigError.InvalidValue { key: full_key.clone(), detail: "zone rect coordinates must be integers" }
+                    fail ConfigError.InvalidValue {
+                        key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}]",
+                        detail: "zone rect coordinates must be integers",
+                    }
                 }
                 if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
-                    fail ConfigError.InvalidValue { key: full_key.clone(), detail: "zone rect coordinate out of i32 range" }
+                    fail ConfigError.InvalidValue {
+                        key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}]",
+                        detail: "zone rect coordinate out of i32 range",
+                    }
                 }
                 vals[i] = v.to_i32()
             }
             if vals[2u64] <= 0i32 || vals[3u64] <= 0i32 {
-                fail ConfigError.InvalidValue { key: full_key.clone(), detail: "zone rect width and height must be positive" }
+                fail ConfigError.InvalidValue {
+                    key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}]",
+                    detail: "zone rect width and height must be positive",
+                }
             }
             bloodtoys.zones.Rect { x: vals[0u64], y: vals[1u64], w: vals[2u64], h: vals[3u64] }
         }
-        toml.Value.Table { .. } => {
-            let .Some(x) = read_opt_i32(raw, "x", "${full_key}.x", -2_147_483_648i64, 2_147_483_647i64)? else {
-                fail ConfigError.InvalidValue { key: "${full_key}.x", detail: "missing integer field x" }
+        toml.Value.Table { entries } => {
+            let x_opt: Option<i32> = .None
+            let y_opt: Option<i32> = .None
+            let w_opt: Option<i32> = .None
+            let h_opt: Option<i32> = .None
+            for e in entries {
+                match e.key {
+                    "x" => {
+                        let toml.Value.Int { v } = e.value else {
+                            fail ConfigError.InvalidValue {
+                                key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].x",
+                                detail: "expected integer",
+                            }
+                        }
+                        if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+                            fail ConfigError.InvalidValue {
+                                key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].x",
+                                detail: "value out of range",
+                            }
+                        }
+                        x_opt = .Some(v.to_i32())
+                    }
+                    "y" => {
+                        let toml.Value.Int { v } = e.value else {
+                            fail ConfigError.InvalidValue {
+                                key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].y",
+                                detail: "expected integer",
+                            }
+                        }
+                        if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+                            fail ConfigError.InvalidValue {
+                                key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].y",
+                                detail: "value out of range",
+                            }
+                        }
+                        y_opt = .Some(v.to_i32())
+                    }
+                    "w" => {
+                        let toml.Value.Int { v } = e.value else {
+                            fail ConfigError.InvalidValue {
+                                key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].w",
+                                detail: "expected integer",
+                            }
+                        }
+                        if v < 1i64 || v > 2_147_483_647i64 {
+                            fail ConfigError.InvalidValue {
+                                key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].w",
+                                detail: "value out of range",
+                            }
+                        }
+                        w_opt = .Some(v.to_i32())
+                    }
+                    "h" => {
+                        let toml.Value.Int { v } = e.value else {
+                            fail ConfigError.InvalidValue {
+                                key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].h",
+                                detail: "expected integer",
+                            }
+                        }
+                        if v < 1i64 || v > 2_147_483_647i64 {
+                            fail ConfigError.InvalidValue {
+                                key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].h",
+                                detail: "value out of range",
+                            }
+                        }
+                        h_opt = .Some(v.to_i32())
+                    }
+                    _ => (),
+                }
             }
-            let .Some(y) = read_opt_i32(raw, "y", "${full_key}.y", -2_147_483_648i64, 2_147_483_647i64)? else {
-                fail ConfigError.InvalidValue { key: "${full_key}.y", detail: "missing integer field y" }
+            let .Some(x) = x_opt else {
+                fail ConfigError.InvalidValue {
+                    key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].x",
+                    detail: "missing integer field x",
+                }
             }
-            let .Some(w) = read_opt_i32(raw, "w", "${full_key}.w", 1i64, 2_147_483_647i64)? else {
-                fail ConfigError.InvalidValue { key: "${full_key}.w", detail: "missing positive integer field w" }
+            let .Some(y) = y_opt else {
+                fail ConfigError.InvalidValue {
+                    key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].y",
+                    detail: "missing integer field y",
+                }
             }
-            let .Some(h) = read_opt_i32(raw, "h", "${full_key}.h", 1i64, 2_147_483_647i64)? else {
-                fail ConfigError.InvalidValue { key: "${full_key}.h", detail: "missing positive integer field h" }
+            let .Some(w) = w_opt else {
+                fail ConfigError.InvalidValue {
+                    key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].w",
+                    detail: "missing positive integer field w",
+                }
+            }
+            let .Some(h) = h_opt else {
+                fail ConfigError.InvalidValue {
+                    key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}].h",
+                    detail: "missing positive integer field h",
+                }
             }
             bloodtoys.zones.Rect { x, y, w, h }
         }
-        _ => fail ConfigError.InvalidValue { key: full_key.clone(), detail: "expected [x, y, w, h] array or { x, y, w, h } table" },
+        _ => fail ConfigError.InvalidValue {
+            key: "zones.custom_layouts[${layout_idx}].zones[${zone_idx}]",
+            detail: "expected [x, y, w, h] array or { x, y, w, h } table",
+        },
     }
 }
 
-/// Parses one `[[zones.custom_layouts]]` TOML table into a validated `bloodtoys.zones.ZoneLayout`.
-priv fn parse_custom_zone_layout(
-    tbl: toml.Value,
+/// Parses one `[[zones.custom_layouts]]` TOML table in a single borrowed pass into a validated
+/// `bloodtoys.zones.ZoneLayout` without cloning any nested arrays.
+priv fn parse_custom_zone_layout_entries(
+    entries: [toml.Entry],
     idx: u64,
     default_spacing: i32,
     default_sens: i32,
 ) -> bloodtoys.zones.ZoneLayout fails { ConfigError } {
-    let prefix = "zones.custom_layouts[${idx}]"
-    let .Some(id) = read_opt_str(tbl, "id", "${prefix}.id")? else {
-        fail ConfigError.InvalidValue { key: "${prefix}.id", detail: "missing layout id" }
-    }
-    if id.trim().is_empty() {
-        fail ConfigError.InvalidValue { key: "${prefix}.id", detail: "layout id must be non-empty" }
-    }
-    let .Some(name) = read_opt_str(tbl, "name", "${prefix}.name")? else {
-        fail ConfigError.InvalidValue { key: "${prefix}.name", detail: "missing layout name" }
-    }
-    if name.trim().is_empty() {
-        fail ConfigError.InvalidValue { key: "${prefix}.name", detail: "layout name must be non-empty" }
-    }
-    let .Some(raw_kind) = read_opt_str(tbl, "kind", "${prefix}.kind")? else {
-        fail ConfigError.InvalidValue { key: "${prefix}.kind", detail: "missing layout kind (canvas or grid)" }
-    }
-    let kind_low = ascii_lower_str(raw_kind)
-    let sensitivity_radius = read_opt_i32(
-        tbl,
-        "sensitivity_radius",
-        "${prefix}.sensitivity_radius",
-        0i64,
-        MAX_ZONES_SENSITIVITY_RADIUS.to_i64(),
-    )? ?? default_sens
+    let pfx = "zones.custom_layouts"
+    let id_idx: Option<u64> = .None
+    let name_idx: Option<u64> = .None
+    let kind_idx: Option<u64> = .None
+    let sens_idx: Option<u64> = .None
+    let ref_w_idx: Option<u64> = .None
+    let ref_h_idx: Option<u64> = .None
+    let zones_idx: Option<u64> = .None
+    let rows_idx: Option<u64> = .None
+    let cols_idx: Option<u64> = .None
+    let row_pct_idx: Option<u64> = .None
+    let col_pct_idx: Option<u64> = .None
+    let ccm_idx: Option<u64> = .None
+    let spacing_idx: Option<u64> = .None
+    let show_spacing_idx: Option<u64> = .None
 
-    let kind: bloodtoys.zones.LayoutKind = if kind_low == "canvas" {
-        let .Some(ref_width) = read_opt_i32(tbl, "ref_width", "${prefix}.ref_width", 1i64, 2_147_483_647i64)? else {
-            fail ConfigError.InvalidValue { key: "${prefix}.ref_width", detail: "missing positive ref_width" }
+    for i in 0u64..entries.len() {
+        match entries[i].key {
+            "id" => id_idx = .Some(i),
+            "name" => name_idx = .Some(i),
+            "kind" => kind_idx = .Some(i),
+            "sensitivity_radius" => sens_idx = .Some(i),
+            "ref_width" => ref_w_idx = .Some(i),
+            "ref_height" => ref_h_idx = .Some(i),
+            "zones" => zones_idx = .Some(i),
+            "rows" => rows_idx = .Some(i),
+            "cols" => cols_idx = .Some(i),
+            "row_pct" => row_pct_idx = .Some(i),
+            "col_pct" => col_pct_idx = .Some(i),
+            "cell_child_map" => ccm_idx = .Some(i),
+            "spacing" => spacing_idx = .Some(i),
+            "show_spacing" => show_spacing_idx = .Some(i),
+            _ => (),
         }
-        let .Some(ref_height) = read_opt_i32(tbl, "ref_height", "${prefix}.ref_height", 1i64, 2_147_483_647i64)? else {
-            fail ConfigError.InvalidValue { key: "${prefix}.ref_height", detail: "missing positive ref_height" }
+    }
+
+    let .Some(ii) = id_idx else {
+        fail fail_indexed_field(pfx, idx, "id", "missing layout id")
+    }
+    let id = expect_indexed_str(entries[ii].value, pfx, idx, "id")?
+    if id.trim().is_empty() {
+        fail fail_indexed_field(pfx, idx, "id", "layout id must be non-empty")
+    }
+
+    let .Some(ni) = name_idx else {
+        fail fail_indexed_field(pfx, idx, "name", "missing layout name")
+    }
+    let name = expect_indexed_str(entries[ni].value, pfx, idx, "name")?
+    if name.trim().is_empty() {
+        fail fail_indexed_field(pfx, idx, "name", "layout name must be non-empty")
+    }
+
+    let .Some(ki) = kind_idx else {
+        fail fail_indexed_field(pfx, idx, "kind", "missing layout kind (canvas or grid)")
+    }
+    let toml.Value.Str { v: raw_kind } = entries[ki].value else {
+        fail fail_indexed_field(pfx, idx, "kind", "expected string")
+    }
+    let sensitivity_radius = if sens_idx is .Some(si) {
+        expect_indexed_i32(
+            entries[si].value,
+            pfx,
+            idx,
+            "sensitivity_radius",
+            0i64,
+            MAX_ZONES_SENSITIVITY_RADIUS.to_i64(),
+        )?
+    } else {
+        default_sens
+    }
+
+    let kind: bloodtoys.zones.LayoutKind = if std.text.eq_ignore_ascii_case(raw_kind, "canvas") {
+        let .Some(rwi) = ref_w_idx else {
+            fail fail_indexed_field(pfx, idx, "ref_width", "missing positive ref_width")
         }
-        let .Some(raw_zones) = tbl.get("zones") else {
-            fail ConfigError.InvalidValue { key: "${prefix}.zones", detail: "missing canvas zones array" }
+        let ref_width = expect_indexed_i32(entries[rwi].value, pfx, idx, "ref_width", 1i64, 2_147_483_647i64)?
+        let .Some(rhi) = ref_h_idx else {
+            fail fail_indexed_field(pfx, idx, "ref_height", "missing positive ref_height")
         }
-        let toml.Value.Array { items } = raw_zones else {
-            fail ConfigError.InvalidValue { key: "${prefix}.zones", detail: "expected array of zone rects" }
+        let ref_height = expect_indexed_i32(entries[rhi].value, pfx, idx, "ref_height", 1i64, 2_147_483_647i64)?
+        let .Some(zi) = zones_idx else {
+            fail fail_indexed_field(pfx, idx, "zones", "missing canvas zones array")
+        }
+        let toml.Value.Array { items } = entries[zi].value else {
+            fail fail_indexed_field(pfx, idx, "zones", "expected array of zone rects")
         }
         if items.is_empty() {
-            fail ConfigError.InvalidValue { key: "${prefix}.zones", detail: "canvas layout must contain at least one zone" }
+            fail fail_indexed_field(pfx, idx, "zones", "canvas layout must contain at least one zone")
         }
         let zones: Vec<bloodtoys.zones.Rect> = Vec.with_capacity(items.len())
         for z_i in 0u64..items.len() {
-            zones.push(parse_toml_zone_rect(items[z_i], "${prefix}.zones[${z_i}]")?)
+            zones.push(parse_toml_zone_rect(items[z_i], idx, z_i)?)
         }
         bloodtoys.zones.LayoutKind.Canvas { ref_width, ref_height, zones }
-    } else if kind_low == "grid" {
-        let .Some(rows) = read_opt_u32(tbl, "rows", "${prefix}.rows", 1i64, bloodtoys.zones.MAX_GRID_TRACKS.to_i64())? else {
-            fail ConfigError.InvalidValue { key: "${prefix}.rows", detail: "missing grid rows" }
+    } else if std.text.eq_ignore_ascii_case(raw_kind, "grid") {
+        let .Some(ri) = rows_idx else {
+            fail fail_indexed_field(pfx, idx, "rows", "missing grid rows")
         }
-        let .Some(cols) = read_opt_u32(tbl, "cols", "${prefix}.cols", 1i64, bloodtoys.zones.MAX_GRID_TRACKS.to_i64())? else {
-            fail ConfigError.InvalidValue { key: "${prefix}.cols", detail: "missing grid cols" }
+        let rows = expect_indexed_u32(
+            entries[ri].value,
+            pfx,
+            idx,
+            "rows",
+            1i64,
+            bloodtoys.zones.MAX_GRID_TRACKS.to_i64(),
+        )?
+        let .Some(ci) = cols_idx else {
+            fail fail_indexed_field(pfx, idx, "cols", "missing grid cols")
         }
-        let .Some(rp_raw) = tbl.get("row_pct") else {
-            fail ConfigError.InvalidValue { key: "${prefix}.row_pct", detail: "missing grid row_pct" }
+        let cols = expect_indexed_u32(
+            entries[ci].value,
+            pfx,
+            idx,
+            "cols",
+            1i64,
+            bloodtoys.zones.MAX_GRID_TRACKS.to_i64(),
+        )?
+        let .Some(rpi) = row_pct_idx else {
+            fail fail_indexed_field(pfx, idx, "row_pct", "missing grid row_pct")
         }
-        let row_pct = parse_toml_u32_vec(rp_raw, "${prefix}.row_pct")?
-        let .Some(cp_raw) = tbl.get("col_pct") else {
-            fail ConfigError.InvalidValue { key: "${prefix}.col_pct", detail: "missing grid col_pct" }
+        let row_pct = parse_toml_u32_vec(entries[rpi].value, pfx, idx, "row_pct")?
+        let .Some(cpi) = col_pct_idx else {
+            fail fail_indexed_field(pfx, idx, "col_pct", "missing grid col_pct")
         }
-        let col_pct = parse_toml_u32_vec(cp_raw, "${prefix}.col_pct")?
-        let .Some(cm_raw) = tbl.get("cell_child_map") else {
-            fail ConfigError.InvalidValue { key: "${prefix}.cell_child_map", detail: "missing grid cell_child_map" }
+        let col_pct = parse_toml_u32_vec(entries[cpi].value, pfx, idx, "col_pct")?
+        let .Some(cmi) = ccm_idx else {
+            fail fail_indexed_field(pfx, idx, "cell_child_map", "missing grid cell_child_map")
         }
-        let toml.Value.Array { items: row_items } = cm_raw else {
-            fail ConfigError.InvalidValue { key: "${prefix}.cell_child_map", detail: "expected 2D array of zone IDs" }
+        let toml.Value.Array { items: row_items } = entries[cmi].value else {
+            fail fail_indexed_field(pfx, idx, "cell_child_map", "expected 2D array of zone IDs")
         }
         let cell_child_map: Vec<Vec<u32>> = Vec.with_capacity(row_items.len())
         for r_i in 0u64..row_items.len() {
-            cell_child_map.push(parse_toml_u32_vec(row_items[r_i], "${prefix}.cell_child_map[${r_i}]")?)
+            cell_child_map.push(parse_toml_u32_row(row_items[r_i], idx, r_i)?)
         }
-        let spacing = read_opt_i32(tbl, "spacing", "${prefix}.spacing", 0i64, MAX_ZONES_SPACING.to_i64())? ?? default_spacing
-        let show_spacing = read_opt_bool(tbl, "show_spacing", "${prefix}.show_spacing")? ?? (spacing > 0)
+        let spacing = if spacing_idx is .Some(spi) {
+            expect_indexed_i32(entries[spi].value, pfx, idx, "spacing", 0i64, MAX_ZONES_SPACING.to_i64())?
+        } else {
+            default_spacing
+        }
+        let show_spacing = if show_spacing_idx is .Some(ssi) {
+            expect_indexed_bool(entries[ssi].value, pfx, idx, "show_spacing")?
+        } else {
+            spacing > 0
+        }
         bloodtoys.zones.LayoutKind.Grid {
             rows
             cols
@@ -948,7 +1377,7 @@ priv fn parse_custom_zone_layout(
             spacing
         }
     } else {
-        fail ConfigError.InvalidValue { key: "${prefix}.kind", detail: "expected canvas or grid" }
+        fail fail_indexed_field(pfx, idx, "kind", "expected canvas or grid")
     }
 
     let layout = bloodtoys.zones.ZoneLayout {
@@ -958,38 +1387,77 @@ priv fn parse_custom_zone_layout(
         sensitivity_radius
     }
     if (try bloodtoys.zones.validate_layout(layout)) is .Err(err) {
-        fail ConfigError.InvalidValue { key: prefix, detail: "${err}" }
+        fail ConfigError.InvalidValue {
+            key: "zones.custom_layouts[${idx}]",
+            detail: "${err}",
+        }
     }
     layout
 }
 
-/// Parses a `HotkeyBinding` override table on top of a default binding.
-priv fn parse_hotkey_binding(
-    hk_tbl: toml.Value,
+/// Parses a borrowed `[hotkeys.<name>]` entry slice layered on top of `base`.
+priv fn parse_hotkey_binding_entries(
+    entries: [toml.Entry],
     name: str,
     base: HotkeyBinding,
 ) -> HotkeyBinding fails { ConfigError } {
-    let .Some(sub) = hk_tbl.get_table(name) else { return base.clone() }
     let out = base.clone()
-    if read_opt_u32(sub, "modifiers", "hotkeys.${name}.modifiers", 0i64, 0xFFFFi64)? is .Some(m) {
-        if (m | VALID_HOTKEY_MODIFIER_MASK) != VALID_HOTKEY_MODIFIER_MASK {
-            fail ConfigError.InvalidValue {
-                key: "hotkeys.${name}.modifiers",
-                detail: "contains invalid Win32 modifier bits outside 0x400F",
+    for e in entries {
+        match e.key {
+            "modifiers" => {
+                let toml.Value.Int { v } = e.value else {
+                    fail ConfigError.InvalidValue {
+                        key: "hotkeys.${name}.modifiers",
+                        detail: "expected non-negative integer",
+                    }
+                }
+                if v < 0i64 || v > 0xFFFFi64 {
+                    fail ConfigError.InvalidValue {
+                        key: "hotkeys.${name}.modifiers",
+                        detail: "value out of range",
+                    }
+                }
+                let m = v.to_u32()
+                if (m | VALID_HOTKEY_MODIFIER_MASK) != VALID_HOTKEY_MODIFIER_MASK {
+                    fail ConfigError.InvalidValue {
+                        key: "hotkeys.${name}.modifiers",
+                        detail: "contains invalid Win32 modifier bits outside 0x400F",
+                    }
+                }
+                out.modifiers = m
             }
+            "vk" => {
+                let toml.Value.Int { v } = e.value else {
+                    fail ConfigError.InvalidValue {
+                        key: "hotkeys.${name}.vk",
+                        detail: "expected non-negative integer",
+                    }
+                }
+                if v < 1i64 || v > 0xFFi64 {
+                    fail ConfigError.InvalidValue {
+                        key: "hotkeys.${name}.vk",
+                        detail: "value out of range",
+                    }
+                }
+                out.vk = v.to_u32()
+            }
+            "label" => {
+                let toml.Value.Str { v } = e.value else {
+                    fail ConfigError.InvalidValue {
+                        key: "hotkeys.${name}.label",
+                        detail: "expected string",
+                    }
+                }
+                out.label = v.clone()
+            }
+            _ => (),
         }
-        out.modifiers = m
-    }
-    if read_opt_u32(sub, "vk", "hotkeys.${name}.vk", 1i64, 0xFFi64)? is .Some(vk) {
-        out.vk = vk
-    }
-    if read_opt_str(sub, "label", "hotkeys.${name}.label")? is .Some(lbl) {
-        out.label = move lbl
     }
     out
 }
 
-/// Parses and validates a TOML configuration document into `BloodToysConfig`.
+/// Parses and validates a TOML configuration document into `BloodToysConfig` using single-pass
+/// borrowed table traversal (zero intermediate subtree clones and lazy error-key formatting).
 ///
 /// Unspecified sections and keys retain safe defaults from `BloodToysConfig.default()`.
 pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
@@ -1000,304 +1468,675 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
     }
 
     let cfg = BloodToysConfig.default()
+    let toml.Value.Table { entries: root_entries } = doc else {
+        return cfg
+    }
 
-    if doc.get_table("general") is .Some(t) {
-        if read_opt_bool(t, "safe_test_default", "general.safe_test_default")? is .Some(v) {
-            cfg.general.safe_test_default = v
-        }
-        if read_opt_bool(t, "theme_oled_black", "general.theme_oled_black")? is .Some(v) {
-            cfg.general.theme_oled_black = v
-        }
-        if read_opt_str(t, "accent_hex", "general.accent_hex")? is .Some(v) {
-            if parse_hex_rgba(v, 255u8) is .None {
-                fail ConfigError.InvalidValue {
-                    key: "general.accent_hex",
-                    detail: "expected #RRGGBB or #RRGGBBAA hex color",
-                }
-            }
-            cfg.general.accent_hex = move v
-        }
-        if read_opt_bool(t, "start_hidden", "general.start_hidden")? is .Some(v) {
-            cfg.general.start_hidden = v
+    let general_idx: Option<u64> = .None
+    let modules_idx: Option<u64> = .None
+    let taskbar_idx: Option<u64> = .None
+    let zones_idx: Option<u64> = .None
+    let aot_idx: Option<u64> = .None
+    let awake_idx: Option<u64> = .None
+    let color_picker_idx: Option<u64> = .None
+    let hotkeys_idx: Option<u64> = .None
+
+    for i in 0u64..root_entries.len() {
+        match root_entries[i].key {
+            "general" => general_idx = .Some(i),
+            "modules" => modules_idx = .Some(i),
+            "taskbar" => taskbar_idx = .Some(i),
+            "zones" => zones_idx = .Some(i),
+            "aot" => aot_idx = .Some(i),
+            "awake" => awake_idx = .Some(i),
+            "color_picker" => color_picker_idx = .Some(i),
+            "hotkeys" => hotkeys_idx = .Some(i),
+            _ => (),
         }
     }
 
-    if doc.get_table("modules") is .Some(t) {
-        if read_opt_bool(t, "taskbar", "modules.taskbar")? is .Some(v) { cfg.modules.taskbar = v }
-        if read_opt_bool(t, "zones", "modules.zones")? is .Some(v) { cfg.modules.zones = v }
-        if read_opt_bool(t, "launcher", "modules.launcher")? is .Some(v) { cfg.modules.launcher = v }
-        if read_opt_bool(t, "always_on_top", "modules.always_on_top")? is .Some(v) { cfg.modules.always_on_top = v }
-        if read_opt_bool(t, "color_picker", "modules.color_picker")? is .Some(v) { cfg.modules.color_picker = v }
-        if read_opt_bool(t, "peek", "modules.peek")? is .Some(v) { cfg.modules.peek = v }
-        if read_opt_bool(t, "awake", "modules.awake")? is .Some(v) { cfg.modules.awake = v }
-        if read_opt_bool(t, "power_rename", "modules.power_rename")? is .Some(v) { cfg.modules.power_rename = v }
-        if read_opt_bool(t, "image_resizer", "modules.image_resizer")? is .Some(v) { cfg.modules.image_resizer = v }
-    }
-
-    if doc.get_table("taskbar") is .Some(t) {
-        if read_opt_bool(t, "live_apply_in_safe_test", "taskbar.live_apply_in_safe_test")? is .Some(v) {
-            cfg.taskbar.live_apply_in_safe_test = v
-        }
-        if read_opt_str(t, "default_style", "taskbar.default_style")? is .Some(v) {
-            let low = ascii_lower_str(v)
-            if !is_valid_taskbar_accent(low) {
-                fail ConfigError.InvalidValue {
-                    key: "taskbar.default_style",
-                    detail: "expected normal, opaque, clear, blur, or acrylic",
-                }
-            }
-            cfg.taskbar.default_style = move low
-        }
-        if read_opt_str(t, "tint_hex", "taskbar.tint_hex")? is .Some(v) {
-            let .Some(rgba) = parse_hex_rgba(v, 255u8) else {
-                fail ConfigError.InvalidValue {
-                    key: "taskbar.tint_hex",
-                    detail: "expected #RRGGBB or #RRGGBBAA hex color",
-                }
-            }
-            cfg.taskbar.tint_rgba = rgba
-        } else if read_opt_u32(t, "tint_rgba", "taskbar.tint_rgba", 0i64, 0xFFFF_FFFFi64)? is .Some(v) {
-            cfg.taskbar.tint_rgba = v
-        }
-        if read_opt_bool(t, "dynamic_maximized", "taskbar.dynamic_maximized")? is .Some(v) {
-            cfg.taskbar.dynamic_maximized = v
-        }
-        // Populate sensible defaults from summary keys for older TOML files without `[taskbar.rules]`,
-        // then layer any explicit `[taskbar.rules.*]` sub-tables on top.
-        let base_rules = legacy_taskbar_rules_from_summary(cfg.taskbar)
-        if t.get_table("rules") is .Some(rt) {
-            base_rules.desktop = parse_taskbar_rule_subtable(rt, "desktop", base_rules.desktop)?
-            base_rules.visible_window = parse_taskbar_rule_subtable(rt, "visible_window", base_rules.visible_window)?
-            base_rules.maximized_window = parse_taskbar_rule_subtable(rt, "maximized_window", base_rules.maximized_window)?
-            base_rules.start_menu = parse_taskbar_rule_subtable(rt, "start_menu", base_rules.start_menu)?
-            base_rules.search = parse_taskbar_rule_subtable(rt, "search", base_rules.search)?
-            base_rules.task_view = parse_taskbar_rule_subtable(rt, "task_view", base_rules.task_view)?
-            base_rules.battery_saver = parse_taskbar_rule_subtable(rt, "battery_saver", base_rules.battery_saver)?
-            base_rules.fullscreen = parse_taskbar_rule_subtable(rt, "fullscreen", base_rules.fullscreen)?
-            if read_opt_str_list(rt, "priority_order", "taskbar.rules.priority_order")? is .Some(raw_order) {
-                if !raw_order.is_empty() {
-                    let parsed_order: Vec<bloodtoys.taskbar.RuleState> = Vec.with_capacity(raw_order.len())
-                    for i in 0u64..raw_order.len() {
-                        let .Some(st) = bloodtoys.taskbar.RuleState.from_name(raw_order[i]) else {
+    if general_idx is .Some(gi) {
+        if root_entries[gi].value is toml.Value.Table { entries } {
+            for e in entries {
+                match e.key {
+                    "safe_test_default" => cfg.general.safe_test_default = expect_bool(e.value, "general", "safe_test_default")?,
+                    "theme_oled_black" => cfg.general.theme_oled_black = expect_bool(e.value, "general", "theme_oled_black")?,
+                    "accent_hex" => {
+                        let v = expect_str(e.value, "general", "accent_hex")?
+                        if parse_hex_rgba(v, 255u8) is .None {
                             fail ConfigError.InvalidValue {
-                                key: "taskbar.rules.priority_order[${i}]",
-                                detail: "unknown taskbar rule state '${raw_order[i]}'",
+                                key: "general.accent_hex",
+                                detail: "expected #RRGGBB or #RRGGBBAA hex color",
                             }
                         }
-                        for prev in parsed_order {
-                            if prev == st {
+                        cfg.general.accent_hex = move v
+                    }
+                    "start_hidden" => cfg.general.start_hidden = expect_bool(e.value, "general", "start_hidden")?,
+                    _ => (),
+                }
+            }
+        }
+    }
+
+    if modules_idx is .Some(mi) {
+        if root_entries[mi].value is toml.Value.Table { entries } {
+            for e in entries {
+                match e.key {
+                    "taskbar" => cfg.modules.taskbar = expect_bool(e.value, "modules", "taskbar")?,
+                    "zones" => cfg.modules.zones = expect_bool(e.value, "modules", "zones")?,
+                    "launcher" => cfg.modules.launcher = expect_bool(e.value, "modules", "launcher")?,
+                    "always_on_top" => cfg.modules.always_on_top = expect_bool(e.value, "modules", "always_on_top")?,
+                    "color_picker" => cfg.modules.color_picker = expect_bool(e.value, "modules", "color_picker")?,
+                    "peek" => cfg.modules.peek = expect_bool(e.value, "modules", "peek")?,
+                    "awake" => cfg.modules.awake = expect_bool(e.value, "modules", "awake")?,
+                    "power_rename" => cfg.modules.power_rename = expect_bool(e.value, "modules", "power_rename")?,
+                    "image_resizer" => cfg.modules.image_resizer = expect_bool(e.value, "modules", "image_resizer")?,
+                    _ => (),
+                }
+            }
+        }
+    }
+
+    if taskbar_idx is .Some(ti) {
+        if root_entries[ti].value is toml.Value.Table { entries } {
+            let tint_hex_idx: Option<u64> = .None
+            let tint_rgba_idx: Option<u64> = .None
+            let rules_idx: Option<u64> = .None
+            let summary_modified = false
+
+            for i in 0u64..entries.len() {
+                let e = entries[i]
+                match e.key {
+                    "live_apply_in_safe_test" => cfg.taskbar.live_apply_in_safe_test = expect_bool(e.value, "taskbar", "live_apply_in_safe_test")?,
+                    "default_style" => {
+                        let toml.Value.Str { v } = e.value else {
+                            fail ConfigError.InvalidValue {
+                                key: "taskbar.default_style",
+                                detail: "expected string",
+                            }
+                        }
+                        let .Some(canon) = canonical_taskbar_accent(v) else {
+                            fail ConfigError.InvalidValue {
+                                key: "taskbar.default_style",
+                                detail: "expected normal, opaque, clear, blur, or acrylic",
+                            }
+                        }
+                        cfg.taskbar.default_style = canon
+                        summary_modified = true
+                    }
+                    "tint_hex" => {
+                        tint_hex_idx = .Some(i)
+                        summary_modified = true
+                    }
+                    "tint_rgba" => {
+                        tint_rgba_idx = .Some(i)
+                        summary_modified = true
+                    }
+                    "dynamic_maximized" => {
+                        cfg.taskbar.dynamic_maximized = expect_bool(e.value, "taskbar", "dynamic_maximized")?
+                        summary_modified = true
+                    }
+                    "rules" => rules_idx = .Some(i),
+                    _ => (),
+                }
+            }
+
+            if tint_hex_idx is .Some(hi) {
+                let v = expect_str(entries[hi].value, "taskbar", "tint_hex")?
+                let .Some(rgba) = parse_hex_rgba(v, 255u8) else {
+                    fail ConfigError.InvalidValue {
+                        key: "taskbar.tint_hex",
+                        detail: "expected #RRGGBB or #RRGGBBAA hex color",
+                    }
+                }
+                cfg.taskbar.tint_rgba = rgba
+            } else if tint_rgba_idx is .Some(ri) {
+                cfg.taskbar.tint_rgba = expect_u32(entries[ri].value, "taskbar", "tint_rgba", 0i64, 0xFFFF_FFFFi64)?
+            }
+
+            // Skip `legacy_taskbar_rules_from_summary` whenever `[taskbar.rules]` provides all 8
+            // rule sub-tables cleanly (normal saved configs), falling back to legacy summary preset
+            // derivation when `[taskbar.rules]` is omitted or partially populated.
+            let has_rules_table = if rules_idx is .Some(ri) {
+                entries[ri].value is toml.Value.Table { .. }
+            } else {
+                false
+            }
+            if !has_rules_table {
+                cfg.taskbar.rules = legacy_taskbar_rules_from_summary(cfg.taskbar)
+            } else if rules_idx is .Some(ri) {
+                if entries[ri].value is toml.Value.Table { entries: rt_entries } {
+                    let slot_idxs: [Option<u64>; 8] = [.None; 8]
+                    let prio_idx: Option<u64> = .None
+                    let ovs_idx: Option<u64> = .None
+                    let ign_proc_idx: Option<u64> = .None
+                    let ign_cls_idx: Option<u64> = .None
+                    let present_slots: u8 = 0u8
+
+                    for i in 0u64..rt_entries.len() {
+                        match rt_entries[i].key {
+                            "desktop" => if rt_entries[i].value is toml.Value.Table { .. } { slot_idxs[0u64] = .Some(i); present_slots |= 1u8 },
+                            "visible_window" => if rt_entries[i].value is toml.Value.Table { .. } { slot_idxs[1u64] = .Some(i); present_slots |= 2u8 },
+                            "maximized_window" => if rt_entries[i].value is toml.Value.Table { .. } { slot_idxs[2u64] = .Some(i); present_slots |= 4u8 },
+                            "start_menu" => if rt_entries[i].value is toml.Value.Table { .. } { slot_idxs[3u64] = .Some(i); present_slots |= 8u8 },
+                            "search" => if rt_entries[i].value is toml.Value.Table { .. } { slot_idxs[4u64] = .Some(i); present_slots |= 16u8 },
+                            "task_view" => if rt_entries[i].value is toml.Value.Table { .. } { slot_idxs[5u64] = .Some(i); present_slots |= 32u8 },
+                            "battery_saver" => if rt_entries[i].value is toml.Value.Table { .. } { slot_idxs[6u64] = .Some(i); present_slots |= 64u8 },
+                            "fullscreen" => if rt_entries[i].value is toml.Value.Table { .. } { slot_idxs[7u64] = .Some(i); present_slots |= 128u8 },
+                            "priority_order" => prio_idx = .Some(i),
+                            "overrides" => ovs_idx = .Some(i),
+                            "ignored_processes" => ign_proc_idx = .Some(i),
+                            "ignored_classes" => ign_cls_idx = .Some(i),
+                            _ => (),
+                        }
+                    }
+
+                    let base_rules = if present_slots != 0xFFu8 {
+                        legacy_taskbar_rules_from_summary(cfg.taskbar)
+                    } else {
+                        TaskbarRulesConfig {}
+                    }
+                    let all_complete = present_slots == 0xFFu8
+
+                    if slot_idxs[0u64] is .Some(si) {
+                        if rt_entries[si].value is toml.Value.Table { entries: se } {
+                            let (r, c) = parse_taskbar_rule_entries(se.view_of(), "desktop", base_rules.desktop)?
+                            base_rules.desktop = move r
+                            if !c { all_complete = false }
+                        }
+                    }
+                    if slot_idxs[1u64] is .Some(si) {
+                        if rt_entries[si].value is toml.Value.Table { entries: se } {
+                            let (r, c) = parse_taskbar_rule_entries(se.view_of(), "visible_window", base_rules.visible_window)?
+                            base_rules.visible_window = move r
+                            if !c { all_complete = false }
+                        }
+                    }
+                    if slot_idxs[2u64] is .Some(si) {
+                        if rt_entries[si].value is toml.Value.Table { entries: se } {
+                            let (r, c) = parse_taskbar_rule_entries(se.view_of(), "maximized_window", base_rules.maximized_window)?
+                            base_rules.maximized_window = move r
+                            if !c { all_complete = false }
+                        }
+                    }
+                    if slot_idxs[3u64] is .Some(si) {
+                        if rt_entries[si].value is toml.Value.Table { entries: se } {
+                            let (r, c) = parse_taskbar_rule_entries(se.view_of(), "start_menu", base_rules.start_menu)?
+                            base_rules.start_menu = move r
+                            if !c { all_complete = false }
+                        }
+                    }
+                    if slot_idxs[4u64] is .Some(si) {
+                        if rt_entries[si].value is toml.Value.Table { entries: se } {
+                            let (r, c) = parse_taskbar_rule_entries(se.view_of(), "search", base_rules.search)?
+                            base_rules.search = move r
+                            if !c { all_complete = false }
+                        }
+                    }
+                    if slot_idxs[5u64] is .Some(si) {
+                        if rt_entries[si].value is toml.Value.Table { entries: se } {
+                            let (r, c) = parse_taskbar_rule_entries(se.view_of(), "task_view", base_rules.task_view)?
+                            base_rules.task_view = move r
+                            if !c { all_complete = false }
+                        }
+                    }
+                    if slot_idxs[6u64] is .Some(si) {
+                        if rt_entries[si].value is toml.Value.Table { entries: se } {
+                            let (r, c) = parse_taskbar_rule_entries(se.view_of(), "battery_saver", base_rules.battery_saver)?
+                            base_rules.battery_saver = move r
+                            if !c { all_complete = false }
+                        }
+                    }
+                    if slot_idxs[7u64] is .Some(si) {
+                        if rt_entries[si].value is toml.Value.Table { entries: se } {
+                            let (r, c) = parse_taskbar_rule_entries(se.view_of(), "fullscreen", base_rules.fullscreen)?
+                            base_rules.fullscreen = move r
+                            if !c { all_complete = false }
+                        }
+                    }
+
+                    // If all 8 sub-tables existed yet at least one omitted a field alongside summary
+                    // overrides, re-layer over the legacy summary preset so omitted fields match exactly.
+                    if present_slots == 0xFFu8 && !all_complete && summary_modified {
+                        let legacy = legacy_taskbar_rules_from_summary(cfg.taskbar)
+                        if slot_idxs[0u64] is .Some(si) {
+                            if rt_entries[si].value is toml.Value.Table { entries: se } {
+                                let (r, _) = parse_taskbar_rule_entries(se.view_of(), "desktop", legacy.desktop)?
+                                base_rules.desktop = move r
+                            }
+                        }
+                        if slot_idxs[1u64] is .Some(si) {
+                            if rt_entries[si].value is toml.Value.Table { entries: se } {
+                                let (r, _) = parse_taskbar_rule_entries(se.view_of(), "visible_window", legacy.visible_window)?
+                                base_rules.visible_window = move r
+                            }
+                        }
+                        if slot_idxs[2u64] is .Some(si) {
+                            if rt_entries[si].value is toml.Value.Table { entries: se } {
+                                let (r, _) = parse_taskbar_rule_entries(se.view_of(), "maximized_window", legacy.maximized_window)?
+                                base_rules.maximized_window = move r
+                            }
+                        }
+                        if slot_idxs[3u64] is .Some(si) {
+                            if rt_entries[si].value is toml.Value.Table { entries: se } {
+                                let (r, _) = parse_taskbar_rule_entries(se.view_of(), "start_menu", legacy.start_menu)?
+                                base_rules.start_menu = move r
+                            }
+                        }
+                        if slot_idxs[4u64] is .Some(si) {
+                            if rt_entries[si].value is toml.Value.Table { entries: se } {
+                                let (r, _) = parse_taskbar_rule_entries(se.view_of(), "search", legacy.search)?
+                                base_rules.search = move r
+                            }
+                        }
+                        if slot_idxs[5u64] is .Some(si) {
+                            if rt_entries[si].value is toml.Value.Table { entries: se } {
+                                let (r, _) = parse_taskbar_rule_entries(se.view_of(), "task_view", legacy.task_view)?
+                                base_rules.task_view = move r
+                            }
+                        }
+                        if slot_idxs[6u64] is .Some(si) {
+                            if rt_entries[si].value is toml.Value.Table { entries: se } {
+                                let (r, _) = parse_taskbar_rule_entries(se.view_of(), "battery_saver", legacy.battery_saver)?
+                                base_rules.battery_saver = move r
+                            }
+                        }
+                        if slot_idxs[7u64] is .Some(si) {
+                            if rt_entries[si].value is toml.Value.Table { entries: se } {
+                                let (r, _) = parse_taskbar_rule_entries(se.view_of(), "fullscreen", legacy.fullscreen)?
+                                base_rules.fullscreen = move r
+                            }
+                        }
+                    }
+
+                    if prio_idx is .Some(pi) {
+                        let toml.Value.Array { items } = rt_entries[pi].value else {
+                            fail ConfigError.InvalidValue {
+                                key: "taskbar.rules.priority_order",
+                                detail: "expected array of strings",
+                            }
+                        }
+                        if !items.is_empty() {
+                            let parsed_order: Vec<bloodtoys.taskbar.RuleState> = Vec.with_capacity(items.len())
+                            for i in 0u64..items.len() {
+                                let toml.Value.Str { v: raw_state } = items[i] else {
+                                    fail ConfigError.InvalidValue {
+                                        key: "taskbar.rules.priority_order",
+                                        detail: "array elements must be strings",
+                                    }
+                                }
+                                let .Some(st) = bloodtoys.taskbar.RuleState.from_name(raw_state) else {
+                                    fail ConfigError.InvalidValue {
+                                        key: "taskbar.rules.priority_order[${i}]",
+                                        detail: "unknown taskbar rule state '${raw_state}'",
+                                    }
+                                }
+                                for prev in parsed_order {
+                                    if prev == st {
+                                        fail ConfigError.InvalidValue {
+                                            key: "taskbar.rules.priority_order[${i}]",
+                                            detail: "duplicate taskbar rule state '${st.as_name()}'",
+                                        }
+                                    }
+                                }
+                                parsed_order.push(st)
+                            }
+                            base_rules.priority_order = move parsed_order
+                        }
+                    }
+
+                    if ovs_idx is .Some(oi) {
+                        let toml.Value.Array { items } = rt_entries[oi].value else {
+                            fail ConfigError.InvalidValue {
+                                key: "taskbar.rules.overrides",
+                                detail: "expected array of override tables ([[taskbar.rules.overrides]])",
+                            }
+                        }
+                        let parsed_ovs: Vec<bloodtoys.taskbar.WindowOverrideRule> = Vec.with_capacity(items.len())
+                        for i in 0u64..items.len() {
+                            let toml.Value.Table { entries: ov_entries } = items[i] else {
                                 fail ConfigError.InvalidValue {
-                                    key: "taskbar.rules.priority_order[${i}]",
-                                    detail: "duplicate taskbar rule state '${st.as_name()}'",
+                                    key: "taskbar.rules.overrides[${i}]",
+                                    detail: "expected override table",
+                                }
+                            }
+                            parsed_ovs.push(parse_taskbar_override_entries(ov_entries.view_of(), i)?)
+                        }
+                        base_rules.overrides = move parsed_ovs
+                    }
+
+                    if ign_proc_idx is .Some(ipi) {
+                        base_rules.ignored_processes = expect_str_list(
+                            rt_entries[ipi].value,
+                            "taskbar.rules",
+                            "ignored_processes",
+                        )?
+                    }
+                    if ign_cls_idx is .Some(ici) {
+                        base_rules.ignored_classes = expect_str_list(
+                            rt_entries[ici].value,
+                            "taskbar.rules",
+                            "ignored_classes",
+                        )?
+                    }
+                    cfg.taskbar.rules = move base_rules
+                }
+            }
+        }
+    }
+
+    if zones_idx is .Some(zi) {
+        if root_entries[zi].value is toml.Value.Table { entries } {
+            let custom_layouts_idx: Option<u64> = .None
+            for i in 0u64..entries.len() {
+                let e = entries[i]
+                match e.key {
+                    "active_layout_name" => cfg.zones.active_layout_name = expect_str(e.value, "zones", "active_layout_name")?,
+                    "spacing" => cfg.zones.spacing = expect_i32(e.value, "zones", "spacing", 0i64, MAX_ZONES_SPACING.to_i64())?,
+                    "show_spacing" => cfg.zones.show_spacing = expect_bool(e.value, "zones", "show_spacing")?,
+                    "sensitivity_radius" => cfg.zones.sensitivity_radius = expect_i32(
+                        e.value,
+                        "zones",
+                        "sensitivity_radius",
+                        0i64,
+                        MAX_ZONES_SENSITIVITY_RADIUS.to_i64(),
+                    )?,
+                    "shift_drag" => cfg.zones.shift_drag = expect_bool(e.value, "zones", "shift_drag")?,
+                    "custom_layouts" => custom_layouts_idx = .Some(i),
+                    _ => (),
+                }
+            }
+            if custom_layouts_idx is .Some(cli) {
+                let toml.Value.Array { items } = entries[cli].value else {
+                    fail ConfigError.InvalidValue {
+                        key: "zones.custom_layouts",
+                        detail: "expected array of layout tables ([[zones.custom_layouts]])",
+                    }
+                }
+                let parsed_layouts: Vec<bloodtoys.zones.ZoneLayout> = Vec.with_capacity(items.len())
+                for i in 0u64..items.len() {
+                    let toml.Value.Table { entries: lay_entries } = items[i] else {
+                        fail ConfigError.InvalidValue {
+                            key: "zones.custom_layouts[${i}]",
+                            detail: "expected layout table",
+                        }
+                    }
+                    parsed_layouts.push(parse_custom_zone_layout_entries(
+                        lay_entries.view_of(),
+                        i,
+                        cfg.zones.spacing,
+                        cfg.zones.sensitivity_radius,
+                    )?)
+                }
+                cfg.zones.custom_layouts = move parsed_layouts
+            }
+        }
+    }
+
+    if aot_idx is .Some(ai) {
+        if root_entries[ai].value is toml.Value.Table { entries } {
+            let color_hex_idx: Option<u64> = .None
+            let color_rgba_idx: Option<u64> = .None
+            for i in 0u64..entries.len() {
+                let e = entries[i]
+                match e.key {
+                    "frame_enabled" => cfg.aot.frame_enabled = expect_bool(e.value, "aot", "frame_enabled")?,
+                    "frame_thickness_px" => cfg.aot.frame_thickness_px = expect_i32(e.value, "aot", "frame_thickness_px", 0i64, 200i64)?,
+                    "round_corners" => cfg.aot.round_corners = expect_bool(e.value, "aot", "round_corners")?,
+                    "use_accent_color" => cfg.aot.use_accent_color = expect_bool(e.value, "aot", "use_accent_color")?,
+                    "custom_color_hex" => color_hex_idx = .Some(i),
+                    "custom_color_rgba" => color_rgba_idx = .Some(i),
+                    "sound_enabled" => cfg.aot.sound_enabled = expect_bool(e.value, "aot", "sound_enabled")?,
+                    "suppress_in_game_mode" => cfg.aot.suppress_in_game_mode = expect_bool(e.value, "aot", "suppress_in_game_mode")?,
+                    "excluded_processes" => cfg.aot.excluded_processes = expect_str_list(e.value, "aot", "excluded_processes")?,
+                    _ => (),
+                }
+            }
+            if color_hex_idx is .Some(hi) {
+                let v = expect_str(entries[hi].value, "aot", "custom_color_hex")?
+                let .Some(rgba) = parse_hex_rgba(v, 255u8) else {
+                    fail ConfigError.InvalidValue {
+                        key: "aot.custom_color_hex",
+                        detail: "expected #RRGGBB or #RRGGBBAA hex color",
+                    }
+                }
+                cfg.aot.custom_color_rgba = rgba
+            } else if color_rgba_idx is .Some(ri) {
+                cfg.aot.custom_color_rgba = expect_u32(entries[ri].value, "aot", "custom_color_rgba", 0i64, 0xFFFF_FFFFi64)?
+            }
+        }
+    }
+
+    if awake_idx is .Some(awi) {
+        if root_entries[awi].value is toml.Value.Table { entries } {
+            for e in entries {
+                match e.key {
+                    "default_mode" => {
+                        let toml.Value.Str { v } = e.value else {
+                            fail ConfigError.InvalidValue {
+                                key: "awake.default_mode",
+                                detail: "expected string",
+                            }
+                        }
+                        let .Some(canon) = canonical_awake_mode(v) else {
+                            fail ConfigError.InvalidValue {
+                                key: "awake.default_mode",
+                                detail: "expected off, indefinite, or timed",
+                            }
+                        }
+                        cfg.awake.default_mode = canon
+                    }
+                    "default_duration_minutes" => cfg.awake.default_duration_minutes = expect_u32(
+                        e.value,
+                        "awake",
+                        "default_duration_minutes",
+                        1i64,
+                        10_080i64,
+                    )?,
+                    "keep_screen_on" => cfg.awake.keep_screen_on = expect_bool(e.value, "awake", "keep_screen_on")?,
+                    _ => (),
+                }
+            }
+        }
+    }
+
+    if color_picker_idx is .Some(cpi) {
+        if root_entries[cpi].value is toml.Value.Table { entries } {
+            for e in entries {
+                match e.key {
+                    "default_format" => {
+                        let toml.Value.Str { v } = e.value else {
+                            fail ConfigError.InvalidValue {
+                                key: "color_picker.default_format",
+                                detail: "expected string",
+                            }
+                        }
+                        let .Some(canon) = canonical_color_format(v) else {
+                            fail ConfigError.InvalidValue {
+                                key: "color_picker.default_format",
+                                detail: "expected hex, rgb, hsl, or oklch",
+                            }
+                        }
+                        cfg.color_picker.default_format = canon
+                    }
+                    "copy_on_pick" => cfg.color_picker.copy_on_pick = expect_bool(e.value, "color_picker", "copy_on_pick")?,
+                    "show_loupe" => cfg.color_picker.show_loupe = expect_bool(e.value, "color_picker", "show_loupe")?,
+                    "history_limit" => cfg.color_picker.history_limit = expect_u32(
+                        e.value,
+                        "color_picker",
+                        "history_limit",
+                        1i64,
+                        256i64,
+                    )?,
+                    _ => (),
+                }
+            }
+        }
+    }
+
+    let has_hotkeys_table = if hotkeys_idx is .Some(hi) {
+        root_entries[hi].value is toml.Value.Table { .. }
+    } else {
+        false
+    }
+    if has_hotkeys_table {
+        if hotkeys_idx is .Some(hi) {
+            if root_entries[hi].value is toml.Value.Table { entries } {
+                let base_preset = if cfg.general.safe_test_default {
+                    HotkeyPreset.SafeTest
+                } else {
+                    HotkeyPreset.Standard
+                }
+                let hk_slots: [Option<u64>; 12] = [.None; 12]
+                for i in 0u64..entries.len() {
+                    let e = entries[i]
+                    match e.key {
+                        "preset" => {
+                            let toml.Value.Str { v: p_str } = e.value else {
+                                fail ConfigError.InvalidValue {
+                                    key: "hotkeys.preset",
+                                    detail: "expected string",
+                                }
+                            }
+                            if std.text.eq_ignore_ascii_case(p_str, "safe_test")
+                                || std.text.eq_ignore_ascii_case(p_str, "safetest")
+                            {
+                                base_preset = HotkeyPreset.SafeTest
+                            } else if std.text.eq_ignore_ascii_case(p_str, "standard") {
+                                base_preset = HotkeyPreset.Standard
+                            } else {
+                                fail ConfigError.InvalidValue {
+                                    key: "hotkeys.preset",
+                                    detail: "expected safe_test or standard",
                                 }
                             }
                         }
-                        parsed_order.push(st)
-                    }
-                    base_rules.priority_order = move parsed_order
-                }
-            }
-            if rt.get("overrides") is .Some(raw_ovs) {
-                let toml.Value.Array { items } = raw_ovs else {
-                    fail ConfigError.InvalidValue {
-                        key: "taskbar.rules.overrides",
-                        detail: "expected array of override tables ([[taskbar.rules.overrides]])",
-                    }
-                }
-                let parsed_ovs: Vec<bloodtoys.taskbar.WindowOverrideRule> = Vec.with_capacity(items.len())
-                for i in 0u64..items.len() {
-                    let item = items[i]
-                    if !(item is toml.Value.Table { .. }) {
-                        fail ConfigError.InvalidValue {
-                            key: "taskbar.rules.overrides[${i}]",
-                            detail: "expected override table",
-                        }
-                    }
-                    parsed_ovs.push(parse_taskbar_override_rule(item, i)?)
-                }
-                base_rules.overrides = move parsed_ovs
-            }
-            if read_opt_str_list(rt, "ignored_processes", "taskbar.rules.ignored_processes")? is .Some(v) {
-                base_rules.ignored_processes = move v
-            }
-            if read_opt_str_list(rt, "ignored_classes", "taskbar.rules.ignored_classes")? is .Some(v) {
-                base_rules.ignored_classes = move v
-            }
-        }
-        cfg.taskbar.rules = move base_rules
-    }
-
-    if doc.get_table("zones") is .Some(t) {
-        if read_opt_str(t, "active_layout_name", "zones.active_layout_name")? is .Some(v) {
-            cfg.zones.active_layout_name = move v
-        }
-        if read_opt_i32(t, "spacing", "zones.spacing", 0i64, MAX_ZONES_SPACING.to_i64())? is .Some(v) {
-            cfg.zones.spacing = v
-        }
-        if read_opt_bool(t, "show_spacing", "zones.show_spacing")? is .Some(v) {
-            cfg.zones.show_spacing = v
-        }
-        if read_opt_i32(
-            t,
-            "sensitivity_radius",
-            "zones.sensitivity_radius",
-            0i64,
-            MAX_ZONES_SENSITIVITY_RADIUS.to_i64(),
-        )? is .Some(v) {
-            cfg.zones.sensitivity_radius = v
-        }
-        if read_opt_bool(t, "shift_drag", "zones.shift_drag")? is .Some(v) {
-            cfg.zones.shift_drag = v
-        }
-        if t.get("custom_layouts") is .Some(raw_layouts) {
-            let toml.Value.Array { items } = raw_layouts else {
-                fail ConfigError.InvalidValue {
-                    key: "zones.custom_layouts",
-                    detail: "expected array of layout tables ([[zones.custom_layouts]])",
-                }
-            }
-            let parsed_layouts: Vec<bloodtoys.zones.ZoneLayout> = Vec.with_capacity(items.len())
-            for i in 0u64..items.len() {
-                let item = items[i]
-                if !(item is toml.Value.Table { .. }) {
-                    fail ConfigError.InvalidValue {
-                        key: "zones.custom_layouts[${i}]",
-                        detail: "expected layout table",
+                        "launcher" => if e.value is toml.Value.Table { .. } { hk_slots[0u64] = .Some(i) },
+                        "color_picker" => if e.value is toml.Value.Table { .. } { hk_slots[1u64] = .Some(i) },
+                        "always_on_top" => if e.value is toml.Value.Table { .. } { hk_slots[2u64] = .Some(i) },
+                        "zone_editor" => if e.value is toml.Value.Table { .. } { hk_slots[3u64] = .Some(i) },
+                        "snap_left" => if e.value is toml.Value.Table { .. } { hk_slots[4u64] = .Some(i) },
+                        "snap_right" => if e.value is toml.Value.Table { .. } { hk_slots[5u64] = .Some(i) },
+                        "snap_next" => if e.value is toml.Value.Table { .. } { hk_slots[6u64] = .Some(i) },
+                        "snap_prev" => if e.value is toml.Value.Table { .. } { hk_slots[7u64] = .Some(i) },
+                        "awake_toggle" => if e.value is toml.Value.Table { .. } { hk_slots[8u64] = .Some(i) },
+                        "hub" => if e.value is toml.Value.Table { .. } { hk_slots[9u64] = .Some(i) },
+                        "emergency_exit" => if e.value is toml.Value.Table { .. } { hk_slots[10u64] = .Some(i) },
+                        "peek" => if e.value is toml.Value.Table { .. } { hk_slots[11u64] = .Some(i) },
+                        _ => (),
                     }
                 }
-                parsed_layouts.push(parse_custom_zone_layout(
-                    item,
-                    i,
-                    cfg.zones.spacing,
-                    cfg.zones.sensitivity_radius,
-                )?)
-            }
-            cfg.zones.custom_layouts = move parsed_layouts
-        }
-    }
-
-    if doc.get_table("aot") is .Some(t) {
-        if read_opt_bool(t, "frame_enabled", "aot.frame_enabled")? is .Some(v) {
-            cfg.aot.frame_enabled = v
-        }
-        if read_opt_i32(t, "frame_thickness_px", "aot.frame_thickness_px", 0i64, 200i64)? is .Some(v) {
-            cfg.aot.frame_thickness_px = v
-        }
-        if read_opt_bool(t, "round_corners", "aot.round_corners")? is .Some(v) {
-            cfg.aot.round_corners = v
-        }
-        if read_opt_bool(t, "use_accent_color", "aot.use_accent_color")? is .Some(v) {
-            cfg.aot.use_accent_color = v
-        }
-        if read_opt_str(t, "custom_color_hex", "aot.custom_color_hex")? is .Some(v) {
-            let .Some(rgba) = parse_hex_rgba(v, 255u8) else {
-                fail ConfigError.InvalidValue {
-                    key: "aot.custom_color_hex",
-                    detail: "expected #RRGGBB or #RRGGBBAA hex color",
+                let hk = HotkeyConfig.for_preset(base_preset)
+                if hk_slots[0u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.launcher = parse_hotkey_binding_entries(se.view_of(), "launcher", hk.launcher)?
+                    }
                 }
-            }
-            cfg.aot.custom_color_rgba = rgba
-        } else if read_opt_u32(t, "custom_color_rgba", "aot.custom_color_rgba", 0i64, 0xFFFF_FFFFi64)? is .Some(v) {
-            cfg.aot.custom_color_rgba = v
-        }
-        if read_opt_bool(t, "sound_enabled", "aot.sound_enabled")? is .Some(v) {
-            cfg.aot.sound_enabled = v
-        }
-        if read_opt_bool(t, "suppress_in_game_mode", "aot.suppress_in_game_mode")? is .Some(v) {
-            cfg.aot.suppress_in_game_mode = v
-        }
-        if read_opt_str_list(t, "excluded_processes", "aot.excluded_processes")? is .Some(v) {
-            cfg.aot.excluded_processes = move v
-        }
-    }
-
-    if doc.get_table("awake") is .Some(t) {
-        if read_opt_str(t, "default_mode", "awake.default_mode")? is .Some(v) {
-            let low = ascii_lower_str(v)
-            if low != "off" && low != "indefinite" && low != "timed" {
-                fail ConfigError.InvalidValue {
-                    key: "awake.default_mode",
-                    detail: "expected off, indefinite, or timed",
+                if hk_slots[1u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.color_picker = parse_hotkey_binding_entries(se.view_of(), "color_picker", hk.color_picker)?
+                    }
                 }
-            }
-            cfg.awake.default_mode = move low
-        }
-        if read_opt_u32(t, "default_duration_minutes", "awake.default_duration_minutes", 1i64, 10_080i64)? is .Some(v) {
-            cfg.awake.default_duration_minutes = v
-        }
-        if read_opt_bool(t, "keep_screen_on", "awake.keep_screen_on")? is .Some(v) {
-            cfg.awake.keep_screen_on = v
-        }
-    }
-
-    if doc.get_table("color_picker") is .Some(t) {
-        if read_opt_str(t, "default_format", "color_picker.default_format")? is .Some(v) {
-            let low = ascii_lower_str(v)
-            if low != "hex" && low != "rgb" && low != "hsl" && low != "oklch" {
-                fail ConfigError.InvalidValue {
-                    key: "color_picker.default_format",
-                    detail: "expected hex, rgb, hsl, or oklch",
+                if hk_slots[2u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.always_on_top = parse_hotkey_binding_entries(se.view_of(), "always_on_top", hk.always_on_top)?
+                    }
                 }
-            }
-            cfg.color_picker.default_format = move low
-        }
-        if read_opt_bool(t, "copy_on_pick", "color_picker.copy_on_pick")? is .Some(v) {
-            cfg.color_picker.copy_on_pick = v
-        }
-        if read_opt_bool(t, "show_loupe", "color_picker.show_loupe")? is .Some(v) {
-            cfg.color_picker.show_loupe = v
-        }
-        if read_opt_u32(t, "history_limit", "color_picker.history_limit", 1i64, 256i64)? is .Some(v) {
-            cfg.color_picker.history_limit = v
-        }
-    }
-
-    if doc.get_table("hotkeys") is .Some(t) {
-        let base_preset = if cfg.general.safe_test_default {
-            HotkeyPreset.SafeTest
-        } else {
-            HotkeyPreset.Standard
-        }
-        if read_opt_str(t, "preset", "hotkeys.preset")? is .Some(p_str) {
-            let low = ascii_lower_str(p_str)
-            if low == "safe_test" || low == "safetest" {
-                base_preset = HotkeyPreset.SafeTest
-            } else if low == "standard" {
-                base_preset = HotkeyPreset.Standard
-            } else {
-                fail ConfigError.InvalidValue {
-                    key: "hotkeys.preset",
-                    detail: "expected safe_test or standard",
+                if hk_slots[3u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.zone_editor = parse_hotkey_binding_entries(se.view_of(), "zone_editor", hk.zone_editor)?
+                    }
                 }
+                if hk_slots[4u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.snap_left = parse_hotkey_binding_entries(se.view_of(), "snap_left", hk.snap_left)?
+                    }
+                }
+                if hk_slots[5u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.snap_right = parse_hotkey_binding_entries(se.view_of(), "snap_right", hk.snap_right)?
+                    }
+                }
+                if hk_slots[6u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.snap_next = parse_hotkey_binding_entries(se.view_of(), "snap_next", hk.snap_next)?
+                    }
+                }
+                if hk_slots[7u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.snap_prev = parse_hotkey_binding_entries(se.view_of(), "snap_prev", hk.snap_prev)?
+                    }
+                }
+                if hk_slots[8u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.awake_toggle = parse_hotkey_binding_entries(se.view_of(), "awake_toggle", hk.awake_toggle)?
+                    }
+                }
+                if hk_slots[9u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.hub = parse_hotkey_binding_entries(se.view_of(), "hub", hk.hub)?
+                    }
+                }
+                if hk_slots[10u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.emergency_exit = parse_hotkey_binding_entries(se.view_of(), "emergency_exit", hk.emergency_exit)?
+                    }
+                }
+                if hk_slots[11u64] is .Some(si) {
+                    if entries[si].value is toml.Value.Table { entries: se } {
+                        hk.peek = parse_hotkey_binding_entries(se.view_of(), "peek", hk.peek)?
+                    }
+                }
+                cfg.hotkeys = move hk
             }
         }
-        let hk = HotkeyConfig.for_preset(base_preset)
-        hk.launcher = parse_hotkey_binding(t, "launcher", hk.launcher)?
-        hk.color_picker = parse_hotkey_binding(t, "color_picker", hk.color_picker)?
-        hk.always_on_top = parse_hotkey_binding(t, "always_on_top", hk.always_on_top)?
-        hk.zone_editor = parse_hotkey_binding(t, "zone_editor", hk.zone_editor)?
-        hk.snap_left = parse_hotkey_binding(t, "snap_left", hk.snap_left)?
-        hk.snap_right = parse_hotkey_binding(t, "snap_right", hk.snap_right)?
-        hk.snap_next = parse_hotkey_binding(t, "snap_next", hk.snap_next)?
-        hk.snap_prev = parse_hotkey_binding(t, "snap_prev", hk.snap_prev)?
-        hk.awake_toggle = parse_hotkey_binding(t, "awake_toggle", hk.awake_toggle)?
-        hk.hub = parse_hotkey_binding(t, "hub", hk.hub)?
-        hk.emergency_exit = parse_hotkey_binding(t, "emergency_exit", hk.emergency_exit)?
-        hk.peek = parse_hotkey_binding(t, "peek", hk.peek)?
-        cfg.hotkeys = move hk
     } else if !cfg.general.safe_test_default {
         cfg.hotkeys = HotkeyConfig.for_preset(HotkeyPreset.Standard)
     }
 
-    let validation_errors = validate_config(cfg)
-    if !validation_errors.is_empty() {
-        fail ConfigError.InvalidValue {
-            key: "hotkeys",
-            detail: validation_errors[0u64].clone(),
-        }
-    }
+    // All per-field bounds, enums, and layout invariants were validated during parsing above;
+    // run the cross-field hotkey collision check directly without re-validating every field.
+    validate_hotkey_collisions(cfg.hotkeys)?
 
     cfg
+}
+
+/// Appends one `key = "#RRGGBBAA"\n` TOML line directly into `out` with zero temp allocations.
+priv fn push_toml_hex_rgba_kv(mut out: std.bytes.Bytes, key: str, rgba: u32) {
+    let digits: [u8] = "0123456789ABCDEF"
+    out.push_str(key)
+    out.push_str(" = \"#")
+    for idx in 0u32..8u32 {
+        let shift = (7u32 - idx) * 4u32
+        let nib = ((rgba >> shift) & 0x0Fu32).to_u64()
+        out.push_byte(digits[nib])
+    }
+    out.push_str("\"\n")
+}
+
+/// Appends `priority_order = [...]` directly into `out` without allocating a temporary `Vec<str>`.
+priv fn push_toml_priority_order_kv(
+    mut out: std.bytes.Bytes,
+    states: [bloodtoys.taskbar.RuleState],
+) {
+    out.push_str("priority_order = [")
+    if states.is_empty() {
+        let defs = bloodtoys.taskbar.default_priority_order()
+        for i in 0u64..defs.len() {
+            if i > 0u64 {
+                out.push_str(", ")
+            }
+            toml.write_toml_basic_str(mut out, defs[i].as_name())
+        }
+    } else {
+        for i in 0u64..states.len() {
+            if i > 0u64 {
+                out.push_str(", ")
+            }
+            toml.write_toml_basic_str(mut out, states[i].as_name())
+        }
+    }
+    out.push_str("]\n")
 }
 
 /// Appends one `key = "escaped"` TOML line into `out`.
@@ -1362,7 +2201,7 @@ priv fn push_taskbar_rule_table(mut out: std.bytes.Bytes, slot: str, r: TaskbarR
     out.push_str("]\n")
     push_toml_bool_kv(mut out, "enabled", r.enabled)
     push_toml_str_kv(mut out, "accent", r.accent)
-    push_toml_str_kv(mut out, "tint_hex", format_hex_rgba(r.tint_rgba))
+    push_toml_hex_rgba_kv(mut out, "tint_hex", r.tint_rgba)
     push_toml_bool_kv(mut out, "show_line", r.show_line)
     push_toml_bool_kv(mut out, "use_system_accent", r.use_system_accent)
 }
@@ -1375,7 +2214,7 @@ priv fn push_taskbar_override_toml(mut out: std.bytes.Bytes, ov: bloodtoys.taskb
     push_toml_str_kv(mut out, "process_name", ov.process_name)
     push_toml_str_kv(mut out, "window_class", ov.window_class)
     push_toml_str_kv(mut out, "accent", ov.appearance.style.as_name())
-    push_toml_str_kv(mut out, "tint_hex", format_hex_rgba(ov.appearance.color_rgba))
+    push_toml_hex_rgba_kv(mut out, "tint_hex", ov.appearance.color_rgba)
     push_toml_bool_kv(mut out, "show_line", ov.appearance.show_line)
     push_toml_bool_kv(mut out, "use_system_accent", ov.appearance.use_system_accent)
 }
@@ -1441,7 +2280,10 @@ priv fn push_hotkey_table(mut out: std.bytes.Bytes, name: str, b: HotkeyBinding)
 
 /// Serializes `BloodToysConfig` into canonical TOML using `pkg/toml` string escaping.
 pub fn serialize_config_toml(cfg: BloodToysConfig) -> str {
-    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let init_cap = 4096u64
+        + cfg.taskbar.rules.overrides.len() * 256u64
+        + cfg.zones.custom_layouts.len() * 512u64
+    let out = std.bytes.Bytes.with_capacity(init_cap)
 
     out.push_str("[general]\n")
     push_toml_bool_kv(mut out, "safe_test_default", cfg.general.safe_test_default)
@@ -1463,20 +2305,11 @@ pub fn serialize_config_toml(cfg: BloodToysConfig) -> str {
     out.push_str("\n[taskbar]\n")
     push_toml_bool_kv(mut out, "live_apply_in_safe_test", cfg.taskbar.live_apply_in_safe_test)
     push_toml_str_kv(mut out, "default_style", cfg.taskbar.default_style)
-    push_toml_str_kv(mut out, "tint_hex", format_hex_rgba(cfg.taskbar.tint_rgba))
+    push_toml_hex_rgba_kv(mut out, "tint_hex", cfg.taskbar.tint_rgba)
     push_toml_bool_kv(mut out, "dynamic_maximized", cfg.taskbar.dynamic_maximized)
 
     out.push_str("\n[taskbar.rules]\n")
-    let order_states = if cfg.taskbar.rules.priority_order.is_empty() {
-        bloodtoys.taskbar.default_priority_order()
-    } else {
-        cfg.taskbar.rules.priority_order.clone()
-    }
-    let order_names: Vec<str> = Vec.with_capacity(order_states.len())
-    for st in order_states {
-        order_names.push(st.as_name())
-    }
-    push_toml_str_array_kv(mut out, "priority_order", order_names.view_of())
+    push_toml_priority_order_kv(mut out, cfg.taskbar.rules.priority_order.view_of())
     push_toml_str_array_kv(mut out, "ignored_processes", cfg.taskbar.rules.ignored_processes.view_of())
     push_toml_str_array_kv(mut out, "ignored_classes", cfg.taskbar.rules.ignored_classes.view_of())
     push_taskbar_rule_table(mut out, "desktop", cfg.taskbar.rules.desktop)
@@ -1506,17 +2339,10 @@ pub fn serialize_config_toml(cfg: BloodToysConfig) -> str {
     push_toml_i64_kv(mut out, "frame_thickness_px", cfg.aot.frame_thickness_px.to_i64())
     push_toml_bool_kv(mut out, "round_corners", cfg.aot.round_corners)
     push_toml_bool_kv(mut out, "use_accent_color", cfg.aot.use_accent_color)
-    push_toml_str_kv(mut out, "custom_color_hex", format_hex_rgba(cfg.aot.custom_color_rgba))
+    push_toml_hex_rgba_kv(mut out, "custom_color_hex", cfg.aot.custom_color_rgba)
     push_toml_bool_kv(mut out, "sound_enabled", cfg.aot.sound_enabled)
     push_toml_bool_kv(mut out, "suppress_in_game_mode", cfg.aot.suppress_in_game_mode)
-    out.push_str("excluded_processes = [")
-    for i in 0u64..cfg.aot.excluded_processes.len() {
-        if i > 0u64 {
-            out.push_str(", ")
-        }
-        toml.write_toml_basic_str(mut out, cfg.aot.excluded_processes[i])
-    }
-    out.push_str("]\n")
+    push_toml_str_array_kv(mut out, "excluded_processes", cfg.aot.excluded_processes.view_of())
 
     out.push_str("\n[awake]\n")
     push_toml_str_kv(mut out, "default_mode", cfg.awake.default_mode)

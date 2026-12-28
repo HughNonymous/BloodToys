@@ -195,6 +195,17 @@ test "auto-calc triggers on math/radix/units and ignores plain search terms" {
     assert try_auto_calc("pi").is_none()
     assert try_auto_calc("2077").is_none()
     assert try_auto_calc("notepad").is_none()
+    assert try_auto_calc("co").is_none()
+    assert try_auto_calc("vscode").is_none()
+    assert try_auto_calc("chrome").is_none()
+    assert try_auto_calc("Visual Studio Code").is_none()
+    assert try_auto_calc("   Windows Terminal   ").is_none()
+
+    // Explicit `->` and ` in ` conversions and unary negation still auto-trigger cleanly.
+    assert try_auto_calc("100C->F").is_some()
+    assert try_auto_calc("16 px in pt").is_some()
+    assert try_auto_calc("-42").is_some()
+    assert try_auto_calc("0b1010").is_some()
 
     // Explicit `eval_calc` (after `=` prefix) evaluates bare constants and numbers.
     assert eval_calc("pi").is_some()

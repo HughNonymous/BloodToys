@@ -25,10 +25,55 @@ pub fn eval_calc(input: str) -> Option<CalcResult> {
     eval_calc_inner(input, true)
 }
 
+/// Fast zero-allocation precheck rejecting plain search words/numbers that cannot trigger
+/// `try_auto_calc` (requires an operator/paren/percent, a `0x`/`0b` radix prefix, or an internal
+/// ` to ` / ` in ` conversion keyword).
+priv fn maybe_auto_calc(input: str) -> bool {
+    let bytes: [u8] = input
+    let n = bytes.len()
+    let lo: u64 = 0u64
+    while lo < n && std.text.is_ascii_space(bytes[lo]) {
+        lo += 1u64
+    }
+    let hi = n
+    while hi > lo && std.text.is_ascii_space(bytes[hi - 1u64]) {
+        hi -= 1u64
+    }
+    if lo >= hi || (hi - lo) > MAX_CALC_INPUT {
+        return false
+    }
+    let i = lo
+    while i < hi {
+        let b = bytes[i]
+        if b == '+' || b == '-' || b == '*' || b == '/' || b == '%' || b == '^' || b == '(' {
+            return true
+        }
+        if b == '0' && i + 1u64 < hi {
+            let nb = bytes[i + 1u64]
+            if nb == 'x' || nb == 'X' || nb == 'b' || nb == 'B' {
+                return true
+            }
+        } else if std.text.is_ascii_space(b) && i + 3u64 < hi && std.text.is_ascii_space(bytes[i + 3u64]) {
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            if ((b1 == 't' || b1 == 'T') && (b2 == 'o' || b2 == 'O'))
+                || ((b1 == 'i' || b1 == 'I') && (b2 == 'n' || b2 == 'N'))
+            {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Evaluates a bare query without `=` prefix only when it looks like a calculation, function call,
 /// programmer radix literal, percentage, or unit/radix conversion.
 /// Avoids false positives on plain words (`"e"`) or plain integers (`"2077"`).
 pub fn try_auto_calc(input: str) -> Option<CalcResult> {
+    if !maybe_auto_calc(input) {
+        return .None
+    }
     eval_calc_inner(input, false)
 }
 
@@ -887,22 +932,39 @@ priv struct SplitConversion {
 }
 
 priv fn find_conversion_split(s: str) -> Option<SplitConversion> {
-    let n = s.len()
-    // 1. Prefer explicit `->` separator (rightmost outside parens).
+    let bytes: [u8] = s
+    let n = bytes.len()
     let depth: u64 = 0u64
     let arrow_pos: Option<u64> = .None
+    let to_pos: Option<u64> = .None
+    let in_pos: Option<u64> = .None
     let i: u64 = 0u64
     while i < n {
-        let b = s.byte(i)
+        let b = bytes[i]
         if b == '(' {
             depth += 1u64
         } else if b == ')' && depth > 0u64 {
             depth -= 1u64
-        } else if depth == 0u64 && b == '-' && i + 1u64 < n && s.byte(i + 1u64) == '>' {
-            arrow_pos = .Some(i)
+        } else if depth == 0u64 {
+            if b == '-' && i + 1u64 < n && bytes[i + 1u64] == '>' {
+                arrow_pos = .Some(i)
+            } else if i > 0u64
+                && i + 3u64 < n
+                && std.text.is_ascii_space(bytes[i - 1u64])
+                && std.text.is_ascii_space(bytes[i + 2u64])
+            {
+                let b1 = bytes[i + 1u64]
+                if (b == 't' || b == 'T') && (b1 == 'o' || b1 == 'O') {
+                    to_pos = .Some(i)
+                } else if (b == 'i' || b == 'I') && (b1 == 'n' || b1 == 'N') {
+                    in_pos = .Some(i)
+                }
+            }
         }
         i += 1u64
     }
+
+    // 1. Prefer explicit `->` separator (rightmost outside parens).
     if arrow_pos is .Some(at) {
         let lhs_v: view str = s[0u64..at]
         let rhs_v: view str = s[at + 2u64..n]
@@ -913,28 +975,7 @@ priv fn find_conversion_split(s: str) -> Option<SplitConversion> {
         }
     }
 
-    // 2. Scan top-level keyword ` to ` (case-insensitive, rightmost).
-    depth = 0u64
-    let to_pos: Option<u64> = .None
-    i = 0u64
-    while i < n {
-        let b = s.byte(i)
-        if b == '(' {
-            depth += 1u64
-        } else if b == ')' && depth > 0u64 {
-            depth -= 1u64
-        } else if depth == 0u64
-            && i > 0u64
-            && i + 3u64 < n
-            && std.text.is_ascii_space(s.byte(i - 1u64))
-            && (b == 't' || b == 'T')
-            && (s.byte(i + 1u64) == 'o' || s.byte(i + 1u64) == 'O')
-            && std.text.is_ascii_space(s.byte(i + 2u64))
-        {
-            to_pos = .Some(i)
-        }
-        i += 1u64
-    }
+    // 2. Top-level keyword ` to ` (case-insensitive, rightmost).
     if to_pos is .Some(at) {
         let lhs_v: view str = s[0u64..at]
         let rhs_v: view str = s[at + 2u64..n]
@@ -946,27 +987,6 @@ priv fn find_conversion_split(s: str) -> Option<SplitConversion> {
     }
 
     // 3. Fallback: top-level keyword ` in ` (case-insensitive, rightmost).
-    depth = 0u64
-    let in_pos: Option<u64> = .None
-    i = 0u64
-    while i < n {
-        let b = s.byte(i)
-        if b == '(' {
-            depth += 1u64
-        } else if b == ')' && depth > 0u64 {
-            depth -= 1u64
-        } else if depth == 0u64
-            && i > 0u64
-            && i + 3u64 < n
-            && std.text.is_ascii_space(s.byte(i - 1u64))
-            && (b == 'i' || b == 'I')
-            && (s.byte(i + 1u64) == 'n' || s.byte(i + 1u64) == 'N')
-            && std.text.is_ascii_space(s.byte(i + 2u64))
-        {
-            in_pos = .Some(i)
-        }
-        i += 1u64
-    }
     if in_pos is .Some(at) {
         let lhs_v: view str = s[0u64..at]
         let rhs_v: view str = s[at + 2u64..n]

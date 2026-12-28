@@ -79,10 +79,136 @@ pub struct LauncherEntry {
     pub last_used_ms: u64 = 0u64,
 }
 
-/// Indexed, pure in-memory store of launcher entries with SipHash-backed `id -> index` lookup
-/// and frecency tracking.
+/// Parallel SoA metadata flags packed into one byte per entry.
+priv const FLAG_TITLE_NON_ASCII: u8 = 1u8
+priv const FLAG_SUB_NON_ASCII: u8 = 2u8
+priv const FLAG_KW_NON_ASCII: u8 = 4u8
+priv const FLAG_ANY_NON_ASCII: u8 = 8u8
+priv const FLAG_IN_UOA: u8 = 16u8
+
+/// Maps an `EntryKind` to its `0..7` index in `LauncherCatalog.by_kind`.
+priv fn kind_slot(k: EntryKind) -> u64 {
+    match k {
+        .App => 0u64,
+        .Window => 1u64,
+        .SteamGame => 2u64,
+        .FileFolder => 3u64,
+        .Action => 4u64,
+        .Calculator => 5u64,
+        .WebUrl => 6u64,
+    }
+}
+
+/// Maps any ASCII byte (`0..128`) into a deterministic case-folded 64-bit mask bit.
+/// Uppercase and lowercase ASCII letters (`A-Z`, `a-z`) share the exact same bit.
+priv fn ascii_fold_bit(b: u8) -> u64 {
+    if b >= 'a' && b <= 'z' {
+        return 1u64 << (b - 'a').to_u64()
+    }
+    if b >= 'A' && b <= 'Z' {
+        return 1u64 << (b - 'A').to_u64()
+    }
+    if b >= '0' && b <= '9' {
+        return 1u64 << (26u64 + (b - '0').to_u64())
+    }
+    match b {
+        ' ' => 1u64 << 36u64,
+        '.' => 1u64 << 37u64,
+        '-' => 1u64 << 38u64,
+        '_' => 1u64 << 39u64,
+        '/' => 1u64 << 40u64,
+        '\\' => 1u64 << 41u64,
+        ':' => 1u64 << 42u64,
+        '(' => 1u64 << 43u64,
+        ')' => 1u64 << 44u64,
+        '+' => 1u64 << 45u64,
+        '&' => 1u64 << 46u64,
+        '\'' => 1u64 << 47u64,
+        '#' => 1u64 << 48u64,
+        '@' => 1u64 << 49u64,
+        ',' => 1u64 << 50u64,
+        ';' => 1u64 << 51u64,
+        '=' => 1u64 << 52u64,
+        '!' => 1u64 << 53u64,
+        '?' => 1u64 << 54u64,
+        '*' => 1u64 << 55u64,
+        '%' => 1u64 << 56u64,
+        '$' => 1u64 << 57u64,
+        '[' => 1u64 << 58u64,
+        ']' => 1u64 << 59u64,
+        '<' => 1u64 << 60u64,
+        '>' => 1u64 << 61u64,
+        '"' => 1u64 << 62u64,
+        _ => 1u64 << 63u64,
+    }
+}
+
+/// Computes `(mask, has_non_ascii)` for one searchable text field.
+/// Also sets `'s'` for U+017F (`ſ`) and `'k'` for U+212A (`K`), the only non-ASCII scalars
+/// whose Unicode simple case fold maps into ASCII, keeping bitmask filtering 100% sound.
+priv fn compute_field_mask(s: str) -> (u64, bool) {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let mask: u64 = 0u64
+    let non_ascii = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            mask |= ascii_fold_bit(b)
+            i += 1u64
+        } else {
+            non_ascii = true
+            if b == 0xC5u8 && i + 1u64 < n && bytes[i + 1u64] == 0xBFu8 {
+                mask |= ascii_fold_bit('s')
+                i += 2u64
+            } else if b == 0xE2u8
+                && i + 2u64 < n
+                && bytes[i + 1u64] == 0x84u8
+                && bytes[i + 2u64] == 0xAAu8
+            {
+                mask |= ascii_fold_bit('k')
+                i += 3u64
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    (mask, non_ascii)
+}
+
+/// Precomputes the logarithmic frequency score component used by `frecency_bonus`.
+priv fn compute_freq_pts(use_count: u32) -> i64 {
+    if use_count == 0u32 {
+        return 0i64
+    }
+    let count_f = use_count.to_f64()
+    let freq_raw = std.f64.floor(28.0 * std.f64.ln(1.0 + count_f)).to_i64()
+    if freq_raw < 0i64 {
+        0i64
+    } else if freq_raw > 180i64 {
+        180i64
+    } else {
+        freq_raw
+    }
+}
+
+/// Indexed, pure in-memory store of launcher entries with SipHash-backed `id -> index` lookup,
+/// flat parallel SoA search bitmasks, precomputed frecency scores, and per-kind index lists.
 pub struct LauncherCatalog {
-    priv entries: std.SecureMap<str, LauncherEntry>,
+    priv sip_key: std.crypto.SipKey,
+    priv id_to_idx: std.SecureMap<str, u64>,
+    priv entries: Vec<LauncherEntry>,
+    priv title_mask: Vec<u64>,
+    priv sub_mask: Vec<u64>,
+    priv kw_mask: Vec<u64>,
+    priv combined_mask: Vec<u64>,
+    priv flags: Vec<u8>,
+    priv freq_pts: Vec<i64>,
+    priv kind_pos: Vec<u64>,
+    priv uoa_pos: Vec<u64>,
+    priv by_kind: [Vec<u64>; 7],
+    priv used_or_action: Vec<u64>,
 }
 
 priv fn default_catalog_sip_key() -> std.crypto.SipKey {
@@ -224,7 +350,21 @@ pub fn LauncherCatalog.new() -> LauncherCatalog {
 
 /// Creates an empty catalog backed by `std.SecureMap` using a caller-supplied SipHash key.
 pub fn LauncherCatalog.with_key(key: std.crypto.SipKey) -> LauncherCatalog {
-    LauncherCatalog { entries: std.SecureMap.with_key<str, LauncherEntry>(key) }
+    LauncherCatalog {
+        sip_key: key,
+        id_to_idx: std.SecureMap.with_key<str, u64>(key),
+        entries: [],
+        title_mask: [],
+        sub_mask: [],
+        kw_mask: [],
+        combined_mask: [],
+        flags: [],
+        freq_pts: [],
+        kind_pos: [],
+        uoa_pos: [],
+        by_kind: [[], [], [], [], [], [], []],
+        used_or_action: [],
+    }
 }
 
 /// Creates a catalog preloaded with default built-in BloodToys actions.
@@ -248,77 +388,263 @@ pub fn LauncherCatalog.is_empty(cat: LauncherCatalog) -> bool {
 
 /// Returns `true` if an entry with `id` exists in the catalog.
 pub fn LauncherCatalog.contains(cat: LauncherCatalog, id: str) -> bool {
-    cat.entries.contains_str(id)
+    cat.id_to_idx.contains_str(id)
 }
 
 /// Borrows the entry with `id` if present.
 pub fn LauncherCatalog.get_view(cat: LauncherCatalog, id: str) -> Option<view LauncherEntry> {
-    cat.entries.get_view_str(id)
+    let .Some(idx) = cat.id_to_idx.get_cloned_str(id) else {
+        return .None
+    }
+    cat.entries.get_view(idx)
 }
 
 /// Returns an owned clone of the entry with `id` if present.
 pub fn LauncherCatalog.get_cloned(cat: LauncherCatalog, id: str) -> Option<LauncherEntry> {
-    cat.entries.get_cloned_str(id)
+    let .Some(idx) = cat.id_to_idx.get_cloned_str(id) else {
+        return .None
+    }
+    .Some(cat.entries[idx].clone())
 }
 
 /// Borrows the dense slice of all entries in the catalog.
 pub fn LauncherCatalog.entries_view(cat: LauncherCatalog) -> [LauncherEntry] {
-    cat.entries.values_view()
+    cat.entries.view_of()
 }
 
-/// Counts entries matching `kind`.
+/// Counts entries matching `kind` in O(1) via the per-kind index list.
 pub fn LauncherCatalog.count_kind(cat: LauncherCatalog, kind: EntryKind) -> u64 {
-    let count: u64 = 0u64
-    for entry in cat.entries.values_view() {
-        if entry.kind == kind {
-            count += 1u64
-        }
-    }
-    count
+    cat.by_kind[kind_slot(kind)].len()
 }
 
-/// Inserts a new entry or replaces an existing entry with the same `id`.
+/// Removes dense entry `idx` in O(1) via swap-remove, keeping `id_to_idx`, parallel SoA arrays,
+/// `by_kind`, and `used_or_action` completely synchronized.
+priv fn LauncherCatalog.remove_at(mut cat: LauncherCatalog, idx: u64) {
+    let last = cat.entries.len() - 1u64
+    let old_id = cat.entries[idx].id.clone()
+    let old_slot = kind_slot(cat.entries[idx].kind)
+    let old_kpos = cat.kind_pos[idx]
+    let old_flags = cat.flags[idx]
+    let old_upos = cat.uoa_pos[idx]
+
+    let _ = cat.id_to_idx.remove(old_id)
+
+    let klast = cat.by_kind[old_slot].len() - 1u64
+    if old_kpos != klast {
+        let moved = cat.by_kind[old_slot][klast]
+        cat.by_kind[old_slot][old_kpos] = moved
+        cat.kind_pos[moved] = old_kpos
+    }
+    cat.by_kind[old_slot].truncate(klast)
+
+    if (old_flags & FLAG_IN_UOA) != 0u8 {
+        let ulast = cat.used_or_action.len() - 1u64
+        if old_upos != ulast {
+            let moved = cat.used_or_action[ulast]
+            cat.used_or_action[old_upos] = moved
+            cat.uoa_pos[moved] = old_upos
+        }
+        cat.used_or_action.truncate(ulast)
+    }
+
+    if idx != last {
+        cat.entries.swap(idx, last)
+        cat.title_mask.swap(idx, last)
+        cat.sub_mask.swap(idx, last)
+        cat.kw_mask.swap(idx, last)
+        cat.combined_mask.swap(idx, last)
+        cat.flags.swap(idx, last)
+        cat.freq_pts.swap(idx, last)
+        cat.kind_pos.swap(idx, last)
+        cat.uoa_pos.swap(idx, last)
+
+        cat.entries.truncate(last)
+        cat.title_mask.truncate(last)
+        cat.sub_mask.truncate(last)
+        cat.kw_mask.truncate(last)
+        cat.combined_mask.truncate(last)
+        cat.flags.truncate(last)
+        cat.freq_pts.truncate(last)
+        cat.kind_pos.truncate(last)
+        cat.uoa_pos.truncate(last)
+
+        let moved_id = cat.entries[idx].id
+        if cat.id_to_idx.index_of_str_opt(moved_id) is .Some(mi) {
+            cat.id_to_idx.with_value_mut(mi) { mut slot_idx =>
+                slot_idx = idx
+            }
+        }
+        let moved_slot = kind_slot(cat.entries[idx].kind)
+        cat.by_kind[moved_slot][cat.kind_pos[idx]] = idx
+        if (cat.flags[idx] & FLAG_IN_UOA) != 0u8 {
+            cat.used_or_action[cat.uoa_pos[idx]] = idx
+        }
+    } else {
+        cat.entries.truncate(last)
+        cat.title_mask.truncate(last)
+        cat.sub_mask.truncate(last)
+        cat.kw_mask.truncate(last)
+        cat.combined_mask.truncate(last)
+        cat.flags.truncate(last)
+        cat.freq_pts.truncate(last)
+        cat.kind_pos.truncate(last)
+        cat.uoa_pos.truncate(last)
+    }
+}
+
+/// Inserts a new entry or replaces an existing entry with the same `id`, updating SoA bitmasks
+/// and secondary index lists in O(1).
 pub fn LauncherCatalog.upsert(mut cat: LauncherCatalog, move entry: LauncherEntry) {
+    let (tm, t_na) = compute_field_mask(entry.title)
+    let (sm, s_na) = compute_field_mask(entry.subtitle)
+    let (km, k_na) = compute_field_mask(entry.keywords)
+    let cm = tm | sm | km
+    let is_uoa = entry.use_count > 0u32 || entry.kind == .Action
+    let fl: u8 = (if t_na { FLAG_TITLE_NON_ASCII } else { 0u8 })
+        | (if s_na { FLAG_SUB_NON_ASCII } else { 0u8 })
+        | (if k_na { FLAG_KW_NON_ASCII } else { 0u8 })
+        | (if t_na || s_na || k_na { FLAG_ANY_NON_ASCII } else { 0u8 })
+        | (if is_uoa { FLAG_IN_UOA } else { 0u8 })
+    let fp = compute_freq_pts(entry.use_count)
+    let new_slot = kind_slot(entry.kind)
+
+    if cat.id_to_idx.get_cloned_str(entry.id) is .Some(idx) {
+        let old_slot = kind_slot(cat.entries[idx].kind)
+        if old_slot != new_slot {
+            let old_kpos = cat.kind_pos[idx]
+            let klast = cat.by_kind[old_slot].len() - 1u64
+            if old_kpos != klast {
+                let moved = cat.by_kind[old_slot][klast]
+                cat.by_kind[old_slot][old_kpos] = moved
+                cat.kind_pos[moved] = old_kpos
+            }
+            cat.by_kind[old_slot].truncate(klast)
+
+            let new_kpos = cat.by_kind[new_slot].len()
+            cat.by_kind[new_slot].push(idx)
+            cat.kind_pos[idx] = new_kpos
+        }
+
+        let was_uoa = (cat.flags[idx] & FLAG_IN_UOA) != 0u8
+        if was_uoa && !is_uoa {
+            let old_upos = cat.uoa_pos[idx]
+            let ulast = cat.used_or_action.len() - 1u64
+            if old_upos != ulast {
+                let moved = cat.used_or_action[ulast]
+                cat.used_or_action[old_upos] = moved
+                cat.uoa_pos[moved] = old_upos
+            }
+            cat.used_or_action.truncate(ulast)
+            cat.uoa_pos[idx] = 0u64
+        } else if !was_uoa && is_uoa {
+            let new_upos = cat.used_or_action.len()
+            cat.used_or_action.push(idx)
+            cat.uoa_pos[idx] = new_upos
+        }
+
+        cat.entries[idx] = move entry
+        cat.title_mask[idx] = tm
+        cat.sub_mask[idx] = sm
+        cat.kw_mask[idx] = km
+        cat.combined_mask[idx] = cm
+        cat.flags[idx] = fl
+        cat.freq_pts[idx] = fp
+        return
+    }
+
+    let idx = cat.entries.len()
     let key = entry.id.clone()
-    cat.entries.insert(move key, move entry)
+    cat.id_to_idx.insert(move key, idx)
+    cat.entries.push(move entry)
+    cat.title_mask.push(tm)
+    cat.sub_mask.push(sm)
+    cat.kw_mask.push(km)
+    cat.combined_mask.push(cm)
+    cat.flags.push(fl)
+    cat.freq_pts.push(fp)
+
+    let kpos = cat.by_kind[new_slot].len()
+    cat.by_kind[new_slot].push(idx)
+    cat.kind_pos.push(kpos)
+
+    if is_uoa {
+        let upos = cat.used_or_action.len()
+        cat.used_or_action.push(idx)
+        cat.uoa_pos.push(upos)
+    } else {
+        cat.uoa_pos.push(0u64)
+    }
 }
 
 /// Removes the entry with `id`, returning `true` if it existed.
 pub fn LauncherCatalog.remove_by_id(mut cat: LauncherCatalog, id: str) -> bool {
-    cat.entries.remove(id).is_some()
+    let .Some(idx) = cat.id_to_idx.get_cloned_str(id) else {
+        return false
+    }
+    cat.remove_at(idx)
+    true
 }
 
 /// Removes all entries whose `id` starts with `prefix`, returning how many were removed.
 pub fn LauncherCatalog.remove_by_prefix(mut cat: LauncherCatalog, prefix: str) -> u64 {
-    let before = cat.entries.len()
-    cat.entries.retain { k, _ => !k.starts_with(prefix) }
-    before - cat.entries.len()
+    let removed: u64 = 0u64
+    let i = cat.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cat.entries[i].id.starts_with(prefix) {
+            cat.remove_at(i)
+            removed += 1u64
+        }
+    }
+    removed
 }
 
-/// Replaces all entries of `kind` with `entries`, preserving prior frecency stats for matching
-/// `id`s when the incoming entry has zeroed usage (`use_count == 0` and `last_used_ms == 0`).
+/// Replaces all entries of `kind` with `entries` in O(|kind| + |incoming|), touching ONLY entries
+/// of `kind` while preserving prior frecency stats for matching `id`s when incoming stats are zero.
 pub fn LauncherCatalog.replace_kind(
     mut cat: LauncherCatalog,
     kind: EntryKind,
     move entries: Vec<LauncherEntry>,
 ) {
-    let prior: std.SecureMap<str, FrecencyRecord> = std.SecureMap.with_key<str, FrecencyRecord>(
-        default_catalog_sip_key(),
-    )
-    for existing in cat.entries.values_view() {
-        if existing.kind == kind && (existing.use_count > 0u32 || existing.last_used_ms > 0u64) {
-            prior.insert(
-                existing.id.clone(),
-                FrecencyRecord {
-                    use_count: existing.use_count,
-                    last_used_ms: existing.last_used_ms,
-                },
-            )
+    let k_slot = kind_slot(kind)
+    let old_indices = cat.by_kind[k_slot].view_of()
+    let has_prior = for idx in old_indices {
+        let existing = cat.entries[idx]
+        if existing.use_count > 0u32 || existing.last_used_ms > 0u64 {
+            break true
         }
+    } else {
+        false
     }
-    cat.entries.retain { _, v => v.kind != kind }
+    let prior: std.SecureMap<str, FrecencyRecord> = if has_prior {
+        let m = std.SecureMap.with_key_and_capacity<str, FrecencyRecord>(
+            cat.sip_key,
+            old_indices.len(),
+        )
+        for idx in old_indices {
+            let existing = cat.entries[idx]
+            if existing.use_count > 0u32 || existing.last_used_ms > 0u64 {
+                m.insert(
+                    existing.id.clone(),
+                    FrecencyRecord {
+                        use_count: existing.use_count,
+                        last_used_ms: existing.last_used_ms,
+                    },
+                )
+            }
+        }
+        m
+    } else {
+        std.SecureMap.with_key<str, FrecencyRecord>(cat.sip_key)
+    }
+
+    while !cat.by_kind[k_slot].is_empty() {
+        let rm_idx = cat.by_kind[k_slot][cat.by_kind[k_slot].len() - 1u64]
+        cat.remove_at(rm_idx)
+    }
+
     for entry in move entries {
-        let next = if entry.use_count == 0u32 && entry.last_used_ms == 0u64 {
+        let next = if has_prior && entry.use_count == 0u32 && entry.last_used_ms == 0u64 {
             if prior.get_view_str(entry.id) is .Some(rec) {
                 LauncherEntry {
                     use_count: rec.use_count,
@@ -338,19 +664,37 @@ pub fn LauncherCatalog.replace_kind(
 /// Records an invocation of `id` at `now_ms`, saturating `use_count` and updating `last_used_ms`.
 /// Returns `true` if `id` was found in the catalog.
 pub fn LauncherCatalog.record_launch(mut cat: LauncherCatalog, id: str, now_ms: u64) -> bool {
-    let .Some(idx) = cat.entries.index_of_str_opt(id) else {
+    let .Some(idx) = cat.id_to_idx.get_cloned_str(id) else {
         return false
     }
-    cat.entries.with_value_mut(idx) { mut entry =>
-        if entry.use_count < std.u32.MAX {
-            entry.use_count += 1u32
-        }
-        entry.last_used_ms = now_ms
+    if cat.entries[idx].use_count < std.u32.MAX {
+        cat.entries[idx].use_count += 1u32
+    }
+    cat.entries[idx].last_used_ms = now_ms
+    cat.freq_pts[idx] = compute_freq_pts(cat.entries[idx].use_count)
+    if (cat.flags[idx] & FLAG_IN_UOA) == 0u8 {
+        let upos = cat.used_or_action.len()
+        cat.used_or_action.push(idx)
+        cat.uoa_pos[idx] = upos
+        cat.flags[idx] |= FLAG_IN_UOA
     }
     true
 }
 
 /// Removes all entries from the catalog.
 pub fn LauncherCatalog.clear(mut cat: LauncherCatalog) {
+    cat.id_to_idx.clear()
     cat.entries.clear()
+    cat.title_mask.clear()
+    cat.sub_mask.clear()
+    cat.kw_mask.clear()
+    cat.combined_mask.clear()
+    cat.flags.clear()
+    cat.freq_pts.clear()
+    cat.kind_pos.clear()
+    cat.uoa_pos.clear()
+    for i in 0u64..7u64 {
+        cat.by_kind[i].clear()
+    }
+    cat.used_or_action.clear()
 }

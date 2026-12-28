@@ -32,6 +32,23 @@ pub struct SearchHit {
     pub match_positions: Vec<u64>,
 }
 
+/// Reusable scratch buffers for `search_with_scratch`, keeping `pkg/fuzzy`'s internal DP scratch
+/// and the bounded top-K candidate heap warm across keystrokes.
+pub struct SearchScratch {
+    priv matcher: fuzzy.Matcher,
+    priv heap: Vec<HeapCandidate>,
+    priv raw_positions: Vec<u64>,
+}
+
+/// Creates a reusable `SearchScratch` for repeated `search_with_scratch` calls.
+pub fn SearchScratch.new() -> SearchScratch {
+    SearchScratch {
+        matcher: fuzzy.Matcher.new(.Smart),
+        heap: [],
+        raw_positions: [],
+    }
+}
+
 priv const CALC_HIT_SCORE: i64 = 1_000_000i64
 priv const FUZZY_SCORE_MIN: i64 = -100_000i64
 priv const FUZZY_SCORE_MAX: i64 = 100_000i64
@@ -105,17 +122,6 @@ pub fn parse_query(raw: str) -> ParsedQuery {
     }
 }
 
-priv fn scope_allows_kind(scope: QueryScope, kind: EntryKind) -> bool {
-    match scope {
-        .All => true,
-        .CalculatorOnly => false,
-        .ActionsOnly => kind == .Action,
-        .WindowsOnly => kind == .Window,
-        .SteamGamesOnly => kind == .SteamGame,
-        .FilesOnly => kind == .FileFolder,
-    }
-}
-
 priv fn clamp_fuzzy_score(score: i64) -> i64 {
     if score < FUZZY_SCORE_MIN {
         FUZZY_SCORE_MIN
@@ -126,20 +132,11 @@ priv fn clamp_fuzzy_score(score: i64) -> i64 {
     }
 }
 
-/// Computes a bounded, monotonic frecency boost from launch count and recency against `now_ms`.
-/// Higher `use_count` and smaller age (`now_ms - last_used_ms`) yield higher boosts.
-pub fn frecency_bonus(use_count: u32, last_used_ms: u64, now_ms: u64) -> i64 {
+/// Computes a bounded, monotonic frecency boost from precomputed `freq_pts` and recency without
+/// floating-point `ln` during search scans.
+priv fn frecency_bonus_fast(freq_pts: i64, use_count: u32, last_used_ms: u64, now_ms: u64) -> i64 {
     if use_count == 0u32 {
         return 0i64
-    }
-    let count_f = use_count.to_f64()
-    let freq_raw = std.f64.floor(28.0 * std.f64.ln(1.0 + count_f)).to_i64()
-    let freq_pts: i64 = if freq_raw < 0i64 {
-        0i64
-    } else if freq_raw > 180i64 {
-        180i64
-    } else {
-        freq_raw
     }
     if last_used_ms == 0u64 {
         return freq_pts
@@ -156,6 +153,68 @@ pub fn frecency_bonus(use_count: u32, last_used_ms: u64, now_ms: u64) -> i64 {
     } else {
         4i64 + freq_pts / 2i64
     }
+}
+
+/// Computes a bounded, monotonic frecency boost from launch count and recency against `now_ms`.
+/// Higher `use_count` and smaller age (`now_ms - last_used_ms`) yield higher boosts.
+pub fn frecency_bonus(use_count: u32, last_used_ms: u64, now_ms: u64) -> i64 {
+    if use_count == 0u32 {
+        return 0i64
+    }
+    frecency_bonus_fast(compute_freq_pts(use_count), use_count, last_used_ms, now_ms)
+}
+
+/// Checks whether the first scalar of `title` matches the first scalar of `term` under `fold`.
+/// Used to guard the `+40` leading-match bonus check without tracing every candidate.
+priv fn first_scalar_matches(title: str, term: str, fold: fuzzy.CaseFold) -> bool {
+    if title.is_empty() || term.is_empty() {
+        return false
+    }
+    let tb0 = title.byte(0u64)
+    let qb0 = term.byte(0u64)
+    if tb0 < 0x80u8 && qb0 < 0x80u8 {
+        return match fold {
+            .Sensitive => tb0 == qb0,
+            .Fold => std.text.ascii_lower(tb0) == std.text.ascii_lower(qb0),
+        }
+    }
+    let dt = std.text.decode_char(title, 0u64)
+    let dq = std.text.decode_char(term, 0u64)
+    match fold {
+        .Sensitive => dt.c == dq.c,
+        .Fold => std.text.fold_char(std.text.Char(dt.c)) == std.text.fold_char(std.text.Char(dq.c)),
+    }
+}
+
+/// Computes `(q_mask, q_needs_non_ascii)` for a query string.
+/// `q_needs_non_ascii` is `true` only when `q` contains a non-ASCII scalar outside `{ſ, K}`.
+priv fn compute_query_mask(q: str) -> (u64, bool) {
+    let bytes: [u8] = q
+    let n = bytes.len()
+    let mask: u64 = 0u64
+    let needs_non_ascii = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            mask |= ascii_fold_bit(b)
+            i += 1u64
+        } else if b == 0xC5u8 && i + 1u64 < n && bytes[i + 1u64] == 0xBFu8 {
+            mask |= ascii_fold_bit('s')
+            i += 2u64
+        } else if b == 0xE2u8
+            && i + 2u64 < n
+            && bytes[i + 1u64] == 0x84u8
+            && bytes[i + 2u64] == 0xAAu8
+        {
+            mask |= ascii_fold_bit('k')
+            i += 3u64
+        } else {
+            needs_non_ascii = true
+            i += 1u64
+        }
+    }
+    (mask, needs_non_ascii)
 }
 
 /// Checks whether `title` starts with `term` under Unicode simple case folding.
@@ -224,16 +283,17 @@ priv fn make_calc_hit(move calc: CalcResult) -> SearchHit {
     }
 }
 
-priv struct CandidateRank {
+@derive(Copy)
+priv struct HeapCandidate {
     priv entry_idx: u64,
     priv score: i64,
     priv kind_prio: u8,
-    priv match_positions: Vec<u64>,
+    priv title_matched: bool,
 }
 
-priv fn compare_candidate_ranks(
-    a: CandidateRank,
-    b: CandidateRank,
+priv fn compare_heap_candidates(
+    a: HeapCandidate,
+    b: HeapCandidate,
     entries: [LauncherEntry],
 ) -> Ordering {
     if a.score > b.score { return Ordering.Less }
@@ -247,9 +307,9 @@ priv fn compare_candidate_ranks(
     std.text.cmp(ea.id, eb.id)
 }
 
-priv fn compare_hit_with_candidate(
+priv fn compare_hit_with_heap_candidate(
     hit: SearchHit,
-    cand: CandidateRank,
+    cand: HeapCandidate,
     entry: LauncherEntry,
 ) -> Ordering {
     if hit.score > cand.score { return Ordering.Less }
@@ -262,26 +322,253 @@ priv fn compare_hit_with_candidate(
     std.text.cmp(hit.entry_id, entry.id)
 }
 
+/// Restores the bounded worst-at-root heap invariant upward from `pos`.
+priv fn heap_sift_up(mut heap: Vec<HeapCandidate>, pos: u64, entries: [LauncherEntry]) {
+    let cur = pos
+    while cur > 0u64 {
+        let parent = (cur - 1u64) / 2u64
+        if compare_heap_candidates(heap[cur], heap[parent], entries) is Ordering.Greater {
+            heap.swap(cur, parent)
+            cur = parent
+        } else {
+            break
+        }
+    }
+}
+
+/// Restores the bounded worst-at-root heap invariant downward from `pos`.
+priv fn heap_sift_down(mut heap: Vec<HeapCandidate>, pos: u64, entries: [LauncherEntry]) {
+    let n = heap.len()
+    let cur = pos
+    loop {
+        let left = cur * 2u64 + 1u64
+        if left >= n { break }
+        let right = left + 1u64
+        let worst = if right < n
+            && compare_heap_candidates(heap[right], heap[left], entries) is Ordering.Greater
+        {
+            right
+        } else {
+            left
+        }
+        if compare_heap_candidates(heap[worst], heap[cur], entries) is Ordering.Greater {
+            heap.swap(cur, worst)
+            cur = worst
+        } else {
+            break
+        }
+    }
+}
+
+/// Offers `cand` into the bounded top-`limit` heap (worst retained candidate lives at `heap[0]`).
+priv fn heap_offer(
+    mut heap: Vec<HeapCandidate>,
+    cand: HeapCandidate,
+    limit: u64,
+    entries: [LauncherEntry],
+) {
+    if heap.len() < limit {
+        heap.push(cand)
+        heap_sift_up(mut heap, heap.len() - 1u64, entries)
+        return
+    }
+    let root = heap[0u64]
+    if cand.score < root.score {
+        return
+    }
+    if cand.score == root.score && cand.kind_prio > root.kind_prio {
+        return
+    }
+    if compare_heap_candidates(cand, root, entries) is Ordering.Less {
+        heap[0u64] = cand
+        heap_sift_down(mut heap, 0u64, entries)
+    }
+}
+
+priv fn scope_kind_slot(scope: QueryScope) -> Option<u64> {
+    match scope {
+        .ActionsOnly => .Some(kind_slot(.Action)),
+        .WindowsOnly => .Some(kind_slot(.Window)),
+        .SteamGamesOnly => .Some(kind_slot(.SteamGame)),
+        .FilesOnly => .Some(kind_slot(.FileFolder)),
+        .All | .CalculatorOnly => .None,
+    }
+}
+
+priv fn score_and_offer_entry(
+    catalog: LauncherCatalog,
+    entries: [LauncherEntry],
+    idx: u64,
+    term: str,
+    fold: fuzzy.CaseFold,
+    q_mask: u64,
+    q_needs_non_ascii: bool,
+    now_ms: u64,
+    limit: u64,
+    mut scratch: SearchScratch,
+) {
+    let f = catalog.flags[idx]
+    if q_needs_non_ascii && (f & FLAG_ANY_NON_ASCII) == 0u8 {
+        return
+    }
+    if (catalog.combined_mask[idx] & q_mask) != q_mask {
+        return
+    }
+
+    let entry = entries[idx]
+    let title_opt: Option<i64> = if (catalog.title_mask[idx] & q_mask) == q_mask
+        && (!q_needs_non_ascii || (f & FLAG_TITLE_NON_ASCII) != 0u8)
+    {
+        scratch.matcher.score_only_folded(term, entry.title, fold)
+    } else {
+        .None
+    }
+    let sub_opt: Option<i64> = if (catalog.sub_mask[idx] & q_mask) == q_mask
+        && (!q_needs_non_ascii || (f & FLAG_SUB_NON_ASCII) != 0u8)
+    {
+        scratch.matcher.score_only_folded(term, entry.subtitle, fold)
+    } else {
+        .None
+    }
+    let kw_opt: Option<i64> = if (catalog.kw_mask[idx] & q_mask) == q_mask
+        && (!q_needs_non_ascii || (f & FLAG_KW_NON_ASCII) != 0u8)
+    {
+        scratch.matcher.score_only_folded(term, entry.keywords, fold)
+    } else {
+        .None
+    }
+
+    if title_opt.is_none() && sub_opt.is_none() && kw_opt.is_none() {
+        return
+    }
+
+    let fbonus = frecency_bonus_fast(
+        catalog.freq_pts[idx],
+        entry.use_count,
+        entry.last_used_ms,
+        now_ms,
+    )
+    let kind_prio = entry.kind.priority()
+
+    if title_opt is .Some(ts) {
+        let weighted = clamp_fuzzy_score(ts) * 3i64
+        let bonus: i64 = 0i64
+        if std.text.eq_fold(entry.title, term) {
+            bonus = 400i64
+        } else if starts_with_fold(entry.title, term) {
+            bonus = 180i64
+        }
+        let sub_boost: i64 = if sub_opt is .Some(ss) && ss > 0i64 {
+            clamp_fuzzy_score(ss) / 4i64
+        } else {
+            0i64
+        }
+        let kw_boost: i64 = if kw_opt is .Some(ks) && ks > 0i64 {
+            clamp_fuzzy_score(ks) / 4i64
+        } else {
+            0i64
+        }
+        let total = weighted + bonus + sub_boost + kw_boost + fbonus
+        if bonus == 0i64 && first_scalar_matches(entry.title, term, fold) {
+            let can_enter = if scratch.heap.len() < limit {
+                true
+            } else {
+                let root = scratch.heap[0u64]
+                let optimistic = total + 40i64
+                if optimistic > root.score {
+                    true
+                } else if optimistic < root.score {
+                    false
+                } else if kind_prio > root.kind_prio {
+                    false
+                } else {
+                    compare_heap_candidates(
+                        HeapCandidate {
+                            entry_idx: idx,
+                            score: optimistic,
+                            kind_prio,
+                            title_matched: true,
+                        },
+                        root,
+                        entries,
+                    ) is Ordering.Less
+                }
+            }
+            if !can_enter {
+                return
+            }
+            scratch.raw_positions.clear()
+            let _ = scratch.matcher.match_indices_folded_into(
+                term,
+                entry.title,
+                fold,
+                mut scratch.raw_positions,
+            )
+            if scratch.raw_positions.len() > 0u64 && scratch.raw_positions[0u64] == 0u64 {
+                total += 40i64
+            }
+        }
+        heap_offer(
+            mut scratch.heap,
+            HeapCandidate {
+                entry_idx: idx,
+                score: total,
+                kind_prio,
+                title_matched: true,
+            },
+            limit,
+            entries,
+        )
+    } else {
+        let has_best = false
+        let best: i64 = 0i64
+        if sub_opt is .Some(ss) {
+            best = clamp_fuzzy_score(ss)
+            has_best = true
+        }
+        if kw_opt is .Some(ks) {
+            let kw_s = clamp_fuzzy_score(ks) + 20i64
+            if !has_best || kw_s > best {
+                best = kw_s
+            }
+        }
+        let total = best + fbonus
+        heap_offer(
+            mut scratch.heap,
+            HeapCandidate {
+                entry_idx: idx,
+                score: total,
+                kind_prio,
+                title_matched: false,
+            },
+            limit,
+            entries,
+        )
+    }
+}
+
 priv fn materialize_top_hits(
     entries: [LauncherEntry],
-    move candidates: Vec<CandidateRank>,
+    term: str,
+    fold: fuzzy.CaseFold,
+    has_term: bool,
     move calc_hit: Option<SearchHit>,
     limit: u64,
+    mut scratch: SearchScratch,
 ) -> Vec<SearchHit> {
-    candidates.sort_by { a, b => compare_candidate_ranks(a, b, entries) }
-    if candidates.len() > limit {
-        candidates.truncate(limit)
-    }
+    scratch.heap.sort_by { a, b => compare_heap_candidates(a, b, entries) }
+    let cand_len = scratch.heap.len()
     let extra = if calc_hit.is_some() { 1u64 } else { 0u64 }
     let hits: Vec<SearchHit> = Vec.with_capacity<SearchHit>(
-        std.num.min<u64>(limit, candidates.len() + extra),
+        std.num.min<u64>(limit, cand_len + extra),
     )
     let pending_calc = move calc_hit
-    for cand in move candidates {
+    for i in 0u64..cand_len {
         if hits.len() >= limit { break }
+        let cand = scratch.heap[i]
         let entry = entries[cand.entry_idx]
         let place_calc_first = if pending_calc is .Some(ch) {
-            !(compare_hit_with_candidate(ch, cand, entry) is Ordering.Greater)
+            !(compare_hit_with_heap_candidate(ch, cand, entry) is Ordering.Greater)
         } else {
             false
         }
@@ -292,6 +579,18 @@ priv fn materialize_top_hits(
                 if hits.len() >= limit { break }
             }
         }
+        let match_positions: Vec<u64> = if has_term && cand.title_matched {
+            scratch.raw_positions.clear()
+            let _ = scratch.matcher.match_indices_folded_into(
+                term,
+                entry.title,
+                fold,
+                mut scratch.raw_positions,
+            )
+            filter_title_positions(entry.title, scratch.raw_positions.view_of())
+        } else {
+            []
+        }
         hits.push(SearchHit {
             entry_id: entry.id.clone(),
             title: entry.title.clone(),
@@ -299,7 +598,7 @@ priv fn materialize_top_hits(
             kind: entry.kind,
             target: entry.target.clone(),
             score: cand.score,
-            match_positions: move cand.match_positions,
+            match_positions,
         })
     }
     if hits.len() < limit {
@@ -308,6 +607,157 @@ priv fn materialize_top_hits(
         }
     }
     hits
+}
+
+/// Searches `catalog` for `query` at timestamp `now_ms`, returning up to `limit` ranked hits while
+/// reusing `scratch` (persistent `pkg/fuzzy` matcher, bounded top-K heap, and highlight buffer).
+pub fn search_with_scratch(
+    catalog: LauncherCatalog,
+    query: str,
+    now_ms: u64,
+    limit: u64,
+    mut scratch: SearchScratch,
+) -> Vec<SearchHit> {
+    if limit == 0u64 {
+        return []
+    }
+    let parsed = parse_query(query)
+    if parsed.scope is .CalculatorOnly {
+        if eval_calc(parsed.term) is .Some(calc) {
+            return [make_calc_hit(move calc)]
+        }
+        return []
+    }
+
+    let entries = catalog.entries_view()
+    scratch.heap.clear()
+
+    // Empty query behavior: scan ONLY `used_or_action` for bare query, or ONLY `by_kind[slot]`
+    // for scoped prefixes (`>`, `w:`, `g:`, `f:`).
+    if parsed.term.is_empty() {
+        match scope_kind_slot(parsed.scope) {
+            .Some(k_slot) => {
+                let idxs = catalog.by_kind[k_slot].view_of()
+                for idx in idxs {
+                    let entry = entries[idx]
+                    let fbonus = frecency_bonus_fast(
+                        catalog.freq_pts[idx],
+                        entry.use_count,
+                        entry.last_used_ms,
+                        now_ms,
+                    )
+                    heap_offer(
+                        mut scratch.heap,
+                        HeapCandidate {
+                            entry_idx: idx,
+                            score: fbonus,
+                            kind_prio: entry.kind.priority(),
+                            title_matched: false,
+                        },
+                        limit,
+                        entries,
+                    )
+                }
+            }
+            .None => {
+                let idxs = catalog.used_or_action.view_of()
+                for idx in idxs {
+                    let entry = entries[idx]
+                    let fbonus = frecency_bonus_fast(
+                        catalog.freq_pts[idx],
+                        entry.use_count,
+                        entry.last_used_ms,
+                        now_ms,
+                    )
+                    let score: i64 = if entry.use_count > 0u32 {
+                        1000i64 + fbonus
+                    } else {
+                        500i64
+                    }
+                    heap_offer(
+                        mut scratch.heap,
+                        HeapCandidate {
+                            entry_idx: idx,
+                            score,
+                            kind_prio: entry.kind.priority(),
+                            title_matched: false,
+                        },
+                        limit,
+                        entries,
+                    )
+                }
+            }
+        }
+        return materialize_top_hits(
+            entries,
+            "",
+            fuzzy.CaseFold.Fold,
+            false,
+            .None,
+            limit,
+            mut scratch,
+        )
+    }
+
+    // Bare non-empty query: auto-trigger calculator if query looks like math/conversion/radix.
+    let calc_hit: Option<SearchHit> = if parsed.scope is .All {
+        if try_auto_calc(parsed.term) is .Some(calc) {
+            .Some(make_calc_hit(move calc))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let fold = fuzzy.fold_of(.Smart, parsed.term)
+    let (q_mask, q_needs_non_ascii) = compute_query_mask(parsed.term)
+
+    match scope_kind_slot(parsed.scope) {
+        .Some(k_slot) => {
+            let idxs = catalog.by_kind[k_slot].view_of()
+            for idx in idxs {
+                score_and_offer_entry(
+                    catalog,
+                    entries,
+                    idx,
+                    parsed.term,
+                    fold,
+                    q_mask,
+                    q_needs_non_ascii,
+                    now_ms,
+                    limit,
+                    mut scratch,
+                )
+            }
+        }
+        .None => {
+            for idx in 0u64..entries.len() {
+                score_and_offer_entry(
+                    catalog,
+                    entries,
+                    idx,
+                    parsed.term,
+                    fold,
+                    q_mask,
+                    q_needs_non_ascii,
+                    now_ms,
+                    limit,
+                    mut scratch,
+                )
+            }
+        }
+    }
+
+    materialize_top_hits(
+        entries,
+        parsed.term,
+        fold,
+        true,
+        move calc_hit,
+        limit,
+        mut scratch,
+    )
 }
 
 /// Searches `catalog` for `query` at timestamp `now_ms`, returning up to `limit` ranked hits.
@@ -323,137 +773,6 @@ pub fn search(
     now_ms: u64,
     limit: u64,
 ) -> Vec<SearchHit> {
-    if limit == 0u64 {
-        return []
-    }
-    let parsed = parse_query(query)
-    if parsed.scope is .CalculatorOnly {
-        if eval_calc(parsed.term) is .Some(calc) {
-            return [make_calc_hit(move calc)]
-        }
-        return []
-    }
-
-    let entries = catalog.entries_view()
-    let candidates: Vec<CandidateRank> = []
-
-    // Empty query behavior: show frecency items + quick BloodToys actions (for bare query),
-    // or all matching entries sorted by frecency (for explicit scoped prefixes like `>`, `w:`, `g:`, `f:`).
-    if parsed.term.is_empty() {
-        for idx in 0u64..entries.len() {
-            let entry = entries[idx]
-            if !scope_allows_kind(parsed.scope, entry.kind) {
-                continue
-            }
-            let fbonus = frecency_bonus(entry.use_count, entry.last_used_ms, now_ms)
-            let include = match parsed.scope {
-                .All => entry.use_count > 0u32 || entry.kind == .Action,
-                _ => true,
-            }
-            if !include {
-                continue
-            }
-            let score: i64 = if parsed.scope is .All {
-                if entry.use_count > 0u32 {
-                    1000i64 + fbonus
-                } else {
-                    500i64
-                }
-            } else {
-                fbonus
-            }
-            candidates.push(CandidateRank {
-                entry_idx: idx,
-                score,
-                kind_prio: entry.kind.priority(),
-                match_positions: [],
-            })
-        }
-        return materialize_top_hits(entries, move candidates, .None, limit)
-    }
-
-    // Bare non-empty query: auto-trigger calculator if query looks like math/conversion/radix.
-    let calc_hit: Option<SearchHit> = if parsed.scope is .All {
-        if try_auto_calc(parsed.term) is .Some(calc) {
-            .Some(make_calc_hit(move calc))
-        } else {
-            .None
-        }
-    } else {
-        .None
-    }
-
-    let matcher = fuzzy.Matcher.new(.Smart)
-    let fold = fuzzy.fold_of(.Smart, parsed.term)
-    let raw_positions: Vec<u64> = []
-
-    for idx in 0u64..entries.len() {
-        let entry = entries[idx]
-        if !scope_allows_kind(parsed.scope, entry.kind) {
-            continue
-        }
-        raw_positions.clear()
-        let title_opt = matcher.match_indices_folded_into(
-            parsed.term,
-            entry.title,
-            fold,
-            mut raw_positions,
-        )
-        let sub_opt = matcher.score_only_folded(parsed.term, entry.subtitle, fold)
-        let kw_opt = matcher.score_only_folded(parsed.term, entry.keywords, fold)
-
-        if title_opt.is_none() && sub_opt.is_none() && kw_opt.is_none() {
-            continue
-        }
-
-        let match_positions: Vec<u64> = []
-        let text_score: i64 = 0i64
-        if title_opt is .Some(ts) {
-            match_positions = filter_title_positions(entry.title, raw_positions.view_of())
-            let weighted = clamp_fuzzy_score(ts) * 3i64
-            let bonus: i64 = 0i64
-            if std.text.eq_fold(entry.title, parsed.term) {
-                bonus += 400i64
-            } else if starts_with_fold(entry.title, parsed.term) {
-                bonus += 180i64
-            } else if match_positions.len() > 0u64 && match_positions[0u64] == 0u64 {
-                bonus += 40i64
-            }
-            let sub_boost: i64 = if sub_opt is .Some(ss) && ss > 0i64 {
-                clamp_fuzzy_score(ss) / 4i64
-            } else {
-                0i64
-            }
-            let kw_boost: i64 = if kw_opt is .Some(ks) && ks > 0i64 {
-                clamp_fuzzy_score(ks) / 4i64
-            } else {
-                0i64
-            }
-            text_score = weighted + bonus + sub_boost + kw_boost
-        } else {
-            let has_best = false
-            let best: i64 = 0i64
-            if sub_opt is .Some(ss) {
-                best = clamp_fuzzy_score(ss)
-                has_best = true
-            }
-            if kw_opt is .Some(ks) {
-                let kw_s = clamp_fuzzy_score(ks) + 20i64
-                if !has_best || kw_s > best {
-                    best = kw_s
-                }
-            }
-            text_score = best
-        }
-
-        let total = text_score + frecency_bonus(entry.use_count, entry.last_used_ms, now_ms)
-        candidates.push(CandidateRank {
-            entry_idx: idx,
-            score: total,
-            kind_prio: entry.kind.priority(),
-            match_positions,
-        })
-    }
-
-    materialize_top_hits(entries, move candidates, move calc_hit, limit)
+    let scratch = SearchScratch.new()
+    search_with_scratch(catalog, query, now_ms, limit, mut scratch)
 }

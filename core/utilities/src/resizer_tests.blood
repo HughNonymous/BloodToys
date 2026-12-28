@@ -108,6 +108,43 @@ test "resizer Lanczos3 round-trip PNG, JPEG, and WebP encode-resize-decode" {
     assert dec_webp.w == 40u32
     assert dec_webp.h == 20u32
 
+    // 4b. Same-dimension pass-through (`shrink_only` / identical target) preserves exact pixels.
+    let same_out = resize_encoded_bytes(
+        src_png.view_of(),
+        ResizeJobOptions {
+            preset: ResizePreset.Custom { w: 64u32, h: 32u32 },
+            mode: ResizeMode.Fit,
+            format: OutputFormat.Png,
+            shrink_only: true,
+        },
+    )?
+    let dec_same = image.decode(same_out.view_of(), image.Caps {})?
+    assert dec_same.w == 64u32
+    assert dec_same.h == 32u32
+    assert dec_same.pixels == src_img.pixels
+
+    // 4c. Fill mode with cover == source (`64x32` into `32x32` -> cover `64x32`, center crop x=16..48)
+    // skips resize and row-copies exact center pixels.
+    let crop_only_out = resize_encoded_bytes(
+        src_png.view_of(),
+        ResizeJobOptions {
+            preset: ResizePreset.Custom { w: 32u32, h: 32u32 },
+            mode: ResizeMode.Fill,
+            format: OutputFormat.Png,
+            shrink_only: true,
+        },
+    )?
+    let dec_crop = image.decode(crop_only_out.view_of(), image.Caps {})?
+    assert dec_crop.w == 32u32
+    assert dec_crop.h == 32u32
+    for row in 0u64..32u64 {
+        let src_row_off = row * 64u64 * 4u64 + 16u64 * 4u64
+        let dst_row_off = row * 32u64 * 4u64
+        for b in 0u64..(32u64 * 4u64) {
+            assert dec_crop.pixels[dst_row_off + b] == src_img.pixels[src_row_off + b]
+        }
+    }
+
     // 5. Invalid custom dimensions fail with InvalidDimensions.
     let bad_dims = try {
         let _ = resize_encoded_bytes(

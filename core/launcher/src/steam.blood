@@ -11,14 +11,30 @@ pub struct SteamGameMeta {
     pub is_tool: bool = false,
 }
 
+/// Zero-copy string token: `Slice` references raw `text[lo..hi]` without heap allocation;
+/// `Owned` is used only when a quoted string contained backslash escapes.
+priv enum KvStr {
+    Slice { lo: u64, hi: u64 },
+    Owned(str),
+}
+
 priv enum KvToken {
     LBrace,
     RBrace,
-    Str(str),
+    Str(KvStr),
 }
 
 priv enum KvStep {
     Token(KvToken),
+    Eof,
+    Malformed,
+}
+
+@derive(Copy, Eq)
+priv enum KvSkipTok {
+    LBrace,
+    RBrace,
+    Str,
     Eof,
     Malformed,
 }
@@ -39,31 +55,46 @@ priv fn is_kv_space(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
-priv fn kv_skip_ws_and_comments(text: str, mut pos: u64) {
-    let n = text.len()
+priv fn kv_skip_ws_and_comments(bytes: [u8], mut pos: u64) {
+    let n = bytes.len()
     while pos < n {
-        let b = text.byte(pos)
+        let b = bytes[pos]
         if is_kv_space(b) {
             pos += 1u64
-        } else if b == '/' && pos + 1u64 < n && text.byte(pos + 1u64) == '/' {
+        } else if b == '/' && pos + 1u64 < n && bytes[pos + 1u64] == '/' {
             pos += 2u64
-            while pos < n && text.byte(pos) != '\n' {
-                pos += 1u64
-            }
+            let nl = std.bytes.find_byte(bytes, pos, n, '\n')
+            pos = nl
         } else {
             break
         }
     }
 }
 
-priv fn kv_read_quoted(text: str, mut pos: u64) -> Option<str> {
-    let n = text.len()
-    // Caller already verified `text.byte(pos) == '"'`.
+/// Reads a quoted VDF/ACF token, returning a zero-copy `KvStr.Slice` whenever no `\` escape
+/// appears inside the quotes (99.9% of tokens), and unescaping only on the slow path.
+priv fn kv_read_quoted(bytes: [u8], mut pos: u64) -> Option<KvStr> {
+    let n = bytes.len()
+    // Caller already verified `bytes[pos] == '"'`.
     pos += 1u64
-    let out = std.bytes.Bytes.new()
+    let start = pos
+    let .Some(rel) = std.bytes.find_any2(bytes[start..n], '"', '\\') else {
+        return .None
+    }
+    let hit = start + rel
+    if bytes[hit] == '"' {
+        pos = hit + 1u64
+        return .Some(.Slice { lo: start, hi: hit })
+    }
+    // Slow path: at least one backslash escape exists.
+    let out = std.bytes.Bytes.with_capacity((hit - start) + 32u64)
+    if hit > start {
+        out.push_bytes(bytes[start..hit])
+    }
+    pos = hit
     let closed = false
     while pos < n {
-        let b = text.byte(pos)
+        let b = bytes[pos]
         if b == '"' {
             pos += 1u64
             closed = true
@@ -74,7 +105,7 @@ priv fn kv_read_quoted(text: str, mut pos: u64) -> Option<str> {
                 return .None
             }
             pos += 1u64
-            let esc = text.byte(pos)
+            let esc = bytes[pos]
             pos += 1u64
             match esc {
                 '\\' => out.push_byte('\\'),
@@ -88,39 +119,47 @@ priv fn kv_read_quoted(text: str, mut pos: u64) -> Option<str> {
                 }
             }
         } else {
-            out.push_byte(b)
-            pos += 1u64
+            let chunk_start = pos
+            match std.bytes.find_any2(bytes[chunk_start..n], '"', '\\') {
+                .Some(r2) => {
+                    let end = chunk_start + r2
+                    if end > chunk_start {
+                        out.push_bytes(bytes[chunk_start..end])
+                    }
+                    pos = end
+                }
+                .None => return .None,
+            }
         }
     }
     if !closed {
         return .None
     }
-    .Some(std.text.from_utf8_lossy(out.view_of()))
+    .Some(.Owned(std.text.from_utf8_lossy(out.view_of())))
 }
 
-priv fn kv_read_bare(text: str, mut pos: u64) -> str {
-    let n = text.len()
+priv fn kv_read_bare(bytes: [u8], mut pos: u64) -> KvStr {
+    let n = bytes.len()
     let start = pos
     while pos < n {
-        let b = text.byte(pos)
+        let b = bytes[pos]
         if is_kv_space(b) || b == '{' || b == '}' || b == '"' {
             break
         }
-        if b == '/' && pos + 1u64 < n && text.byte(pos + 1u64) == '/' {
+        if b == '/' && pos + 1u64 < n && bytes[pos + 1u64] == '/' {
             break
         }
         pos += 1u64
     }
-    let slice: view str = text[start..pos]
-    slice.to_owned()
+    .Slice { lo: start, hi: pos }
 }
 
-priv fn kv_next_token(text: str, mut pos: u64) -> KvStep {
-    kv_skip_ws_and_comments(text, mut pos)
-    if pos >= text.len() {
+priv fn kv_next_token(bytes: [u8], mut pos: u64) -> KvStep {
+    kv_skip_ws_and_comments(bytes, mut pos)
+    if pos >= bytes.len() {
         return .Eof
     }
-    let b = text.byte(pos)
+    let b = bytes[pos]
     if b == '{' {
         pos += 1u64
         return .Token(.LBrace)
@@ -130,12 +169,149 @@ priv fn kv_next_token(text: str, mut pos: u64) -> KvStep {
         return .Token(.RBrace)
     }
     if b == '"' {
-        return match kv_read_quoted(text, mut pos) {
+        return match kv_read_quoted(bytes, mut pos) {
             .Some(s) => .Token(.Str(move s)),
             .None => .Malformed,
         }
     }
-    .Token(.Str(kv_read_bare(text, mut pos)))
+    .Token(.Str(kv_read_bare(bytes, mut pos)))
+}
+
+/// Zero-allocation tokenizer step used inside ignored nested VDF/ACF blocks.
+priv fn kv_skip_next(bytes: [u8], mut pos: u64) -> KvSkipTok {
+    kv_skip_ws_and_comments(bytes, mut pos)
+    let n = bytes.len()
+    if pos >= n {
+        return .Eof
+    }
+    let b = bytes[pos]
+    if b == '{' {
+        pos += 1u64
+        return .LBrace
+    }
+    if b == '}' {
+        pos += 1u64
+        return .RBrace
+    }
+    if b == '"' {
+        pos += 1u64
+        while pos < n {
+            let .Some(rel) = std.bytes.find_any2(bytes[pos..n], '"', '\\') else {
+                return .Malformed
+            }
+            let hit = pos + rel
+            if bytes[hit] == '"' {
+                pos = hit + 1u64
+                return .Str
+            }
+            // Skip escaped byte; trailing backslash at EOF is malformed.
+            if hit + 1u64 >= n {
+                return .Malformed
+            }
+            pos = hit + 2u64
+        }
+        return .Malformed
+    }
+    while pos < n {
+        let c = bytes[pos]
+        if is_kv_space(c) || c == '{' || c == '}' || c == '"' {
+            break
+        }
+        if c == '/' && pos + 1u64 < n && bytes[pos + 1u64] == '/' {
+            break
+        }
+        pos += 1u64
+    }
+    .Str
+}
+
+/// Skips an already-opened `{ ... }` VDF/ACF block with zero heap allocations while strictly
+/// enforcing quote termination, valid escapes, brace balance, and no dangling keys before `}`.
+priv fn kv_skip_block(bytes: [u8], mut pos: u64) -> bool {
+    let depth: u64 = 1u64
+    let has_pending_key = false
+    while depth > 0u64 {
+        match kv_skip_next(bytes, mut pos) {
+            .LBrace => {
+                has_pending_key = false
+                depth += 1u64
+            }
+            .RBrace => {
+                if has_pending_key {
+                    return false
+                }
+                depth -= 1u64
+            }
+            .Str => {
+                has_pending_key = !has_pending_key
+            }
+            .Eof | .Malformed => return false,
+        }
+    }
+    true
+}
+
+priv fn kv_str_eq_ci(bytes: [u8], s: KvStr, lit: str) -> bool {
+    match s {
+        .Slice { lo, hi } => std.bytes.eq_ignore_ascii_case(bytes, lo, hi, lit),
+        .Owned(owned) => std.text.eq_ignore_ascii_case(owned, lit),
+    }
+}
+
+priv fn kv_str_is_ascii_digits(bytes: [u8], s: KvStr) -> bool {
+    match s {
+        .Slice { lo, hi } => {
+            if lo >= hi { return false }
+            for i in lo..hi {
+                if !std.text.is_ascii_digit(bytes[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        .Owned(owned) => is_ascii_digits(owned),
+    }
+}
+
+priv fn kv_str_looks_like_library_path(bytes: [u8], s: KvStr) -> bool {
+    match s {
+        .Slice { lo, hi } => {
+            if lo >= hi { return false }
+            if bytes[lo] == '/' { return true }
+            if lo + 1u64 < hi && bytes[lo] == '\\' && bytes[lo + 1u64] == '\\' {
+                return true
+            }
+            let i = lo
+            while i + 1u64 < hi {
+                if bytes[i] == ':' && (bytes[i + 1u64] == '\\' || bytes[i + 1u64] == '/') {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        .Owned(owned) => looks_like_library_path(owned),
+    }
+}
+
+priv fn kv_str_to_owned(text: str, move s: KvStr) -> str {
+    match move s {
+        .Slice { lo, hi } => {
+            let v: view str = text[lo..hi]
+            v.to_owned()
+        }
+        .Owned(owned) => owned,
+    }
+}
+
+priv fn kv_str_trim_to_owned(text: str, move s: KvStr) -> str {
+    match move s {
+        .Slice { lo, hi } => {
+            let v: view str = text[lo..hi]
+            v.trim()
+        }
+        .Owned(owned) => owned.trim(),
+    }
 }
 
 /// Normalizes a Windows Steam path: converts `/` to `\`, collapses redundant internal `\\`
@@ -216,45 +392,66 @@ priv fn vec_contains_path_ci(paths: [str], candidate: str) -> bool {
 /// under `"libraryfolders"` / `"LibraryFolders"` (and legacy numeric-key entries directly under
 /// `"libraryfolders"`), ignoring unrelated nested blocks such as `"apps"`.
 pub fn parse_library_folders_vdf(text: str) -> Vec<str> {
+    let bytes: [u8] = text
     let pos: u64 = kv_start_pos(text)
     let paths: Vec<str> = []
-    let block_stack: Vec<str> = []
-    let pending_key: Option<str> = .None
+    // Active depth within `"libraryfolders"`:
+    // 0 = top level, 1 = inside `"libraryfolders"`, 2 = inside a numbered library entry `"0"`.
+    let depth: u8 = 0u8
+    let pending_key: Option<KvStr> = .None
     loop {
-        let tok = match kv_next_token(text, mut pos) {
+        let tok = match kv_next_token(bytes, mut pos) {
             .Token(t) => t,
             .Eof => break,
             .Malformed => return [],
         }
         match move tok {
             .LBrace => {
-                let block_name = match move pending_key {
-                    .Some(k) => k,
-                    .None => "",
+                let key_opt = std.mem.replace(mut pending_key, .None)
+                if depth == 0u8 {
+                    let is_lib = if key_opt is .Some(k) {
+                        kv_str_eq_ci(bytes, k, "libraryfolders")
+                    } else {
+                        false
+                    }
+                    if is_lib {
+                        depth = 1u8
+                    } else if !kv_skip_block(bytes, mut pos) {
+                        return []
+                    }
+                } else if depth == 1u8 {
+                    let is_num = if key_opt is .Some(k) {
+                        kv_str_is_ascii_digits(bytes, k)
+                    } else {
+                        false
+                    }
+                    if is_num {
+                        depth = 2u8
+                    } else if !kv_skip_block(bytes, mut pos) {
+                        return []
+                    }
+                } else {
+                    // Depth >= 2 (e.g. `"apps"` block): skip completely with zero allocations.
+                    if !kv_skip_block(bytes, mut pos) {
+                        return []
+                    }
                 }
-                pending_key = .None
-                block_stack.push(move block_name)
             }
             .RBrace => {
-                if pending_key.is_some() || block_stack.is_empty() {
+                if pending_key.is_some() || depth == 0u8 {
                     return []
                 }
-                block_stack.truncate(block_stack.len() - 1u64)
+                depth -= 1u8
             }
             .Str(val) => {
                 if pending_key is .Some(key) {
-                    let in_lib_root = !block_stack.is_empty()
-                        && std.text.eq_ignore_ascii_case(block_stack[0u64], "libraryfolders")
-                    let is_modern_entry = in_lib_root
-                        && block_stack.len() == 2u64
-                        && is_ascii_digits(block_stack[1u64])
-                        && std.text.eq_ignore_ascii_case(key, "path")
-                    let is_legacy_entry = in_lib_root
-                        && block_stack.len() == 1u64
-                        && is_ascii_digits(key)
-                        && looks_like_library_path(val)
+                    let is_modern_entry = depth == 2u8 && kv_str_eq_ci(bytes, key, "path")
+                    let is_legacy_entry = depth == 1u8
+                        && kv_str_is_ascii_digits(bytes, key)
+                        && kv_str_looks_like_library_path(bytes, val)
                     if is_modern_entry || is_legacy_entry {
-                        let norm = normalize_steam_path(val)
+                        let raw_path = kv_str_to_owned(text, move val)
+                        let norm = normalize_steam_path(raw_path)
                         if !norm.is_empty() && !vec_contains_path_ci(paths.view_of(), norm) {
                             paths.push(move norm)
                         }
@@ -266,7 +463,7 @@ pub fn parse_library_folders_vdf(text: str) -> Vec<str> {
             }
         }
     }
-    if pending_key.is_some() || !block_stack.is_empty() {
+    if pending_key.is_some() || depth != 0u8 {
         return []
     }
     paths
@@ -308,9 +505,9 @@ pub fn is_steam_runtime_tool(appid: u64, name: str) -> bool {
 /// or `UserConfig`. Tags Proton/runtime/redistributable packages via `SteamGameMeta.is_tool`.
 /// Returns `.None` if the root block is not `"AppState"` or if `appid` or `name` is missing/invalid.
 pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
+    let bytes: [u8] = text
     let pos: u64 = kv_start_pos(text)
-    let block_stack: Vec<str> = []
-    let pending_key: Option<str> = .None
+    let pending_key: Option<KvStr> = .None
     let in_root_app_state = false
     let finished_app_state = false
     let appid: u64 = 0u64
@@ -321,42 +518,49 @@ pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
     let size_on_disk: u64 = 0u64
 
     loop {
-        let tok = match kv_next_token(text, mut pos) {
+        let tok = match kv_next_token(bytes, mut pos) {
             .Token(t) => t,
             .Eof => break,
             .Malformed => return .None,
         }
         match move tok {
             .LBrace => {
-                let block_name = match move pending_key {
-                    .Some(k) => k,
-                    .None => "",
-                }
-                pending_key = .None
-                if block_stack.is_empty() && !finished_app_state {
-                    if !std.text.eq_ignore_ascii_case(block_name, "AppState") {
+                let key_opt = std.mem.replace(mut pending_key, .None)
+                if !in_root_app_state {
+                    if !finished_app_state {
+                        let is_root = if key_opt is .Some(k) {
+                            kv_str_eq_ci(bytes, k, "AppState")
+                        } else {
+                            false
+                        }
+                        if !is_root {
+                            return .None
+                        }
+                        in_root_app_state = true
+                    } else if !kv_skip_block(bytes, mut pos) {
                         return .None
                     }
-                    in_root_app_state = true
+                } else {
+                    // Nested section inside `"AppState"` (depth >= 2): skip with zero allocations.
+                    if !kv_skip_block(bytes, mut pos) {
+                        return .None
+                    }
                 }
-                block_stack.push(move block_name)
             }
             .RBrace => {
-                if pending_key.is_some() || block_stack.is_empty() {
+                if pending_key.is_some() || !in_root_app_state {
                     return .None
                 }
-                block_stack.truncate(block_stack.len() - 1u64)
-                if block_stack.is_empty() && in_root_app_state {
-                    in_root_app_state = false
-                    finished_app_state = true
-                }
+                in_root_app_state = false
+                finished_app_state = true
             }
             .Str(val) => {
                 if pending_key is .Some(key) {
-                    if in_root_app_state && block_stack.len() == 1u64 {
-                        if std.text.eq_ignore_ascii_case(key, "appid") {
+                    if in_root_app_state {
+                        if kv_str_eq_ci(bytes, key, "appid") {
+                            let trimmed = kv_str_trim_to_owned(text, move val)
                             let parsed: Option<u64> = try {
-                                .Some(std.num.parse_u64(val.trim())?)
+                                .Some(std.num.parse_u64(trimmed)?)
                             } catch {
                                 std.Malformed { .. } | std.Overflow { .. } => .None
                             }
@@ -368,15 +572,16 @@ pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
                                 has_appid = false
                                 invalid_appid = true
                             }
-                        } else if std.text.eq_ignore_ascii_case(key, "name") {
-                            name = val.trim()
-                        } else if std.text.eq_ignore_ascii_case(key, "installdir") {
-                            installdir = val.trim()
-                        } else if std.text.eq_ignore_ascii_case(key, "sizeondisk")
-                            || std.text.eq_ignore_ascii_case(key, "size_on_disk")
+                        } else if kv_str_eq_ci(bytes, key, "name") {
+                            name = kv_str_trim_to_owned(text, move val)
+                        } else if kv_str_eq_ci(bytes, key, "installdir") {
+                            installdir = kv_str_trim_to_owned(text, move val)
+                        } else if kv_str_eq_ci(bytes, key, "sizeondisk")
+                            || kv_str_eq_ci(bytes, key, "size_on_disk")
                         {
+                            let trimmed = kv_str_trim_to_owned(text, move val)
                             let parsed: Option<u64> = try {
-                                .Some(std.num.parse_u64(val.trim())?)
+                                .Some(std.num.parse_u64(trimmed)?)
                             } catch {
                                 std.Malformed { .. } | std.Overflow { .. } => .None
                             }
@@ -395,7 +600,7 @@ pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
 
     if !finished_app_state
         || pending_key.is_some()
-        || !block_stack.is_empty()
+        || in_root_app_state
         || invalid_appid
         || !has_appid
         || name.is_empty()

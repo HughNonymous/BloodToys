@@ -270,4 +270,33 @@ test "parse_app_manifest_acf and parse_library_folders_vdf reject dangling keys 
         "\"libraryfolders\" { \"0\" { \"path\" \"C:\\\\Steam\" } } \"orphan_key\"",
     ).is_empty()
     assert parse_library_folders_vdf("\"orphan_key\"").is_empty()
+
+    // Escaped quotes inside skipped nested blocks parse cleanly, while malformed/dangling nested blocks fail.
+    let vdf_escaped_apps = r#"
+    "libraryfolders"
+    {
+        "0"
+        {
+            "path" "C:\\Steam"
+            "apps"
+            {
+                "620" "val \"with\" \\ escapes"
+                "nested"
+                {
+                    "k" "v"
+                }
+            }
+        }
+    }
+    "#
+    let ok_paths = parse_library_folders_vdf(vdf_escaped_apps)
+    assert ok_paths.len() == 1u64
+    assert ok_paths[0u64] == "C:\\Steam"
+
+    assert parse_library_folders_vdf(
+        "\"libraryfolders\" { \"0\" { \"path\" \"C:\\\\Steam\" \"apps\" { \"dangling\" } } }",
+    ).is_empty()
+    assert parse_library_folders_vdf(
+        "\"libraryfolders\" { \"0\" { \"path\" \"C:\\\\Steam\" \"apps\" { \"620\" \"unterminated } } }",
+    ).is_empty()
 }

@@ -759,3 +759,81 @@ test "verify property: PowerRename approved steps and partial rollbacks never co
         true
     }
 }
+
+test "rename stress: 2,000-file blocked shift chain and 2,000-file valid shift chain run in O(N)" {
+    let n: u64 = 2000u64
+    let items: Vec<RenameItemInput> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        items.push(RenameItemInput {
+            dir: "C:\\StressChain",
+            original_name: "file_${i}.txt",
+        })
+    }
+
+    // Shift every `file_i.txt` -> `file_(i+1).txt` (ascending chain: 0->1->2->...->2000).
+    let shift_opts = RenameOptions {
+        search: r#"^file_[0-9]+$"#,
+        replace: r#"file_${}"#,
+        use_regex: true,
+        case_sensitive: false,
+        match_all: false,
+        scope: RenameScope.NameOnly,
+        enumerate_items: true,
+    }
+
+    // 1. Blocked 2,000-file shift chain: unselected `file_2000.txt` blocks `file_1999 -> file_2000`,
+    // cascading backward all 2,000 steps to `file_0 -> file_1`.
+    let blocker = [RenameItemInput { dir: "C:\\StressChain", original_name: "file_2000.txt" }]
+    let blocked_plan = plan_batch_with_existing(items.view_of(), blocker, shift_opts)
+    assert blocked_plan.has_errors()
+    assert blocked_plan.ready_count == 0u64
+    assert blocked_plan.error_count == n
+    assert blocked_plan.ordered_steps.is_empty()
+    assert blocked_plan.undo_steps.is_empty()
+    assert blocked_plan.previews[0u64].status == RenameStatus.Collision(
+        "collides with existing file: file_1.txt",
+    )
+    assert blocked_plan.previews[n - 1u64].status == RenameStatus.Collision(
+        "collides with existing file: file_2000.txt",
+    )
+    for p in blocked_plan.previews {
+        assert p.status is RenameStatus.Collision(_)
+    }
+
+    // 2. Valid 2,000-file ascending shift chain: O(N) tail walk drains from tail `file_1999` down to `file_0`.
+    let valid_plan = plan_batch(items.view_of(), shift_opts)
+    assert !valid_plan.has_errors()
+    assert valid_plan.ready_count == n
+    assert valid_plan.error_count == 0u64
+    assert valid_plan.ordered_steps.len() == n
+    assert valid_plan.undo_steps.len() == n
+    assert valid_plan.ordered_steps[0u64].from_name == "file_1999.txt"
+    assert valid_plan.ordered_steps[0u64].to_name == "file_2000.txt"
+    assert valid_plan.ordered_steps[n - 1u64].from_name == "file_0.txt"
+    assert valid_plan.ordered_steps[n - 1u64].to_name == "file_1.txt"
+    for s in valid_plan.ordered_steps {
+        assert !s.is_staging
+    }
+
+    let .Some(after_fwd) = simulate_ntfs_steps(items.view_of(), valid_plan.ordered_steps.view_of()) else {
+        assert false
+        return
+    }
+    assert after_fwd.len() == n
+    assert after_fwd.lookup("c:\\stresschain\nfile_1.txt") == .Some(("file_1.txt", 0u64))
+    assert after_fwd.lookup("c:\\stresschain\nfile_2000.txt") == .Some(("file_2000.txt", n - 1u64))
+
+    // 3. Collision message precedence: duplicate target message wins over existing-file collision.
+    let prec_items = [
+        RenameItemInput { dir: "C:\\Prec", original_name: "a.txt" },
+        RenameItemInput { dir: "C:\\Prec", original_name: "b.txt" },
+    ]
+    let prec_existing = [RenameItemInput { dir: "C:\\Prec", original_name: "dup.txt" }]
+    let prec_plan = plan_batch_with_existing(
+        prec_items,
+        prec_existing,
+        RenameOptions { search: "^[ab]$", replace: "dup", use_regex: true, scope: RenameScope.NameOnly },
+    )
+    assert prec_plan.previews[0u64].status == RenameStatus.Collision("duplicate target filename: dup.txt")
+    assert prec_plan.previews[1u64].status == RenameStatus.Collision("duplicate target filename: dup.txt")
+}

@@ -191,9 +191,7 @@ priv fn center_crop_rgba(move src: image.Image, out_w: u32, out_h: u32) -> image
 
     for row in 0u64..crop_h.to_u64() {
         let row_start = (off_y + row) * src_stride + off_x * 4u64
-        for col_byte in 0u64..dst_stride {
-            out_pixels.push(src_view[row_start + col_byte])
-        }
+        out_pixels.push_bytes(src_view[row_start..row_start + dst_stride])
     }
     image.Image { w: crop_w, h: crop_h, pixels: move out_pixels }
 }
@@ -252,31 +250,43 @@ pub fn resize_encoded_bytes(src_bytes: [u8], opts: ResizeJobOptions) -> Vec<u8> 
     let final_img = match opts.mode {
         ResizeMode.Fill => {
             let (cover_w, cover_h) = compute_cover_dims(decoded.w, decoded.h, out_w, out_h)
-            let scaled = try {
-                image.resize_with_cap(decoded, cover_w, cover_h, opts.max_pixels)?
-            } catch {
-                image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
-                image.Error.Malformed => fail ResizeError.ResizeFailed("malformed raster buffer"),
-                image.Error.Unsupported => fail ResizeError.ResizeFailed("unsupported resize dimensions"),
+            if decoded.w == cover_w && decoded.h == cover_h {
+                center_crop_rgba(move decoded, out_w, out_h)
+            } else {
+                let scaled = try {
+                    image.resize_with_cap(decoded, cover_w, cover_h, opts.max_pixels)?
+                } catch {
+                    image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
+                    image.Error.Malformed => fail ResizeError.ResizeFailed("malformed raster buffer"),
+                    image.Error.Unsupported => fail ResizeError.ResizeFailed("unsupported resize dimensions"),
+                }
+                center_crop_rgba(move scaled, out_w, out_h)
             }
-            center_crop_rgba(move scaled, out_w, out_h)
         },
         ResizeMode.Fit => {
-            try {
-                image.resize_with_cap(decoded, out_w, out_h, opts.max_pixels)?
-            } catch {
-                image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
-                image.Error.Malformed => fail ResizeError.ResizeFailed("malformed raster buffer"),
-                image.Error.Unsupported => fail ResizeError.ResizeFailed("unsupported resize dimensions"),
+            if decoded.w == out_w && decoded.h == out_h {
+                move decoded
+            } else {
+                try {
+                    image.resize_with_cap(decoded, out_w, out_h, opts.max_pixels)?
+                } catch {
+                    image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
+                    image.Error.Malformed => fail ResizeError.ResizeFailed("malformed raster buffer"),
+                    image.Error.Unsupported => fail ResizeError.ResizeFailed("unsupported resize dimensions"),
+                }
             }
         },
         ResizeMode.Stretch => {
-            try {
-                image.resize_with_cap(decoded, out_w, out_h, opts.max_pixels)?
-            } catch {
-                image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
-                image.Error.Malformed => fail ResizeError.ResizeFailed("malformed raster buffer"),
-                image.Error.Unsupported => fail ResizeError.ResizeFailed("unsupported resize dimensions"),
+            if decoded.w == out_w && decoded.h == out_h {
+                move decoded
+            } else {
+                try {
+                    image.resize_with_cap(decoded, out_w, out_h, opts.max_pixels)?
+                } catch {
+                    image.Error.PixelLimit { w, h } => fail ResizeError.PixelLimit { w, h },
+                    image.Error.Malformed => fail ResizeError.ResizeFailed("malformed raster buffer"),
+                    image.Error.Unsupported => fail ResizeError.ResizeFailed("unsupported resize dimensions"),
+                }
             }
         },
     }

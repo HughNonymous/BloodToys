@@ -346,3 +346,306 @@ test "search ranks lightweight candidates and materializes exact top-K hits" {
     assert calc_top[0u64].kind == .Calculator
     assert calc_top[0u64].title == "4"
 }
+
+/// Unindexed brute-force reference search implementation matching the original ranking specification.
+priv fn brute_force_search_ref(
+    catalog: LauncherCatalog,
+    query: str,
+    now_ms: u64,
+    limit: u64,
+) -> Vec<SearchHit> {
+    if limit == 0u64 {
+        return []
+    }
+    let parsed = parse_query(query)
+    if parsed.scope is .CalculatorOnly {
+        if eval_calc(parsed.term) is .Some(calc) {
+            return [make_calc_hit(move calc)]
+        }
+        return []
+    }
+
+    let entries = catalog.entries_view()
+    let hits: Vec<SearchHit> = []
+
+    if parsed.term.is_empty() {
+        for entry in entries {
+            let allowed = match parsed.scope {
+                .All => true,
+                .CalculatorOnly => false,
+                .ActionsOnly => entry.kind == .Action,
+                .WindowsOnly => entry.kind == .Window,
+                .SteamGamesOnly => entry.kind == .SteamGame,
+                .FilesOnly => entry.kind == .FileFolder,
+            }
+            if !allowed {
+                continue
+            }
+            let include = match parsed.scope {
+                .All => entry.use_count > 0u32 || entry.kind == .Action,
+                _ => true,
+            }
+            if !include {
+                continue
+            }
+            let fbonus = frecency_bonus(entry.use_count, entry.last_used_ms, now_ms)
+            let score: i64 = if parsed.scope is .All {
+                if entry.use_count > 0u32 { 1000i64 + fbonus } else { 500i64 }
+            } else {
+                fbonus
+            }
+            hits.push(SearchHit {
+                entry_id: entry.id.clone(),
+                title: entry.title.clone(),
+                subtitle: entry.subtitle.clone(),
+                kind: entry.kind,
+                target: entry.target.clone(),
+                score,
+                match_positions: [],
+            })
+        }
+        hits.sort_by { a, b => compare_hits(a, b) }
+        if hits.len() > limit {
+            hits.truncate(limit)
+        }
+        return hits
+    }
+
+    if parsed.scope is .All {
+        if try_auto_calc(parsed.term) is .Some(calc) {
+            hits.push(make_calc_hit(move calc))
+        }
+    }
+
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let fold = fuzzy.fold_of(.Smart, parsed.term)
+    let raw_positions: Vec<u64> = []
+
+    for entry in entries {
+        let allowed = match parsed.scope {
+            .All => true,
+            .CalculatorOnly => false,
+            .ActionsOnly => entry.kind == .Action,
+            .WindowsOnly => entry.kind == .Window,
+            .SteamGamesOnly => entry.kind == .SteamGame,
+            .FilesOnly => entry.kind == .FileFolder,
+        }
+        if !allowed {
+            continue
+        }
+        raw_positions.clear()
+        let title_opt = matcher.match_indices_folded_into(
+            parsed.term,
+            entry.title,
+            fold,
+            mut raw_positions,
+        )
+        let sub_opt = matcher.score_only_folded(parsed.term, entry.subtitle, fold)
+        let kw_opt = matcher.score_only_folded(parsed.term, entry.keywords, fold)
+        if title_opt.is_none() && sub_opt.is_none() && kw_opt.is_none() {
+            continue
+        }
+
+        let match_positions: Vec<u64> = []
+        let text_score: i64 = 0i64
+        if title_opt is .Some(ts) {
+            match_positions = filter_title_positions(entry.title, raw_positions.view_of())
+            let weighted = clamp_fuzzy_score(ts) * 3i64
+            let bonus: i64 = 0i64
+            if std.text.eq_fold(entry.title, parsed.term) {
+                bonus += 400i64
+            } else if starts_with_fold(entry.title, parsed.term) {
+                bonus += 180i64
+            } else if match_positions.len() > 0u64 && match_positions[0u64] == 0u64 {
+                bonus += 40i64
+            }
+            let sub_boost: i64 = if sub_opt is .Some(ss) && ss > 0i64 {
+                clamp_fuzzy_score(ss) / 4i64
+            } else {
+                0i64
+            }
+            let kw_boost: i64 = if kw_opt is .Some(ks) && ks > 0i64 {
+                clamp_fuzzy_score(ks) / 4i64
+            } else {
+                0i64
+            }
+            text_score = weighted + bonus + sub_boost + kw_boost
+        } else {
+            let has_best = false
+            let best: i64 = 0i64
+            if sub_opt is .Some(ss) {
+                best = clamp_fuzzy_score(ss)
+                has_best = true
+            }
+            if kw_opt is .Some(ks) {
+                let kw_s = clamp_fuzzy_score(ks) + 20i64
+                if !has_best || kw_s > best {
+                    best = kw_s
+                }
+            }
+            text_score = best
+        }
+
+        let total = text_score + frecency_bonus(entry.use_count, entry.last_used_ms, now_ms)
+        hits.push(SearchHit {
+            entry_id: entry.id.clone(),
+            title: entry.title.clone(),
+            subtitle: entry.subtitle.clone(),
+            kind: entry.kind,
+            target: entry.target.clone(),
+            score: total,
+            match_positions,
+        })
+    }
+
+    hits.sort_by { a, b => compare_hits(a, b) }
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}
+
+test "fast SoA bitmask and top-K heap search matches brute-force exactly across Unicode, ASCII, scoped, and tied entries" {
+    let cat = build_sample_catalog()
+    // Add Unicode case-fold traps (Kelvin U+212A, Long S U+017F, CJK, German sharp-s),
+    // first-char-not-optimal traps (`c___code` vs `c_o_d_e`), and tied entries across kinds.
+    cat.upsert(LauncherEntry {
+        id: "app:kelvin",
+        title: "Kelvin Converter",
+        subtitle: "Temperature • SI units",
+        keywords: "temp unit",
+        kind: .App,
+        target: .OpenPath("kelvin.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:longs",
+        title: "ſtrong Signal",
+        subtitle: "Unicode long-s fold",
+        keywords: "radio",
+        kind: .App,
+        target: .OpenPath("signal.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "file:jp",
+        title: "日本語ドキュメント",
+        subtitle: "C:\\Docs\\JP",
+        keywords: "notes",
+        kind: .FileFolder,
+        target: .OpenPath("C:\\Docs\\JP"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:trap-later",
+        title: "c___code",
+        subtitle: "First char matches but contiguous tail wins",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("trap1.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:trap-zero",
+        title: "c_o_d_e",
+        subtitle: "First char matches at position 0",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("trap2.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "web:tie",
+        title: "Sync",
+        subtitle: "",
+        keywords: "",
+        kind: .WebUrl,
+        target: .OpenPath("https://sync.example"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:tie-b",
+        title: "Sync",
+        subtitle: "",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("sync-b.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "app:tie-a",
+        title: "Sync",
+        subtitle: "",
+        keywords: "",
+        kind: .App,
+        target: .OpenPath("sync-a.exe"),
+    })
+    cat.upsert(LauncherEntry {
+        id: "win:tie",
+        title: "Sync",
+        subtitle: "Window • Sync.exe",
+        keywords: "",
+        kind: .Window,
+        target: .FocusWindow { hwnd: 55u64 },
+    })
+
+    // Exercise catalog mutations (`record_launch`, `replace_kind`, `remove_by_id`, kind-changing `upsert`)
+    // to verify SoA arrays, `by_kind`, and `used_or_action` stay 100% synchronized.
+    let now: u64 = 50_000_000u64
+    assert cat.record_launch("steam:1245620", now - 2_000u64)
+    assert cat.record_launch("app:kelvin", now - 100_000u64)
+    cat.replace_kind(
+        .Window,
+        [
+            LauncherEntry {
+                id: "win:1001",
+                title: "BloodToys — Editor",
+                subtitle: "Open window • Code.exe",
+                keywords: "window editor",
+                kind: .Window,
+                target: .FocusWindow { hwnd: 1001u64 },
+            },
+            LauncherEntry {
+                id: "win:tie",
+                title: "Sync",
+                subtitle: "Window • Sync.exe",
+                keywords: "",
+                kind: .Window,
+                target: .FocusWindow { hwnd: 55u64 },
+            },
+        ],
+    )
+    assert cat.record_launch("win:tie", now - 500u64)
+
+    let queries: [str; 24] = [
+        "",
+        ">",
+        "> color",
+        "w:",
+        "w: ed",
+        "g:",
+        "g: elden",
+        "f:",
+        "f: café",
+        "code",
+        "CODE",
+        "kelvin",
+        "k",
+        "K",
+        "strong",
+        "s",
+        "ſ",
+        "café",
+        "日本",
+        "•",
+        "sync",
+        "3840 / 1.25",
+        "= 16 px to pt",
+        "zzz_no_match",
+    ]
+    let limits: [u64; 5] = [1u64, 2u64, 4u64, 8u64, 56u64]
+    let scratch = SearchScratch.new()
+
+    for q in queries {
+        for lim in limits {
+            let fast = search_with_scratch(cat, q, now, lim, mut scratch)
+            let direct = search(cat, q, now, lim)
+            let ref_hits = brute_force_search_ref(cat, q, now, lim)
+            assert fast == ref_hits
+            assert direct == ref_hits
+        }
+    }
+}
