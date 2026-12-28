@@ -330,11 +330,7 @@ priv fn draw_zones_overlay(s: ZonesOverlayState, mut v: ui.View<ZonesOverlayMsg>
                 v.end_memo(move g)
             }
         }
-        let hud_stamp = stamp_ui_rect(ui.stamp_mix(stamp_zones_rect(stamp_str(0u64, s.layout_name), s.work_area), s.scale_milli.to_u64()), screen)
-        if v.begin_memo("hud", hud_stamp) is .Some(g) {
-            draw_overlay_hud(s, th, mut v)
-            v.end_memo(move g)
-        }
+        draw_overlay_hud(s, th, mut v)
     }
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
 }
@@ -662,13 +658,28 @@ priv fn stamp_zone_layout(acc: u64, layout: bloodtoys.zones.ZoneLayout) -> u64 {
     }
 }
 
+priv fn emit_gallery_items(s: ZoneEditorState, group_pad: ui.Insets, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let p = th.pal
+    for i in 0u64..s.layouts.len() {
+        if i == s.first_imported {
+            v.row("imported", ui.Box { w: .Fill, h: .Hug, pad: group_pad }) { mut v =>
+                bloodtoys.ui_kit.text_line(mut v, "title", "Imported", bloodtoys.ui_kit.font_caption_strong(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
+                v.describe_heading()
+            }
+        }
+        v.stack_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            let picked = i == s.picked
+            // An edited draft no longer matches its miniature, so no zone is lit there.
+            let lit: Option<u64> = if picked && !s.edited { .Some(s.active_zone) } else { .None }
+            draw_layout_card(s.layouts[i], i, picked, lit, th, mut v)
+        }
+    }
+}
+
 priv fn draw_layout_gallery(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
     let p = th.pal
     let head_pad = ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0)
     let group_pad = ui.Insets { left: bloodtoys.ui_kit.SP_4, top: bloodtoys.ui_kit.SP_12, right: 0.0, bottom: bloodtoys.ui_kit.SP_4 }
-    let gallery_lit: u64 = if !s.edited { s.active_zone + 1u64 } else { 0u64 }
-    let g_stamp = ui.stamp_mix(ui.stamp_mix(ui.stamp_mix(stamp_f32(s.layouts.len(), th.hair), s.picked), gallery_lit), s.first_imported)
-    for layout in s.layouts { g_stamp = stamp_zone_layout(g_stamp, layout) }
     v.col("gallery", ui.Box { w: .Fixed { pt: EDITOR_GALLERY_W }, h: .Fill }) { mut v =>
         v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_48 }, align: .Center, pad: head_pad }) { mut v =>
             bloodtoys.ui_kit.text_line(mut v, "title", "Layouts", bloodtoys.ui_kit.font_body_strong(), bloodtoys.ui_kit.LINE_BODY, p.text_primary)
@@ -676,22 +687,16 @@ priv fn draw_layout_gallery(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut 
         }
         let inset = ui.Insets { left: bloodtoys.ui_kit.SP_12, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: bloodtoys.ui_kit.SP_12 }
         bloodtoys.ui_kit.scroll_view(mut v, "list", inset, bloodtoys.ui_kit.SP_8) { mut v =>
-            if v.begin_memo("gallery_items", g_stamp) is .Some(g) {
-                for i in 0u64..s.layouts.len() {
-                    if i == s.first_imported {
-                        v.row("imported", ui.Box { w: .Fill, h: .Hug, pad: group_pad }) { mut v =>
-                            bloodtoys.ui_kit.text_line(mut v, "title", "Imported", bloodtoys.ui_kit.font_caption_strong(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
-                            v.describe_heading()
-                        }
-                    }
-                    v.stack_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        let picked = i == s.picked
-                        // An edited draft no longer matches its miniature, so no zone is lit there.
-                        let lit: Option<u64> = if picked && !s.edited { .Some(s.active_zone) } else { .None }
-                        draw_layout_card(s.layouts[i], i, picked, lit, th, mut v)
-                    }
+            if s.layouts.len() > 12u64 {
+                let gallery_lit: u64 = if !s.edited { s.active_zone + 1u64 } else { 0u64 }
+                let g_stamp = ui.stamp_mix(ui.stamp_mix(ui.stamp_mix(stamp_f32(s.layouts.len(), th.hair), s.picked), gallery_lit), s.first_imported)
+                for layout in s.layouts { g_stamp = stamp_zone_layout(g_stamp, layout) }
+                if v.begin_memo("gallery_items", g_stamp) is .Some(g) {
+                    emit_gallery_items(s, group_pad, th, mut v)
+                    v.end_memo(move g)
                 }
-                v.end_memo(move g)
+            } else {
+                emit_gallery_items(s, group_pad, th, mut v)
             }
         }
     }

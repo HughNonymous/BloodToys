@@ -349,12 +349,9 @@ fn HubFit.for_width(w: f32) -> HubFit {
     }
 }
 
-/// `n` equal grid columns.
-priv fn equal_columns(n: u64) -> Vec<ui.GridTrack> {
-    let out: Vec<ui.GridTrack> = Vec.with_capacity(n)
-    for _ in 0u64..n { out.push(.Fr { n: 1.0 }) }
-    out
-}
+/// Fixed 2- and 3-column grid tracks avoiding per-frame `Vec` allocation in Overview and Zones.
+priv const HUB_COLS_2: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+priv const HUB_COLS_3: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
 
 // ---------------------------------------------------------------------------
 // Words and numbers
@@ -842,20 +839,37 @@ priv fn draw_overview_zones(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodto
 
 priv fn draw_overview_stats(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
     let conflicts = s.hotkey_conflict_count
+    let styles = bloodtoys.ui_kit.stat_chip_styles(mut v, th)
     v.row("stats", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
-        bloodtoys.ui_kit.metric_stat_chip(mut v, th, "memory", bloodtoys.ui_kit.Stat { label: "Memory", value: "${s.live_ram_mb}", unit: "MB" })
+        bloodtoys.ui_kit.metric_stat_chip_fast(mut v, th, styles, "memory", bloodtoys.ui_kit.Stat { label: "Memory", value: "${s.live_ram_mb}", unit: "MB" })
         if s.refresh_hz > 0u32 {
-            bloodtoys.ui_kit.metric_stat_chip(mut v, th, "refresh", bloodtoys.ui_kit.Stat { label: "Refresh rate", value: "${s.refresh_hz}", unit: "Hz" })
+            bloodtoys.ui_kit.metric_stat_chip_fast(mut v, th, styles, "refresh", bloodtoys.ui_kit.Stat { label: "Refresh rate", value: "${s.refresh_hz}", unit: "Hz" })
         } else {
-            bloodtoys.ui_kit.metric_stat_chip(mut v, th, "refresh", bloodtoys.ui_kit.Stat { label: "Refresh rate", value: "–", unit: "not measured" })
+            bloodtoys.ui_kit.metric_stat_chip_fast(mut v, th, styles, "refresh", bloodtoys.ui_kit.Stat { label: "Refresh rate", value: "–", unit: "not measured" })
         }
-        bloodtoys.ui_kit.metric_stat_chip(mut v, th, "shortcuts", bloodtoys.ui_kit.Stat { label: "Shortcuts", value: "${s.active_hotkey_count}", unit: "active" })
-        bloodtoys.ui_kit.metric_stat_chip(mut v, th, "conflicts", bloodtoys.ui_kit.Stat {
+        bloodtoys.ui_kit.metric_stat_chip_fast(mut v, th, styles, "shortcuts", bloodtoys.ui_kit.Stat { label: "Shortcuts", value: "${s.active_hotkey_count}", unit: "active" })
+        bloodtoys.ui_kit.metric_stat_chip_fast(mut v, th, styles, "conflicts", bloodtoys.ui_kit.Stat {
             label: "Conflicts"
             value: "$conflicts"
             unit: if conflicts > 0u32 { "to fix" } else { "found" }
             tone: if conflicts > 0u32 { .Amber } else { .Neutral }
         })
+    }
+}
+
+priv fn draw_overview_module_cards(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
+    let styles = bloodtoys.ui_kit.module_card_styles(mut v, th)
+    for i in 0u64..HUB_MODULES.len() {
+        let section = HUB_MODULES[i]
+        v.col_ix(i, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            bloodtoys.ui_kit.module_toggle_card_fast(mut v, th, styles, "card", bloodtoys.ui_kit.ModuleCard {
+                title: section.title()
+                icon: section.icon()
+                summary: section.summary()
+                hotkey: section_chord(s, section)
+                enabled: section.enabled(s.config.modules) ?? false
+            }, .ToggleModule(section), .SelectSection(section))
+        }
     }
 }
 
@@ -865,18 +879,13 @@ priv fn draw_overview(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_
     draw_overview_stats(s, mut v, th)
     v.col("modules", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
         bloodtoys.ui_kit.subsection_header(mut v, th, "head", "Modules", "")
-        v.grid("grid", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }, equal_columns(fit.columns)) { mut v =>
-            for i in 0u64..HUB_MODULES.len() {
-                let section = HUB_MODULES[i]
-                v.col_ix(i, ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    bloodtoys.ui_kit.module_toggle_card(mut v, th, "card", bloodtoys.ui_kit.ModuleCard {
-                        title: section.title()
-                        icon: section.icon()
-                        summary: section.summary()
-                        hotkey: section_chord(s, section)
-                        enabled: section.enabled(s.config.modules) ?? false
-                    }, .ToggleModule(section), .SelectSection(section))
-                }
+        if fit.columns == 3u64 {
+            v.grid("grid", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }, HUB_COLS_3) { mut v =>
+                draw_overview_module_cards(s, mut v, th)
+            }
+        } else {
+            v.grid("grid", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }, HUB_COLS_2) { mut v =>
+                draw_overview_module_cards(s, mut v, th)
             }
         }
     }
@@ -1212,10 +1221,20 @@ priv fn draw_zones(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit
     module_group(s, mut v, th)
     v.col("layouts", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
         bloodtoys.ui_kit.subsection_header(mut v, th, "head", "Layouts", "")
-        v.grid("grid", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }, equal_columns(fit.columns)) { mut v =>
-            for i in 0u64..s.zone_presets.len() {
-                v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                    layout_tile(mut v, th, "tile", s.zone_presets[i], i == s.active_layout_idx, .ZonesSelectLayout(i))
+        if fit.columns == 3u64 {
+            v.grid("grid", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }, HUB_COLS_3) { mut v =>
+                for i in 0u64..s.zone_presets.len() {
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        layout_tile(mut v, th, "tile", s.zone_presets[i], i == s.active_layout_idx, .ZonesSelectLayout(i))
+                    }
+                }
+            }
+        } else {
+            v.grid("grid", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }, HUB_COLS_2) { mut v =>
+                for i in 0u64..s.zone_presets.len() {
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        layout_tile(mut v, th, "tile", s.zone_presets[i], i == s.active_layout_idx, .ZonesSelectLayout(i))
+                    }
                 }
             }
         }
@@ -1475,8 +1494,8 @@ priv fn draw_settings(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_
 // Frame
 // ---------------------------------------------------------------------------
 
-priv fn nav_item(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, section: HubSection, compact: bool) {
-    bloodtoys.ui_kit.nav_rail_item(mut v, th, section.key(), bloodtoys.ui_kit.NavRailItem {
+priv fn nav_item(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, styles: bloodtoys.ui_kit.NavRailStyles, section: HubSection, compact: bool) {
+    bloodtoys.ui_kit.nav_rail_item_fast(mut v, th, styles, section.key(), bloodtoys.ui_kit.NavRailItem {
         label: section.title()
         icon: section.icon()
         active: s.active_section == section
@@ -1487,11 +1506,12 @@ priv fn nav_item(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.T
 
 priv fn draw_nav_rail(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, fit: HubFit) {
     let nav_pad = ui.Insets { left: bloodtoys.ui_kit.SP_8, top: bloodtoys.ui_kit.SP_4, right: bloodtoys.ui_kit.SP_8, bottom: bloodtoys.ui_kit.SP_8 }
+    let styles = bloodtoys.ui_kit.nav_rail_styles(mut v, th, fit.compact)
     v.col("nav", ui.Box { w: .Fixed { pt: fit.nav_w }, h: .Fill, gap: 2.0, pad: nav_pad }) { mut v =>
-        nav_item(s, mut v, th, .Overview, fit.compact)
-        for section in HUB_MODULES { nav_item(s, mut v, th, section, fit.compact) }
+        nav_item(s, mut v, th, styles, .Overview, fit.compact)
+        for section in HUB_MODULES { nav_item(s, mut v, th, styles, section, fit.compact) }
         v.spacer("push", .Fill, .Fill)
-        nav_item(s, mut v, th, .Settings, fit.compact)
+        nav_item(s, mut v, th, styles, .Settings, fit.compact)
     }
 }
 
@@ -1586,7 +1606,21 @@ pub fn draw_hub_view(s: HubViewState, mut v: ui.View<HubMsg>) {
                 bloodtoys.ui_kit.bottom_fade(mut v, "fold", th.pal.bg_base)
             }
         }
-        bloodtoys.ui_kit.bottom_hotkey_bar(mut v, th, "footer", footer_hints(s), APP_VERSION_LABEL)
+        let chord = section_chord(s, s.active_section)
+        if chord.len() > 0u64 {
+            let hints: [bloodtoys.ui_kit.HotkeyHint; 3] = [
+                bloodtoys.ui_kit.HotkeyHint { keys: chord, label: s.active_section.shortcut_label() },
+                bloodtoys.ui_kit.HotkeyHint { keys: "Tab", label: "Next" },
+                bloodtoys.ui_kit.HotkeyHint { keys: "Escape", label: s.close_action_label.clone() },
+            ]
+            bloodtoys.ui_kit.bottom_hotkey_bar(mut v, th, "footer", hints, APP_VERSION_LABEL)
+        } else {
+            let hints: [bloodtoys.ui_kit.HotkeyHint; 2] = [
+                bloodtoys.ui_kit.HotkeyHint { keys: "Tab", label: "Next" },
+                bloodtoys.ui_kit.HotkeyHint { keys: "Escape", label: s.close_action_label.clone() },
+            ]
+            bloodtoys.ui_kit.bottom_hotkey_bar(mut v, th, "footer", hints, APP_VERSION_LABEL)
+        }
     }
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
 }

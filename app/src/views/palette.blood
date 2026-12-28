@@ -157,10 +157,11 @@ fn sample_catalog() -> bloodtoys.launcher.LauncherCatalog {
 // Paging and highlights
 // ---------------------------------------------------------------------------
 
-/// The results on screen: `rows[first..end]`, each an index into `hits`.
-@derive(Eq, Show)
+/// Zero-allocation paging view over `s.hits`, skipping the calculator hit shown in the card above.
+@derive(Copy, Eq, Show)
 struct PalettePage {
-    rows: Vec<u64>
+    skip_calc: Option<u64>
+    total: u64
     first: u64
     end: u64
     size: u64
@@ -175,25 +176,50 @@ fn calc_hit_index(s: PaletteViewState) -> Option<u64> {
     .None
 }
 
-/// Page holding the selection.
-fn PalettePage.of(s: PaletteViewState) -> PalettePage {
-    let card = calc_hit_index(s)
-    let rows: Vec<u64> = Vec.with_capacity(s.hits.len())
-    let at: u64 = 0u64
-    for i in 0u64..s.hits.len() {
-        if card == .Some(i) { continue }
-        if i == s.selected { at = rows.len() }
-        rows.push(i)
+@inline
+@budget(max_heap_allocs: 0)
+fn PalettePage.hit_at(p: PalettePage, row: u64) -> u64 {
+    match p.skip_calc {
+        .Some(c) => if row >= c { row + 1u64 } else { row }
+        .None => row
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn palette_page_for_card(s: PaletteViewState, card: Option<u64>) -> PalettePage {
+    let n = s.hits.len()
+    let total = match card {
+        .Some(_) => if n > 0u64 { n - 1u64 } else { 0u64 }
+        .None => n
+    }
+    let at: u64 = match card {
+        .Some(c) => if s.selected == c {
+            0u64
+        } else if s.selected > c && s.selected < n {
+            s.selected - 1u64
+        } else if s.selected < n {
+            s.selected
+        } else {
+            0u64
+        }
+        .None => if s.selected < n { s.selected } else { 0u64 }
     }
     let size = if s.calc_preview is .Some(_) { PALETTE_PAGE_ROWS - 2u64 } else { PALETTE_PAGE_ROWS }
     let first = at / size * size
-    let end = std.num.min<u64>(first + size, rows.len())
-    PalettePage { rows, first, end, size }
+    let end = std.num.min<u64>(first + size, total)
+    PalettePage { skip_calc: card, total, first, end, size }
+}
+
+/// Page holding the selection.
+@budget(max_heap_allocs: 0)
+fn PalettePage.of(s: PaletteViewState) -> PalettePage {
+    palette_page_for_card(s, calc_hit_index(s))
 }
 
 /// `true` when the answer is the only thing to show.
 fn answer_only(s: PaletteViewState) -> bool {
-    s.calc_preview is .Some(_) && PalettePage.of(s).rows.is_empty()
+    if s.calc_preview is .None { return false }
+    PalettePage.of(s).total == 0u64
 }
 
 /// Height for `alone` (`answer_only`).
@@ -263,21 +289,50 @@ fn calc_caption(calc: bloodtoys.launcher.CalcResult) -> str {
     asked
 }
 
-/// Merges matched character offsets into byte ranges, so `Con` highlights as one run.
-fn match_spans(title: str, positions: [u64]) -> Vec<bloodtoys.ui_kit.MatchSpan> {
-    let out: Vec<bloodtoys.ui_kit.MatchSpan> = []
+/// Streams merged character offsets as `(start, end)` byte ranges without allocating.
+/// Returning `false` from `emit` stops iteration early.
+@inline
+fn for_each_match_span(title: str, positions: [u64], emit: |u64, u64| -> bool) {
     let n = title.len()
-    for start in positions {
-        if start >= n || !title.is_char_boundary(start) { continue }
-        let end = start + std.text.decode_char(title, start).len
-        let last = out.len()
-        if last > 0u64 && out[last - 1u64].end == start {
-            out[last - 1u64].end = end
-        } else if last == 0u64 || out[last - 1u64].end < start {
-            out.push(bloodtoys.ui_kit.MatchSpan { start, end })
+    let p_len = positions.len()
+    let has_run = false
+    let run_start: u64 = 0u64
+    let run_end: u64 = 0u64
+    let prev_end: u64 = 0u64
+    for i in 0u64..p_len + 1u64 {
+        let is_end = i == p_len
+        let valid = false
+        let start: u64 = 0u64
+        let end: u64 = 0u64
+        if !is_end {
+            start = positions[i]
+            if start < n && title.is_char_boundary(start) {
+                end = start + std.text.decode_char(title, start).len
+                valid = true
+            }
+        }
+        let flush = false
+        let flush_start = run_start
+        let flush_end = run_end
+        if is_end {
+            flush = has_run
+            has_run = false
+        } else if valid {
+            if has_run && run_end == start {
+                run_end = end
+                prev_end = end
+            } else if !has_run || prev_end < start {
+                flush = has_run
+                has_run = true
+                run_start = start
+                run_end = end
+                prev_end = end
+            }
+        }
+        if flush {
+            if !emit(flush_start, flush_end) { return }
         }
     }
-    out
 }
 
 /// Bytes of `text` that fit in `max_w` with an ellipsis after them, or all of it when it fits.
@@ -358,7 +413,8 @@ priv struct PaletteRowStyles {
     detail: ui.StyleId
     kind: ui.StyleId
     rail_on: ui.StyleId
-    rail_off: ui.StyleId
+    tile_sel: ui.StyleId
+    tile_idle: ui.StyleId
 }
 
 priv fn palette_row_styles(mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme) -> PaletteRowStyles {
@@ -373,42 +429,59 @@ priv fn palette_row_styles(mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Them
         detail: v.style(ui.Style { color: .Some(p.text_muted), font: caption, text_trim: .Cap })
         kind: v.style(ui.Style { color: .Some(p.text_secondary), font: caption, text_trim: .Cap })
         rail_on: v.style(ui.Style { bg: .Some(p.accent_crimson), corners: .Capsule })
-        rail_off: v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Capsule })
+        tile_sel: v.style(ui.Style { bg: .Some(p.bg_active), radius: bloodtoys.ui_kit.RADIUS_MD })
+        tile_idle: v.style(ui.Style { bg: .Some(p.bg_elevated), radius: bloodtoys.ui_kit.RADIUS_MD })
     }
 }
 
-priv fn title_part(mut v: ui.View<PaletteMsg>, ix: u64, part: str, st: ui.StyleId) {
-    v.row_ix(ix, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
-        v.text_box("t", part, .Hug, .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, st)
+@inline
+priv fn palette_part_key(ix: u64) -> str {
+    match ix {
+        0u64 => "p0", 1u64 => "p1", 2u64 => "p2", 3u64 => "p3",
+        4u64 => "p4", 5u64 => "p5", 6u64 => "p6", 7u64 => "p7",
+        8u64 => "p8", 9u64 => "p9", 10u64 => "p10", 11u64 => "p11",
+        12u64 => "p12", 13u64 => "p13", 14u64 => "p14", 15u64 => "p15",
+        _ => "p$ix",
     }
+}
+
+@inline
+priv fn title_part(mut v: ui.View<PaletteMsg>, ix: u64, part: str, st: ui.StyleId) {
+    v.text_box(palette_part_key(ix), part, .Hug, .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, st)
 }
 
 /// Title with its matched letters in Ice. One that is too long ends in an ellipsis.
+/// Streams merged match runs directly without allocating a `Vec<MatchSpan>`.
 priv fn result_title(mut v: ui.View<PaletteMsg>, styles: PaletteRowStyles, title: str, positions: [u64], max_w: f32) {
+    let n = title.len()
     let keep = fitted_len(mut v, title, styles.strong, max_w)
-    let spans = match_spans(title, positions)
+    if positions.is_empty() && keep == n {
+        v.text_box("title", title, .Hug, .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, styles.title_base)
+        return
+    }
     v.row("title", ui.Box { w: .Hug, h: .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, align: .Center }) { mut v =>
         let at: u64 = 0u64
         let part: u64 = 0u64
-        for m in spans {
-            let end = std.num.min<u64>(m.end, keep)
-            if m.start >= end { break }
-            if m.start > at {
-                let seg: view str = title[at..m.start]
+        for_each_match_span(title, positions) { run_start, run_end =>
+            let clamped_end = std.num.min<u64>(run_end, keep)
+            if run_start >= clamped_end { return false }
+            if run_start > at {
+                let seg: view str = title[at..run_start]
                 title_part(mut v, part, seg, styles.title_base)
                 part += 1u64
             }
-            let seg: view str = title[m.start..end]
+            let seg: view str = title[run_start..clamped_end]
             title_part(mut v, part, seg, styles.title_hit)
             part += 1u64
-            at = end
+            at = clamped_end
+            true
         }
         if at < keep {
             let seg: view str = title[at..keep]
             title_part(mut v, part, seg, styles.title_base)
             part += 1u64
         }
-        if keep < title.len() { title_part(mut v, part, "…", styles.title_base) }
+        if keep < n { title_part(mut v, part, "…", styles.title_base) }
     }
 }
 
@@ -430,7 +503,12 @@ priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Th
         inherit_hover: true
         focus_for: action_id
     })
-    let line_pad = ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 }
+    let line_pad = ui.Insets {
+        left: if selected { 0.0 } else { th.snap(3.0) + bloodtoys.ui_kit.SP_12 }
+        top: 0.0
+        right: bloodtoys.ui_kit.SP_12
+        bottom: 0.0
+    }
     v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: RESULT_ROW_H } }) { mut v =>
         v.rect("face", ui.Box { w: .Fill, h: .Fill, style: face_st })
         v.decorative()
@@ -439,9 +517,11 @@ priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Th
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ExecuteIndex(ix))
         v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_12, align: .Center, pad: line_pad }) { mut v =>
             v.decorative()
-            v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 16.0 }, style: if selected { styles.rail_on } else { styles.rail_off } })
-            bloodtoys.ui_kit.kind_icon_tile(mut v, th, "tile", kind_icon(hit.kind, folder), bloodtoys.ui_kit.CONTROL_28,
-                if selected { p.bg_active } else { p.bg_elevated }, if selected { p.text_primary } else { p.text_secondary })
+            if selected {
+                v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 16.0 }, style: styles.rail_on })
+            }
+            bloodtoys.ui_kit.kind_icon_tile_styled(mut v, th, "tile", kind_icon(hit.kind, folder), bloodtoys.ui_kit.CONTROL_28,
+                if selected { styles.tile_sel } else { styles.tile_idle }, if selected { p.text_primary } else { p.text_secondary })
             result_title(mut v, styles, hit.title, hit.match_positions, title_w)
             v.text_box("detail", hit.subtitle, .Fill, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, styles.detail)
             if selected { bloodtoys.ui_kit.keycap(mut v, th, "enter", "Enter") }
@@ -538,7 +618,7 @@ priv fn nothing_found(query: str) -> bloodtoys.ui_kit.EmptyState {
 }
 
 priv fn draw_results(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, page: PalettePage) {
-    if page.rows.len() == 0u64 {
+    if page.total == 0u64 {
         v.col("none", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
             bloodtoys.ui_kit.empty_state(mut v, th, "empty", nothing_found(s.query)) { mut v =>
                 if s.query.len() > 0u64 {
@@ -553,7 +633,7 @@ priv fn draw_results(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th: bloodt
     let styles = palette_row_styles(mut v, th)
     bloodtoys.ui_kit.scroll_view(mut v, "results", ui.Insets.all(0.0), 2.0) { mut v =>
         for row in page.first..page.end {
-            let ix = page.rows[row]
+            let ix = page.hit_at(row)
             v.col_ix(ix, ui.Box { w: .Fill, h: .Hug }) { mut v =>
                 result_row(mut v, "row", th, styles, s.hits[ix], ix, ix == s.selected, title_w)
             }
@@ -575,23 +655,28 @@ priv fn prefix_chip(mut v: ui.View<PaletteMsg>, key: str, label: str, prefix: st
 
 /// Which results are showing, with a way to the others. Drawn only when they need more than a page.
 priv fn draw_pager(mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, page: PalettePage) {
-    let total = page.rows.len()
+    let total = page.total
     let back = page.first >= page.size
     let on = page.end < total
     v.row("pager", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_4, align: .Center }) { mut v =>
         bloodtoys.ui_kit.icon_button(mut v, th, "back", bloodtoys.ui_kit.IconButton {
             name: "Previous results", icon: .ChevronLeft, size: bloodtoys.ui_kit.CONTROL_28, glyph: bloodtoys.ui_kit.ICON_12, disabled: !back
-        }, .SelectIndex(page.rows[if back { page.first - page.size } else { page.first }]))
+        }, .SelectIndex(page.hit_at(if back { page.first - page.size } else { page.first })))
         bloodtoys.ui_kit.text_hug(mut v, "range", "${page.first + 1u64}–${page.end} of $total", bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), bloodtoys.ui_kit.LINE_CAPTION, th.pal.text_secondary)
         bloodtoys.ui_kit.icon_button(mut v, th, "next", bloodtoys.ui_kit.IconButton {
             name: "Next results", icon: .ChevronRight, size: bloodtoys.ui_kit.CONTROL_28, glyph: bloodtoys.ui_kit.ICON_12, disabled: !on
-        }, .SelectIndex(page.rows[if on { page.end } else { page.first }]))
+        }, .SelectIndex(page.hit_at(if on { page.end } else { page.first })))
     }
 }
 
 priv fn draw_palette_footer(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, page: PalettePage) {
     let p = th.pal
     let font = ui.Font.aligned(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_MEDIUM, .Center)
+    let is_calc = s.scope_label == "Calc"
+    let is_win = s.scope_label == "Windows"
+    let is_steam = s.scope_label == "Steam"
+    let is_files = s.scope_label == "Files"
+    let is_cmd = s.scope_label == "Commands"
     let chip_idle = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(p.bg_hover)
@@ -603,22 +688,21 @@ priv fn draw_palette_footer(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th:
         pad: ui.Insets.xy(bloodtoys.ui_kit.SP_8, 0.0)
         radius: bloodtoys.ui_kit.RADIUS_SM
     })
-    let chip_active = v.style(ui.Style {
-        bg: .Some(p.bg_active)
-        hover_bg: .Some(p.bg_hover)
-        pressed_bg: .Some(p.bg_active)
-        color: .Some(p.text_primary)
-        hover_color: .Some(p.text_primary)
-        font
-        text_trim: .Cap
-        pad: ui.Insets.xy(bloodtoys.ui_kit.SP_8, 0.0)
-        radius: bloodtoys.ui_kit.RADIUS_SM
-    })
-    let is_calc = s.scope_label == "Calc"
-    let is_win = s.scope_label == "Windows"
-    let is_steam = s.scope_label == "Steam"
-    let is_files = s.scope_label == "Files"
-    let is_cmd = s.scope_label == "Commands"
+    let chip_active = if is_calc || is_win || is_steam || is_files || is_cmd {
+        v.style(ui.Style {
+            bg: .Some(p.bg_active)
+            hover_bg: .Some(p.bg_hover)
+            pressed_bg: .Some(p.bg_active)
+            color: .Some(p.text_primary)
+            hover_color: .Some(p.text_primary)
+            font
+            text_trim: .Cap
+            pad: ui.Insets.xy(bloodtoys.ui_kit.SP_8, 0.0)
+            radius: bloodtoys.ui_kit.RADIUS_SM
+        })
+    } else {
+        chip_idle
+    }
     v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_28 }, gap: bloodtoys.ui_kit.SP_4, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: bloodtoys.ui_kit.SP_8, bottom: 0.0 } }) { mut v =>
         prefix_chip(mut v, "calc", "= Calc", "= ", is_calc, if is_calc { chip_active } else { chip_idle })
         prefix_chip(mut v, "windows", "w: Windows", "w: ", is_win, if is_win { chip_active } else { chip_idle })
@@ -626,7 +710,7 @@ priv fn draw_palette_footer(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th:
         prefix_chip(mut v, "files", "f: Files", "f: ", is_files, if is_files { chip_active } else { chip_idle })
         prefix_chip(mut v, "commands", "> Commands", "> ", is_cmd, if is_cmd { chip_active } else { chip_idle })
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-        if page.rows.len() > page.size { draw_pager(mut v, th, page) }
+        if page.total > page.size { draw_pager(mut v, th, page) }
         v.spacer("space", .Fixed { pt: bloodtoys.ui_kit.SP_8 }, .Fixed { pt: 1.0 })
         bloodtoys.ui_kit.text_hug(mut v, "indexed", "${group_digits(s.total_indexed)} indexed", bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
     }
@@ -640,9 +724,9 @@ priv fn draw_palette_footer(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th:
 /// Down and the page keys move the selection, `Enter` runs it and `Escape` closes.
 pub fn draw_palette_view(s: PaletteViewState, mut v: ui.View<PaletteMsg>) {
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
-    let page = PalettePage.of(s)
     let card = calc_hit_index(s)
-    let alone = s.calc_preview is .Some(_) && page.rows.is_empty()
+    let page = palette_page_for_card(s, card)
+    let alone = s.calc_preview is .Some(_) && page.total == 0u64
     let spare = v.vp().h - palette_panel_h_for(alone)
     bloodtoys.ui_kit.overlay_panel(mut v, th, "palette", bloodtoys.ui_kit.OverlayPanel { h: .Fill, gap: bloodtoys.ui_kit.SP_8, acrylic: s.acrylic }) { mut v =>
         v.row("search", ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -661,8 +745,8 @@ pub fn draw_palette_view(s: PaletteViewState, mut v: ui.View<PaletteMsg>) {
     }
     v.key(ui.KeyIn.Up, ui.Mods {}, .MoveUp)
     v.key(ui.KeyIn.Down, ui.Mods {}, .MoveDown)
-    if page.first >= page.size { v.key(ui.KeyIn.PageUp, ui.Mods {}, .SelectIndex(page.rows[page.first - page.size])) }
-    if page.end < page.rows.len() { v.key(ui.KeyIn.PageDown, ui.Mods {}, .SelectIndex(page.rows[page.end])) }
+    if page.first >= page.size { v.key(ui.KeyIn.PageUp, ui.Mods {}, .SelectIndex(page.hit_at(page.first - page.size))) }
+    if page.end < page.total { v.key(ui.KeyIn.PageDown, ui.Mods {}, .SelectIndex(page.hit_at(page.end))) }
     if !s.hits.is_empty() || s.calc_preview is .Some(_) { v.key(ui.KeyIn.Enter, ui.Mods {}, .ExecuteSelected) }
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
 }

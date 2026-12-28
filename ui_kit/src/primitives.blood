@@ -333,21 +333,19 @@ pub fn text_block<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, 
 /// Decorative one-pixel rule across the parent's width.
 pub fn divider_h<Msg>(mut v: ui.View<Msg>, th: Theme, key: str) {
     let st = v.style(ui.Style { bg: .Some(th.pal.border_subtle), corners: .Sharp })
-    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: st }) { mut v =>
-        v.decorative()
-    }
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: st })
+    v.decorative()
 }
 
 /// Decorative one-pixel rule down the parent's height.
 pub fn divider_v<Msg>(mut v: ui.View<Msg>, th: Theme, key: str) {
     let st = v.style(ui.Style { bg: .Some(th.pal.border_subtle), corners: .Sharp })
-    v.col(key, ui.Box { w: .Fixed { pt: th.hair }, h: .Fill, style: st }) { mut v =>
-        v.decorative()
-    }
+    v.rect(key, ui.Box { w: .Fixed { pt: th.hair }, h: .Fill, style: st })
+    v.decorative()
 }
 
-/// Light along the top edge of a raised surface, fading out before the corners.
-fn top_sheen<Msg>(mut v: ui.View<Msg>, th: Theme, base: ui.Color, radius: f32) {
+/// Pre-interned sheen styles for `top_sheen_styled`.
+fn top_sheen_styles<Msg>(mut v: ui.View<Msg>, th: Theme, base: ui.Color) -> (ui.StyleId, ui.StyleId) {
     let lit = if th.pal.sheen_top == OLED_DARK.sheen_top && base == OLED_DARK.border_subtle {
         SHEEN_BORDER_SUBTLE_DARK
     } else if th.pal.sheen_top == OLED_DARK.sheen_top && base == OLED_DARK.border_default {
@@ -357,11 +355,22 @@ fn top_sheen<Msg>(mut v: ui.View<Msg>, th: Theme, base: ui.Color, radius: f32) {
     }
     let left_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: lit.with_alpha(0.0), to: lit }) })
     let right_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: lit, to: lit.with_alpha(0.0) }) })
+    (left_st, right_st)
+}
+
+/// Light along the top edge of a raised surface using pre-interned gradient styles.
+fn top_sheen_styled<Msg>(mut v: ui.View<Msg>, th: Theme, radius: f32, left_st: ui.StyleId, right_st: ui.StyleId) {
     v.row("sheen", ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, pad: ui.Insets.xy(radius, 0.0) }) { mut v =>
         v.decorative()
         v.rect("l", ui.Box { w: .Fill, h: .Fill, style: left_st })
         v.rect("r", ui.Box { w: .Fill, h: .Fill, style: right_st })
     }
+}
+
+/// Light along the top edge of a raised surface, fading out before the corners.
+fn top_sheen<Msg>(mut v: ui.View<Msg>, th: Theme, base: ui.Color, radius: f32) {
+    let (left_st, right_st) = top_sheen_styles(mut v, th, base)
+    top_sheen_styled(mut v, th, radius, left_st, right_st)
 }
 
 /// Size, padding and rhythm of a `card`.
@@ -728,17 +737,29 @@ pub fn number_stepper<Msg>(
     }
 }
 
-/// Checkbox with its label as one 32 pt target. The control is `<key>/action`.
-pub fn checkbox_row<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, checked: bool, move on_toggle: Msg) {
+/// Loop-hoisted style for `checkbox_row_fast`.
+@derive(Copy, Eq)
+pub struct CheckboxStyles {
+    pub action_st: ui.StyleId
+}
+
+/// Interns the shared label/button style once before a group of `checkbox_row_fast` calls.
+pub fn checkbox_styles<Msg>(mut v: ui.View<Msg>, th: Theme) -> CheckboxStyles {
+    CheckboxStyles {
+        action_st: v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            color: .Some(th.pal.text_primary)
+            font: font_body()
+            text_trim: .Cap
+            pad: ui.Insets { left: 28.0, top: 0.0, right: SP_4, bottom: 0.0 }
+        })
+    }
+}
+
+/// `checkbox_row` using loop-hoisted `CheckboxStyles`.
+pub fn checkbox_row_fast<Msg>(mut v: ui.View<Msg>, th: Theme, styles: CheckboxStyles, key: str, label: str, checked: bool, move on_toggle: Msg) {
     let p = th.pal
     let action_id = v.scope_id().child(key).child("action")
-    let action_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        color: .Some(p.text_primary)
-        font: font_body()
-        text_trim: .Cap
-        pad: ui.Insets { left: 28.0, top: 0.0, right: SP_4, bottom: 0.0 }
-    })
     let mark_st = v.style(ui.Style {
         bg: .Some(if checked { p.signal_on } else { p.bg_well })
         hover_bg: .Some(if checked { p.signal_on_hover } else { p.bg_hover })
@@ -751,7 +772,7 @@ pub fn checkbox_row<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, c
     let side = th.snap(18.0)
     let lead_pad = ui.Insets { left: 0.0, top: th.snap((CONTROL_32 - side) * 0.5), right: 0.0, bottom: 0.0 }
     v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_32 } }) { mut v =>
-        v.button_box("action", label, .Hug, .Fill, action_st, move on_toggle)
+        v.button_box("action", label, .Hug, .Fill, styles.action_st, move on_toggle)
         v.describe_switch(checked)
         v.col("lead", ui.Box { w: .Fixed { pt: side }, h: .Fill, pad: lead_pad }) { mut v =>
             v.decorative()
@@ -766,6 +787,12 @@ pub fn checkbox_row<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, c
             }
         }
     }
+}
+
+/// Checkbox with its label as one 32 pt target. The control is `<key>/action`.
+pub fn checkbox_row<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, checked: bool, move on_toggle: Msg) {
+    let styles = checkbox_styles(mut v, th)
+    checkbox_row_fast(mut v, th, styles, key, label, checked, move on_toggle)
 }
 
 // ---------------------------------------------------------------------------
@@ -963,6 +990,7 @@ pub fn code_line_styles<Msg>(mut v: ui.View<Msg>, th: Theme, cell: f32) -> CodeL
         color: .Some(p.text_muted)
         font: ui.Font.aligned(TYPE_CAPTION, FACE_TABULAR_MONO, .Right)
         text_trim: .Cap
+        skip_text_measure: true
     })
     let ink_st: [ui.StyleId; 8] = [
         line_style(mut v, font, code_ink(p, .Plain)),
@@ -978,45 +1006,75 @@ pub fn code_line_styles<Msg>(mut v: ui.View<Msg>, th: Theme, cell: f32) -> CodeL
     CodeLineStyles { num_st, ink_st, cell: measured }
 }
 
-/// `code_line_row` using loop-hoisted `CodeLineStyles`.
-pub fn code_line_row_fast<Msg>(mut v: ui.View<Msg>, styles: CodeLineStyles, key: str, number: u64, gutter_w: f32, indent: u64, spans: [CodeSpan]) {
-    let lead = SP_16 + indent.to_f32() * styles.cell
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: LINE_BODY }, align: .Center }) { mut v =>
-        v.text_box("num", "$number", .Fixed { pt: gutter_w }, .Fixed { pt: LINE_BODY }, styles.num_st)
-        v.decorative()
+/// Zero-allocation static span keys for flattened `code_line_row*` children.
+@inline
+priv fn code_span_key(i: u64) -> str {
+    match i {
+        0u64 => "s0", 1u64 => "s1", 2u64 => "s2", 3u64 => "s3",
+        4u64 => "s4", 5u64 => "s5", 6u64 => "s6", 7u64 => "s7",
+        8u64 => "s8", 9u64 => "s9", 10u64 => "s10", 11u64 => "s11",
+        12u64 => "s12", 13u64 => "s13", 14u64 => "s14", 15u64 => "s15",
+        16u64 => "s16", 17u64 => "s17", 18u64 => "s18", 19u64 => "s19",
+        20u64 => "s20", 21u64 => "s21", 22u64 => "s22", 23u64 => "s23",
+        24u64 => "s24", 25u64 => "s25", 26u64 => "s26", 27u64 => "s27",
+        28u64 => "s28", 29u64 => "s29", 30u64 => "s30", 31u64 => "s31",
+        _ => "s$i",
+    }
+}
+
+/// Emits the line number, optional indent spacer, and flattened syntax spans inside a code line row.
+@inline
+priv fn emit_code_line_body<Msg>(mut v: ui.View<Msg>, styles: CodeLineStyles, number: u64, gutter_w: f32, indent: u64, spans: [CodeSpan]) {
+    v.text_box("num", "$number", .Fixed { pt: gutter_w }, .Fixed { pt: LINE_BODY }, styles.num_st)
+    v.decorative()
+    if !spans.is_empty() {
+        let lead = SP_16 + indent.to_f32() * styles.cell
         v.spacer("lead", .Fixed { pt: lead }, .Fixed { pt: 1.0 })
         for i in 0u64..spans.len() {
             let st = styles.ink_st[code_ink_index(spans[i].ink)]
-            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
-                v.text_box("t", spans[i].text, .Hug, .Fixed { pt: LINE_BODY }, st)
-            }
+            v.text_box(code_span_key(i), spans[i].text, .Hug, .Fixed { pt: LINE_BODY }, st)
         }
+    }
+}
+
+/// `code_line_row` for an empty line (line number only, zero allocations).
+pub fn code_line_row_empty_ix<Msg>(mut v: ui.View<Msg>, styles: CodeLineStyles, ix: u64, number: u64, gutter_w: f32) {
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: LINE_BODY }, align: .Center }) { mut v =>
+        v.text_box("num", "$number", .Fixed { pt: gutter_w }, .Fixed { pt: LINE_BODY }, styles.num_st)
+        v.decorative()
+    }
+}
+
+/// `code_line_row` for a single-span line directly from a borrowed `text` view (zero allocations).
+pub fn code_line_row_single_ix<Msg>(mut v: ui.View<Msg>, styles: CodeLineStyles, ix: u64, number: u64, gutter_w: f32, indent: u64, text: str, ink: CodeInk) {
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: LINE_BODY }, align: .Center }) { mut v =>
+        v.text_box("num", "$number", .Fixed { pt: gutter_w }, .Fixed { pt: LINE_BODY }, styles.num_st)
+        v.decorative()
+        let lead = SP_16 + indent.to_f32() * styles.cell
+        v.spacer("lead", .Fixed { pt: lead }, .Fixed { pt: 1.0 })
+        v.text_box("s0", text, .Hug, .Fixed { pt: LINE_BODY }, styles.ink_st[code_ink_index(ink)])
+    }
+}
+
+/// `code_line_row` using loop-hoisted `CodeLineStyles` and an indexed row key directly (no extra wrapper node).
+pub fn code_line_row_ix<Msg>(mut v: ui.View<Msg>, styles: CodeLineStyles, ix: u64, number: u64, gutter_w: f32, indent: u64, spans: [CodeSpan]) {
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: LINE_BODY }, align: .Center }) { mut v =>
+        emit_code_line_body(mut v, styles, number, gutter_w, indent, spans)
+    }
+}
+
+/// `code_line_row` using loop-hoisted `CodeLineStyles`.
+pub fn code_line_row_fast<Msg>(mut v: ui.View<Msg>, styles: CodeLineStyles, key: str, number: u64, gutter_w: f32, indent: u64, spans: [CodeSpan]) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: LINE_BODY }, align: .Center }) { mut v =>
+        emit_code_line_body(mut v, styles, number, gutter_w, indent, spans)
     }
 }
 
 /// One 20 pt line of code for Peek: a right-aligned line number in a `gutter_w` column, then the
 /// spans after `indent` columns.
 pub fn code_line_row<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, number: u64, gutter_w: f32, indent: u64, spans: [CodeSpan]) {
-    let p = th.pal
-    let font = font_mono(TYPE_BODY)
-    let num_st = v.style(ui.Style {
-        color: .Some(p.text_muted)
-        font: ui.Font.aligned(TYPE_CAPTION, FACE_TABULAR_MONO, .Right)
-        text_trim: .Cap
-    })
-    let cell = v.measure_text("0", font)
-    let lead = SP_16 + indent.to_f32() * cell
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: LINE_BODY }, align: .Center }) { mut v =>
-        v.text_box("num", "$number", .Fixed { pt: gutter_w }, .Fixed { pt: LINE_BODY }, num_st)
-        v.decorative()
-        v.spacer("lead", .Fixed { pt: lead }, .Fixed { pt: 1.0 })
-        for i in 0u64..spans.len() {
-            let st = line_style(mut v, font, code_ink(p, spans[i].ink))
-            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
-                v.text_box("t", spans[i].text, .Hug, .Fixed { pt: LINE_BODY }, st)
-            }
-        }
-    }
+    let styles = code_line_styles(mut v, th, 0.0)
+    code_line_row_fast(mut v, styles, key, number, gutter_w, indent, spans)
 }
 
 // ---------------------------------------------------------------------------
@@ -1182,18 +1240,26 @@ pub fn empty_state<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, empty: EmptySt
     }
 }
 
+/// `kind_icon_tile` using a pre-interned tile background `tile_st`.
+pub fn kind_icon_tile_styled<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, icon: UiIcon, side: f32, tile_st: ui.StyleId, ink: ui.Color) {
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: tile_st }) { mut v =>
+        v.decorative()
+        if icon is UiIcon.App {
+            app_glyph(mut v, th, "glyph", ICON_16, ink)
+        } else if icon is UiIcon.Game {
+            game_glyph(mut v, th, "glyph", ICON_16, ink)
+        } else {
+            let glyph = if side >= CONTROL_48 { ICON_20 } else { ICON_16 }
+            ui_icon(mut v, "glyph", icon, glyph, ink)
+        }
+    }
+}
+
 /// `icon_tile` for a list whose entries are told apart by kind. Apps and games get glyphs of their
 /// own instead of the closest stand-in.
 pub fn kind_icon_tile<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, icon: UiIcon, side: f32, fill: ui.Color, ink: ui.Color) {
-    if !(icon is UiIcon.App | UiIcon.Game) {
-        icon_tile(mut v, key, icon, side, fill, ink)
-        return
-    }
-    let st = v.style(ui.Style { bg: .Some(fill), radius: RADIUS_MD })
-    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: st }) { mut v =>
-        v.decorative()
-        if icon is UiIcon.App { app_glyph(mut v, th, "glyph", ICON_16, ink) } else { game_glyph(mut v, th, "glyph", ICON_16, ink) }
-    }
+    let st = v.style(ui.Style { bg: .Some(fill), radius: if side >= CONTROL_48 && !(icon is UiIcon.App | UiIcon.Game) { RADIUS_LG } else { RADIUS_MD } })
+    kind_icon_tile_styled(mut v, th, key, icon, side, st, ink)
 }
 
 /// Square tile framing an icon.

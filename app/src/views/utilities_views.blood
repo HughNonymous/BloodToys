@@ -8,7 +8,7 @@ namespace bloodtoys.app
 
 /// Transparent button whose label is only spoken.
 priv fn util_spoken_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.aligned(0.0, bloodtoys.ui_kit.FACE_REGULAR, .Center) })
+    v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.aligned(0.0, bloodtoys.ui_kit.FACE_REGULAR, .Center), skip_text_measure: true })
 }
 
 /// Panel title row: the name, whatever `body` adds, and a close button at the right.
@@ -399,27 +399,42 @@ priv fn rename_choose_button() -> bloodtoys.ui_kit.Button {
     bloodtoys.ui_kit.Button { label: "Choose folder…", name: "Choose folder", icon: .Some(bloodtoys.ui_kit.UiIcon.Folder) }
 }
 
-/// What the plan comes to, one pill each: `5 ready`, `1 collision`, `1 invalid`, `2 unchanged`.
-priv fn rename_counts(s: PowerRenameState, summary: RenamePlanSummary) -> Vec<(str, bloodtoys.ui_kit.Tone)> {
-    if s.items.is_empty() { return [] }
-    if rename_pattern_error(s.plan).len() > 0u64 { return [("Pattern error", .Rose)] }
-    let out: Vec<(str, bloodtoys.ui_kit.Tone)> = [("${peek_group_digits(s.plan.ready_count)} ready", if s.plan.ready_count > 0u64 { .Emerald } else { .Neutral })]
-    if summary.taken > 0u64 { out.push((peek_count_label(summary.taken, "collision", "collisions"), .Rose)) }
-    if summary.invalid > 0u64 { out.push(("${peek_group_digits(summary.invalid)} invalid", .Rose)) }
-    out.push(("${peek_group_digits(summary.unchanged)} unchanged", .Neutral))
-    out
-}
-
 /// Header: the folder, what the plan comes to, and the way to another folder. The folder is cut
 /// from the left to what the counts leave.
 priv fn draw_rename_header(s: PowerRenameState, summary: RenamePlanSummary, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
     let vp_w = v.vp().w
     let widths = rename_header_widths(vp_w)
-    let counts = rename_counts(s, summary)
     let pill_font = ui.Font.sized(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_MEDIUM)
     let title = "PowerRename"
     let room = bloodtoys.ui_kit.header_title_room(vp_w, widths) - v.measure_text(title, bloodtoys.ui_kit.font_body_strong()) - 4.0
-    for (label, _) in counts { room -= v.measure_text(label, pill_font) + bloodtoys.ui_kit.SP_24 }
+    let labels: [str; 4] = ["", "", "", ""]
+    let tones: [bloodtoys.ui_kit.Tone; 4] = [.Neutral, .Neutral, .Neutral, .Neutral]
+    let n_counts: u64 = 0u64
+    if !s.items.is_empty() {
+        if rename_pattern_error(s.plan).len() > 0u64 {
+            labels[0u64] = "Pattern error"
+            tones[0u64] = .Rose
+            n_counts = 1u64
+        } else {
+            labels[0u64] = "${peek_group_digits(s.plan.ready_count)} ready"
+            tones[0u64] = if s.plan.ready_count > 0u64 { .Emerald } else { .Neutral }
+            n_counts = 1u64
+            if summary.taken > 0u64 {
+                labels[n_counts] = peek_count_label(summary.taken, "collision", "collisions")
+                tones[n_counts] = .Rose
+                n_counts += 1u64
+            }
+            if summary.invalid > 0u64 {
+                labels[n_counts] = "${peek_group_digits(summary.invalid)} invalid"
+                tones[n_counts] = .Rose
+                n_counts += 1u64
+            }
+            labels[n_counts] = "${peek_group_digits(summary.unchanged)} unchanged"
+            tones[n_counts] = .Neutral
+            n_counts += 1u64
+        }
+    }
+    for i in 0u64..n_counts { room -= v.measure_bytes(labels[i], pill_font) + bloodtoys.ui_kit.SP_24 }
     let cell = std.num.max<f32>(v.measure_text("0", bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION)), 4.0)
     let cols = (ui.nonneg_f32(room - bloodtoys.ui_kit.SP_24) / cell).to_u64()
     bloodtoys.ui_kit.tool_header(mut v, th, "header", .Rename, title) { mut v =>
@@ -427,9 +442,9 @@ priv fn draw_rename_header(s: PowerRenameState, summary: RenamePlanSummary, th: 
         if !s.folder_display.is_empty() && cols >= 6u64 {
             bloodtoys.ui_kit.readout_pill(mut v, th, "folder", peek_fit_path(s.folder_display, std.num.min<u64>(cols, 48u64)))
         }
-        for i in 0u64..counts.len() {
+        for i in 0u64..n_counts {
             v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v =>
-                bloodtoys.ui_kit.status_pill(mut v, th, "count", counts[i].0, counts[i].1)
+                bloodtoys.ui_kit.status_pill(mut v, th, "count", labels[i], tones[i])
             }
         }
         bloodtoys.ui_kit.header_gap(mut v)
@@ -468,10 +483,11 @@ priv fn draw_rename_rail(s: PowerRenameState, width: f32, th: bloodtoys.ui_kit.T
                 }, s.opts.replace, |move text| PowerRenameMsg.ReplaceChanged(text))
             }
             v.col("options", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                bloodtoys.ui_kit.checkbox_row(mut v, th, "regex", "Regular expressions", s.opts.use_regex, .ToggleRegex)
-                bloodtoys.ui_kit.checkbox_row(mut v, th, "case", "Match case", s.opts.case_sensitive, .ToggleCaseSensitive)
-                bloodtoys.ui_kit.checkbox_row(mut v, th, "all", "Match all occurrences", s.opts.match_all, .ToggleMatchAll)
-                bloodtoys.ui_kit.checkbox_row(mut v, th, "enumerate", "Enumerate items", s.opts.enumerate_items, .ToggleEnumerate)
+                let cb = bloodtoys.ui_kit.checkbox_styles(mut v, th)
+                bloodtoys.ui_kit.checkbox_row_fast(mut v, th, cb, "regex", "Regular expressions", s.opts.use_regex, .ToggleRegex)
+                bloodtoys.ui_kit.checkbox_row_fast(mut v, th, cb, "case", "Match case", s.opts.case_sensitive, .ToggleCaseSensitive)
+                bloodtoys.ui_kit.checkbox_row_fast(mut v, th, cb, "all", "Match all occurrences", s.opts.match_all, .ToggleMatchAll)
+                bloodtoys.ui_kit.checkbox_row_fast(mut v, th, cb, "enumerate", "Enumerate items", s.opts.enumerate_items, .ToggleEnumerate)
             }
             util_labelled(mut v, th, "scope", "Apply to", "") { mut v =>
                 bloodtoys.ui_kit.segmented_bar(mut v, th, "bar", ["Both", "Name", "Extension"], rename_scope_index(s.opts.scope), |ix| PowerRenameMsg.SelectScope(ix))
@@ -593,7 +609,7 @@ priv fn draw_rename_proposed(item: bloodtoys.utilities.RenameItemPreview, max_w:
     let (a, b) = (std.num.min<u64>(from, n), std.num.min<u64>(to, n))
     v.stack("to", ui.Box { w: .Fill, h: .Fixed { pt: line } }) { mut v =>
         // Read as one name; the coloured pieces on top are paint.
-        v.text_box("name", name, .Fill, .Fill, st.spoken_st)
+        v.text_box("name", name, .Fixed { pt: max_w }, .Fixed { pt: line }, st.spoken_st)
         v.row("diff", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
             v.decorative()
             // Each of the three pieces may round up by a pixel.
@@ -643,7 +659,7 @@ priv fn draw_rename_row(item: bloodtoys.utilities.RenameItemPreview, cols: Renam
                 if reason.len() > 0u64 {
                     v.stack("why", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION } }) { mut v =>
                         // Read in full, however much of it fits.
-                        v.text_box("text", reason, .Fill, .Fill, st.spoken_st)
+                        v.text_box("text", reason, .Fixed { pt: cols.to }, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, st.spoken_st)
                         peek_draw_fit_text(mut v, "shown", reason, st.caption, cols.to, .Fill, bloodtoys.ui_kit.LINE_CAPTION, st.reason_st)
                         v.decorative()
                     }
@@ -657,6 +673,42 @@ priv fn draw_rename_row(item: bloodtoys.utilities.RenameItemPreview, cols: Renam
     }
 }
 
+priv const RENAME_MEMO_MIN_ROWS: u64 = 32u64
+
+priv fn emit_rename_table_rows(s: PowerRenameState, cols: RenameColumns, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
+    let p = th.pal
+    let line = bloodtoys.ui_kit.LINE_CAPTION
+    let st = rename_row_styles(mut v, th)
+    let total = s.plan.previews.len()
+    if total <= RENAME_MAX_ROWS {
+        for i in 0u64..total {
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                if i > 0u64 {
+                    v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: st.divider_st })
+                    v.decorative()
+                }
+                draw_rename_row(s.plan.previews[i], cols, st, th, mut v)
+            }
+        }
+        return
+    }
+    let rows = rename_visible_rows(s.plan, RENAME_MAX_ROWS)
+    for i in 0u64..rows.len() {
+        v.col_ix(rows[i], ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            if i > 0u64 {
+                v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: st.divider_st })
+                v.decorative()
+            }
+            draw_rename_row(s.plan.previews[rows[i]], cols, st, th, mut v)
+        }
+    }
+    if rows.len() < total {
+        v.row("more", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, align: .Center }) { mut v =>
+            bloodtoys.ui_kit.text_line(mut v, "text", "Showing ${rows.len()} of ${peek_group_digits(total)} files, problems first", bloodtoys.ui_kit.font_caption(), line, p.text_muted)
+        }
+    }
+}
+
 priv fn draw_rename_table(s: PowerRenameState, cols: RenameColumns, th: bloodtoys.ui_kit.Theme, mut v: ui.View<PowerRenameMsg>) {
     let p = th.pal
     let caption = bloodtoys.ui_kit.font_caption_strong()
@@ -665,14 +717,14 @@ priv fn draw_rename_table(s: PowerRenameState, cols: RenameColumns, th: bloodtoy
     let head_pad = ui.Insets.xy(gap, 0.0)
     let note_pad = ui.Insets { left: bloodtoys.ui_kit.SP_8, top: bloodtoys.ui_kit.SP_8, right: bloodtoys.ui_kit.SP_8, bottom: 0.0 }
     let why = rename_pattern_error(s.plan)
+    let col_hdr_st = v.style(ui.Style { color: .Some(p.text_secondary), font: caption, text_trim: .Cap })
+    let col_hdr_fixed_st = v.style(ui.Style { color: .Some(p.text_secondary), font: caption, text_trim: .Cap, skip_text_measure: true })
     v.col("table", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.row("columns", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, gap, align: .Center, pad: head_pad }) { mut v =>
-            bloodtoys.ui_kit.text_line(mut v, "original", "Original", caption, line, p.text_secondary)
+            v.text_box("original", "Original", .Fill, .Fixed { pt: line }, col_hdr_st)
             v.row("right", ui.Box { w: .Fixed { pt: cols.right() }, h: .Hug, gap, align: .Center }) { mut v =>
-                bloodtoys.ui_kit.text_line(mut v, "proposed", "Proposed", caption, line, p.text_secondary)
-                v.row("state", ui.Box { w: .Fixed { pt: RENAME_STATUS_W }, h: .Hug, align: .Center }) { mut v =>
-                    bloodtoys.ui_kit.text_line(mut v, "status", "Status", caption, line, p.text_secondary)
-                }
+                v.text_box("proposed", "Proposed", .Fill, .Fixed { pt: line }, col_hdr_st)
+                v.text_box("status", "Status", .Fixed { pt: RENAME_STATUS_W }, .Fixed { pt: line }, col_hdr_fixed_st)
             }
         }
         bloodtoys.ui_kit.divider_h(mut v, th, "rule")
@@ -697,27 +749,15 @@ priv fn draw_rename_table(s: PowerRenameState, cols: RenameColumns, th: bloodtoy
                 }
             }
         } else {
-            let stamp = rename_rows_stamp(s.plan, cols, th)
             bloodtoys.ui_kit.scroll_view(mut v, "rows", ui.Insets.xy(gap, bloodtoys.ui_kit.SP_4), 0.0) { mut v =>
-                if v.begin_memo("rename_rows", stamp) is .Some(g) {
-                    let st = rename_row_styles(mut v, th)
-                    let rows = rename_visible_rows(s.plan, RENAME_MAX_ROWS)
-                    for i in 0u64..rows.len() {
-                        v.col_ix(rows[i], ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                            if i > 0u64 {
-                                v.col("rule", ui.Box { w: .Fill, h: .Fixed { pt: th.hair }, style: st.divider_st }) { mut v =>
-                                    v.decorative()
-                                }
-                            }
-                            draw_rename_row(s.plan.previews[rows[i]], cols, st, th, mut v)
-                        }
+                if s.plan.previews.len() > RENAME_MEMO_MIN_ROWS {
+                    let stamp = rename_rows_stamp(s.plan, cols, th)
+                    if v.begin_memo("rename_rows", stamp) is .Some(g) {
+                        emit_rename_table_rows(s, cols, th, mut v)
+                        v.end_memo(move g)
                     }
-                    if rows.len() < s.plan.previews.len() {
-                        v.row("more", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, align: .Center }) { mut v =>
-                            bloodtoys.ui_kit.text_line(mut v, "text", "Showing ${rows.len()} of ${peek_group_digits(s.plan.previews.len())} files, problems first", bloodtoys.ui_kit.font_caption(), line, p.text_muted)
-                        }
-                    }
-                    v.end_memo(move g)
+                } else {
+                    emit_rename_table_rows(s, cols, th, mut v)
                 }
             }
         }
@@ -1055,26 +1095,21 @@ priv fn draw_resizer_preset(ix: u64, label: str, dims: str, active: bool, th: bl
 
 priv fn draw_resizer_presets(s: ResizerViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ResizerMsg>) {
     let picked = resizer_preset_index(s.opts.preset)
-    let (cw, ch) = s.opts.preset.dimensions()
-    let row_stamp = stamp_f32(ui.stamp_mix(ui.stamp_mix(picked, cw.to_u64()), ch.to_u64()), th.hair)
-    if v.begin_memo("resizer_presets", row_stamp) is .Some(g) {
-        let labels: [str; 5] = ["Small", "Medium", "Large", "4K Fit", "Custom"]
-        v.row("presets", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
-            for ix in 0u64..labels.len() {
-                let dims = if ix < RESIZER_CUSTOM {
-                    let (w, h) = resizer_preset_at(ix, 0u32, 0u32).dimensions()
-                    "$w × $h"
-                } else if s.opts.preset is .Custom { w, h } {
-                    "$w × $h"
-                } else {
-                    "Any size"
-                }
-                v.col_ix(ix, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                    draw_resizer_preset(ix, labels[ix], dims, ix == picked, th, mut v)
-                }
+    let labels: [str; 5] = ["Small", "Medium", "Large", "4K Fit", "Custom"]
+    v.row("presets", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
+        for ix in 0u64..labels.len() {
+            let dims = if ix < RESIZER_CUSTOM {
+                let (w, h) = resizer_preset_at(ix, 0u32, 0u32).dimensions()
+                "$w × $h"
+            } else if s.opts.preset is .Custom { w, h } {
+                "$w × $h"
+            } else {
+                "Any size"
+            }
+            v.col_ix(ix, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                draw_resizer_preset(ix, labels[ix], dims, ix == picked, th, mut v)
             }
         }
-        v.end_memo(move g)
     }
     if picked == RESIZER_CUSTOM {
         let bad = "Enter 1 to $RESIZER_MAX_SIDE"
@@ -1113,28 +1148,24 @@ priv fn draw_resizer_quality(format: bloodtoys.utilities.OutputFormat, th: blood
 
 priv fn draw_resizer_options(s: ResizerViewState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ResizerMsg>) {
     let mode_w = resizer_mode_w(v.vp().w)
-    let stamp = stamp_f32(stamp_f32(resizer_opts_stamp(s.opts), th.hair), mode_w)
-    if v.begin_memo("resizer_options", stamp) is .Some(g) {
-        v.row("options", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_24 }) { mut v =>
-            v.col("shape", ui.Box { w: .Fixed { pt: mode_w }, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
-                util_labelled(mut v, th, "mode", "Resize mode", "") { mut v =>
-                    bloodtoys.ui_kit.segmented_bar(mut v, th, "bar", ["Fit", "Fill", "Stretch"], resizer_mode_index(s.opts.mode), |ix| ResizerMsg.SelectMode(ix))
-                }
-                util_switch(mut v, th, "shrink", .Fill, "Shrink only", s.opts.shrink_only, .ToggleShrinkOnly)
+    v.row("options", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_24 }) { mut v =>
+        v.col("shape", ui.Box { w: .Fixed { pt: mode_w }, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
+            util_labelled(mut v, th, "mode", "Resize mode", "") { mut v =>
+                bloodtoys.ui_kit.segmented_bar(mut v, th, "bar", ["Fit", "Fill", "Stretch"], resizer_mode_index(s.opts.mode), |ix| ResizerMsg.SelectMode(ix))
             }
-            v.col("save", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
-                v.row("file", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
-                    util_labelled(mut v, th, "format", "Output format", "") { mut v =>
-                        bloodtoys.ui_kit.segmented_bar(mut v, th, "bar", ["PNG", "JPEG", "WebP"], resizer_format_index(s.opts.format), |ix| ResizerMsg.SelectFormat(ix))
-                    }
-                    v.col("grade", ui.Box { w: .Fixed { pt: RESIZER_QUALITY_W }, h: .Hug }) { mut v =>
-                        util_labelled(mut v, th, "quality", "Quality", "") { mut v => draw_resizer_quality(s.opts.format, th, mut v) }
-                    }
-                }
-                util_switch(mut v, th, "turn", .Fill, "Match portrait / landscape", s.opts.ignore_orientation, .ToggleIgnoreOrientation)
-            }
+            util_switch(mut v, th, "shrink", .Fill, "Shrink only", s.opts.shrink_only, .ToggleShrinkOnly)
         }
-        v.end_memo(move g)
+        v.col("save", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
+            v.row("file", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
+                util_labelled(mut v, th, "format", "Output format", "") { mut v =>
+                    bloodtoys.ui_kit.segmented_bar(mut v, th, "bar", ["PNG", "JPEG", "WebP"], resizer_format_index(s.opts.format), |ix| ResizerMsg.SelectFormat(ix))
+                }
+                v.col("grade", ui.Box { w: .Fixed { pt: RESIZER_QUALITY_W }, h: .Hug }) { mut v =>
+                    util_labelled(mut v, th, "quality", "Quality", "") { mut v => draw_resizer_quality(s.opts.format, th, mut v) }
+                }
+            }
+            util_switch(mut v, th, "turn", .Fill, "Match portrait / landscape", s.opts.ignore_orientation, .ToggleIgnoreOrientation)
+        }
     }
 }
 
@@ -1218,41 +1249,49 @@ priv fn resizer_rows_h(count: u64) -> f32 {
     bloodtoys.ui_kit.CONTROL_36 * std.num.min<u64>(count, RESIZER_MAX_ROWS + 1u64).to_f32() + bloodtoys.ui_kit.SP_4 * 2.0
 }
 
+priv fn emit_resizer_rows(s: ResizerViewState, names: (f32, f32), th: bloodtoys.ui_kit.Theme, mut v: ui.View<ResizerMsg>) {
+    let p = th.pal
+    let (image_w, file_w) = names
+    let cell = bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION)
+    let line = bloodtoys.ui_kit.LINE_CAPTION
+    let row_pad = ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0)
+    let size_w: ui.Sizing = .Fixed { pt: RESIZER_SIZE_W }
+    let primary_st = v.style(ui.Style { color: .Some(p.text_primary), font: cell, text_trim: .Cap })
+    let muted_st = v.style(ui.Style { color: .Some(p.text_muted), font: cell, text_trim: .Cap })
+    let secondary_st = v.style(ui.Style { color: .Some(p.text_secondary), font: cell, text_trim: .Cap })
+    let (preset_w, preset_h) = s.opts.preset.dimensions()
+    let preset_name = s.opts.preset.name()
+    let policy = bloodtoys.utilities.ResizePolicy { ignore_orientation: s.opts.ignore_orientation, shrink_only: s.opts.shrink_only }
+    let shown = std.num.min<u64>(s.items.len(), RESIZER_MAX_ROWS)
+    for i in 0u64..shown {
+        let item = s.items[i]
+        let (w, h) = bloodtoys.utilities.compute_target_dims(item.width, item.height, preset_w, preset_h, s.opts.mode, policy)
+        let file = bloodtoys.utilities.format_output_filename(item.stem, preset_name, w, h, s.opts.format)
+        let same = w == item.width && h == item.height
+        let src_name = "${item.stem}.${item.ext}"
+        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, gap: bloodtoys.ui_kit.SP_12, align: .Center, pad: row_pad }) { mut v =>
+            peek_draw_fit_text(mut v, "image", src_name, cell, image_w, .Fill, line, primary_st)
+            v.col("from", ui.Box { w: size_w, h: .Hug }) { mut v => v.text_box("text", "${item.width} × ${item.height}", .Fill, .Fixed { pt: line }, muted_st) }
+            v.col("to", ui.Box { w: size_w, h: .Hug }) { mut v => v.text_box("text", "$w × $h", .Fill, .Fixed { pt: line }, if same { muted_st } else { primary_st }) }
+            v.col("file", ui.Box { w: .Fixed { pt: file_w }, h: .Hug }) { mut v => peek_draw_fit_text(mut v, "text", file, cell, file_w, .Fill, line, secondary_st) }
+        }
+    }
+    if shown < s.items.len() {
+        v.row("more", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, align: .Center, pad: row_pad }) { mut v =>
+            bloodtoys.ui_kit.text_line(mut v, "text", "And ${peek_count_label(s.items.len() - shown, "more image", "more images")}", bloodtoys.ui_kit.font_caption(), line, p.text_muted)
+        }
+    }
+}
+
 priv fn draw_resizer_rows(s: ResizerViewState, names: (f32, f32), th: bloodtoys.ui_kit.Theme, mut v: ui.View<ResizerMsg>) {
-    let stamp = resizer_rows_stamp(s, names, th)
-    if v.begin_memo("resizer_rows", stamp) is .Some(g) {
-        let p = th.pal
-        let (image_w, file_w) = names
-        let cell = bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION)
-        let line = bloodtoys.ui_kit.LINE_CAPTION
-        let row_pad = ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0)
-        let size_w: ui.Sizing = .Fixed { pt: RESIZER_SIZE_W }
-        let primary_st = v.style(ui.Style { color: .Some(p.text_primary), font: cell, text_trim: .Cap })
-        let muted_st = v.style(ui.Style { color: .Some(p.text_muted), font: cell, text_trim: .Cap })
-        let secondary_st = v.style(ui.Style { color: .Some(p.text_secondary), font: cell, text_trim: .Cap })
-        let (preset_w, preset_h) = s.opts.preset.dimensions()
-        let preset_name = s.opts.preset.name()
-        let policy = bloodtoys.utilities.ResizePolicy { ignore_orientation: s.opts.ignore_orientation, shrink_only: s.opts.shrink_only }
-        let shown = std.num.min<u64>(s.items.len(), RESIZER_MAX_ROWS)
-        for i in 0u64..shown {
-            let item = s.items[i]
-            let (w, h) = bloodtoys.utilities.compute_target_dims(item.width, item.height, preset_w, preset_h, s.opts.mode, policy)
-            let file = bloodtoys.utilities.format_output_filename(item.stem, preset_name, w, h, s.opts.format)
-            let same = w == item.width && h == item.height
-            let src_name = "${item.stem}.${item.ext}"
-            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, gap: bloodtoys.ui_kit.SP_12, align: .Center, pad: row_pad }) { mut v =>
-                peek_draw_fit_text(mut v, "image", src_name, cell, image_w, .Fill, line, primary_st)
-                v.col("from", ui.Box { w: size_w, h: .Hug }) { mut v => v.text_box("text", "${item.width} × ${item.height}", .Fill, .Fixed { pt: line }, muted_st) }
-                v.col("to", ui.Box { w: size_w, h: .Hug }) { mut v => v.text_box("text", "$w × $h", .Fill, .Fixed { pt: line }, if same { muted_st } else { primary_st }) }
-                v.col("file", ui.Box { w: .Fixed { pt: file_w }, h: .Hug }) { mut v => peek_draw_fit_text(mut v, "text", file, cell, file_w, .Fill, line, secondary_st) }
-            }
+    if s.items.len() > RENAME_MEMO_MIN_ROWS {
+        let stamp = resizer_rows_stamp(s, names, th)
+        if v.begin_memo("resizer_rows", stamp) is .Some(g) {
+            emit_resizer_rows(s, names, th, mut v)
+            v.end_memo(move g)
         }
-        if shown < s.items.len() {
-            v.row("more", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_36 }, align: .Center, pad: row_pad }) { mut v =>
-                bloodtoys.ui_kit.text_line(mut v, "text", "And ${peek_count_label(s.items.len() - shown, "more image", "more images")}", bloodtoys.ui_kit.font_caption(), line, p.text_muted)
-            }
-        }
-        v.end_memo(move g)
+    } else {
+        emit_resizer_rows(s, names, th, mut v)
     }
 }
 
@@ -1503,11 +1542,7 @@ pub fn draw_awake_view(s: AwakePanelState, mut v: ui.View<AwakeMsg>) {
             v.col("read", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                 let ink = if active { p.text_primary } else { p.text_muted }
                 if timed {
-                    let clock_stamp = ui.stamp_mix(stamp_f32(stamp_str(0u64, headline), th.hair), if active { 1u64 } else { 0u64 })
-                    if v.begin_memo("clock", clock_stamp) is .Some(g) {
-                        bloodtoys.ui_kit.clock_text(mut v, th, "left", headline, bloodtoys.ui_kit.font_display(), bloodtoys.ui_kit.LINE_DISPLAY, ink)
-                        v.end_memo(move g)
-                    }
+                    bloodtoys.ui_kit.clock_text(mut v, th, "left", headline, bloodtoys.ui_kit.font_display(), bloodtoys.ui_kit.LINE_DISPLAY, ink)
                 } else {
                     bloodtoys.ui_kit.text_line(mut v, "left", headline, bloodtoys.ui_kit.font_display(), bloodtoys.ui_kit.LINE_DISPLAY, ink)
                 }

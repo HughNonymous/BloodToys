@@ -32,12 +32,14 @@ pub struct SearchHit {
     pub match_positions: Vec<u64>,
 }
 
-/// Reusable scratch buffers for `search_with_scratch`, keeping `pkg/fuzzy`'s internal DP scratch
-/// and the bounded top-K candidate heap warm across keystrokes.
+/// Reusable scratch buffers for `search_with_scratch`, keeping `pkg/fuzzy`'s internal DP scratch,
+/// the bounded top-K candidate heap, and the title-match bitset warm across keystrokes.
 pub struct SearchScratch {
     priv matcher: fuzzy.Matcher,
     priv heap: Vec<HeapCandidate>,
     priv raw_positions: Vec<u64>,
+    priv title_matched_bits: Vec<u64>,
+    priv deferred_non_lead: Vec<u64>,
 }
 
 /// Creates a reusable `SearchScratch` for repeated `search_with_scratch` calls.
@@ -46,12 +48,16 @@ pub fn SearchScratch.new() -> SearchScratch {
         matcher: fuzzy.Matcher.new(.Smart),
         heap: [],
         raw_positions: [],
+        title_matched_bits: [],
+        deferred_non_lead: [],
     }
 }
 
 priv const CALC_HIT_SCORE: i64 = 1_000_000i64
 priv const FUZZY_SCORE_MIN: i64 = -100_000i64
 priv const FUZZY_SCORE_MAX: i64 = 100_000i64
+priv const MAX_FRECENCY_BONUS: i64 = 440i64
+priv const TWO_PASS_THRESHOLD: u64 = 256u64
 priv const ONE_HOUR_MS: u64 = 3_600_000u64
 priv const ONE_DAY_MS: u64 = 86_400_000u64
 priv const SEVEN_DAYS_MS: u64 = 604_800_000u64
@@ -184,37 +190,6 @@ priv fn first_scalar_matches(title: str, term: str, fold: fuzzy.CaseFold) -> boo
         .Sensitive => dt.c == dq.c,
         .Fold => std.text.fold_char(std.text.Char(dt.c)) == std.text.fold_char(std.text.Char(dq.c)),
     }
-}
-
-/// Computes `(q_mask, q_needs_non_ascii)` for a query string.
-/// `q_needs_non_ascii` is `true` only when `q` contains a non-ASCII scalar outside `{ſ, K}`.
-priv fn compute_query_mask(q: str) -> (u64, bool) {
-    let bytes: [u8] = q
-    let n = bytes.len()
-    let mask: u64 = 0u64
-    let needs_non_ascii = false
-    let i: u64 = 0u64
-    while i < n {
-        let b = bytes[i]
-        if b < 0x80u8 {
-            mask |= ascii_fold_bit(b)
-            i += 1u64
-        } else if b == 0xC5u8 && i + 1u64 < n && bytes[i + 1u64] == 0xBFu8 {
-            mask |= ascii_fold_bit('s')
-            i += 2u64
-        } else if b == 0xE2u8
-            && i + 2u64 < n
-            && bytes[i + 1u64] == 0x84u8
-            && bytes[i + 2u64] == 0xAAu8
-        {
-            mask |= ascii_fold_bit('k')
-            i += 3u64
-        } else {
-            needs_non_ascii = true
-            i += 1u64
-        }
-    }
-    (mask, needs_non_ascii)
 }
 
 /// Checks whether `title` starts with `term` under Unicode simple case folding.
@@ -395,155 +370,829 @@ priv fn scope_kind_slot(scope: QueryScope) -> Option<u64> {
     }
 }
 
-priv fn score_and_offer_entry(
+/// Precomputed query metadata and sound upper bounds for branch-and-bound pruning.
+priv struct QueryMeta {
+    priv fold: fuzzy.CaseFold,
+    priv q_mask: u64,
+    priv q_needs_non_ascii: bool,
+    priv q_pure_ascii: bool,
+    priv q_len: u64,
+    priv q_first_lower: u8,
+    priv max_f: i64,
+    priv max_title_w: i64,
+    priv max_non_lead_w: i64,
+    priv max_boost: i64,
+    priv max_non_title: i64,
+    priv q_bytes: [u8; 64],
+    priv q_all_letters: bool,
+}
+
+/// Sound upper bound on `pkg/fuzzy` Smith-Waterman score for a query with `n_bytes` UTF-8 bytes
+/// (`SCORE_MATCH = 16`, max first-char bonus `= 16` -> `32`, max subsequent bonus `= 12` -> `28`).
+@inline
+priv fn max_fuzzy_score_upper(n_bytes: u64) -> i64 {
+    if n_bytes == 0u64 {
+        return 0i64
+    }
+    let raw = 32i64 + 28i64 * (n_bytes - 1u64).to_i64()
+    clamp_fuzzy_score(raw)
+}
+
+/// Sound upper bound on `pkg/fuzzy` score when the first query character does NOT match at byte 0
+/// of a pure-ASCII haystack (no start-of-string multiplier; first char `<= 28`, rest `<= 28`).
+@inline
+priv fn max_fuzzy_non_leading_upper(n_bytes: u64) -> i64 {
+    if n_bytes == 0u64 {
+        return 0i64
+    }
+    let raw = 28i64 * n_bytes.to_i64()
+    clamp_fuzzy_score(raw)
+}
+
+/// Sound O(1) upper bound on `frecency_bonus_fast` using only the flat `freq_pts` SoA array.
+/// Note: `freq_pts == 0` iff `use_count == 0`, and all recency buckets are `<= 80 + freq_pts * 2`.
+@inline
+priv fn max_frecency_from_freq_pts(freq_pts: i64) -> i64 {
+    if freq_pts <= 0i64 {
+        0i64
+    } else {
+        80i64 + freq_pts * 2i64
+    }
+}
+
+priv fn build_query_meta(term: str, fold: fuzzy.CaseFold) -> QueryMeta {
+    let bytes: [u8] = term
+    let n = bytes.len()
+    let mask: u64 = 0u64
+    let needs_non_ascii = false
+    let pure_ascii = true
+    let all_letters = true
+    let q_buf: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            mask |= ascii_fold_bit(b)
+            let lb = std.text.ascii_lower(b)
+            if lb < 'a' || lb > 'z' {
+                all_letters = false
+            }
+            if i < 64u64 {
+                q_buf[i] = match fold {
+                    .Sensitive => b,
+                    .Fold => lb,
+                }
+            }
+            i += 1u64
+        } else {
+            pure_ascii = false
+            all_letters = false
+            if b == 0xC5u8 && i + 1u64 < n && bytes[i + 1u64] == 0xBFu8 {
+                mask |= ascii_fold_bit('s')
+                i += 2u64
+            } else if b == 0xE2u8
+                && i + 2u64 < n
+                && bytes[i + 1u64] == 0x84u8
+                && bytes[i + 2u64] == 0xAAu8
+            {
+                mask |= ascii_fold_bit('k')
+                i += 3u64
+            } else {
+                needs_non_ascii = true
+                i += 1u64
+            }
+        }
+    }
+    let max_f = max_fuzzy_score_upper(if pure_ascii { n } else { n * 2u64 })
+    let max_non_lead_f = if pure_ascii { max_fuzzy_non_leading_upper(n) } else { max_f }
+    let first_lower: u8 = if n > 0u64 && bytes[0u64] < 0x80u8 {
+        std.text.ascii_lower(bytes[0u64])
+    } else {
+        0u8
+    }
+    QueryMeta {
+        fold,
+        q_mask: mask,
+        q_needs_non_ascii: needs_non_ascii,
+        q_pure_ascii: pure_ascii && n <= 64u64,
+        q_len: n,
+        q_first_lower: first_lower,
+        max_f,
+        max_title_w: max_f * 3i64,
+        max_non_lead_w: max_non_lead_f * 3i64,
+        max_boost: max_f / 4i64,
+        max_non_title: max_f + 20i64,
+        q_bytes: q_buf,
+        q_all_letters: all_letters && pure_ascii && n <= 64u64,
+    }
+}
+
+/// Fast necessary check for `eq_fold`, `starts_with_fold`, and leading-index match (`pos[0] == 0`).
+/// Always uses Unicode simple case folding so it is sound for both `.Fold` and `.Sensitive`.
+@inline
+priv fn first_scalar_matches_fold_fast(title: str, term: str, meta: QueryMeta) -> bool {
+    if title.is_empty() || meta.q_len == 0u64 {
+        return false
+    }
+    let tb0 = title.byte(0u64)
+    if meta.q_pure_ascii && tb0 < 0x80u8 {
+        return std.text.ascii_lower(tb0) == meta.q_first_lower
+    }
+    first_scalar_matches(title, term, .Fold)
+}
+
+/// Fast ordered ASCII subsequence check for pure-ASCII query and pure-ASCII haystack.
+/// Uses SSE2 16-byte SIMD vectorized case-folding (`| 0x20`) + `bitmask` so non-matching
+/// titles reject in 1-2 vector ops with zero function calls or AVX2 emulation overhead.
+@inline
+priv fn is_ascii_subseq_fast(meta: QueryMeta, hay: str) -> bool {
+    let hbytes: [u8] = hay
+    let hlen = hbytes.len()
+    let qlen = meta.q_len
+    if qlen == 0u64 {
+        return true
+    }
+    if hlen < qlen {
+        return false
+    }
+    match meta.fold {
+        .Fold => {
+            if meta.q_all_letters {
+                let qi: u64 = 0u64
+                let off: u64 = 0u64
+                if hlen >= 16u64 {
+                    let v_20 = std.simd.u8x16.splat(0x20u8)
+                    while off + 16u64 <= hlen {
+                        let vl = std.simd.u8x16.load_slice(hbytes, off) | v_20
+                        let local_pos: u32 = 0u32
+                        while qi < qlen && local_pos < 16u32 {
+                            let m = std.simd.boolx16.bitmask(
+                                vl == std.simd.u8x16.splat(meta.q_bytes[qi]),
+                            )
+                            let shifted = m >> local_pos
+                            if shifted == 0u32 {
+                                break
+                            }
+                            local_pos += std.u32.trailing_zeros(shifted) + 1u32
+                            qi += 1u64
+                        }
+                        if qi == qlen {
+                            return true
+                        }
+                        off += 16u64
+                        if hlen - off < qlen - qi {
+                            return false
+                        }
+                    }
+                }
+                let target = meta.q_bytes[qi]
+                while off < hlen {
+                    if (hbytes[off] | 0x20u8) == target {
+                        qi += 1u64
+                        if qi == qlen {
+                            return true
+                        }
+                        target = meta.q_bytes[qi]
+                    }
+                    off += 1u64
+                }
+                return false
+            }
+            let qi: u64 = 0u64
+            let target = meta.q_bytes[0u64]
+            for hi in 0u64..hlen {
+                let b = hbytes[hi]
+                let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+                if lb == target {
+                    qi += 1u64
+                    if qi == qlen {
+                        return true
+                    }
+                    target = meta.q_bytes[qi]
+                }
+            }
+        }
+        .Sensitive => {
+            let pos: u64 = 0u64
+            for qi in 0u64..qlen {
+                if hlen - pos < qlen - qi {
+                    return false
+                }
+                let .Some(rel) = std.bytes.find_byte_opt(hbytes[pos..hlen], meta.q_bytes[qi]) else {
+                    return false
+                }
+                pos += rel + 1u64
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Fast pure-ASCII case-folded prefix check (avoids UTF-8 decoding in `starts_with_fold`).
+@inline
+priv fn starts_with_ascii_fold_fast(hay: str, meta: QueryMeta) -> bool {
+    let hbytes: [u8] = hay
+    let qlen = meta.q_len
+    if hbytes.len() < qlen {
+        return false
+    }
+    if meta.q_all_letters && meta.fold is .Fold {
+        for i in 0u64..qlen {
+            if (hbytes[i] | 0x20u8) != meta.q_bytes[i] {
+                return false
+            }
+        }
+        return true
+    }
+    for i in 0u64..qlen {
+        let lb = std.text.ascii_lower(hbytes[i])
+        let qb = match meta.fold {
+            .Fold => meta.q_bytes[i],
+            .Sensitive => std.text.ascii_lower(meta.q_bytes[i]),
+        }
+        if lb != qb {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+priv fn reset_bitset(mut bits: Vec<u64>, count: u64) {
+    let words = (count + 63u64) / 64u64
+    let cur = bits.len()
+    let clear_n = std.num.min<u64>(cur, words)
+    for w in 0u64..clear_n {
+        bits[w] = 0u64
+    }
+    if cur < words {
+        bits.reserve(words - cur)
+        for _ in cur..words {
+            bits.push(0u64)
+        }
+    }
+}
+
+@inline
+priv fn set_bit(mut bits: Vec<u64>, pos: u64) {
+    let w = pos >> 6u64
+    bits[w] = bits[w] | (1u64 << (pos & 63u64))
+}
+
+@inline
+priv fn test_bit(bits: [u64], pos: u64) -> bool {
+    (bits[pos >> 6u64] & (1u64 << (pos & 63u64))) != 0u64
+}
+
+/// Scores a candidate entry's `title` (and conditionally `subtitle`/`keywords` only if the upper
+/// bound can enter the top-K heap). Returns `true` iff `title` matched `term` OR the entry was
+/// soundly proven strictly below `heap[0].score` for BOTH title and non-title paths.
+priv fn score_title_entry(
     catalog: LauncherCatalog,
     entries: [LauncherEntry],
     idx: u64,
     term: str,
-    fold: fuzzy.CaseFold,
-    q_mask: u64,
-    q_needs_non_ascii: bool,
+    meta: QueryMeta,
     now_ms: u64,
     limit: u64,
+    first_fold_ok: bool,
+    subseq_verified: bool,
     mut scratch: SearchScratch,
-) {
+) -> bool {
     let f = catalog.flags[idx]
-    if q_needs_non_ascii && (f & FLAG_ANY_NON_ASCII) == 0u8 {
-        return
-    }
-    if (catalog.combined_mask[idx] & q_mask) != q_mask {
-        return
-    }
-
     let entry = entries[idx]
-    let title_opt: Option<i64> = if (catalog.title_mask[idx] & q_mask) == q_mask
-        && (!q_needs_non_ascii || (f & FLAG_TITLE_NON_ASCII) != 0u8)
-    {
-        scratch.matcher.score_only_folded(term, entry.title, fold)
-    } else {
-        .None
-    }
-    let sub_opt: Option<i64> = if (catalog.sub_mask[idx] & q_mask) == q_mask
-        && (!q_needs_non_ascii || (f & FLAG_SUB_NON_ASCII) != 0u8)
-    {
-        scratch.matcher.score_only_folded(term, entry.subtitle, fold)
-    } else {
-        .None
-    }
-    let kw_opt: Option<i64> = if (catalog.kw_mask[idx] & q_mask) == q_mask
-        && (!q_needs_non_ascii || (f & FLAG_KW_NON_ASCII) != 0u8)
-    {
-        scratch.matcher.score_only_folded(term, entry.keywords, fold)
-    } else {
-        .None
-    }
-
-    if title_opt.is_none() && sub_opt.is_none() && kw_opt.is_none() {
-        return
-    }
-
+    let ascii_title = meta.q_pure_ascii && (f & FLAG_TITLE_NON_ASCII) == 0u8
     let fbonus = frecency_bonus_fast(
         catalog.freq_pts[idx],
         entry.use_count,
         entry.last_used_ms,
         now_ms,
     )
-    let kind_prio = entry.kind.priority()
+    let can_sub = (catalog.sub_mask[idx] & meta.q_mask) == meta.q_mask
+        && (!meta.q_needs_non_ascii || (f & FLAG_SUB_NON_ASCII) != 0u8)
+    let can_kw = (catalog.kw_mask[idx] & meta.q_mask) == meta.q_mask
+        && (!meta.q_needs_non_ascii || (f & FLAG_KW_NON_ASCII) != 0u8)
+    let sub_cap: i64 = if can_sub { meta.max_boost } else { 0i64 }
+    let kw_cap: i64 = if can_kw { meta.max_boost } else { 0i64 }
 
-    if title_opt is .Some(ts) {
-        let weighted = clamp_fuzzy_score(ts) * 3i64
-        let bonus: i64 = 0i64
-        if std.text.eq_fold(entry.title, term) {
+    // Pre-fuzzy bonus determination & exact upper-bound prune (sound for both title & non-title).
+    let bonus: i64 = 0i64
+    if first_fold_ok {
+        if ascii_title {
+            if starts_with_ascii_fold_fast(entry.title, meta) {
+                bonus = if entry.title.len() == meta.q_len { 400i64 } else { 180i64 }
+            }
+        } else if std.text.eq_fold(entry.title, term) {
             bonus = 400i64
         } else if starts_with_fold(entry.title, term) {
             bonus = 180i64
         }
-        let sub_boost: i64 = if sub_opt is .Some(ss) && ss > 0i64 {
-            clamp_fuzzy_score(ss) / 4i64
-        } else {
-            0i64
+    }
+    let can_lead = bonus == 0i64 && first_fold_ok && first_scalar_matches(entry.title, term, meta.fold)
+    let lead_cap: i64 = if can_lead { 40i64 } else { 0i64 }
+
+    if scratch.heap.len() >= limit {
+        let max_w = if !first_fold_ok && ascii_title { meta.max_non_lead_w } else { meta.max_title_w }
+        if max_w + bonus + lead_cap + sub_cap + kw_cap + fbonus < scratch.heap[0u64].score {
+            // Note: `max_non_title <= max_w`, so non-title fallback also strictly `< heap[0]`.
+            return true
         }
-        let kw_boost: i64 = if kw_opt is .Some(ks) && ks > 0i64 {
-            clamp_fuzzy_score(ks) / 4i64
-        } else {
-            0i64
+    }
+
+    if ascii_title && bonus == 0i64 && !subseq_verified {
+        if !is_ascii_subseq_fast(meta, entry.title) {
+            return false
         }
-        let total = weighted + bonus + sub_boost + kw_boost + fbonus
-        if bonus == 0i64 && first_scalar_matches(entry.title, term, fold) {
-            let can_enter = if scratch.heap.len() < limit {
-                true
+    }
+
+    let .Some(ts) = scratch.matcher.score_only_folded(term, entry.title, meta.fold) else {
+        return false
+    }
+
+    let weighted = clamp_fuzzy_score(ts) * 3i64
+    let base = weighted + bonus + fbonus
+
+    if scratch.heap.len() >= limit && base + lead_cap + sub_cap + kw_cap < scratch.heap[0u64].score {
+        return true
+    }
+
+    let sub_boost: i64 = if can_sub {
+        let sub_ok = if meta.q_pure_ascii && (f & FLAG_SUB_NON_ASCII) == 0u8 {
+            is_ascii_subseq_fast(meta, entry.subtitle)
+        } else {
+            true
+        }
+        if sub_ok {
+            if scratch.matcher.score_only_folded(term, entry.subtitle, meta.fold) is .Some(ss) && ss > 0i64 {
+                clamp_fuzzy_score(ss) / 4i64
             } else {
-                let root = scratch.heap[0u64]
-                let optimistic = total + 40i64
-                if optimistic > root.score {
-                    true
-                } else if optimistic < root.score {
-                    false
-                } else if kind_prio > root.kind_prio {
-                    false
-                } else {
-                    compare_heap_candidates(
-                        HeapCandidate {
-                            entry_idx: idx,
-                            score: optimistic,
-                            kind_prio,
-                            title_matched: true,
-                        },
-                        root,
-                        entries,
-                    ) is Ordering.Less
+                0i64
+            }
+        } else {
+            0i64
+        }
+    } else {
+        0i64
+    }
+
+    if scratch.heap.len() >= limit && base + lead_cap + sub_boost + kw_cap < scratch.heap[0u64].score {
+        return true
+    }
+
+    let kw_boost: i64 = if can_kw {
+        let kw_ok = if meta.q_pure_ascii && (f & FLAG_KW_NON_ASCII) == 0u8 {
+            is_ascii_subseq_fast(meta, entry.keywords)
+        } else {
+            true
+        }
+        if kw_ok {
+            if scratch.matcher.score_only_folded(term, entry.keywords, meta.fold) is .Some(ks) && ks > 0i64 {
+                clamp_fuzzy_score(ks) / 4i64
+            } else {
+                0i64
+            }
+        } else {
+            0i64
+        }
+    } else {
+        0i64
+    }
+
+    let total = base + sub_boost + kw_boost
+    let kind_prio = entry.kind.priority()
+    if can_lead {
+        let can_enter = if scratch.heap.len() < limit {
+            true
+        } else {
+            let root = scratch.heap[0u64]
+            let optimistic = total + 40i64
+            if optimistic > root.score {
+                true
+            } else if optimistic < root.score {
+                false
+            } else if kind_prio > root.kind_prio {
+                false
+            } else {
+                compare_heap_candidates(
+                    HeapCandidate {
+                        entry_idx: idx,
+                        score: optimistic,
+                        kind_prio,
+                        title_matched: true,
+                    },
+                    root,
+                    entries,
+                ) is Ordering.Less
+            }
+        }
+        if !can_enter {
+            return true
+        }
+        scratch.raw_positions.clear()
+        let _ = scratch.matcher.match_indices_folded_into(
+            term,
+            entry.title,
+            meta.fold,
+            mut scratch.raw_positions,
+        )
+        if scratch.raw_positions.len() > 0u64 && scratch.raw_positions[0u64] == 0u64 {
+            total += 40i64
+        }
+    }
+    heap_offer(
+        mut scratch.heap,
+        HeapCandidate {
+            entry_idx: idx,
+            score: total,
+            kind_prio,
+            title_matched: true,
+        },
+        limit,
+        entries,
+    )
+    true
+}
+
+/// Scores a non-title entry via `keywords` and/or `subtitle` with sound upper-bound pruning.
+priv fn score_non_title_entry(
+    catalog: LauncherCatalog,
+    entries: [LauncherEntry],
+    idx: u64,
+    term: str,
+    meta: QueryMeta,
+    now_ms: u64,
+    limit: u64,
+    can_sub: bool,
+    can_kw: bool,
+    mut scratch: SearchScratch,
+) {
+    let f = catalog.flags[idx]
+    let entry = entries[idx]
+    let fbonus = frecency_bonus_fast(
+        catalog.freq_pts[idx],
+        entry.use_count,
+        entry.last_used_ms,
+        now_ms,
+    )
+    let heap_full = scratch.heap.len() >= limit
+    let min_score: i64 = if heap_full { scratch.heap[0u64].score } else { 0i64 }
+    let field_hi: i64 = if can_kw { meta.max_non_title } else { meta.max_f }
+    if heap_full && field_hi + fbonus < min_score {
+        return
+    }
+
+    let has_best = false
+    let best: i64 = 0i64
+    if can_kw {
+        let kw_ok = if meta.q_pure_ascii && (f & FLAG_KW_NON_ASCII) == 0u8 {
+            is_ascii_subseq_fast(meta, entry.keywords)
+        } else {
+            true
+        }
+        if kw_ok {
+            if scratch.matcher.score_only_folded(term, entry.keywords, meta.fold) is .Some(ks) {
+                best = clamp_fuzzy_score(ks) + 20i64
+                has_best = true
+            }
+        }
+    }
+
+    if can_sub {
+        // Only score subtitle if it can improve upon `best` AND can reach `min_score`.
+        let sub_can_beat_best = !has_best || meta.max_f > best
+        let sub_can_enter = !heap_full || meta.max_f + fbonus >= min_score
+        if sub_can_beat_best && sub_can_enter {
+            let sub_ok = if meta.q_pure_ascii && (f & FLAG_SUB_NON_ASCII) == 0u8 {
+                is_ascii_subseq_fast(meta, entry.subtitle)
+            } else {
+                true
+            }
+            if sub_ok {
+                if scratch.matcher.score_only_folded(term, entry.subtitle, meta.fold) is .Some(ss) {
+                    let cs = clamp_fuzzy_score(ss)
+                    if !has_best || cs > best {
+                        best = cs
+                        has_best = true
+                    }
                 }
             }
-            if !can_enter {
+        }
+    }
+
+    if !has_best {
+        return
+    }
+    heap_offer(
+        mut scratch.heap,
+        HeapCandidate {
+            entry_idx: idx,
+            score: best + fbonus,
+            kind_prio: entry.kind.priority(),
+            title_matched: false,
+        },
+        limit,
+        entries,
+    )
+}
+
+priv fn score_and_offer_entry(
+    catalog: LauncherCatalog,
+    entries: [LauncherEntry],
+    idx: u64,
+    term: str,
+    meta: QueryMeta,
+    now_ms: u64,
+    limit: u64,
+    mut scratch: SearchScratch,
+) {
+    let f = catalog.flags[idx]
+    if meta.q_needs_non_ascii && (f & FLAG_ANY_NON_ASCII) == 0u8 {
+        return
+    }
+    if (catalog.combined_mask[idx] & meta.q_mask) != meta.q_mask {
+        return
+    }
+
+    let can_title = (catalog.title_mask[idx] & meta.q_mask) == meta.q_mask
+        && (!meta.q_needs_non_ascii || (f & FLAG_TITLE_NON_ASCII) != 0u8)
+    let can_sub = (catalog.sub_mask[idx] & meta.q_mask) == meta.q_mask
+        && (!meta.q_needs_non_ascii || (f & FLAG_SUB_NON_ASCII) != 0u8)
+    let can_kw = (catalog.kw_mask[idx] & meta.q_mask) == meta.q_mask
+        && (!meta.q_needs_non_ascii || (f & FLAG_KW_NON_ASCII) != 0u8)
+
+    if !can_title && !can_sub && !can_kw {
+        return
+    }
+
+    if can_title {
+        let entry = entries[idx]
+        let first_fold_ok = first_scalar_matches_fold_fast(entry.title, term, meta)
+        if !first_fold_ok && scratch.heap.len() >= limit {
+            let f_hi = max_frecency_from_freq_pts(catalog.freq_pts[idx])
+            let sub_hi = if can_sub { meta.max_boost } else { 0i64 }
+            let kw_hi = if can_kw { meta.max_boost } else { 0i64 }
+            if meta.max_title_w + sub_hi + kw_hi + f_hi < scratch.heap[0u64].score {
                 return
             }
-            scratch.raw_positions.clear()
-            let _ = scratch.matcher.match_indices_folded_into(
-                term,
-                entry.title,
-                fold,
-                mut scratch.raw_positions,
+        }
+        if score_title_entry(catalog, entries, idx, term, meta, now_ms, limit, first_fold_ok, false, mut scratch) {
+            return
+        }
+    }
+
+    if !can_sub && !can_kw {
+        return
+    }
+    if scratch.heap.len() >= limit {
+        let f_hi = max_frecency_from_freq_pts(catalog.freq_pts[idx])
+        let field_hi = if can_kw { meta.max_non_title } else { meta.max_f }
+        if field_hi + f_hi < scratch.heap[0u64].score {
+            return
+        }
+    }
+    score_non_title_entry(catalog, entries, idx, term, meta, now_ms, limit, can_sub, can_kw, mut scratch)
+}
+
+/// Single-pass `entries` title scan with deferred non-leading queue + Pass 2 non-title fallback:
+/// touches `entries[idx]` AT MOST ONCE per entry during title scanning, fills the top-K heap
+/// with leading-char matches immediately, prunes non-leading entries via tight non-leading bounds,
+/// and skips/prunes non-title `subtitle`/`keywords` in O(1) or flat SoA `freq_pts` scan.
+priv fn scan_all_three_phase(
+    catalog: LauncherCatalog,
+    entries: [LauncherEntry],
+    term: str,
+    meta: QueryMeta,
+    now_ms: u64,
+    limit: u64,
+    mut scratch: SearchScratch,
+) {
+    let n = entries.len()
+    reset_bitset(mut scratch.title_matched_bits, n)
+    scratch.deferred_non_lead.clear()
+    let q_mask = meta.q_mask
+    let q_na = meta.q_needs_non_ascii
+
+    // Pass 1 (single sweep over `entries`): score leading-char title matches immediately;
+    // for short queries (<=2B), defer non-leading candidates while the heap warms up on leading
+    // prefix matches; for longer queries (>=3B), filter with branchless ASCII subseq and score
+    // matches immediately so the heap threshold rises early.
+    let defer_short = meta.q_len <= 2u64
+    for idx in 0u64..n {
+        if (catalog.title_mask[idx] & q_mask) != q_mask {
+            continue
+        }
+        let f = catalog.flags[idx]
+        if q_na && (f & FLAG_TITLE_NON_ASCII) == 0u8 {
+            continue
+        }
+        let title: view str = entries[idx].title
+        if first_scalar_matches_fold_fast(title, term, meta) {
+            if score_title_entry(catalog, entries, idx, term, meta, now_ms, limit, true, false, mut scratch) {
+                set_bit(mut scratch.title_matched_bits, idx)
+            }
+            continue
+        }
+        // Non-leading title candidate: prune via exact frecency + tight non-leading upper bound.
+        if scratch.heap.len() >= limit {
+            let fbonus = frecency_bonus_fast(
+                catalog.freq_pts[idx],
+                entries[idx].use_count,
+                entries[idx].last_used_ms,
+                now_ms,
             )
-            if scratch.raw_positions.len() > 0u64 && scratch.raw_positions[0u64] == 0u64 {
-                total += 40i64
+            let sub_hi = if (catalog.sub_mask[idx] & q_mask) == q_mask { meta.max_boost } else { 0i64 }
+            let kw_hi = if (catalog.kw_mask[idx] & q_mask) == q_mask { meta.max_boost } else { 0i64 }
+            let nl_w = if (f & FLAG_TITLE_NON_ASCII) == 0u8 { meta.max_non_lead_w } else { meta.max_title_w }
+            if nl_w + sub_hi + kw_hi + fbonus < scratch.heap[0u64].score {
+                set_bit(mut scratch.title_matched_bits, idx)
+                continue
             }
         }
-        heap_offer(
-            mut scratch.heap,
-            HeapCandidate {
-                entry_idx: idx,
-                score: total,
-                kind_prio,
-                title_matched: true,
-            },
-            limit,
-            entries,
-        )
-    } else {
-        let has_best = false
-        let best: i64 = 0i64
-        if sub_opt is .Some(ss) {
-            best = clamp_fuzzy_score(ss)
-            has_best = true
-        }
-        if kw_opt is .Some(ks) {
-            let kw_s = clamp_fuzzy_score(ks) + 20i64
-            if !has_best || kw_s > best {
-                best = kw_s
+        if defer_short && scratch.deferred_non_lead.len() < 4096u64 {
+            scratch.deferred_non_lead.push(idx)
+        } else {
+            let ascii_t = meta.q_pure_ascii && (f & FLAG_TITLE_NON_ASCII) == 0u8
+            if ascii_t {
+                if !is_ascii_subseq_fast(meta, title) {
+                    continue
+                }
+            }
+            if score_title_entry(catalog, entries, idx, term, meta, now_ms, limit, false, ascii_t, mut scratch) {
+                set_bit(mut scratch.title_matched_bits, idx)
             }
         }
-        let total = best + fbonus
-        heap_offer(
-            mut scratch.heap,
-            HeapCandidate {
-                entry_idx: idx,
-                score: total,
-                kind_prio,
-                title_matched: false,
-            },
-            limit,
-            entries,
-        )
+    }
+
+    // Drain deferred non-leading title candidates now that ALL leading-char matches are in `heap`!
+    let dn = scratch.deferred_non_lead.len()
+    if dn > 0u64 {
+        let skip_all_nl = scratch.heap.len() >= limit
+            && meta.max_title_w + meta.max_boost * 2i64 + MAX_FRECENCY_BONUS < scratch.heap[0u64].score
+        if !skip_all_nl {
+            for k in 0u64..dn {
+                let idx = scratch.deferred_non_lead[k]
+                if scratch.heap.len() >= limit {
+                    let f_hi = max_frecency_from_freq_pts(catalog.freq_pts[idx])
+                    let sub_hi = if (catalog.sub_mask[idx] & q_mask) == q_mask { meta.max_boost } else { 0i64 }
+                    let kw_hi = if (catalog.kw_mask[idx] & q_mask) == q_mask { meta.max_boost } else { 0i64 }
+                    let nl_w = if (catalog.flags[idx] & FLAG_TITLE_NON_ASCII) == 0u8 { meta.max_non_lead_w } else { meta.max_title_w }
+                    if nl_w + sub_hi + kw_hi + f_hi < scratch.heap[0u64].score {
+                        set_bit(mut scratch.title_matched_bits, idx)
+                        continue
+                    }
+                }
+                if score_title_entry(catalog, entries, idx, term, meta, now_ms, limit, false, false, mut scratch) {
+                    set_bit(mut scratch.title_matched_bits, idx)
+                }
+            }
+        }
+    }
+
+    // Pass 2: non-title (keywords / subtitle) fallback.
+    if scratch.heap.len() >= limit && meta.max_non_title + MAX_FRECENCY_BONUS < scratch.heap[0u64].score {
+        return
+    }
+    let matched_view = scratch.title_matched_bits.view_of()
+    for idx in 0u64..n {
+        if test_bit(matched_view, idx) {
+            continue
+        }
+        let f = catalog.flags[idx]
+        if q_na && (f & FLAG_ANY_NON_ASCII) == 0u8 {
+            continue
+        }
+        let can_kw = (catalog.kw_mask[idx] & q_mask) == q_mask && (!q_na || (f & FLAG_KW_NON_ASCII) != 0u8)
+        let can_sub = (catalog.sub_mask[idx] & q_mask) == q_mask && (!q_na || (f & FLAG_SUB_NON_ASCII) != 0u8)
+        if !can_kw && !can_sub {
+            continue
+        }
+        if scratch.heap.len() >= limit {
+            let f_hi = max_frecency_from_freq_pts(catalog.freq_pts[idx])
+            let field_hi = if can_kw { meta.max_non_title } else { meta.max_f }
+            if field_hi + f_hi < scratch.heap[0u64].score {
+                continue
+            }
+        }
+        score_non_title_entry(catalog, entries, idx, term, meta, now_ms, limit, can_sub, can_kw, mut scratch)
+    }
+}
+
+/// Single-pass `entries` title scan with deferred non-leading queue over a large scoped index list.
+priv fn scan_scoped_three_phase(
+    catalog: LauncherCatalog,
+    entries: [LauncherEntry],
+    idxs: [u64],
+    term: str,
+    meta: QueryMeta,
+    now_ms: u64,
+    limit: u64,
+    mut scratch: SearchScratch,
+) {
+    let n = idxs.len()
+    reset_bitset(mut scratch.title_matched_bits, n)
+    scratch.deferred_non_lead.clear()
+    let q_mask = meta.q_mask
+    let q_na = meta.q_needs_non_ascii
+
+    let defer_short = meta.q_len <= 2u64
+    for pos in 0u64..n {
+        let idx = idxs[pos]
+        if (catalog.title_mask[idx] & q_mask) != q_mask {
+            continue
+        }
+        let f = catalog.flags[idx]
+        if q_na && (f & FLAG_TITLE_NON_ASCII) == 0u8 {
+            continue
+        }
+        let title: view str = entries[idx].title
+        if first_scalar_matches_fold_fast(title, term, meta) {
+            if score_title_entry(catalog, entries, idx, term, meta, now_ms, limit, true, false, mut scratch) {
+                set_bit(mut scratch.title_matched_bits, pos)
+            }
+            continue
+        }
+        if scratch.heap.len() >= limit {
+            let fbonus = frecency_bonus_fast(
+                catalog.freq_pts[idx],
+                entries[idx].use_count,
+                entries[idx].last_used_ms,
+                now_ms,
+            )
+            let sub_hi = if (catalog.sub_mask[idx] & q_mask) == q_mask { meta.max_boost } else { 0i64 }
+            let kw_hi = if (catalog.kw_mask[idx] & q_mask) == q_mask { meta.max_boost } else { 0i64 }
+            let nl_w = if (f & FLAG_TITLE_NON_ASCII) == 0u8 { meta.max_non_lead_w } else { meta.max_title_w }
+            if nl_w + sub_hi + kw_hi + fbonus < scratch.heap[0u64].score {
+                set_bit(mut scratch.title_matched_bits, pos)
+                continue
+            }
+        }
+        if defer_short && scratch.deferred_non_lead.len() < 4096u64 {
+            scratch.deferred_non_lead.push(pos)
+        } else {
+            let ascii_t = meta.q_pure_ascii && (f & FLAG_TITLE_NON_ASCII) == 0u8
+            if ascii_t {
+                if !is_ascii_subseq_fast(meta, title) {
+                    continue
+                }
+            }
+            if score_title_entry(catalog, entries, idx, term, meta, now_ms, limit, false, ascii_t, mut scratch) {
+                set_bit(mut scratch.title_matched_bits, pos)
+            }
+        }
+    }
+
+    let dn = scratch.deferred_non_lead.len()
+    if dn > 0u64 {
+        let skip_all_nl = scratch.heap.len() >= limit
+            && meta.max_title_w + meta.max_boost * 2i64 + MAX_FRECENCY_BONUS < scratch.heap[0u64].score
+        if !skip_all_nl {
+            for k in 0u64..dn {
+                let pos = scratch.deferred_non_lead[k]
+                let idx = idxs[pos]
+                if scratch.heap.len() >= limit {
+                    let f_hi = max_frecency_from_freq_pts(catalog.freq_pts[idx])
+                    let sub_hi = if (catalog.sub_mask[idx] & q_mask) == q_mask { meta.max_boost } else { 0i64 }
+                    let kw_hi = if (catalog.kw_mask[idx] & q_mask) == q_mask { meta.max_boost } else { 0i64 }
+                    let nl_w = if (catalog.flags[idx] & FLAG_TITLE_NON_ASCII) == 0u8 { meta.max_non_lead_w } else { meta.max_title_w }
+                    if nl_w + sub_hi + kw_hi + f_hi < scratch.heap[0u64].score {
+                        set_bit(mut scratch.title_matched_bits, pos)
+                        continue
+                    }
+                }
+                if score_title_entry(catalog, entries, idx, term, meta, now_ms, limit, false, false, mut scratch) {
+                    set_bit(mut scratch.title_matched_bits, pos)
+                }
+            }
+        }
+    }
+
+    if scratch.heap.len() >= limit && meta.max_non_title + MAX_FRECENCY_BONUS < scratch.heap[0u64].score {
+        return
+    }
+    let matched_view = scratch.title_matched_bits.view_of()
+    for pos in 0u64..n {
+        if test_bit(matched_view, pos) {
+            continue
+        }
+        let idx = idxs[pos]
+        let f = catalog.flags[idx]
+        if q_na && (f & FLAG_ANY_NON_ASCII) == 0u8 {
+            continue
+        }
+        let can_kw = (catalog.kw_mask[idx] & q_mask) == q_mask && (!q_na || (f & FLAG_KW_NON_ASCII) != 0u8)
+        let can_sub = (catalog.sub_mask[idx] & q_mask) == q_mask && (!q_na || (f & FLAG_SUB_NON_ASCII) != 0u8)
+        if !can_kw && !can_sub {
+            continue
+        }
+        if scratch.heap.len() >= limit {
+            let f_hi = max_frecency_from_freq_pts(catalog.freq_pts[idx])
+            let field_hi = if can_kw { meta.max_non_title } else { meta.max_f }
+            if field_hi + f_hi < scratch.heap[0u64].score {
+                continue
+            }
+        }
+        score_non_title_entry(catalog, entries, idx, term, meta, now_ms, limit, can_sub, can_kw, mut scratch)
     }
 }
 
@@ -711,40 +1360,61 @@ pub fn search_with_scratch(
     }
 
     let fold = fuzzy.fold_of(.Smart, parsed.term)
-    let (q_mask, q_needs_non_ascii) = compute_query_mask(parsed.term)
+    let meta = build_query_meta(parsed.term, fold)
 
     match scope_kind_slot(parsed.scope) {
         .Some(k_slot) => {
             let idxs = catalog.by_kind[k_slot].view_of()
-            for idx in idxs {
-                score_and_offer_entry(
+            if idxs.len() > TWO_PASS_THRESHOLD {
+                scan_scoped_three_phase(
                     catalog,
                     entries,
-                    idx,
+                    idxs,
                     parsed.term,
-                    fold,
-                    q_mask,
-                    q_needs_non_ascii,
+                    meta,
                     now_ms,
                     limit,
                     mut scratch,
                 )
+            } else {
+                for idx in idxs {
+                    score_and_offer_entry(
+                        catalog,
+                        entries,
+                        idx,
+                        parsed.term,
+                        meta,
+                        now_ms,
+                        limit,
+                        mut scratch,
+                    )
+                }
             }
         }
         .None => {
-            for idx in 0u64..entries.len() {
-                score_and_offer_entry(
+            if entries.len() > TWO_PASS_THRESHOLD {
+                scan_all_three_phase(
                     catalog,
                     entries,
-                    idx,
                     parsed.term,
-                    fold,
-                    q_mask,
-                    q_needs_non_ascii,
+                    meta,
                     now_ms,
                     limit,
                     mut scratch,
                 )
+            } else {
+                for idx in 0u64..entries.len() {
+                    score_and_offer_entry(
+                        catalog,
+                        entries,
+                        idx,
+                        parsed.term,
+                        meta,
+                        now_ms,
+                        limit,
+                        mut scratch,
+                    )
+                }
             }
         }
     }

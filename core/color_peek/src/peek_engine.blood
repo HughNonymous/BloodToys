@@ -437,6 +437,8 @@ priv struct MdPreviewState {
     pending_prefix: str
 }
 
+priv const MD_STREAM_CHUNK_BYTES: u64 = 8_192u64
+
 priv fn process_md_batch(batch: md.Batch, mut inlines: md.Inlines, mut st: MdPreviewState) {
     for event in batch.events {
         let collecting = st.plain_lines.len() < PEEK_MAX_PREVIEW_LINES
@@ -456,7 +458,7 @@ priv fn process_md_batch(batch: md.Batch, mut inlines: md.Inlines, mut st: MdPre
                         }
                     }
                 } else {
-                    st.word_count += count_md_inline_words(mut inlines, text.slice(batch.text))
+                    st.word_count += count_md_inline_words_fast(text.slice(batch.text))
                 }
                 st.pending_prefix = ""
             },
@@ -489,7 +491,7 @@ priv fn process_md_batch(batch: md.Batch, mut inlines: md.Inlines, mut st: MdPre
                         st.plain_lines.push(line)
                     }
                 } else {
-                    st.word_count += count_md_inline_words(mut inlines, text.slice(batch.text))
+                    st.word_count += count_md_inline_words_fast(text.slice(batch.text))
                 }
                 st.pending_prefix = ""
             },
@@ -527,7 +529,7 @@ priv fn process_md_batch(batch: md.Batch, mut inlines: md.Inlines, mut st: MdPre
                     let cols_seen = 0u32
                     while col_idx < layout.end && col_idx < batch.columns.len() {
                         let cell_bytes = batch.columns[col_idx].cell.slice(tbl)
-                        st.word_count += count_md_cell_words(mut inlines, cell_bytes)
+                        st.word_count += count_md_inline_words_fast(cell_bytes)
                         cols_seen += 1u32
                         col_idx += 1u64
                     }
@@ -577,12 +579,33 @@ priv fn process_md_batch(batch: md.Batch, mut inlines: md.Inlines, mut st: MdPre
     }
 }
 
+/// Finds the byte offset immediately after the first blank line (`\n\n` or `\r\n\r\n`) at or
+/// after `from`, returning `bytes.len()` when none is found.
+priv fn find_md_chunk_cut(bytes: [u8], from: u64) -> u64 {
+    let n = bytes.len()
+    let pos = from
+    while pos < n {
+        let .Some(rel) = std.bytes.find_byte_opt(bytes[pos..n], '\n') else {
+            return n
+        }
+        let nl = pos + rel
+        if nl + 1u64 < n && bytes[nl + 1u64] == '\n' {
+            return nl + 2u64
+        }
+        if nl + 2u64 < n && bytes[nl + 1u64] == '\r' && bytes[nl + 2u64] == '\n' {
+            return nl + 3u64
+        }
+        pos = nl + 1u64
+    }
+    n
+}
+
 priv fn build_markdown_preview(filename: str, bytes: [u8]) -> PeekPreview {
     let .Some(text_bytes) = validate_preview_text_bytes(bytes) else {
         return build_binary_preview(bytes, "Binary data in markdown file")
     }
     let st = MdPreviewState {
-        plain_lines: []
+        plain_lines: Vec.with_capacity<str>(std.num.min<u64>(PEEK_MAX_PREVIEW_LINES, 64u64))
         first_heading: ""
         first_h1: ""
         heading_count: 0u32
@@ -590,12 +613,35 @@ priv fn build_markdown_preview(filename: str, bytes: [u8]) -> PeekPreview {
         pending_prefix: ""
     }
 
+    let n = text_bytes.len()
     let stream = md.EventStream.new(.Gfm)
-    stream.feed(text_bytes) { batch, mut inlines =>
-        process_md_batch(batch, mut inlines, mut st)
+    let pos: u64 = 0u64
+    let switched_to_tail = false
+    while pos < n {
+        let step = if st.plain_lines.len() >= 300u64 { 2_048u64 } else { MD_STREAM_CHUNK_BYTES }
+        let next_cut = if n - pos <= step {
+            n
+        } else {
+            find_md_chunk_cut(text_bytes, pos + step)
+        }
+        stream.feed(text_bytes[pos..next_cut]) { batch, mut inlines =>
+            process_md_batch(batch, mut inlines, mut st)
+        }
+        pos = next_cut
+        if st.plain_lines.len() >= PEEK_MAX_PREVIEW_LINES && pos < n && stream.deferred_bytes() == 0u64 {
+            // Flush any completed tail block inside `0..pos`, then fast-scan `pos..n`.
+            stream.finish() { batch, mut inlines =>
+                process_md_batch(batch, mut inlines, mut st)
+            }
+            scan_md_tail(text_bytes[pos..n], mut st)
+            switched_to_tail = true
+            break
+        }
     }
-    stream.finish() { batch, mut inlines =>
-        process_md_batch(batch, mut inlines, mut st)
+    if !switched_to_tail {
+        stream.finish() { batch, mut inlines =>
+            process_md_batch(batch, mut inlines, mut st)
+        }
     }
 
     let title = if !st.first_h1.is_empty() {
@@ -614,6 +660,13 @@ priv fn build_markdown_preview(filename: str, bytes: [u8]) -> PeekPreview {
     }
 }
 
+/// Slices `s[start..end]` directly ONCE via zero-copy `view str` -> SSO `to_owned()` (no `Builder`).
+@inline
+priv fn slice_code_span(s: str, start: u64, end: u64) -> str {
+    let seg: view str = s[start..end]
+    seg.to_owned()
+}
+
 priv fn build_code_preview(language: str, bytes: [u8]) -> PeekPreview {
     let .Some(text_bytes) = validate_preview_text_bytes(bytes) else {
         return build_binary_preview(bytes, "Binary data")
@@ -625,38 +678,68 @@ priv fn build_code_preview(language: str, bytes: [u8]) -> PeekPreview {
         || extracted.any_line_truncated
 
     let lexer = syntax.start(language)
-    let raw_spans: Vec<syntax.Span> = Vec.with_capacity<syntax.Span>(32u64)
+    let raw_spans: Vec<syntax.Span> = Vec.with_capacity<syntax.Span>(64u64)
     let lines: Vec<HighlightedLine> = Vec.with_capacity<HighlightedLine>(extracted.lines.len())
 
-    for idx in 0u64..extracted.lines.len() {
-        let line = extracted.lines[idx]
+    let line_num: u32 = 0u32
+    for line in move extracted.lines {
+        line_num += 1u32
         syntax.lex_line(mut lexer, line, mut raw_spans)
         let rn = raw_spans.len()
-        let spans: Vec<HighlightedSpan> = Vec.with_capacity<HighlightedSpan>(rn)
-        let si: u64 = 0u64
+        if rn == 0u64 {
+            lines.push(HighlightedLine { line_number: line_num, spans: [] })
+            continue
+        }
+        let first_cur = raw_spans[0u64]
+        let first_tone = first_cur.tone
+        let run_start = first_cur.start
+        let run_end = first_cur.end
+        let si: u64 = 1u64
+        while si < rn {
+            let nxt = raw_spans[si]
+            if nxt.start == run_end && nxt.tone == first_tone {
+                run_end = nxt.end
+                si += 1u64
+            } else {
+                break
+            }
+        }
+        let first_kind = map_syntax_tone(first_tone)
+        // Fast zero-alloc move when the entire line coalesces into a single span (e.g. comments).
+        if si == rn && run_start == 0u64 && run_end == line.len() {
+            lines.push(HighlightedLine {
+                line_number: line_num,
+                spans: [HighlightedSpan { text: move line, kind: first_kind }],
+            })
+            continue
+        }
+        let spans: Vec<HighlightedSpan> = Vec.with_capacity<HighlightedSpan>(rn - si + 1u64)
+        spans.push(HighlightedSpan {
+            text: slice_code_span(line, run_start, run_end),
+            kind: first_kind,
+        })
         while si < rn {
             let cur = raw_spans[si]
-            let kind = map_syntax_tone(cur.tone)
-            let run_start = cur.start
-            let run_end = cur.end
+            let tone = cur.tone
+            let r_start = cur.start
+            let r_end = cur.end
             si += 1u64
             while si < rn {
                 let nxt = raw_spans[si]
-                if nxt.start == run_end && map_syntax_tone(nxt.tone) == kind {
-                    run_end = nxt.end
+                if nxt.start == r_end && nxt.tone == tone {
+                    r_end = nxt.end
                     si += 1u64
                 } else {
                     break
                 }
             }
-            let chunk = safe_str_slice(line, run_start, run_end)
             spans.push(HighlightedSpan {
-                text: chunk,
-                kind,
+                text: slice_code_span(line, r_start, r_end),
+                kind: map_syntax_tone(tone),
             })
         }
         lines.push(HighlightedLine {
-            line_number: (idx + 1u64).to_u32(),
+            line_number: line_num,
             spans,
         })
     }
@@ -2141,26 +2224,30 @@ priv fn is_likely_utf8_text(bytes: [u8], allow_truncated_tail: bool) -> bool {
         // Only incomplete trailing multi-byte sequence and nothing else -> not valid text.
         return false
     }
-    if !std.bytes.is_valid_utf8_range(bytes, 0u64, check_len) {
-        return false
-    }
+    let has_non_ascii = false
     let i: u64 = 0u64
     if check_len >= 32u64 {
         let v_sp = std.simd.u8x32.splat(0x20u8)
-        let v_tab = std.simd.u8x32.splat(0x09u8)
+        let v_hi = std.simd.u8x32.splat(0x80u8)
         let v_lf = std.simd.u8x32.splat(0x0Au8)
-        let v_ff = std.simd.u8x32.splat(0x0Cu8)
         let v_cr = std.simd.u8x32.splat(0x0Du8)
+        let v_tab = std.simd.u8x32.splat(0x09u8)
+        let v_ff = std.simd.u8x32.splat(0x0Cu8)
         while i + 32u64 <= check_len {
             let v = std.simd.u8x32.load_slice(bytes, i)
+            if !has_non_ascii && std.simd.boolx32.any(v >= v_hi) {
+                has_non_ascii = true
+            }
             let c0 = std.simd.boolx32.bitmask(v < v_sp)
             if c0 != 0u32 {
-                let allowed = std.simd.boolx32.bitmask(v == v_tab)
-                    | std.simd.boolx32.bitmask(v == v_lf)
-                    | std.simd.boolx32.bitmask(v == v_ff)
-                    | std.simd.boolx32.bitmask(v == v_cr)
-                if (c0 & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 {
-                    return false
+                let non_lf = c0 & (std.simd.boolx32.bitmask(v == v_lf) ^ 0xFFFF_FFFFu32)
+                if non_lf != 0u32 {
+                    let other_ok = std.simd.boolx32.bitmask(v == v_cr)
+                        | std.simd.boolx32.bitmask(v == v_tab)
+                        | std.simd.boolx32.bitmask(v == v_ff)
+                    if (non_lf & (other_ok ^ 0xFFFF_FFFFu32)) != 0u32 {
+                        return false
+                    }
                 }
             }
             i += 32u64
@@ -2168,10 +2255,15 @@ priv fn is_likely_utf8_text(bytes: [u8], allow_truncated_tail: bool) -> bool {
     }
     while i < check_len {
         let b = bytes[i]
-        if b < 0x20u8 && b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 && b != 0x0Cu8 {
+        if b >= 0x80u8 {
+            has_non_ascii = true
+        } else if b < 0x20u8 && b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 && b != 0x0Cu8 {
             return false
         }
         i += 1u64
+    }
+    if has_non_ascii && !std.bytes.is_valid_utf8_range(bytes, 0u64, check_len) {
+        return false
     }
     true
 }
@@ -2234,7 +2326,7 @@ priv fn extract_preview_lines(
     if n == 0u64 {
         return ExtractedLines { lines: [], total_lines: 0u32, any_line_truncated: false }
     }
-    let lines: Vec<str> = Vec.with_capacity<str>(std.num.min<u64>(max_lines, 64u64))
+    let lines: Vec<str> = Vec.with_capacity<str>(std.num.min<u64>(max_lines, PEEK_MAX_PREVIEW_LINES))
     let total: u64 = 0u64
     let any_line_truncated = false
     let pos: u64 = 0u64
@@ -2512,54 +2604,567 @@ priv fn count_words_chunk(bytes: [u8], mut in_word: bool) -> u32 {
     words
 }
 
-priv fn count_md_inline_words(mut inlines: md.Inlines, text: [u8]) -> u32 {
-    let words = 0u32
-    let in_word = false
-    inlines.parse(text) { ev =>
-        match ev {
-            .Text { text: chunk }
-            | .Code { text: chunk }
-            | .Autolink { kind: _, text: chunk, safe: _ } => {
-                words += count_words_chunk(chunk, mut in_word)
-            },
-            .Break { kind: _ } => {
-                in_word = false
-            },
-            .Html { .. }
-            | .Open { .. }
-            | .Close { .. }
-            | .Link { .. }
-            | .EndLink
-            | .Image { .. }
-            | .EndImage => (),
+/// Fast SIMD-accelerated single-pass word counter over validated Markdown inline bytes (past line 400):
+/// because `validate_preview_text_bytes` only admits `'\t'`, `'\n'`, `'\f'`, `'\r'` below `0x20`,
+/// `b <= 0x20u8` is exact whitespace; skips inline link/image destinations `](...)` cleanly and
+/// resumes SIMD after each link without falling back permanently to scalar.
+priv fn count_md_inline_words_fast(bytes: [u8]) -> u32 {
+    let n = bytes.len()
+    let words: u32 = 0u32
+    let prev_non_ws: u32 = 0u32
+    let i: u64 = 0u64
+
+    if n >= 32u64 {
+        let v_sp32 = std.simd.u8x32.splat(0x20u8)
+        let v_rb32 = std.simd.u8x32.splat(']')
+        while i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(bytes, i)
+            let rb_mask = std.simd.boolx32.bitmask(v == v_rb32)
+            if rb_mask == 0u32 {
+                let non_ws = std.simd.boolx32.bitmask(v > v_sp32)
+                let starts = non_ws & (((non_ws << 1u32) | prev_non_ws) ^ 0xFFFF_FFFFu32)
+                words += std.u32.popcount(starts)
+                prev_non_ws = non_ws >> 31u32
+                i += 32u64
+                continue
+            }
+            // Count the clean prefix before the first `]`, then skip `](...)` if present.
+            let rb_off = std.u32.trailing_zeros(rb_mask).to_u64()
+            if rb_off > 0u64 {
+                let non_ws = std.simd.boolx32.bitmask(v > v_sp32)
+                let prefix_mask = (1u32 << rb_off.to_u32()) - 1u32
+                let p_nws = non_ws & prefix_mask
+                let starts = p_nws & (((p_nws << 1u32) | prev_non_ws) ^ 0xFFFF_FFFFu32)
+                words += std.u32.popcount(starts)
+                prev_non_ws = (p_nws >> (rb_off - 1u64).to_u32()) & 1u32
+                i += rb_off
+            }
+            if i + 1u64 < n && bytes[i + 1u64] == '(' {
+                let j = i + 2u64
+                let depth: u32 = 1u32
+                while j < n && depth > 0u32 {
+                    let c = bytes[j]
+                    if c == '\\' && j + 1u64 < n {
+                        j += 2u64
+                        continue
+                    }
+                    if c == '(' {
+                        depth += 1u32
+                    } else if c == ')' {
+                        depth -= 1u32
+                    }
+                    j += 1u64
+                }
+                i = j
+            } else {
+                if prev_non_ws == 0u32 {
+                    words += 1u32
+                }
+                prev_non_ws = 1u32
+                i += 1u64
+            }
         }
+    }
+    if i + 16u64 <= n {
+        let v_sp16 = std.simd.u8x16.splat(0x20u8)
+        let v_rb16 = std.simd.u8x16.splat(']')
+        while i + 16u64 <= n {
+            let v = std.simd.u8x16.load_slice(bytes, i)
+            let rb_mask = std.simd.boolx16.bitmask(v == v_rb16)
+            if rb_mask == 0u32 {
+                let non_ws = std.simd.boolx16.bitmask(v > v_sp16)
+                let starts = non_ws & (((non_ws << 1u32) | prev_non_ws) ^ 0xFFFFu32)
+                words += std.u32.popcount(starts)
+                prev_non_ws = (non_ws >> 15u32) & 1u32
+                i += 16u64
+            } else {
+                break
+            }
+        }
+    }
+    while i < n {
+        let b = bytes[i]
+        if b <= 0x20u8 {
+            prev_non_ws = 0u32
+            i += 1u64
+            continue
+        }
+        if b == ']' && i + 1u64 < n && bytes[i + 1u64] == '(' {
+            let j = i + 2u64
+            let depth: u32 = 1u32
+            while j < n && depth > 0u32 {
+                let c = bytes[j]
+                if c == '\\' && j + 1u64 < n {
+                    j += 2u64
+                    continue
+                }
+                if c == '(' {
+                    depth += 1u32
+                } else if c == ')' {
+                    depth -= 1u32
+                }
+                j += 1u64
+            }
+            i = j
+            continue
+        }
+        if prev_non_ws == 0u32 {
+            words += 1u32
+        }
+        prev_non_ws = 1u32
+        i += 1u64
     }
     words
 }
 
-priv fn count_md_cell_words(mut inlines: md.Inlines, cell: [u8]) -> u32 {
-    let words = 0u32
-    let in_word = false
-    inlines.parse_cell(cell) { ev =>
-        match ev {
-            .Text { text: chunk }
-            | .Code { text: chunk }
-            | .Autolink { kind: _, text: chunk, safe: _ } => {
-                words += count_words_chunk(chunk, mut in_word)
-            },
-            .Break { kind: _ } => {
-                in_word = false
-            },
-            .Html { .. }
-            | .Open { .. }
-            | .Close { .. }
-            | .Link { .. }
-            | .EndLink
-            | .Image { .. }
-            | .EndImage => (),
+/// Checks whether `line` is a Markdown thematic break (`---`, `***`, `___` with optional spaces).
+@inline
+priv fn is_md_thematic_break(line: [u8]) -> bool {
+    let n = line.len()
+    if n < 3u64 { return false }
+    let ch = line[0u64]
+    if ch != '-' && ch != '*' && ch != '_' { return false }
+    let count: u64 = 0u64
+    for i in 0u64..n {
+        let b = line[i]
+        if b == ch {
+            count += 1u64
+        } else if b != ' ' && b != '\t' {
+            return false
         }
     }
-    words
+    count >= 3u64
+}
+
+/// Checks whether `line` is a Setext heading underline (`===...` -> level 1, `---...` -> level 2).
+@inline
+priv fn md_setext_level(line: [u8]) -> u64 {
+    let n = line.len()
+    if n == 0u64 { return 0u64 }
+    let ch = line[0u64]
+    if ch != '=' && ch != '-' { return 0u64 }
+    let i: u64 = 0u64
+    while i < n && line[i] == ch { i += 1u64 }
+    while i < n && (line[i] == ' ' || line[i] == '\t') { i += 1u64 }
+    if i == n {
+        if ch == '=' { 1u64 } else { 2u64 }
+    } else {
+        0u64
+    }
+}
+
+/// Renders one late title heading discovered in `scan_md_tail` (rare: only when first 400 lines had no H1).
+priv fn capture_md_tail_title(hdr_bytes: [u8], level: u64, mut st: MdPreviewState) {
+    let clean = std.text.from_utf8_lossy(hdr_bytes).trim()
+    if clean.is_empty() { return }
+    if st.first_heading.is_empty() {
+        st.first_heading = clean.clone()
+    }
+    if level == 1u64 && st.first_h1.is_empty() {
+        st.first_h1 = move clean
+    }
+}
+
+/// Single-pass fused `u8x32` SIMD line-end finder + Markdown inline word counter starting at `start`.
+/// Finds `'\n'`, counts words (`b > 0x20u8`, exact on validated preview text), and skips `](...)`
+/// inline link/image destinations in ONE load per 32 bytes — even short headings and list items
+/// hit the `u8x32` path because `tail[start..n]` extends through the rest of the document.
+/// Returns `(word_count, next_pos_after_newline_or_eof)`.
+priv fn count_md_inline_words_to_eol(tail: [u8], start: u64) -> (u32, u64) {
+    let n = tail.len()
+    let words: u32 = 0u32
+    let prev_non_ws: u32 = 0u32
+    let i = start
+
+    if n > i && n - i >= 32u64 {
+        let v_sp = std.simd.u8x32.splat(0x20u8)
+        let v_nl = std.simd.u8x32.splat('\n')
+        let v_rb = std.simd.u8x32.splat(']')
+        while i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(tail, i)
+            let nl_mask = std.simd.boolx32.bitmask(v == v_nl)
+            let rb_mask = std.simd.boolx32.bitmask(v == v_rb)
+            if nl_mask == 0u32 && rb_mask == 0u32 {
+                let non_ws = std.simd.boolx32.bitmask(v > v_sp)
+                let starts = non_ws & (((non_ws << 1u32) | prev_non_ws) ^ 0xFFFF_FFFFu32)
+                words += std.u32.popcount(starts)
+                prev_non_ws = non_ws >> 31u32
+                i += 32u64
+                continue
+            }
+            if nl_mask != 0u32 {
+                let nl_off = std.u32.trailing_zeros(nl_mask).to_u64()
+                if rb_mask == 0u32 || nl_off < std.u32.trailing_zeros(rb_mask).to_u64() {
+                    if nl_off > 0u64 {
+                        let non_ws = std.simd.boolx32.bitmask(v > v_sp)
+                        let prefix_mask = (1u32 << nl_off.to_u32()) - 1u32
+                        let p_nws = non_ws & prefix_mask
+                        let starts = p_nws & (((p_nws << 1u32) | prev_non_ws) ^ 0xFFFF_FFFFu32)
+                        words += std.u32.popcount(starts)
+                    }
+                    return (words, i + nl_off + 1u64)
+                }
+            }
+            let rb_off = std.u32.trailing_zeros(rb_mask).to_u64()
+            if rb_off > 0u64 {
+                let non_ws = std.simd.boolx32.bitmask(v > v_sp)
+                let prefix_mask = (1u32 << rb_off.to_u32()) - 1u32
+                let p_nws = non_ws & prefix_mask
+                let starts = p_nws & (((p_nws << 1u32) | prev_non_ws) ^ 0xFFFF_FFFFu32)
+                words += std.u32.popcount(starts)
+                prev_non_ws = (p_nws >> (rb_off - 1u64).to_u32()) & 1u32
+                i += rb_off
+            }
+            if i + 1u64 < n && tail[i + 1u64] == '(' {
+                let j = i + 2u64
+                let depth: u32 = 1u32
+                while j < n && depth > 0u32 {
+                    let c = tail[j]
+                    if c == '\n' {
+                        return (words, j + 1u64)
+                    }
+                    if c == '\\' && j + 1u64 < n && tail[j + 1u64] != '\n' {
+                        j += 2u64
+                        continue
+                    }
+                    if c == '(' {
+                        depth += 1u32
+                    } else if c == ')' {
+                        depth -= 1u32
+                    }
+                    j += 1u64
+                }
+                i = j
+            } else {
+                if prev_non_ws == 0u32 {
+                    words += 1u32
+                }
+                prev_non_ws = 1u32
+                i += 1u64
+            }
+        }
+    }
+    while i < n {
+        let b = tail[i]
+        if b == '\n' {
+            return (words, i + 1u64)
+        }
+        if b <= 0x20u8 {
+            prev_non_ws = 0u32
+            i += 1u64
+            continue
+        }
+        if b == ']' && i + 1u64 < n && tail[i + 1u64] == '(' {
+            let j = i + 2u64
+            let depth: u32 = 1u32
+            while j < n && depth > 0u32 {
+                let c = tail[j]
+                if c == '\n' {
+                    return (words, j + 1u64)
+                }
+                if c == '\\' && j + 1u64 < n && tail[j + 1u64] != '\n' {
+                    j += 2u64
+                    continue
+                }
+                if c == '(' {
+                    depth += 1u32
+                } else if c == ')' {
+                    depth -= 1u32
+                }
+                j += 1u64
+            }
+            i = j
+            continue
+        }
+        if prev_non_ws == 0u32 {
+            words += 1u32
+        }
+        prev_non_ws = 1u32
+        i += 1u64
+    }
+    (words, n)
+}
+
+/// Zero-allocation single-pass tail scanner over Markdown bytes past `PEEK_MAX_PREVIEW_LINES`:
+/// counts remaining headings (ATX & Setext, ignoring fenced code blocks), captures late H1/heading
+/// title if still empty, and counts words matching `md.EventStream` + `inlines.parse` in ONE SIMD pass.
+priv fn scan_md_tail(tail: [u8], mut st: MdPreviewState) {
+    let n = tail.len()
+    let pos: u64 = 0u64
+    let in_fence = false
+    let fence_char: u8 = 0u8
+    let fence_len: u64 = 0u64
+    let prev_para = false
+    let prev_start: u64 = 0u64
+    let prev_end: u64 = 0u64
+
+    while pos < n {
+        let first_b = tail[pos]
+        // Fast-skip empty blank lines (`\n` / `\r\n`).
+        if first_b == '\n' {
+            pos += 1u64
+            prev_para = false
+            continue
+        }
+        if first_b == '\r' && pos + 1u64 < n && tail[pos + 1u64] == '\n' {
+            pos += 2u64
+            prev_para = false
+            continue
+        }
+
+        if !in_fence {
+            // Fast single-pass path for normal ASCII-letter paragraph lines.
+            if (first_b >= 'A' && first_b <= 'Z') || (first_b >= 'a' && first_b <= 'z') {
+                let (w, next_pos) = count_md_inline_words_to_eol(tail, pos)
+                st.word_count += w
+                prev_para = true
+                prev_start = pos
+                let eol = if next_pos > pos && tail[next_pos - 1u64] == '\n' { next_pos - 1u64 } else { next_pos }
+                prev_end = if eol > pos && tail[eol - 1u64] == '\r' { eol - 1u64 } else { eol }
+                pos = next_pos
+                continue
+            }
+
+            // Fast single-pass path for flush-left ATX headings (`#..###### `).
+            if first_b == '#' && !st.first_heading.is_empty() && !st.first_h1.is_empty() {
+                let k = pos
+                while k < n && tail[k] == '#' && k - pos < 7u64 { k += 1u64 }
+                let level = k - pos
+                if level >= 1u64 && level <= 6u64 {
+                    if k == n || tail[k] == '\n' || tail[k] == '\r' {
+                        st.heading_count += 1u32
+                        pos = if k < n && tail[k] == '\r' && k + 1u64 < n && tail[k + 1u64] == '\n' {
+                            k + 2u64
+                        } else if k < n {
+                            k + 1u64
+                        } else {
+                            n
+                        }
+                        prev_para = false
+                        continue
+                    }
+                    if tail[k] == ' ' || tail[k] == '\t' {
+                        st.heading_count += 1u32
+                        let hs = k + 1u64
+                        while hs < n && (tail[hs] == ' ' || tail[hs] == '\t') { hs += 1u64 }
+                        let (w, next_pos) = count_md_inline_words_to_eol(tail, hs)
+                        let eol = if next_pos > hs && tail[next_pos - 1u64] == '\n' { next_pos - 1u64 } else { next_pos }
+                        if eol > hs && tail[eol - 1u64] == '\r' { eol -= 1u64 }
+                        // Handle rare closing `#` sequence if line ends with `#` or trailing space.
+                        if eol > hs && (tail[eol - 1u64] == '#' || tail[eol - 1u64] == ' ' || tail[eol - 1u64] == '\t') {
+                            let he = eol
+                            while he > hs && (tail[he - 1u64] == ' ' || tail[he - 1u64] == '\t') { he -= 1u64 }
+                            let hash_end = he
+                            while hash_end > hs && tail[hash_end - 1u64] == '#' { hash_end -= 1u64 }
+                            if hash_end < he && (hash_end == hs || tail[hash_end - 1u64] == ' ' || tail[hash_end - 1u64] == '\t') {
+                                he = hash_end
+                                while he > hs && (tail[he - 1u64] == ' ' || tail[he - 1u64] == '\t') { he -= 1u64 }
+                                w = count_md_inline_words_fast(tail[hs..he])
+                            }
+                        }
+                        st.word_count += w
+                        pos = next_pos
+                        prev_para = false
+                        continue
+                    }
+                }
+            }
+
+            // Fast single-pass path for flush-left list items (`- `, `* `, `+ `) + GFM task checkbox.
+            if (first_b == '-' || first_b == '*' || first_b == '+')
+                && pos + 2u64 < n
+                && (tail[pos + 1u64] == ' ' || tail[pos + 1u64] == '\t')
+            {
+                let b2 = tail[pos + 2u64]
+                if b2 != first_b && b2 != ' ' && b2 != '\t' && b2 != '\r' && b2 != '\n' {
+                    let cur = pos + 2u64
+                    if cur + 3u64 <= n
+                        && b2 == '['
+                        && (tail[cur + 1u64] == ' ' || tail[cur + 1u64] == 'x' || tail[cur + 1u64] == 'X')
+                        && tail[cur + 2u64] == ']'
+                        && (cur + 3u64 == n || tail[cur + 3u64] <= 0x20u8)
+                    {
+                        cur += 3u64
+                        while cur < n && (tail[cur] == ' ' || tail[cur] == '\t') { cur += 1u64 }
+                    }
+                    let (w, next_pos) = count_md_inline_words_to_eol(tail, cur)
+                    st.word_count += w
+                    pos = next_pos
+                    prev_para = false
+                    continue
+                }
+            }
+        }
+
+        let line_end = match std.bytes.find_byte_opt(tail[pos..n], '\n') {
+            .Some(rel) => pos + rel,
+            .None => n,
+        }
+        let le = if line_end > pos && tail[line_end - 1u64] == '\r' {
+            line_end - 1u64
+        } else {
+            line_end
+        }
+        let ls = pos
+        pos = if line_end < n { line_end + 1u64 } else { n }
+
+        // Skip up to 3 leading spaces for CommonMark block structure.
+        let sp = ls
+        while sp < le && tail[sp] == ' ' && sp - ls < 3u64 {
+            sp += 1u64
+        }
+
+        if in_fence {
+            if sp < le && tail[sp] == fence_char {
+                let k = sp
+                while k < le && tail[k] == fence_char { k += 1u64 }
+                if k - sp >= fence_len {
+                    let rest = k
+                    while rest < le && (tail[rest] == ' ' || tail[rest] == '\t') { rest += 1u64 }
+                    if rest == le {
+                        in_fence = false
+                        prev_para = false
+                        continue
+                    }
+                }
+            }
+            st.word_count += count_words_bytes(tail[ls..le])
+            continue
+        }
+
+        // Skip blank lines.
+        let cur = sp
+        while cur < le && (tail[cur] == ' ' || tail[cur] == '\t') { cur += 1u64 }
+        if cur == le {
+            prev_para = false
+            continue
+        }
+
+        // Strip leading blockquote markers (`> `).
+        while cur < le && tail[cur] == '>' {
+            cur += 1u64
+            if cur < le && (tail[cur] == ' ' || tail[cur] == '\t') { cur += 1u64 }
+            while cur < le && tail[cur] == ' ' && cur - sp < 3u64 { cur += 1u64 }
+        }
+        if cur == le {
+            prev_para = false
+            continue
+        }
+
+        let b0 = tail[cur]
+
+        // Opening fenced code block (``` or ~~~).
+        if b0 == '`' || b0 == '~' {
+            let k = cur
+            while k < le && tail[k] == b0 { k += 1u64 }
+            if k - cur >= 3u64 {
+                let valid_fence = if b0 == '`' {
+                    std.bytes.find_byte_opt(tail[k..le], '`').is_none()
+                } else {
+                    true
+                }
+                if valid_fence {
+                    in_fence = true
+                    fence_char = b0
+                    fence_len = k - cur
+                    prev_para = false
+                    continue
+                }
+            }
+        }
+
+        // ATX heading (`#`..`######` followed by space/tab/EOL).
+        if b0 == '#' {
+            let k = cur
+            while k < le && tail[k] == '#' && k - cur < 7u64 { k += 1u64 }
+            let level = k - cur
+            if level >= 1u64 && level <= 6u64 && (k == le || tail[k] == ' ' || tail[k] == '\t') {
+                st.heading_count += 1u32
+                let hs = k
+                while hs < le && (tail[hs] == ' ' || tail[hs] == '\t') { hs += 1u64 }
+                // Trim optional closing `#` sequence preceded by space/tab.
+                let he = le
+                while he > hs && (tail[he - 1u64] == ' ' || tail[he - 1u64] == '\t') { he -= 1u64 }
+                let hash_end = he
+                while hash_end > hs && tail[hash_end - 1u64] == '#' { hash_end -= 1u64 }
+                if hash_end < he && (hash_end == hs || tail[hash_end - 1u64] == ' ' || tail[hash_end - 1u64] == '\t') {
+                    he = hash_end
+                    while he > hs && (tail[he - 1u64] == ' ' || tail[he - 1u64] == '\t') { he -= 1u64 }
+                }
+                let hdr_slice = tail[hs..he]
+                if st.first_heading.is_empty() || (level == 1u64 && st.first_h1.is_empty()) {
+                    capture_md_tail_title(hdr_slice, level, mut st)
+                }
+                st.word_count += count_md_inline_words_fast(hdr_slice)
+                prev_para = false
+                continue
+            }
+        }
+
+        // Setext heading underline (`===` / `---`) following a paragraph line.
+        if prev_para && (b0 == '=' || b0 == '-') {
+            let slevel = md_setext_level(tail[cur..le])
+            if slevel > 0u64 {
+                st.heading_count += 1u32
+                if st.first_heading.is_empty() || (slevel == 1u64 && st.first_h1.is_empty()) {
+                    capture_md_tail_title(tail[prev_start..prev_end], slevel, mut st)
+                }
+                prev_para = false
+                continue
+            }
+        }
+
+        // Thematic break (`---`, `***`, `___`).
+        if (b0 == '-' || b0 == '*' || b0 == '_') && is_md_thematic_break(tail[cur..le]) {
+            prev_para = false
+            continue
+        }
+
+        // Unordered list item marker (`- `, `* `, `+ `) + optional GFM task checkbox `[x] ` / `[ ] `.
+        if (b0 == '-' || b0 == '*' || b0 == '+') && cur + 1u64 < le && (tail[cur + 1u64] == ' ' || tail[cur + 1u64] == '\t') {
+            cur += 2u64
+            while cur < le && (tail[cur] == ' ' || tail[cur] == '\t') { cur += 1u64 }
+            if cur + 3u64 <= le
+                && tail[cur] == '['
+                && (tail[cur + 1u64] == ' ' || tail[cur + 1u64] == 'x' || tail[cur + 1u64] == 'X')
+                && tail[cur + 2u64] == ']'
+                && (cur + 3u64 == le || tail[cur + 3u64] == ' ' || tail[cur + 3u64] == '\t')
+            {
+                cur += 3u64
+                while cur < le && (tail[cur] == ' ' || tail[cur] == '\t') { cur += 1u64 }
+            }
+            st.word_count += count_md_inline_words_fast(tail[cur..le])
+            prev_para = false
+            continue
+        }
+
+        // Ordered list item marker (`1. `, `1) `) + optional GFM task checkbox.
+        if b0 >= '0' && b0 <= '9' {
+            let d = cur
+            while d < le && tail[d] >= '0' && tail[d] <= '9' && d - cur < 9u64 { d += 1u64 }
+            if d + 1u64 < le && (tail[d] == '.' || tail[d] == ')') && (tail[d + 1u64] == ' ' || tail[d + 1u64] == '\t') {
+                cur = d + 2u64
+                while cur < le && (tail[cur] == ' ' || tail[cur] == '\t') { cur += 1u64 }
+                if cur + 3u64 <= le
+                    && tail[cur] == '['
+                    && (tail[cur + 1u64] == ' ' || tail[cur + 1u64] == 'x' || tail[cur + 1u64] == 'X')
+                    && tail[cur + 2u64] == ']'
+                    && (cur + 3u64 == le || tail[cur + 3u64] == ' ' || tail[cur + 3u64] == '\t')
+                {
+                    cur += 3u64
+                    while cur < le && (tail[cur] == ' ' || tail[cur] == '\t') { cur += 1u64 }
+                }
+                st.word_count += count_md_inline_words_fast(tail[cur..le])
+                prev_para = false
+                continue
+            }
+        }
+
+        st.word_count += count_md_inline_words_fast(tail[cur..le])
+        prev_para = true
+        prev_start = cur
+        prev_end = le
+    }
 }
 
 priv fn count_words(s: str) -> u32 {

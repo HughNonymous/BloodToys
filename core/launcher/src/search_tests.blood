@@ -649,3 +649,112 @@ test "fast SoA bitmask and top-K heap search matches brute-force exactly across 
         }
     }
 }
+
+test "max_fuzzy_score_upper dominates pkg/fuzzy scores across delimiters, camelCase, and Unicode" {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let prefixes: [str; 12] = ["", " ", "\t", "/", "\\", "_", "-", ".", ":", "(", "a", "x"]
+    let terms: [str; 11] = [
+        "a",
+        "A",
+        "co",
+        "CO",
+        "a/b",
+        "tool",
+        "Tool",
+        "café",
+        "日本",
+        "•",
+        "abcdefgh",
+    ]
+    let checked: u64 = 0u64
+    let checked_non_lead: u64 = 0u64
+    for term in terms {
+        let fold = fuzzy.fold_of(.Smart, term)
+        let meta = build_query_meta(term, fold)
+        let bound = meta.max_f
+        for p in prefixes {
+            let hay1 = "${p}${term}"
+            let .Some(sc1) = matcher.score_only_folded(term, hay1, fold) else {
+                assert false
+                return
+            }
+            assert sc1 <= bound
+            checked += 1u64
+            if !p.is_empty() && !first_scalar_matches(hay1, term, .Fold) && meta.q_pure_ascii {
+                assert sc1 * 3i64 <= meta.max_non_lead_w
+                checked_non_lead += 1u64
+            }
+            let hay2 = "${p}${term} ${term}"
+            let .Some(sc2) = matcher.score_only_folded(term, hay2, fold) else {
+                assert false
+                return
+            }
+            assert sc2 <= bound
+            checked += 1u64
+            if !p.is_empty() && !first_scalar_matches(hay2, term, .Fold) && meta.q_pure_ascii {
+                assert sc2 * 3i64 <= meta.max_non_lead_w
+                checked_non_lead += 1u64
+            }
+        }
+    }
+    assert checked == 264u64 && checked_non_lead > 100u64
+}
+
+test "three-phase branch-and-bound search on large catalog matches brute-force bit-for-bit" {
+    let cat = LauncherCatalog.with_defaults()
+    let now: u64 = 1_700_000_000_000u64
+    for i in 0u64..420u64 {
+        let kind = if i % 5u64 == 0u64 {
+            EntryKind.App
+        } else if i % 5u64 == 1u64 {
+            EntryKind.SteamGame
+        } else {
+            EntryKind.FileFolder
+        }
+        let title = if i % 37u64 == 0u64 {
+            "Control Panel Config Tool ${i}"
+        } else if i % 23u64 == 0u64 {
+            "Counter Strike Workshop ${i}"
+        } else if i % 53u64 == 0u64 {
+            "c___code_runner_${i}"
+        } else if i % 71u64 == 0u64 {
+            "Kelvin Café ${i}"
+        } else {
+            "Project Document Alpha Item ${i}"
+        }
+        cat.upsert(LauncherEntry {
+            id: "big:${i}"
+            title: move title
+            subtitle: "C:\\Workspace\\Folder\\Sub${i}"
+            keywords: "utility desktop blood tool ${i}"
+            kind
+            target: .OpenPath("C:\\Workspace\\Item${i}")
+            use_count: (i % 7u64).to_u32()
+            last_used_ms: now - i * 1_000_000u64
+        })
+    }
+
+    let queries: [str; 12] = [
+        "co",
+        "tool",
+        "CODE",
+        "c",
+        "f:co",
+        "f:tool",
+        "kelvin",
+        "café",
+        "workspace",
+        "utility",
+        "control",
+        "zzz",
+    ]
+    let limits: [u64; 4] = [1u64, 5u64, 16u64, 56u64]
+    let scratch = SearchScratch.new()
+    for q in queries {
+        for lim in limits {
+            let fast = search_with_scratch(cat, q, now, lim, mut scratch)
+            let ref_hits = brute_force_search_ref(cat, q, now, lim)
+            assert fast == ref_hits
+        }
+    }
+}

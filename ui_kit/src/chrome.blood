@@ -346,11 +346,13 @@ pub struct HotkeyHint {
 /// Footer with the current view's shortcuts and an optional readout on the right.
 pub fn bottom_hotkey_bar<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, hints: [HotkeyHint], readout: str) {
     let p = th.pal
+    let k_styles = keycap_styles(mut v, th)
+    let lbl_st = line_style(mut v, font_caption(), p.text_secondary)
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: HOTKEY_BAR_HEIGHT }, gap: SP_16, align: .Center, pad: ui.Insets.xy(SP_16, 0.0) }) { mut v =>
         for i in 0u64..hints.len() {
             v.row_ix(i, ui.Box { w: .Hug, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
-                keycap_combo(mut v, th, "keys", hints[i].keys)
-                text_hug(mut v, "lbl", hints[i].label, font_caption(), LINE_CAPTION, p.text_secondary)
+                keycap_combo_fast(mut v, k_styles, "keys", hints[i].keys)
+                v.text_box("lbl", hints[i].label, .Hug, .Fixed { pt: LINE_CAPTION }, lbl_st)
             }
         }
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })

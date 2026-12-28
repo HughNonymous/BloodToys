@@ -532,10 +532,9 @@ priv fn peek_push_untabbed(mut out: str, text: str) {
 }
 
 /// Turns leading whitespace into indent columns, joins neighbours of one ink, and ends a line that
-/// is wider than `max_cols` in an ellipsis. Text layout drops trailing spaces, so each gap moves to
-/// the front of the span after it.
-priv fn peek_code_row(line: bloodtoys.color_peek.HighlightedLine, max_cols: u64) -> PeekCodeRow {
-    let spans: Vec<bloodtoys.ui_kit.CodeSpan> = []
+/// is wider than `max_cols` in an ellipsis into a reusable `spans` buffer. Returns indent columns.
+priv fn peek_code_row_into(line: bloodtoys.color_peek.HighlightedLine, max_cols: u64, mut spans: Vec<bloodtoys.ui_kit.CodeSpan>) -> u64 {
+    spans.clear()
     let indent: u64 = 0u64
     let gap = ""
     let used: u64 = 0u64
@@ -583,6 +582,15 @@ priv fn peek_code_row(line: bloodtoys.color_peek.HighlightedLine, max_cols: u64)
         let rest: view str = sp.text[end..n]
         peek_push_untabbed(mut gap, rest)
     }
+    indent
+}
+
+/// Turns leading whitespace into indent columns, joins neighbours of one ink, and ends a line that
+/// is wider than `max_cols` in an ellipsis. Text layout drops trailing spaces, so each gap moves to
+/// the front of the span after it.
+priv fn peek_code_row(line: bloodtoys.color_peek.HighlightedLine, max_cols: u64) -> PeekCodeRow {
+    let spans: Vec<bloodtoys.ui_kit.CodeSpan> = []
+    let indent = peek_code_row_into(line, max_cols, mut spans)
     PeekCodeRow { indent, spans }
 }
 
@@ -808,12 +816,12 @@ priv fn draw_peek_header_bar(
 }
 
 /// Keycaps that do the same thing, or two halves of it, then what they do.
-priv fn draw_peek_keys(th: bloodtoys.ui_kit.Theme, key: str, caps: [str], what: str, mut v: ui.View<PeekMsg>) {
+priv fn draw_peek_keys(k_styles: bloodtoys.ui_kit.KeycapStyles, lbl_st: ui.StyleId, key: str, caps: [str], what: str, mut v: ui.View<PeekMsg>) {
     v.row(key, ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
         v.row("caps", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_4, align: .Center }) { mut v =>
-            for cap in caps { bloodtoys.ui_kit.keycap(mut v, th, cap, cap) }
+            for cap in caps { bloodtoys.ui_kit.keycap_fast(mut v, k_styles, cap, cap) }
         }
-        bloodtoys.ui_kit.text_hug(mut v, "label", what, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, th.pal.text_secondary)
+        v.text_box("label", what, .Hug, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, lbl_st)
     }
 }
 
@@ -834,6 +842,8 @@ priv fn draw_peek_footer(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui
     } else {
         (peek_fit_path(s.full_path, path_cols), mono)
     }
+    let k_styles = bloodtoys.ui_kit.keycap_styles(mut v, th)
+    let lbl_st = v.style(ui.Style { color: .Some(p.text_secondary), font: bloodtoys.ui_kit.font_caption(), text_trim: .Cap })
     v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: PEEK_FOOT_H }, gap: bloodtoys.ui_kit.SP_16, align: .Center, pad: foot_pad }) { mut v =>
         v.row("siblings", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_4, align: .Center }) { mut v =>
             bloodtoys.ui_kit.icon_button(mut v, th, "prev", bloodtoys.ui_kit.IconButton {
@@ -853,8 +863,8 @@ priv fn draw_peek_footer(s: PeekViewState, th: bloodtoys.ui_kit.Theme, mut v: ui
             }, .NextSibling)
         }
         bloodtoys.ui_kit.text_line(mut v, "path", place, place_font, line, p.text_muted)
-        draw_peek_keys(th, "browse", ["Left", "Right"], "Browse", mut v)
-        draw_peek_keys(th, "dismiss", ["Space", "Esc"], "Close", mut v)
+        draw_peek_keys(k_styles, lbl_st, "browse", ["Left", "Right"], "Browse", mut v)
+        draw_peek_keys(k_styles, lbl_st, "dismiss", ["Space", "Esc"], "Close", mut v)
     }
 }
 
@@ -909,6 +919,54 @@ priv fn peek_code_stamp(th: bloodtoys.ui_kit.Theme, lines: [bloodtoys.color_peek
     h
 }
 
+priv const PEEK_MEMO_MIN_LINES: u64 = 64u64
+
+priv fn emit_peek_code_rows(th: bloodtoys.ui_kit.Theme, lines: [bloodtoys.color_peek.HighlightedLine], cols: u64, gutter: f32, raw_cell: f32, mut v: ui.View<PeekMsg>) {
+    let styles = bloodtoys.ui_kit.code_line_styles(mut v, th, raw_cell)
+    let spans: Vec<bloodtoys.ui_kit.CodeSpan> = Vec.with_capacity(16u64)
+    for i in 0u64..lines.len() {
+        let num = lines[i].line_number.to_u64()
+        let n_sp = lines[i].spans.len()
+        if n_sp == 0u64 {
+            bloodtoys.ui_kit.code_line_row_empty_ix(mut v, styles, i, num, gutter)
+            continue
+        }
+        if n_sp == 1u64 {
+            let txt: view str = lines[i].spans[0u64].text
+            let n = txt.len()
+            let start: u64 = 0u64
+            let indent: u64 = 0u64
+            while start < n && peek_is_blank(txt.byte(start)) {
+                indent += if txt.byte(start) == '\t' { 4u64 - indent % 4u64 } else { 1u64 }
+                start += 1u64
+            }
+            let end = n
+            while end > start && peek_is_blank(txt.byte(end - 1u64)) { end -= 1u64 }
+            if start >= end {
+                bloodtoys.ui_kit.code_line_row_empty_ix(mut v, styles, i, num, gutter)
+                continue
+            }
+            let has_tab = false
+            let body_cols: u64 = 0u64
+            for k in start..end {
+                let b = txt.byte(k)
+                if b == '\t' {
+                    has_tab = true
+                    break
+                }
+                if (b & 0xC0u8) != 0x80u8 { body_cols += 1u64 }
+            }
+            if !has_tab && indent + body_cols <= cols {
+                let body: view str = txt[start..end]
+                bloodtoys.ui_kit.code_line_row_single_ix(mut v, styles, i, num, gutter, indent, body, peek_token_ink(lines[i].spans[0u64].kind))
+                continue
+            }
+        }
+        let indent = peek_code_row_into(lines[i], cols, mut spans)
+        bloodtoys.ui_kit.code_line_row_ix(mut v, styles, i, num, gutter, indent, spans.view_of())
+    }
+}
+
 priv fn draw_peek_code(th: bloodtoys.ui_kit.Theme, lines: [bloodtoys.color_peek.HighlightedLine], stage: ui.Size, mut v: ui.View<PeekMsg>) {
     let sp = bloodtoys.ui_kit.SP_16
     let last: u64 = if lines.is_empty() { 1u64 } else { lines[lines.len() - 1u64].line_number.to_u64() }
@@ -918,18 +976,16 @@ priv fn draw_peek_code(th: bloodtoys.ui_kit.Theme, lines: [bloodtoys.color_peek.
     let raw_cell = v.measure_text("0", bloodtoys.ui_kit.font_mono(bloodtoys.ui_kit.TYPE_BODY))
     let cell = std.num.max<f32>(raw_cell, 4.0)
     let cols = ((stage.w - gutter - sp * 2.0 - 2.0) / cell).to_u64()
-    let stamp = peek_code_stamp(th, lines, cols, gutter, raw_cell)
     v.col("code", ui.Box { w: .Fill, h: .Fixed { pt: peek_code_h(stage.h) } }) { mut v =>
         bloodtoys.ui_kit.scroll_view(mut v, "scroll", ui.Insets { left: 0.0, top: bloodtoys.ui_kit.SP_12, right: sp, bottom: 0.0 }, 0.0) { mut v =>
-            if v.begin_memo("code_rows", stamp) is .Some(g) {
-                let styles = bloodtoys.ui_kit.code_line_styles(mut v, th, raw_cell)
-                for i in 0u64..lines.len() {
-                    let row = peek_code_row(lines[i], cols)
-                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        bloodtoys.ui_kit.code_line_row_fast(mut v, styles, "line", lines[i].line_number.to_u64(), gutter, row.indent, row.spans)
-                    }
+            if lines.len() > PEEK_MEMO_MIN_LINES {
+                let stamp = peek_code_stamp(th, lines, cols, gutter, raw_cell)
+                if v.begin_memo("code_rows", stamp) is .Some(g) {
+                    emit_peek_code_rows(th, lines, cols, gutter, raw_cell, mut v)
+                    v.end_memo(move g)
                 }
-                v.end_memo(move g)
+            } else {
+                emit_peek_code_rows(th, lines, cols, gutter, raw_cell, mut v)
             }
         }
     }
@@ -945,27 +1001,35 @@ priv fn peek_lines_stamp(th: bloodtoys.ui_kit.Theme, lines: [str]) -> u64 {
     h
 }
 
-/// Plain text, wrapped. Lines share a block so wrapped and single lines keep one rhythm.
-priv fn draw_peek_text(th: bloodtoys.ui_kit.Theme, lines: [str], mut v: ui.View<PeekMsg>) {
+priv fn emit_peek_text_blocks(th: bloodtoys.ui_kit.Theme, lines: [str], mut v: ui.View<PeekMsg>) {
     let font = bloodtoys.ui_kit.font_mono(bloodtoys.ui_kit.TYPE_BODY)
     let n = lines.len()
-    let stamp = peek_lines_stamp(th, lines)
-    bloodtoys.ui_kit.scroll_view(mut v, "scroll", ui.Insets.xy(bloodtoys.ui_kit.SP_16, bloodtoys.ui_kit.SP_12), 0.0) { mut v =>
-        if v.begin_memo("text_blocks", stamp) is .Some(g) {
-            let st = v.style(ui.Style { color: .Some(th.pal.text_primary), font })
-            for b in 0u64..(n + PEEK_TEXT_BLOCK - 1u64) / PEEK_TEXT_BLOCK {
-                let text = ""
-                for i in b * PEEK_TEXT_BLOCK..std.num.min<u64>((b + 1u64) * PEEK_TEXT_BLOCK, n) {
-                    if i > b * PEEK_TEXT_BLOCK { text.push("\n") }
-                    text.push(lines[i])
-                }
-                v.col_ix(b, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                    v.col("lines", ui.Box { w: .Fill, h: .Hug, min_h: bloodtoys.ui_kit.LINE_BODY }) { mut v =>
-                        v.text_box("copy", text, .Fill, .Hug, st)
-                    }
-                }
+    let st = v.style(ui.Style { color: .Some(th.pal.text_primary), font })
+    for b in 0u64..(n + PEEK_TEXT_BLOCK - 1u64) / PEEK_TEXT_BLOCK {
+        let text = ""
+        for i in b * PEEK_TEXT_BLOCK..std.num.min<u64>((b + 1u64) * PEEK_TEXT_BLOCK, n) {
+            if i > b * PEEK_TEXT_BLOCK { text.push("\n") }
+            text.push(lines[i])
+        }
+        v.col_ix(b, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.col("lines", ui.Box { w: .Fill, h: .Hug, min_h: bloodtoys.ui_kit.LINE_BODY }) { mut v =>
+                v.text_box("copy", text, .Fill, .Hug, st)
             }
-            v.end_memo(move g)
+        }
+    }
+}
+
+/// Plain text, wrapped. Lines share a block so wrapped and single lines keep one rhythm.
+priv fn draw_peek_text(th: bloodtoys.ui_kit.Theme, lines: [str], mut v: ui.View<PeekMsg>) {
+    bloodtoys.ui_kit.scroll_view(mut v, "scroll", ui.Insets.xy(bloodtoys.ui_kit.SP_16, bloodtoys.ui_kit.SP_12), 0.0) { mut v =>
+        if lines.len() > PEEK_MEMO_MIN_LINES {
+            let stamp = peek_lines_stamp(th, lines)
+            if v.begin_memo("text_blocks", stamp) is .Some(g) {
+                emit_peek_text_blocks(th, lines, mut v)
+                v.end_memo(move g)
+            }
+        } else {
+            emit_peek_text_blocks(th, lines, mut v)
         }
     }
 }
@@ -1027,73 +1091,68 @@ priv fn peek_picture_room(stage: ui.Size) -> ui.Size {
     ui.Size { w: std.num.max<f32>(1.0, stage.w - 48.0), h: std.num.max<f32>(1.0, stage.h - PEEK_FACTS_H - 32.0) }
 }
 
-priv fn draw_peek_markdown(th: bloodtoys.ui_kit.Theme, title: str, plain_lines: [str], headings: u32, words: u32, mut v: ui.View<PeekMsg>) {
-    let stamp = ui.stamp_mix(ui.stamp_mix(stamp_str(peek_lines_stamp(th, plain_lines), title), headings.to_u64()), words.to_u64())
-    bloodtoys.ui_kit.scroll_view(mut v, "scroll", ui.Insets.xy(bloodtoys.ui_kit.SP_24, bloodtoys.ui_kit.SP_32), 0.0) { mut v =>
-        if v.begin_memo("md_page", stamp) is .Some(g) {
-            let p = th.pal
-            let body = bloodtoys.ui_kit.font_body()
-            let line = bloodtoys.ui_kit.LINE_BODY
-            let blocks = peek_markdown_blocks(title, plain_lines)
-            let code_st = v.style(ui.Style {
-                bg: .Some(p.bg_surface)
-                border_w: th.hair
-                border: .Some(p.border_subtle)
-                radius: bloodtoys.ui_kit.RADIUS_SM
-                pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, bloodtoys.ui_kit.SP_12)
-            })
-            let apart_pad = ui.Insets { left: 0.0, top: bloodtoys.ui_kit.SP_16, right: 0.0, bottom: 0.0 }
-            let close_pad = ui.Insets { left: 0.0, top: bloodtoys.ui_kit.SP_4, right: 0.0, bottom: 0.0 }
-            let marker_st = v.style(ui.Style {
-                color: .Some(p.text_muted)
-                font: ui.Font.aligned(bloodtoys.ui_kit.TYPE_BODY, bloodtoys.ui_kit.FACE_REGULAR, .Right)
-                text_trim: .Cap
-            })
-            let body_sec_st = v.style(ui.Style { color: .Some(p.text_secondary), font: body })
-            let body_muted_st = v.style(ui.Style { color: .Some(p.text_muted), font: body })
-            let code_line_st = v.style(ui.Style { color: .Some(p.text_primary), font: bloodtoys.ui_kit.font_mono(bloodtoys.ui_kit.TYPE_CAPTION), text_trim: .Cap })
-            let task_done_st = v.style(ui.Style { bg: .Some(p.signal_on), border_w: th.hair, border: .Some(p.signal_on_hover), radius: bloodtoys.ui_kit.RADIUS_XS })
-            let task_todo_st = v.style(ui.Style { bg: .Some(p.bg_well), border_w: th.hair, border: .Some(p.border_control), radius: bloodtoys.ui_kit.RADIUS_XS })
-            v.col("page", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                v.col("copy", ui.Box { w: .Fill, h: .Hug, max_w: 640.0 }) { mut v =>
-                    v.row("badges", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
-                        bloodtoys.ui_kit.status_pill(mut v, th, "headings", peek_count_label(headings.to_u64(), "heading", "headings"), .Neutral)
-                        bloodtoys.ui_kit.status_pill(mut v, th, "words", peek_count_label(words.to_u64(), "word", "words"), .Neutral)
-                    }
-                    if title.len() > 0u64 {
-                        v.col("lead", ui.Box { w: .Fill, h: .Hug, pad: apart_pad }) { mut v =>
-                            bloodtoys.ui_kit.text_block(mut v, "title", title, bloodtoys.ui_kit.font_display(), bloodtoys.ui_kit.LINE_DISPLAY, p.text_primary)
-                            v.describe_heading()
+priv fn emit_peek_markdown_body(th: bloodtoys.ui_kit.Theme, title: str, plain_lines: [str], headings: u32, words: u32, mut v: ui.View<PeekMsg>) {
+    let p = th.pal
+    let body = bloodtoys.ui_kit.font_body()
+    let line = bloodtoys.ui_kit.LINE_BODY
+    let blocks = peek_markdown_blocks(title, plain_lines)
+    let code_st = v.style(ui.Style {
+        bg: .Some(p.bg_surface)
+        border_w: th.hair
+        border: .Some(p.border_subtle)
+        radius: bloodtoys.ui_kit.RADIUS_SM
+        pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, bloodtoys.ui_kit.SP_12)
+    })
+    let apart_pad = ui.Insets { left: 0.0, top: bloodtoys.ui_kit.SP_16, right: 0.0, bottom: 0.0 }
+    let close_pad = ui.Insets { left: 0.0, top: bloodtoys.ui_kit.SP_4, right: 0.0, bottom: 0.0 }
+    let marker_st = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        font: ui.Font.aligned(bloodtoys.ui_kit.TYPE_BODY, bloodtoys.ui_kit.FACE_REGULAR, .Right)
+        text_trim: .Cap
+    })
+    let body_sec_st = v.style(ui.Style { color: .Some(p.text_secondary), font: body })
+    let body_muted_st = v.style(ui.Style { color: .Some(p.text_muted), font: body })
+    let code_line_st = v.style(ui.Style { color: .Some(p.text_primary), font: bloodtoys.ui_kit.font_mono(bloodtoys.ui_kit.TYPE_CAPTION), text_trim: .Cap })
+    let task_done_st = v.style(ui.Style { bg: .Some(p.signal_on), border_w: th.hair, border: .Some(p.signal_on_hover), radius: bloodtoys.ui_kit.RADIUS_XS })
+    let task_todo_st = v.style(ui.Style { bg: .Some(p.bg_well), border_w: th.hair, border: .Some(p.border_control), radius: bloodtoys.ui_kit.RADIUS_XS })
+    v.col("page", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        v.col("copy", ui.Box { w: .Fill, h: .Hug, max_w: 640.0 }) { mut v =>
+            v.row("badges", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
+                bloodtoys.ui_kit.status_pill(mut v, th, "headings", peek_count_label(headings.to_u64(), "heading", "headings"), .Neutral)
+                bloodtoys.ui_kit.status_pill(mut v, th, "words", peek_count_label(words.to_u64(), "word", "words"), .Neutral)
+            }
+            if title.len() > 0u64 {
+                v.col("lead", ui.Box { w: .Fill, h: .Hug, pad: apart_pad }) { mut v =>
+                    bloodtoys.ui_kit.text_block(mut v, "title", title, bloodtoys.ui_kit.font_display(), bloodtoys.ui_kit.LINE_DISPLAY, p.text_primary)
+                    v.describe_heading()
+                }
+            }
+            for i in 0u64..blocks.len() {
+                let close = i > 0u64 && peek_md_is_item(blocks[i]) && peek_md_is_item(blocks[i - 1u64])
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug, pad: if close { close_pad } else { apart_pad } }) { mut v =>
+                    match blocks[i] {
+                        .Rule => bloodtoys.ui_kit.divider_h(mut v, th, "rule")
+                        .Para { text } => v.col("para", ui.Box { w: .Fill, h: .Hug, min_h: line }) { mut v => v.text_box("copy", text, .Fill, .Hug, body_sec_st) }
+                        .Item { marker, text } => {
+                            v.row("item", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
+                                v.text_box("marker", marker, .Fixed { pt: 20.0 }, .Fixed { pt: line }, marker_st)
+                                v.col("text", ui.Box { w: .Fill, h: .Hug, min_h: line }) { mut v => v.text_box("copy", text, .Fill, .Hug, body_sec_st) }
+                            }
                         }
-                    }
-                    for i in 0u64..blocks.len() {
-                        let close = i > 0u64 && peek_md_is_item(blocks[i]) && peek_md_is_item(blocks[i - 1u64])
-                        v.col_ix(i, ui.Box { w: .Fill, h: .Hug, pad: if close { close_pad } else { apart_pad } }) { mut v =>
-                            match blocks[i] {
-                                .Rule => bloodtoys.ui_kit.divider_h(mut v, th, "rule")
-                                .Para { text } => v.col("para", ui.Box { w: .Fill, h: .Hug, min_h: line }) { mut v => v.text_box("copy", text, .Fill, .Hug, body_sec_st) }
-                                .Item { marker, text } => {
-                                    v.row("item", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
-                                        v.text_box("marker", marker, .Fixed { pt: 20.0 }, .Fixed { pt: line }, marker_st)
-                                        v.col("text", ui.Box { w: .Fill, h: .Hug, min_h: line }) { mut v => v.text_box("copy", text, .Fill, .Hug, body_sec_st) }
-                                    }
+                        .Task { done, text } => {
+                            v.row("task", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
+                                v.row("mark", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: if done { task_done_st } else { task_todo_st } }) { mut v =>
+                                    v.describe_image(if done { "Done" } else { "To do" })
+                                    if done { bloodtoys.ui_kit.ui_icon(mut v, "tick", .Check, bloodtoys.ui_kit.ICON_12, p.text_on_accent) }
                                 }
-                                .Task { done, text } => {
-                                    v.row("task", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
-                                        v.row("mark", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: if done { task_done_st } else { task_todo_st } }) { mut v =>
-                                            v.describe_image(if done { "Done" } else { "To do" })
-                                            if done { bloodtoys.ui_kit.ui_icon(mut v, "tick", .Check, bloodtoys.ui_kit.ICON_12, p.text_on_accent) }
-                                        }
-                                        v.col("text", ui.Box { w: .Fill, h: .Hug, min_h: line }) { mut v => v.text_box("copy", text, .Fill, .Hug, if done { body_muted_st } else { body_sec_st }) }
-                                    }
-                                }
-                                .Code { lines } => {
-                                    v.col("code", ui.Box { w: .Fill, h: .Hug, style: code_st }) { mut v =>
-                                        for j in 0u64..lines.len() {
-                                            v.col_ix(j, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                                                v.text_box("line", lines[j], .Fill, .Fixed { pt: line }, code_line_st)
-                                            }
-                                        }
+                                v.col("text", ui.Box { w: .Fill, h: .Hug, min_h: line }) { mut v => v.text_box("copy", text, .Fill, .Hug, if done { body_muted_st } else { body_sec_st }) }
+                            }
+                        }
+                        .Code { lines } => {
+                            v.col("code", ui.Box { w: .Fill, h: .Hug, style: code_st }) { mut v =>
+                                for j in 0u64..lines.len() {
+                                    v.col_ix(j, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                        v.text_box("line", lines[j], .Fill, .Fixed { pt: line }, code_line_st)
                                     }
                                 }
                             }
@@ -1101,7 +1160,20 @@ priv fn draw_peek_markdown(th: bloodtoys.ui_kit.Theme, title: str, plain_lines: 
                     }
                 }
             }
-            v.end_memo(move g)
+        }
+    }
+}
+
+priv fn draw_peek_markdown(th: bloodtoys.ui_kit.Theme, title: str, plain_lines: [str], headings: u32, words: u32, mut v: ui.View<PeekMsg>) {
+    bloodtoys.ui_kit.scroll_view(mut v, "scroll", ui.Insets.xy(bloodtoys.ui_kit.SP_24, bloodtoys.ui_kit.SP_32), 0.0) { mut v =>
+        if plain_lines.len() > PEEK_MEMO_MIN_LINES {
+            let stamp = ui.stamp_mix(ui.stamp_mix(stamp_str(peek_lines_stamp(th, plain_lines), title), headings.to_u64()), words.to_u64())
+            if v.begin_memo("md_page", stamp) is .Some(g) {
+                emit_peek_markdown_body(th, title, plain_lines, headings, words, mut v)
+                v.end_memo(move g)
+            }
+        } else {
+            emit_peek_markdown_body(th, title, plain_lines, headings, words, mut v)
         }
     }
 }
@@ -1145,32 +1217,6 @@ priv fn draw_peek_waveform(th: bloodtoys.ui_kit.Theme, bars: [f32], pitch: f32, 
     }
 }
 
-@budget(max_heap_allocs: 0)
-priv fn peek_flac_stamp(
-    th: bloodtoys.ui_kit.Theme,
-    stage: ui.Size,
-    title: str,
-    artist: str,
-    album: str,
-    sample_rate: u32,
-    channels: u8,
-    bits: u8,
-    duration_ms: u64,
-    waveform_available: bool,
-    peaks: [f32],
-) -> u64 {
-    let h = stamp_f32(stamp_f32(stamp_f32(0u64, th.hair), stage.w), stage.h)
-    h = stamp_str(stamp_str(stamp_str(h, title), artist), album)
-    h = ui.stamp_mix(h, sample_rate.to_u64())
-    h = ui.stamp_mix(h, (channels.to_u64() << 8u64) | bits.to_u64())
-    h = ui.stamp_mix(ui.stamp_mix(h, duration_ms), if waveform_available { 1u64 } else { 0u64 })
-    if waveform_available {
-        h = ui.stamp_mix(h, peaks.len())
-        for pk in peaks { h = stamp_f32(h, pk) }
-    }
-    h
-}
-
 priv fn draw_peek_flac(
     th: bloodtoys.ui_kit.Theme,
     filename: str,
@@ -1186,114 +1232,95 @@ priv fn draw_peek_flac(
     waveform_peaks: [f32],
     mut v: ui.View<PeekMsg>,
 ) {
-    let stamp = peek_flac_stamp(
-        th,
-        stage,
-        if raw_title.is_empty() { filename } else { raw_title },
-        if raw_artist.is_empty() { "Unknown artist" } else { raw_artist },
-        album,
-        sample_rate,
-        channels,
-        bits,
-        duration_ms,
-        waveform_available,
-        waveform_peaks,
-    )
-    if v.begin_memo("flac_stage", stamp) is .Some(g) {
-        let p = th.pal
-        // The card is as wide as a full waveform, so its edges line up with the first and last bar.
-        let full = bloodtoys.color_peek.FLAC_WAVEFORM_BARS.to_f32()
-        let pitch = peek_wave_pitch(th, stage.w)
-        let card_w = full * pitch - th.snap(pitch / 3.0)
-        let disp_font = bloodtoys.ui_kit.font_display()
-        let body_font = bloodtoys.ui_kit.font_body()
-        let title_st = v.style(ui.Style { color: .Some(p.text_primary), font: disp_font, text_trim: .Cap })
-        let byline_st = v.style(ui.Style { color: .Some(p.text_secondary), font: body_font, text_trim: .Cap })
-        v.col("audio", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: bloodtoys.ui_kit.SP_24 }) { mut v =>
-                v.col("tags", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
-                    peek_draw_fit_text(mut v, "title", if raw_title.is_empty() { filename } else { raw_title }, disp_font, card_w, .Fill, bloodtoys.ui_kit.LINE_DISPLAY, title_st)
-                    v.describe_heading()
-                    if album.is_empty() {
-                        peek_draw_fit_text(mut v, "byline", if raw_artist.is_empty() { "Unknown artist" } else { raw_artist }, body_font, card_w, .Fill, bloodtoys.ui_kit.LINE_BODY, byline_st)
-                    } else {
-                        let byline = "${if raw_artist.is_empty() { "Unknown artist" } else { raw_artist }}  •  $album"
-                        peek_draw_fit_text(mut v, "byline", byline, body_font, card_w, .Fill, bloodtoys.ui_kit.LINE_BODY, byline_st)
-                    }
-                }
-                if waveform_available {
-                    let bars = peek_waveform_bars(waveform_peaks)
-                    draw_peek_waveform(th, bars, pitch, peek_wave_h(card_w, stage.h), mut v)
+    let p = th.pal
+    // The card is as wide as a full waveform, so its edges line up with the first and last bar.
+    let full = bloodtoys.color_peek.FLAC_WAVEFORM_BARS.to_f32()
+    let pitch = peek_wave_pitch(th, stage.w)
+    let card_w = full * pitch - th.snap(pitch / 3.0)
+    let disp_font = bloodtoys.ui_kit.font_display()
+    let body_font = bloodtoys.ui_kit.font_body()
+    let title_st = v.style(ui.Style { color: .Some(p.text_primary), font: disp_font, text_trim: .Cap })
+    let byline_st = v.style(ui.Style { color: .Some(p.text_secondary), font: body_font, text_trim: .Cap })
+    let chip_st = bloodtoys.ui_kit.stat_chip_styles(mut v, th)
+    v.col("audio", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: bloodtoys.ui_kit.SP_24 }) { mut v =>
+            v.col("tags", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
+                peek_draw_fit_text(mut v, "title", if raw_title.is_empty() { filename } else { raw_title }, disp_font, card_w, .Fill, bloodtoys.ui_kit.LINE_DISPLAY, title_st)
+                v.describe_heading()
+                if album.is_empty() {
+                    peek_draw_fit_text(mut v, "byline", if raw_artist.is_empty() { "Unknown artist" } else { raw_artist }, body_font, card_w, .Fill, bloodtoys.ui_kit.LINE_BODY, byline_st)
                 } else {
-                    bloodtoys.ui_kit.banner(mut v, th, "skipped", bloodtoys.ui_kit.Banner {
-                        title: "No waveform for this track"
-                        body: "It is too long to read in a quick preview. The details below come from the file."
-                        tone: .Neutral
-                    }) { mut _v => }
-                }
-                v.row("specs", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
-                    bloodtoys.ui_kit.metric_stat_chip(mut v, th, "rate", bloodtoys.ui_kit.Stat { label: "Sample rate", value: peek_format_khz(sample_rate), unit: "kHz" })
-                    bloodtoys.ui_kit.metric_stat_chip(mut v, th, "depth", bloodtoys.ui_kit.Stat { label: "Bit depth", value: "$bits", unit: "bit" })
-                    bloodtoys.ui_kit.metric_stat_chip(mut v, th, "channels", bloodtoys.ui_kit.Stat {
-                        label: "Channels"
-                        value: "$channels"
-                        unit: match channels { 1u8 => "mono", 2u8 => "stereo", _ => "" }
-                    })
-                    bloodtoys.ui_kit.metric_stat_chip(mut v, th, "duration", bloodtoys.ui_kit.Stat { label: "Duration", value: peek_format_duration(duration_ms) })
+                    let byline = "${if raw_artist.is_empty() { "Unknown artist" } else { raw_artist }}  •  $album"
+                    peek_draw_fit_text(mut v, "byline", byline, body_font, card_w, .Fill, bloodtoys.ui_kit.LINE_BODY, byline_st)
                 }
             }
+            if waveform_available {
+                let bars = peek_waveform_bars(waveform_peaks)
+                draw_peek_waveform(th, bars, pitch, peek_wave_h(card_w, stage.h), mut v)
+            } else {
+                bloodtoys.ui_kit.banner(mut v, th, "skipped", bloodtoys.ui_kit.Banner {
+                    title: "No waveform for this track"
+                    body: "It is too long to read in a quick preview. The details below come from the file."
+                    tone: .Neutral
+                }) { mut _v => }
+            }
+            v.row("specs", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
+                bloodtoys.ui_kit.metric_stat_chip_fast(mut v, th, chip_st, "rate", bloodtoys.ui_kit.Stat { label: "Sample rate", value: peek_format_khz(sample_rate), unit: "kHz" })
+                bloodtoys.ui_kit.metric_stat_chip_fast(mut v, th, chip_st, "depth", bloodtoys.ui_kit.Stat { label: "Bit depth", value: "$bits", unit: "bit" })
+                bloodtoys.ui_kit.metric_stat_chip_fast(mut v, th, chip_st, "channels", bloodtoys.ui_kit.Stat {
+                    label: "Channels"
+                    value: "$channels"
+                    unit: match channels { 1u8 => "mono", 2u8 => "stereo", _ => "" }
+                })
+                bloodtoys.ui_kit.metric_stat_chip_fast(mut v, th, chip_st, "duration", bloodtoys.ui_kit.Stat { label: "Duration", value: peek_format_duration(duration_ms) })
+            }
         }
-        v.end_memo(move g)
     }
 }
 
 priv fn draw_peek_binary(th: bloodtoys.ui_kit.Theme, label: str, byte_len: u64, rows: [str], mut v: ui.View<PeekMsg>) {
-    let stamp = ui.stamp_mix(stamp_str(peek_lines_stamp(th, rows), label), byte_len)
-    if v.begin_memo("binary_stage", stamp) is .Some(g) {
-        let p = th.pal
-        let mono = bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_BODY)
-        let line = bloodtoys.ui_kit.LINE_BODY
-        let shown = std.num.min<u64>(byte_len, rows.len() * 16u64)
-        let sub = if shown == 0u64 {
-            "There is nothing to show."
-        } else if shown == byte_len {
-            "All ${peek_count_label(byte_len, "byte", "bytes")}"
-        } else {
-            "First $shown of ${peek_group_digits(byte_len)} bytes"
-        }
-        v.col("binary", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("dump", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_24 }) { mut v =>
-                v.row("head", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_12, align: .Center }) { mut v =>
-                    bloodtoys.ui_kit.icon_tile(mut v, "tile", .File, bloodtoys.ui_kit.CONTROL_40, p.bg_elevated, p.text_secondary)
-                    v.col("copy", ui.Box { w: .Hug, h: .Hug }) { mut v =>
-                        bloodtoys.ui_kit.text_hug(mut v, "title", label, bloodtoys.ui_kit.font_subtitle(), bloodtoys.ui_kit.LINE_SUBTITLE, p.text_primary)
-                        v.describe_heading()
-                        bloodtoys.ui_kit.text_hug(mut v, "sub", sub, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
-                    }
+    let p = th.pal
+    let mono = bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_BODY)
+    let line = bloodtoys.ui_kit.LINE_BODY
+    let shown = std.num.min<u64>(byte_len, rows.len() * 16u64)
+    let sub = if shown == 0u64 {
+        "There is nothing to show."
+    } else if shown == byte_len {
+        "All ${peek_count_label(byte_len, "byte", "bytes")}"
+    } else {
+        "First $shown of ${peek_group_digits(byte_len)} bytes"
+    }
+    v.col("binary", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("dump", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_24 }) { mut v =>
+            v.row("head", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_12, align: .Center }) { mut v =>
+                bloodtoys.ui_kit.icon_tile(mut v, "tile", .File, bloodtoys.ui_kit.CONTROL_40, p.bg_elevated, p.text_secondary)
+                v.col("copy", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    bloodtoys.ui_kit.text_hug(mut v, "title", label, bloodtoys.ui_kit.font_subtitle(), bloodtoys.ui_kit.LINE_SUBTITLE, p.text_primary)
+                    v.describe_heading()
+                    bloodtoys.ui_kit.text_hug(mut v, "sub", sub, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
                 }
-                if rows.len() > 0u64 {
-                    let offset_st = v.style(ui.Style { color: .Some(p.text_muted), font: mono, text_trim: .Cap })
-                    let bytes_st = v.style(ui.Style { color: .Some(p.text_primary), font: mono, text_trim: .Cap })
-                    let ascii_st = v.style(ui.Style { color: .Some(p.text_secondary), font: mono, text_trim: .Cap })
-                    v.col("rows", ui.Box { w: .Hug, h: .Hug }) { mut v =>
-                        for i in 0u64..rows.len() {
-                            let row = rows[i]
-                            let n = row.len()
-                            let (colon, b0, b1, bar) = peek_hex_row_bounds(row)
-                            let offset: view str = row[0u64..colon]
-                            let bytes: view str = row[b0..b1]
-                            let ascii: view str = row[bar..n]
-                            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: line }, gap: bloodtoys.ui_kit.SP_24, align: .Center }) { mut v =>
-                                v.text_box("offset", offset, .Hug, .Fixed { pt: line }, offset_st)
-                                v.text_box("bytes", bytes, .Hug, .Fixed { pt: line }, bytes_st)
-                                v.text_box("ascii", ascii, .Hug, .Fixed { pt: line }, ascii_st)
-                            }
+            }
+            if rows.len() > 0u64 {
+                let offset_st = v.style(ui.Style { color: .Some(p.text_muted), font: mono, text_trim: .Cap })
+                let bytes_st = v.style(ui.Style { color: .Some(p.text_primary), font: mono, text_trim: .Cap })
+                let ascii_st = v.style(ui.Style { color: .Some(p.text_secondary), font: mono, text_trim: .Cap })
+                v.col("rows", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    for i in 0u64..rows.len() {
+                        let row = rows[i]
+                        let n = row.len()
+                        let (colon, b0, b1, bar) = peek_hex_row_bounds(row)
+                        let offset: view str = row[0u64..colon]
+                        let bytes: view str = row[b0..b1]
+                        let ascii: view str = row[bar..n]
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: line }, gap: bloodtoys.ui_kit.SP_24, align: .Center }) { mut v =>
+                            v.text_box("offset", offset, .Hug, .Fixed { pt: line }, offset_st)
+                            v.text_box("bytes", bytes, .Hug, .Fixed { pt: line }, bytes_st)
+                            v.text_box("ascii", ascii, .Hug, .Fixed { pt: line }, ascii_st)
                         }
                     }
                 }
             }
         }
-        v.end_memo(move g)
     }
 }
 

@@ -582,40 +582,58 @@ pub fn segmented_bar<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, labels: [str
 // Keycaps
 // ---------------------------------------------------------------------------
 
-/// One keycap drawn with pre-interned `st` and `ink_st`.
+/// Loop-hoisted styles for `keycap_styled` and `keycap_combo_styled`.
+@derive(Copy, Eq)
+pub struct KeycapStyles {
+    pub font: ui.Font
+    pub box_st: ui.StyleId
+    pub ink_st: ui.StyleId
+}
+
+/// Interns the shared keycap surface and ink styles once before a row or grid of keycaps.
+pub fn keycap_styles<Msg>(mut v: ui.View<Msg>, th: Theme) -> KeycapStyles {
+    let p = th.pal
+    let font = ui.Font.aligned(TYPE_CAPTION, FACE_MEDIUM, .Center)
+    let box_st = v.style(ui.Style {
+        bg: .Some(p.bg_elevated)
+        border_w: th.hair
+        border: .Some(p.border_default)
+        radius: RADIUS_XS
+    })
+    let ink_st = v.style(ui.Style {
+        color: .Some(p.text_secondary)
+        font
+        text_trim: .Cap
+        skip_text_measure: true
+    })
+    KeycapStyles { font, box_st, ink_st }
+}
+
+/// One keycap drawn with pre-interned `KeycapStyles`.
+pub fn keycap_fast<Msg>(mut v: ui.View<Msg>, styles: KeycapStyles, key: str, label: str) {
+    keycap_styled(mut v, key, label, styles.font, styles.box_st, styles.ink_st)
+}
+
+/// One keycap drawn with pre-interned `st` and `ink_st` (width pre-measured, skipping layout text probe).
 priv fn keycap_styled<Msg>(mut v: ui.View<Msg>, key: str, label: str, font: ui.Font, st: ui.StyleId, ink_st: ui.StyleId) {
     let w = std.num.max<f32>(20.0, std.f32.ceil((v.measure_bytes(label, font) + 12.0) * 0.25) * 4.0)
     v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 }, align: .Center, style: st }) { mut v =>
-        v.text_box("k", label, .Fill, .Fixed { pt: LINE_CAPTION }, ink_st)
+        v.text_box("k", label, .Fixed { pt: w }, .Fixed { pt: LINE_CAPTION }, ink_st)
     }
 }
 
 /// One key. Its width is fixed from the measured label, so a tight row never clips it.
 pub fn keycap<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str) {
-    let p = th.pal
-    let font = ui.Font.aligned(TYPE_CAPTION, FACE_MEDIUM, .Center)
-    let st = v.style(ui.Style {
-        bg: .Some(p.bg_elevated)
-        border_w: th.hair
-        border: .Some(p.border_default)
-        radius: RADIUS_XS
-    })
-    let ink_st = line_style(mut v, font, p.text_secondary)
-    keycap_styled(mut v, key, label, font, st, ink_st)
+    let styles = keycap_styles(mut v, th)
+    keycap_styled(mut v, key, label, styles.font, styles.box_st, styles.ink_st)
 }
 
-/// Chord as a run of keycaps: `"Win+Shift+Oem3"` draws `Win`, `Shift`, `~`.
-pub fn keycap_combo<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, shortcut: str) {
+/// `keycap_combo` using pre-interned `KeycapStyles`.
+pub fn keycap_combo_fast<Msg>(mut v: ui.View<Msg>, styles: KeycapStyles, key: str, shortcut: str) {
     if !shortcut_has_token(shortcut) { return }
-    let p = th.pal
-    let font = ui.Font.aligned(TYPE_CAPTION, FACE_MEDIUM, .Center)
-    let st = v.style(ui.Style {
-        bg: .Some(p.bg_elevated)
-        border_w: th.hair
-        border: .Some(p.border_default)
-        radius: RADIUS_XS
-    })
-    let ink_st = line_style(mut v, font, p.text_secondary)
+    let font = styles.font
+    let st = styles.box_st
+    let ink_st = styles.ink_st
     let (lo, hi) = trim_ascii_bounds(shortcut, 0u64, shortcut.len())
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: SP_4, align: .Center }) { mut v =>
         if hi - lo == 1u64 && shortcut.byte(lo) == '+' {
@@ -663,6 +681,13 @@ pub fn keycap_combo<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, shortcut: str
             }
         }
     }
+}
+
+/// Chord as a run of keycaps: `"Win+Shift+Oem3"` draws `Win`, `Shift`, `~`.
+pub fn keycap_combo<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, shortcut: str) {
+    if !shortcut_has_token(shortcut) { return }
+    let styles = keycap_styles(mut v, th)
+    keycap_combo_fast(mut v, styles, key, shortcut)
 }
 
 // ---------------------------------------------------------------------------
@@ -727,6 +752,124 @@ pub struct NavRailItem {
     pub enabled: Option<bool> = Option.None
     /// Show the icon alone; the label is still the accessible name.
     pub compact: bool = false
+}
+
+/// Loop-hoisted styles shared across all entries in a navigation rail.
+@derive(Copy, Eq)
+pub struct NavRailStyles {
+    pub action_active_mod: ui.StyleId
+    pub action_active_plain: ui.StyleId
+    pub action_idle_mod: ui.StyleId
+    pub action_idle_plain: ui.StyleId
+    pub icon_active: ui.StyleId
+    pub icon_idle: ui.StyleId
+    pub bar_st: ui.StyleId
+    pub dot_st: ui.StyleId
+}
+
+/// Interns the shared navigation rail styles once before rendering all rail items.
+pub fn nav_rail_styles<Msg>(mut v: ui.View<Msg>, th: Theme, compact: bool) -> NavRailStyles {
+    let p = th.pal
+    let icon_slot: f32 = 40.0
+    let active_font = if compact { font_spoken_only() } else { ui.Font.sized(TYPE_BODY, FACE_SEMIBOLD) }
+    let idle_font = if compact { font_spoken_only() } else { ui.Font.sized(TYPE_BODY, FACE_REGULAR) }
+    let pad_mod = ui.Insets { left: icon_slot, top: 0.0, right: 28.0, bottom: 0.0 }
+    let pad_plain = ui.Insets { left: icon_slot, top: 0.0, right: SP_8, bottom: 0.0 }
+    NavRailStyles {
+        action_active_mod: v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            color: .Some(p.text_primary)
+            hover_color: .Some(p.text_primary)
+            pressed_color: .Some(p.text_primary)
+            font: active_font
+            text_trim: .Cap
+            pad: pad_mod
+        })
+        action_active_plain: v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            color: .Some(p.text_primary)
+            hover_color: .Some(p.text_primary)
+            pressed_color: .Some(p.text_primary)
+            font: active_font
+            text_trim: .Cap
+            pad: pad_plain
+        })
+        action_idle_mod: v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            color: .Some(p.text_secondary)
+            hover_color: .Some(p.text_primary)
+            pressed_color: .Some(p.text_primary)
+            font: idle_font
+            text_trim: .Cap
+            pad: pad_mod
+        })
+        action_idle_plain: v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            color: .Some(p.text_secondary)
+            hover_color: .Some(p.text_primary)
+            pressed_color: .Some(p.text_primary)
+            font: idle_font
+            text_trim: .Cap
+            pad: pad_plain
+        })
+        icon_active: v.style(ui.Style { color: .Some(p.text_primary), hover_color: .Some(p.text_primary), inherit_hover: true })
+        icon_idle: v.style(ui.Style { color: .Some(p.text_secondary), hover_color: .Some(p.text_primary), inherit_hover: true })
+        bar_st: v.style(ui.Style { bg: .Some(p.accent_crimson), corners: .Capsule, transition: .Curve(SPRING_SMOOTH) })
+        dot_st: v.style(ui.Style { bg: .Some(p.signal_on_hover), corners: .Circle })
+    }
+}
+
+/// `nav_rail_item` using loop-hoisted `NavRailStyles`.
+pub fn nav_rail_item_fast<Msg>(mut v: ui.View<Msg>, th: Theme, styles: NavRailStyles, key: str, item: NavRailItem, move on_open: Msg) {
+    let p = th.pal
+    let action_id = v.scope_id().child(key).child("action")
+    let icon_slot: f32 = 40.0
+    let rest_ink = if item.active { p.text_primary } else { p.text_secondary }
+    let face = ButtonStyle {
+        bg: if item.active { p.bg_elevated } else { ui.Color.clear() }
+        hover_bg: if item.active { p.bg_elevated } else { p.bg_surface }
+        pressed_bg: if item.active { p.bg_hover } else { p.bg_elevated }
+        border: ui.Color.clear()
+        hover_border: ui.Color.clear()
+        ink: rest_ink
+        hover_ink: p.text_primary
+    }
+    let has_mod = item.enabled is .Some(_)
+    let action_st = if item.active {
+        if has_mod { styles.action_active_mod } else { styles.action_active_plain }
+    } else if has_mod {
+        styles.action_idle_mod
+    } else {
+        styles.action_idle_plain
+    }
+    let spoken = match item.enabled {
+        .Some(on) => if on { "On" } else { "Off" }
+        .None => ""
+    }
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_36 } }) { mut v =>
+        control_face(mut v, th, face, RADIUS_SM, action_id)
+        v.button_box("action", item.label, .Fill, .Fill, action_st, move on_open)
+        v.describe(if item.active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, spoken)
+        if item.icon is UiIcon.SplitColumns | UiIcon.SplitRows {
+            split_glyph(mut v, th, "icon", item.icon is UiIcon.SplitColumns, icon_slot, CONTROL_36, ICON_16, rest_ink)
+        } else {
+            v.icon_styled("icon", item.icon.symbol(), ui.Size { w: icon_slot, h: CONTROL_36 }, ui.IconSpec { pt_size: ICON_16, tint: .StyleInk }, if item.active { styles.icon_active } else { styles.icon_idle })
+            v.decorative()
+        }
+        if item.active {
+            v.col("lead", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fill, pad: ui.Insets.xy(0.0, (CONTROL_36 - 16.0) * 0.5) }) { mut v =>
+                v.decorative()
+                v.rect("bar", ui.Box { w: .Fill, h: .Fill, style: styles.bar_st })
+                v.shared("bloodtoys.nav.indicator")
+            }
+        }
+        if !item.compact && item.enabled is .Some(on) && on {
+            v.row("trail", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 } }) { mut v =>
+                v.decorative()
+                v.rect("dot", ui.Box { w: .Fixed { pt: th.snap(6.0) }, h: .Fixed { pt: th.snap(6.0) }, style: styles.dot_st })
+            }
+        }
+    }
 }
 
 /// Navigation entry with a Crimson indicator while active. The control is `<key>/action`.
@@ -810,6 +953,163 @@ pub struct ModuleCard {
     /// Chord such as `Win+Shift+Oem3`, or empty when the module has none.
     pub hotkey: str = ""
     pub enabled: bool = false
+}
+
+/// Loop-hoisted styles shared across all module cards in a grid.
+@derive(Eq)
+pub struct ModuleCardStyles {
+    pub card_st: ui.StyleId
+    pub sheen_l: ui.StyleId
+    pub sheen_r: ui.StyleId
+    pub tile_on: ui.StyleId
+    pub tile_off: ui.StyleId
+    pub title_st: ui.StyleId
+    pub summary_st: ui.StyleId
+    pub spoken_st: ui.StyleId
+    pub sw_on_vis: ui.StyleId
+    pub sw_on_hid: ui.StyleId
+    pub sw_thumb_on: ui.StyleId
+    pub sw_thumb_off: ui.StyleId
+    pub keycaps: KeycapStyles
+    pub open_face: ButtonStyle
+    pub open_action_st: ui.StyleId
+    pub open_label_st: ui.StyleId
+}
+
+/// Interns all shared styles for `module_toggle_card_fast` once before rendering the module grid.
+pub fn module_card_styles<Msg>(mut v: ui.View<Msg>, th: Theme) -> ModuleCardStyles {
+    let p = th.pal
+    let card_st = card_surface_style(mut v, th)
+    let (sheen_l, sheen_r) = top_sheen_styles(mut v, th, p.border_subtle)
+    let tile_on = v.style(ui.Style { bg: .Some(p.bg_active), radius: RADIUS_MD })
+    let tile_off = v.style(ui.Style { bg: .Some(p.bg_elevated), radius: RADIUS_MD })
+    let title_st = line_style(mut v, font_subtitle(), p.text_primary)
+    let summary_st = wrap_style(mut v, font_body(), p.text_secondary)
+    let spoken_st = spoken_button_style(mut v)
+    let sw_on_vis = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(p.signal_on)
+        hover_bg: .Some(p.signal_on_hover)
+        inherit_hover: true
+        opacity: 1.0
+        transition: .Curve(SPRING_SNAPPY)
+    })
+    let sw_on_hid = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(p.signal_on)
+        hover_bg: .Some(p.signal_on_hover)
+        inherit_hover: true
+        opacity: 0.0
+        transition: .Curve(SPRING_SNAPPY)
+    })
+    let sw_thumb_on = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(p.text_on_accent)
+        shadow_blur: 3.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.30
+        transition: .Curve(SPRING_SNAPPY)
+    })
+    let sw_thumb_off = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(p.text_secondary)
+        shadow_blur: 3.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.30
+        transition: .Curve(SPRING_SNAPPY)
+    })
+    let keycaps = keycap_styles(mut v, th)
+    let open_face = button_style(p, .Ghost, false)
+    let open_pad = ui.Insets { left: SP_8, top: 0.0, right: SP_8 + ICON_12 + SP_4, bottom: 0.0 }
+    let open_action_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(open_face.ink)
+        hover_color: .Some(open_face.hover_ink)
+        font: font_spoken_only()
+        text_trim: .Cap
+        pad: open_pad
+    })
+    let open_label_st = v.style(ui.Style {
+        color: .Some(open_face.ink)
+        hover_color: .Some(open_face.hover_ink)
+        inherit_hover: true
+        font: ui.Font.sized(TYPE_BODY, FACE_MEDIUM)
+        text_trim: .Cap
+        pad: open_pad
+    })
+    ModuleCardStyles {
+        card_st, sheen_l, sheen_r, tile_on, tile_off, title_st, summary_st, spoken_st
+        sw_on_vis, sw_on_hid, sw_thumb_on, sw_thumb_off, keycaps
+        open_face, open_action_st, open_label_st
+    }
+}
+
+/// `module_toggle_card` using loop-hoisted `ModuleCardStyles`.
+pub fn module_toggle_card_fast<Msg>(mut v: ui.View<Msg>, th: Theme, styles: ModuleCardStyles, key: str, module: ModuleCard, move on_toggle: Msg, move on_open: Msg) {
+    let p = th.pal
+    let body_pad = ui.Insets { left: SP_16, top: SP_12, right: SP_4, bottom: SP_8 }
+    let inset_pad = ui.Insets { left: 0.0, top: 0.0, right: SP_12, bottom: 0.0 }
+    let thumb: f32 = 16.0
+    let inset = (SWITCH_H - thumb) * 0.5
+    let far = SWITCH_W - thumb - inset
+    let rail_pad = ui.Insets { left: if module.enabled { far } else { inset }, top: inset, right: if module.enabled { inset } else { far }, bottom: inset }
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: styles.card_st }) { mut v =>
+        top_sheen_styled(mut v, th, RADIUS_LG, styles.sheen_l, styles.sheen_r)
+        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: SP_8, pad: body_pad }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_32 }, gap: SP_12, align: .Center, pad: inset_pad }) { mut v =>
+                v.row("tile", ui.Box { w: .Fixed { pt: CONTROL_32 }, h: .Fixed { pt: CONTROL_32 }, align: .Center, justify: .Center, style: if module.enabled { styles.tile_on } else { styles.tile_off } }) { mut v =>
+                    v.decorative()
+                    ui_icon(mut v, "glyph", module.icon, ICON_16, if module.enabled { p.text_primary } else { p.text_muted })
+                }
+                v.text_box("title", module.title, .Fill, .Fixed { pt: LINE_SUBTITLE }, styles.title_st)
+                v.describe_heading()
+                let toggle_id = v.scope_id().child("toggle").child("action")
+                let off_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(p.bg_well)
+                    hover_bg: .Some(p.bg_hover)
+                    border_w: th.hair
+                    border: .Some(p.border_control)
+                    hover_border: .Some(p.text_muted)
+                    inherit_hover: true
+                    focus_for: toggle_id
+                })
+                v.stack("toggle", ui.Box { w: .Fixed { pt: SWITCH_W }, h: .Fixed { pt: SWITCH_H } }) { mut v =>
+                    v.button_box("action", module.title, .Fill, .Fill, styles.spoken_st, move on_toggle)
+                    v.describe_switch(module.enabled)
+                    v.rect("off", ui.Box { w: .Fill, h: .Fill, style: off_st })
+                    v.decorative()
+                    v.rect("on", ui.Box { w: .Fill, h: .Fill, style: if module.enabled { styles.sw_on_vis } else { styles.sw_on_hid } })
+                    v.decorative()
+                    v.col("rail", ui.Box { w: .Fill, h: .Fill, pad: rail_pad }) { mut v =>
+                        v.decorative()
+                        v.rect("thumb", ui.Box { w: .Fixed { pt: thumb }, h: .Fixed { pt: thumb }, style: if module.enabled { styles.sw_thumb_on } else { styles.sw_thumb_off } })
+                    }
+                }
+            }
+            v.col("summary", ui.Box { w: .Fill, h: .Fill, min_h: LINE_BODY * 2.0, pad: inset_pad }) { mut v =>
+                v.text_box("copy", module.summary, .Fill, .Hug, styles.summary_st)
+            }
+            v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_28 }, gap: SP_8, align: .Center }) { mut v =>
+                keycap_combo_fast(mut v, styles.keycaps, "keys", module.hotkey)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                let open_id = v.scope_id().child("open").child("action")
+                v.stack("open", ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_28 } }) { mut v =>
+                    control_face(mut v, th, styles.open_face, RADIUS_SM, open_id)
+                    v.button_box("action", "Configure ${module.title}", .Fill, .Fill, styles.open_action_st, move on_open)
+                    v.text_box("label", "Configure", .Hug, .Fill, styles.open_label_st)
+                    v.decorative()
+                    v.row("trail", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                        v.decorative()
+                        v.icon("glyph", UiIcon.ChevronRight.symbol(), ui.Size { w: SP_8 * 2.0 + ICON_12, h: CONTROL_28 }, ui.IconSpec {
+                            pt_size: ICON_12
+                            tint: .Color { color: styles.open_face.ink }
+                        })
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Module card: name and switch, what it does, its shortcut and a link to its page.
@@ -944,6 +1244,51 @@ pub struct Stat {
     pub unit: str = ""
     /// Tints the value when it needs attention.
     pub tone: Tone = Tone.Neutral
+}
+
+/// Loop-hoisted styles shared across a row of `metric_stat_chip_fast` tiles.
+@derive(Copy, Eq)
+pub struct StatChipStyles {
+    pub card_st: ui.StyleId
+    pub sheen_l: ui.StyleId
+    pub sheen_r: ui.StyleId
+    pub label_st: ui.StyleId
+    pub value_neutral_st: ui.StyleId
+    pub unit_st: ui.StyleId
+}
+
+/// Interns the shared card, sheen, label, neutral value, and unit styles once per stat row.
+pub fn stat_chip_styles<Msg>(mut v: ui.View<Msg>, th: Theme) -> StatChipStyles {
+    let p = th.pal
+    let card_st = card_surface_style(mut v, th)
+    let (sheen_l, sheen_r) = top_sheen_styles(mut v, th, p.border_subtle)
+    StatChipStyles {
+        card_st, sheen_l, sheen_r
+        label_st: line_style(mut v, font_caption(), p.text_secondary)
+        value_neutral_st: line_style(mut v, ui.Font.sized(TYPE_TITLE, FACE_SEMIBOLD), p.text_primary)
+        unit_st: line_style(mut v, font_caption(), p.text_muted)
+    }
+}
+
+/// `metric_stat_chip` using loop-hoisted `StatChipStyles`.
+pub fn metric_stat_chip_fast<Msg>(mut v: ui.View<Msg>, th: Theme, styles: StatChipStyles, key: str, stat: Stat) {
+    let val_st = if stat.tone is Tone.Neutral {
+        styles.value_neutral_st
+    } else {
+        line_style(mut v, ui.Font.sized(TYPE_TITLE, FACE_SEMIBOLD), tone_colors(th.pal, stat.tone).ink)
+    }
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: styles.card_st }) { mut v =>
+        top_sheen_styled(mut v, th, RADIUS_LG, styles.sheen_l, styles.sheen_r)
+        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: SP_4, pad: ui.Insets.all(SP_12) }) { mut v =>
+            v.text_box("label", stat.label, .Fill, .Fixed { pt: LINE_CAPTION }, styles.label_st)
+            v.row("read", ui.Box { w: .Fill, h: .Fixed { pt: LINE_TITLE }, gap: SP_4, align: .Baseline }) { mut v =>
+                v.text_box("value", stat.value, .Hug, .Fixed { pt: LINE_TITLE }, val_st)
+                if stat.unit.len() > 0u64 {
+                    v.text_box("unit", stat.unit, .Hug, .Fixed { pt: LINE_CAPTION }, styles.unit_st)
+                }
+            }
+        }
+    }
 }
 
 /// Stat tile that stretches to an equal share of its row.
