@@ -51,6 +51,16 @@ pub struct PickerHandle {
     priv immediate: Option<PickerOutcome> = .None
 }
 
+/// Constructs an already-resolved `PickerHandle` for cross-platform unit tests.
+pub fn PickerHandle.immediate_for_test(move outcome: PickerOutcome) -> PickerHandle {
+    PickerHandle { box_id: 0u64, immediate: .Some(move outcome) }
+}
+
+/// Constructs an in-flight test `PickerHandle` carrying a synthetic slot ID for unit tests.
+pub fn PickerHandle.pending_for_test(box_id: u64) -> PickerHandle {
+    PickerHandle { box_id, immediate: .None }
+}
+
 /// Owned request payload moved onto the dedicated STA picker worker thread.
 priv struct PickerRequest {
     kind: PickerKind
@@ -60,10 +70,11 @@ priv struct PickerRequest {
     filter: FileFilter
 }
 
-/// Linear thread-handle wrapper stored inside a shared `std.hot` slot until `poll_file_picker`
-/// observes `is_finished() == true`, joins the OS thread, and retires the slot.
-priv linear struct PickerSlot {
-    thread: std.sys.Thread<PickerOutcome>
+/// Linear thread-handle wrapper pre-allocated in a shared `std.hot` slot BEFORE spawning the OS
+/// thread so slot-allocation failure fails immediately without spawning or blocking the UI thread.
+priv linear enum PickerSlot {
+    Empty
+    Active { thread: std.sys.Thread<PickerOutcome> }
 }
 
 /// Validates the raw Win32 `HRESULT` returned by `OleInitialize(NULL)` for a COM STA dialog call.
@@ -443,6 +454,37 @@ pub fn spawn_file_picker_filtered(
             immediate: .Some(.Failed("File picker is only available on Windows"))
         }
     }
+    // Pre-allocate and lease the `std.hot` shared slot BEFORE spawning the OS thread so any
+    // allocation failure returns immediately without spawning or blocking the UI thread.
+    let key = std.hot.box_key<PickerSlot>()
+    let box_id = match std.hot.try_box_new_shared_with_key<PickerSlot>(PickerSlot.Empty, key) {
+        .Ok(id) => id
+        .Err(slot) => {
+            match move slot {
+                .Empty => {}
+                .Active { thread } => { let _ = std.sys.Thread.join<PickerOutcome>(move thread) }
+            }
+            return PickerHandle {
+                box_id: 0u64
+                immediate: .Some(.Failed("Could not allocate picker state"))
+            }
+        }
+    }
+    let lease = match std.hot.try_box_lease<PickerSlot>(box_id, key) {
+        .Claimed { value: (claimed_lease, empty_slot) } => {
+            match move empty_slot {
+                .Empty => {}
+                .Active { thread } => { let _ = std.sys.Thread.join<PickerOutcome>(move thread) }
+            }
+            move claimed_lease
+        }
+        .Busy | .Invalid => {
+            return PickerHandle {
+                box_id: 0u64
+                immediate: .Some(.Failed("Could not allocate picker state"))
+            }
+        }
+    }
     let req = PickerRequest {
         kind
         owner_hwnd
@@ -458,20 +500,11 @@ pub fn spawn_file_picker_filtered(
     )
     match move spawned {
         .Ok(thread) => {
-            let key = std.hot.box_key<PickerSlot>()
-            match std.hot.try_box_new_shared_with_key<PickerSlot>(
-                PickerSlot { thread: move thread },
-                key,
-            ) {
-                .Ok(box_id) => PickerHandle { box_id, immediate: .None }
-                .Err(slot) => {
-                    let PickerSlot { thread: th } = move slot
-                    let outcome = std.sys.Thread.join<PickerOutcome>(move th)
-                    PickerHandle { box_id: 0u64, immediate: .Some(move outcome) }
-                }
-            }
+            std.hot.box_restore<PickerSlot>(move lease, PickerSlot.Active { thread: move thread })
+            PickerHandle { box_id, immediate: .None }
         }
         .Err(err) => {
+            std.hot.box_retire<PickerSlot>(move lease)
             PickerHandle {
                 box_id: 0u64
                 immediate: .Some(.Failed("Failed to spawn STA picker thread (${err.error.kind})"))
@@ -504,14 +537,21 @@ pub fn poll_file_picker(handle: PickerHandle) -> PickerPoll {
     let key = std.hot.box_key<PickerSlot>()
     match std.hot.try_box_lease<PickerSlot>(handle.box_id, key) {
         .Claimed { value: (lease, slot) } => {
-            if !slot.thread.is_finished() {
-                std.hot.box_restore<PickerSlot>(move lease, move slot)
-                return .Pending
+            match move slot {
+                .Empty => {
+                    std.hot.box_retire<PickerSlot>(move lease)
+                    .Done(.Failed("File picker state uninitialized"))
+                }
+                .Active { thread } => {
+                    if !thread.is_finished() {
+                        std.hot.box_restore<PickerSlot>(move lease, PickerSlot.Active { thread: move thread })
+                        return .Pending
+                    }
+                    let outcome = std.sys.Thread.join<PickerOutcome>(move thread)
+                    std.hot.box_retire<PickerSlot>(move lease)
+                    .Done(move outcome)
+                }
             }
-            let PickerSlot { thread } = move slot
-            let outcome = std.sys.Thread.join<PickerOutcome>(move thread)
-            std.hot.box_retire<PickerSlot>(move lease)
-            .Done(move outcome)
         }
         .Busy => .Pending
         .Invalid => .Done(.Failed("File picker handle already completed or invalid"))

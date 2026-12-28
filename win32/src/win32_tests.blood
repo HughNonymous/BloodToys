@@ -2909,10 +2909,39 @@ test "pure Win32 Gate 3 helpers: FILE_RENAME_INFO layout, OLE STA HRESULTs, virt
 }
 
 test "PickerHandle polling distinguishes Selected, Cancelled, and Failed outcomes" {
-    let h_cancel = PickerHandle { box_id: 0u64, immediate: .Some(.Cancelled) }
+    let h_cancel = PickerHandle.immediate_for_test(.Cancelled)
     assert poll_file_picker(h_cancel) == .Done(.Cancelled)
-    let h_sel = PickerHandle { box_id: 0u64, immediate: .Some(.Selected(["C:\\demo.png"])) }
+    let h_sel = PickerHandle.immediate_for_test(.Selected(["C:\\demo.png"]))
     assert poll_file_picker(h_sel) == .Done(.Selected(["C:\\demo.png"]))
-    let h_fail = PickerHandle { box_id: 0u64, immediate: .Some(.Failed("COM STA initialization failed")) }
+    let h_fail = PickerHandle.immediate_for_test(.Failed("COM STA initialization failed"))
     assert poll_file_picker(h_fail) == .Done(.Failed("COM STA initialization failed"))
+}
+
+test "Pre-allocated empty PickerSlot retires cleanly without spawning" {
+    let key = std.hot.box_key<PickerSlot>()
+    match std.hot.try_box_new_shared_with_key<PickerSlot>(PickerSlot.Empty, key) {
+        .Ok(box_id) => {
+            let empty_handle = PickerHandle.pending_for_test(box_id)
+            assert poll_file_picker(empty_handle) == .Done(.Failed("File picker state uninitialized"))
+            assert poll_file_picker(empty_handle) == .Done(.Failed("File picker handle already completed or invalid"))
+        }
+        .Err(slot) => {
+            match move slot {
+                .Empty => {}
+                .Active { thread } => { let _ = std.sys.Thread.join<PickerOutcome>(move thread) }
+            }
+            assert false
+        }
+    }
+}
+
+test "set_window_bounds_physical fails closed on zero HWND or non-positive dimensions" {
+    provide { std.Unsafe } {
+        provide { Win32Sys } {
+            assert !set_window_bounds_physical(0u64, -1920, 0, 4480, 1440)
+            assert !set_window_bounds_physical(0x1234u64, 0, 0, 0, 1080)
+            assert !set_window_bounds_physical(0x1234u64, 0, 0, 1920, -10)
+            assert !raise_own_window_topmost(0u64)
+        }
+    }
 }

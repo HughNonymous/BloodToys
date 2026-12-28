@@ -242,12 +242,15 @@ test "ColorPicker loupe rising-edge input detection and high-cadence activity fl
     assert poll_loupe_input_action(mut s, LoupeInputSample { lbutton: true }) == .None
     assert poll_loupe_input_action(mut s, LoupeInputSample {}) == .None
 
-    // Enter commits on rising edge; Escape or RButton cancels (and Cancel takes priority).
+    // Enter commits on rising edge; Escape cancels on rising edge (priority over commit).
     assert poll_loupe_input_action(mut s, LoupeInputSample { enter: true }) == .Commit
     assert poll_loupe_input_action(mut s, LoupeInputSample { enter: true }) == .None
     assert poll_loupe_input_action(mut s, LoupeInputSample { lbutton: true, escape: true }) == .Cancel
-    assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: true }) == .Cancel
+    // Right-click arms on press and cancels ONLY on release so the release never opens a context menu underneath.
     assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: true }) == .None
+    assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: true }) == .None
+    assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: false }) == .Cancel
+    assert poll_loupe_input_action(mut s, LoupeInputSample { rbutton: false }) == .None
 
     s.vis_color_loupe = false
     s.dragging_target = .Some(bloodtoys.win32.WindowIdentity { hwnd: 0x10u64, pid: 10u32, generation: 1u64 })
@@ -460,7 +463,26 @@ test "Confirmed Emergency Exit enforcement, module-filtered hotkeys, and unresol
         standard_hotkeys: false
         peek_path: .None
     })
+    // Without confirmed Emergency Exit binding on a live Hub HWND, Live entry & mutation are blocked!
+    assert can_enable_live_taskbar(s) is .Err(_)
+    assert !can_step_live_taskbar_mutation(s)
+
+    let hub_hwnd: u64 = 0x5555u64
+    let emer = effective_hotkey_config(s).emergency_exit
+    s.hub_hwnd = hub_hwnd
+    s.hotkeys_bound_hwnd = hub_hwnd
+    s.hotkeys = .Some(bloodtoys.win32.GlobalHotkeyRegistry.with_confirmed_for_test(
+        hub_hwnd,
+        [bloodtoys.win32.ConfirmedHotkey {
+            id: bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT
+            hwnd: hub_hwnd
+            mods: emer.modifiers
+            vk: emer.vk
+        }],
+        [],
+    ))
     assert can_enable_live_taskbar(s) is .Ok(_)
+    assert can_step_live_taskbar_mutation(s)
 
     // Confirmed Emergency Exit with unresolved removals keeps Emergency Exit active while warning.
     let kept_needs_tb = apply_emergency_exit_status_pure(mut s, true, .None, 2u64)
@@ -483,6 +505,7 @@ test "Confirmed Emergency Exit enforcement, module-filtered hotkeys, and unresol
     assert !s.hub.taskbar_live_mode
     assert s.hub.status_banner is .Some(_)
     assert can_enable_live_taskbar(s) is .Err(_)
+    assert !can_step_live_taskbar_mutation(s)
 
     // Toggling a module flags hotkey rebind so disabled shortcuts (e.g. Peek) release immediately.
     s.needs_hotkeys_rebind = false
@@ -1358,4 +1381,337 @@ test "Hub close label, Peek shortcut, persisted taskbar rules, and custom zone l
     assert s2.taskbar_ctrl.rules.start_opened.appearance.style is .Opaque
     assert s2.hub.taskbar_rule_rows == taskbar_rule_displays(s2.taskbar_ctrl.rules)
     assert s2.hub.zone_presets[2u64].kind is .Grid { spacing: 28i32, .. }
+}
+
+test "Losing hub_hwnd while safe invalidates Emergency Exit and blocks Live entry and Live mutation" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    let hub_hwnd: u64 = 0x7777u64
+    let emer = effective_hotkey_config(s).emergency_exit
+    s.hub_hwnd = hub_hwnd
+    s.hotkeys_bound_hwnd = hub_hwnd
+    s.emergency_exit_missing = false
+    s.hotkeys = .Some(bloodtoys.win32.GlobalHotkeyRegistry.with_confirmed_for_test(
+        hub_hwnd,
+        [bloodtoys.win32.ConfirmedHotkey {
+            id: bloodtoys.win32.HOTKEY_ID_EMERGENCY_EXIT
+            hwnd: hub_hwnd
+            mods: emer.modifiers
+            vk: emer.vk
+        }],
+        [],
+    ))
+    assert can_enable_live_taskbar(s) is .Ok(_)
+
+    // Mismatched hub_hwnd (even with stale hotkeys_bound_hwnd and emergency_exit_missing == false)
+    // MUST block both Live entry and Live mutation directly!
+    s.hub_hwnd = 0x8888u64
+    s.safety_mode = .Live
+    assert can_enable_live_taskbar(s) is .Err(_)
+    assert !can_step_live_taskbar_mutation(s)
+
+    // Restore SafeTest + valid hub_hwnd, then lose hub_hwnd while safe (zero modified trays).
+    s.safety_mode = .SafeTest
+    s.hub_hwnd = hub_hwnd
+    assert can_enable_live_taskbar(s) is .Ok(_)
+    s.hub_hwnd = 0u64
+    let needs_restore = handle_hub_hwnd_lost_pure(mut s)
+    assert !needs_restore
+    assert s.emergency_exit_missing
+    assert s.hotkeys_bound_hwnd == 0u64
+    assert s.needs_hotkeys_rebind
+    assert can_enable_live_taskbar(s) is .Err(_)
+    s.safety_mode = .Live
+    assert !can_step_live_taskbar_mutation(s)
+}
+
+test "Esc, right-click release, or failed pixel sample during Pick again never quits and restores Inspector" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.vis_hub = false
+    s.vis_color_inspector = true
+    assert begin_color_picker_state_pure(mut s)
+    assert s.color_picker_active
+    assert s.color_picker_return_to_inspector
+    assert !s.vis_color_inspector
+    assert s.vis_color_backdrop
+
+    // Esc via cancel_color_picker_with restores Inspector, keeps Hub hidden, and NEVER calls cmds.quit()!
+    let cmds = ui.Cmds.new<AppMsg>()
+    let shutdown_called = false
+    let quit = cancel_color_picker_with(mut s, mut cmds, |_rt| {
+        shutdown_called = true
+        true
+    })
+    assert !quit
+    assert !shutdown_called
+    assert cmds.is_empty()
+    assert !s.quit_requested
+    assert !s.quitting
+    assert !s.color_picker_active
+    assert !s.color_picker_return_to_inspector
+    assert s.vis_color_inspector
+    assert !s.vis_hub
+
+    // Failed pixel sample during Pick again restores Inspector and NEVER quits!
+    assert begin_color_picker_state_pure(mut s)
+    s.loupe_capture_valid = false
+    assert !commit_color_pick_with(mut s, |_rt, _t| true)
+    assert s.vis_color_inspector
+    assert !s.vis_hub
+    assert !s.color_picker_active
+    assert !s.quit_requested
+    assert s.hub.status_banner is .Some(_)
+
+    // Failed pixel sample when launched with Hub hidden and Inspector closed restores Hub instead of quitting!
+    let s2 = AppRuntime.new_offline(LaunchOptions {})
+    s2.vis_hub = false
+    s2.vis_color_inspector = false
+    assert begin_color_picker_state_pure(mut s2)
+    s2.loupe_capture_valid = false
+    assert !commit_color_pick_with(mut s2, |_rt, _t| true)
+    assert !s2.vis_color_inspector
+    assert s2.vis_hub
+    assert !s2.color_picker_active
+    assert !s2.quit_requested
+
+    // Right-click cancel on backdrop waits for button RELEASE (ignoring pre-held release).
+    let s3 = AppRuntime.new_offline(LaunchOptions {})
+    s3.loupe_prev_rbutton = true
+    s3.loupe_rbutton_cancel_armed = false
+    assert poll_backdrop_rbutton_cancel(mut s3, LoupeInputSample { rbutton: false }) == .None
+    assert poll_backdrop_rbutton_cancel(mut s3, LoupeInputSample { rbutton: true }) == .None
+    assert s3.loupe_rbutton_cancel_armed
+    assert poll_backdrop_rbutton_cancel(mut s3, LoupeInputSample { rbutton: true }) == .None
+    assert poll_backdrop_rbutton_cancel(mut s3, LoupeInputSample { rbutton: false }) == .Cancel
+    assert !s3.loupe_rbutton_cancel_armed
+}
+
+test "Mixed-DPI ColorPickBackdrop physical bounds cover 1920x1080@150% left + 2560x1440@100% primary and fail-closed on open error" {
+    let left_150 = bloodtoys.win32.MonitorWorkArea {
+        monitor_id: 2u64
+        full_bounds: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1080)
+        work_area: bloodtoys.zones.Rect.new(-1920, 0, 1920, 1040)
+        is_primary: false
+        scale_milli: 1500u32
+    }
+    let primary_100 = bloodtoys.win32.MonitorWorkArea {
+        monitor_id: 1u64
+        full_bounds: bloodtoys.zones.Rect.new(0, 0, 2560, 1440)
+        work_area: bloodtoys.zones.Rect.new(0, 0, 2560, 1400)
+        is_primary: true
+        scale_milli: 1000u32
+    }
+    let vrect = bloodtoys.win32.WinRect { left: -1920, top: 0, right: 2560, bottom: 1440 }
+    let phys = compute_color_backdrop_physical_rect(vrect, [primary_100, left_150], primary_100)
+    assert phys == bloodtoys.zones.Rect.new(-1920, 0, 4480, 1440)
+
+    // Even when GetSystemMetrics virtual rect is empty, monitor union computes exact (-1920, 0, 4480, 1440).
+    let phys_union = compute_color_backdrop_physical_rect(
+        bloodtoys.win32.WinRect {},
+        [primary_100, left_150],
+        primary_100,
+    )
+    assert phys_union == bloodtoys.zones.Rect.new(-1920, 0, 4480, 1440)
+
+    // ColorPickBackdrop open failure cancels pick cleanly (closes loupe too!), restores Inspector, never quits!
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.vis_hub = false
+    s.vis_color_inspector = true
+    assert begin_color_picker_state_pure(mut s)
+    assert s.color_picker_active && s.vis_color_loupe && s.vis_color_backdrop
+    let quit = handle_window_open_failures_with(mut s, [.ColorPickBackdrop], |_rt| true)
+    assert !quit
+    assert !s.color_picker_active
+    assert !s.vis_color_loupe
+    assert !s.vis_color_backdrop
+    assert !s.color_backdrop_open
+    assert s.vis_color_inspector
+    assert !s.vis_hub
+    assert s.hub.status_banner is .Some(_)
+}
+
+test "Hub spacing, sensitivity, and show_spacing edits persist across TOML round-trip and preserve open ZoneEditor draft" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    // Select Grid layout ("4 Grid" at index 2).
+    apply_hub_msg_pure(mut s, .ZonesSelectLayout(2u64))
+    assert s.config.zones.active_layout_name == "4 Grid"
+    assert s.config.zones.show_spacing
+
+    apply_hub_msg_pure(mut s, .ZonesStepSpacing(8i32))
+    apply_hub_msg_pure(mut s, .ZonesStepSensitivity(15i32))
+    apply_hub_msg_pure(mut s, .ZonesToggleShowSpacing)
+
+    assert s.config.zones.spacing == 24i32
+    assert s.config.zones.sensitivity_radius == 35i32
+    assert !s.config.zones.show_spacing
+    assert !s.config.zones.custom_layouts.is_empty()
+    assert s.zone_editor.layouts[2u64].kind is .Grid { spacing: 24i32, show_spacing: false, .. }
+    assert s.zone_editor.layouts[2u64].sensitivity_radius == 35i32
+
+    // Keep unsaved ZoneEditor draft when Edit layout is clicked while ZoneEditor is already open.
+    apply_hub_msg_pure(mut s, .ZonesOpenEditor)
+    apply_zone_editor(mut s.zone_editor, .Split { horizontal: true })
+    let draft_zones = bloodtoys.zones.zone_count(s.zone_editor.draft)
+    assert s.zone_editor.edited
+    apply_hub_msg_pure(mut s, .ZonesOpenEditor)
+    assert s.zone_editor.edited
+    assert bloodtoys.zones.zone_count(s.zone_editor.draft) == draft_zones
+
+    // Serialize -> parse -> reload into a fresh AppRuntime and verify every Hub edit survived!
+    let toml_out = bloodtoys.utilities.serialize_config_toml(s.config)
+    let parsed_res: Result<bloodtoys.utilities.BloodToysConfig, bloodtoys.utilities.ConfigError> =
+        try bloodtoys.utilities.parse_config_toml(toml_out)
+    let .Ok(reloaded) = move parsed_res else { assert false; return }
+    let s2 = AppRuntime.new_offline(LaunchOptions {})
+    apply_persisted_config_with_launch_policy(mut s2, reloaded)
+    assert s2.config.zones.active_layout_name == "4 Grid"
+    assert s2.config.zones.spacing == 24i32
+    assert s2.config.zones.sensitivity_radius == 35i32
+    assert !s2.config.zones.show_spacing
+    let active = s2.hub.zone_presets[s2.hub.active_layout_idx]
+    assert active.name == "4 Grid"
+    assert active.sensitivity_radius == 35i32
+    assert active.kind is .Grid { spacing: 24i32, show_spacing: false, .. }
+    assert s2.zone_editor.layouts[s2.hub.active_layout_idx] == active
+}
+
+test "Peek error state and picker failure always open Peek, clear stale preview, and never quit" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.vis_hub = false
+    s.vis_peek = false
+    s.peek = PeekViewState.sample_code_showcase()
+    s.peek.image_slot = ui.ExternalSlot.new(2u32)
+
+    show_peek_error_state(mut s, .Some("C:\\Docs\\oversized.flac"), "\"oversized.flac\" exceeds Peek's 64 MiB preview limit.", false)
+    assert s.vis_peek
+    assert !s.peek.is_sample
+    assert s.peek.full_path == "C:\\Docs\\oversized.flac"
+    assert s.peek.filename == "oversized.flac"
+    assert s.peek.status_note == .Some("\"oversized.flac\" exceeds Peek's 64 MiB preview limit.")
+    assert s.peek.image_slot is .None
+    assert s.peek.preview is .BinaryPreview { byte_len: 0u64, .. }
+
+    // Even with Hub hidden, finish_user_window_hide_with sees Peek visible and does NOT quit!
+    let cmds = ui.Cmds.new<AppMsg>()
+    assert !finish_user_window_hide_with(mut s, mut cmds, |_rt| true)
+    assert !s.quit_requested
+    assert cmds.is_empty()
+
+    // Failed Prev/Next sibling step replaces stale preview AND updates full_path/filename while preserving siblings!
+    s.peek_siblings = ["C:\\Docs\\a.txt", "C:\\Docs\\bad.bin", "C:\\Docs\\c.txt"]
+    s.peek.sibling_index = 0u64
+    s.peek.sibling_total = 3u64
+    s.peek.preview = PeekViewState.sample_code_showcase().preview
+    assert !step_peek_sibling_with(mut s, 1i32, |_rt, _p| .Err("Could not read bad.bin"))
+    assert s.vis_peek
+    assert !s.peek.is_sample
+    assert s.peek.full_path == "C:\\Docs\\bad.bin"
+    assert s.peek.filename == "bad.bin"
+    assert s.peek.sibling_index == 1u64
+    assert s.peek.sibling_total == 3u64
+    assert s.peek.preview is .BinaryPreview { byte_len: 0u64, .. }
+    assert s.peek.status_note == .Some("Could not read bad.bin")
+
+    // Peek STA picker error also opens Peek with clean error preview and filename "Peek".
+    let s2 = AppRuntime.new_offline(LaunchOptions {})
+    s2.vis_hub = false
+    s2.vis_peek = false
+    s2.peek = PeekViewState.sample_image_showcase()
+    apply_picker_error_pure(mut s2, .PeekFile, "STA init failed")
+    assert s2.vis_peek
+    assert !s2.peek.is_sample
+    assert s2.peek.filename == "Peek"
+    assert s2.peek.full_path == ""
+    assert s2.peek.status_note == .Some("Could not open file picker: STA init failed")
+    assert s2.peek.preview is .BinaryPreview { byte_len: 0u64, .. }
+}
+
+test "open_peek_file on unreadable disk path always opens Peek, clears stale preview, and never quits" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let missing = "${tmp.path()}\\does_not_exist_peek.bin"
+
+        let s = AppRuntime.new_offline(LaunchOptions {})
+        s.vis_hub = false
+        s.vis_peek = false
+        s.peek = PeekViewState.sample_code_showcase()
+        s.peek.image_slot = ui.ExternalSlot.new(2u32)
+
+        assert !open_peek_file(mut s, missing)
+        assert s.vis_peek
+        assert !s.peek.is_sample
+        assert s.peek.full_path == missing
+        assert s.peek.filename == "does_not_exist_peek.bin"
+        assert s.peek.status_note.is_some()
+        assert s.peek.image_slot is .None
+        assert s.peek.preview is .BinaryPreview { byte_len: 0u64, .. }
+
+        let cmds = ui.Cmds.new<AppMsg>()
+        assert !finish_user_window_hide_with(mut s, mut cmds, |_rt| true)
+        assert !s.quit_requested
+        assert cmds.is_empty()
+    }
+}
+
+test "Simultaneous module-release failure and hotkey or Emergency Exit warning preserve both diagnostics" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    assert !finalize_module_reconcile_pure(
+        mut s,
+        ModuleReconcileFailures {
+            taskbar_restore_failed: false
+            aot_unpin_failed: true
+            awake_release_failed: false
+        },
+    )
+    assert s.module_release_warning.is_some()
+
+    // Confirmed Emergency Exit with unresolved shortcut removals MUST merge instead of overwriting!
+    let _ = apply_emergency_exit_status_pure(mut s, true, .None, 2u64)
+    if s.hub.status_banner is .Some(b1) {
+        assert b1.contains("Always on Top unpin failed")
+        assert b1.contains("2 previous shortcut(s) failed to unregister")
+    } else {
+        assert false
+    }
+
+    // Unconfirmed Emergency Exit warning ALSO merges with active module_release_warning!
+    let _ = apply_emergency_exit_status_pure(mut s, false, .Some("already registered by another app"), 1u64)
+    if s.hub.status_banner is .Some(b2) {
+        assert b2.contains("Always on Top unpin failed")
+        assert b2.contains("CRITICAL: Emergency Exit hotkey")
+    } else {
+        assert false
+    }
+
+    // Dismissing banner clears both status_banner and module_release_warning.
+    apply_hub_msg_pure(mut s, .DismissBanner)
+    assert s.hub.status_banner is .None
+    assert s.module_release_warning is .None
+}
+
+test "Active STA picker counts as live effect for shutdown and prevents false cached shutdown_complete" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    s.shutdown_complete = true
+    assert can_skip_cached_shutdown(s, false)
+
+    // Queued PendingSpawn picker defeats cached shutdown and settles cleanly.
+    s.active_picker = .Some(.PendingSpawn { target: .PeekFile })
+    assert has_remaining_live_effects(s)
+    assert !can_skip_cached_shutdown(s, false)
+    assert settle_active_picker_for_shutdown_with(mut s, |_h| .Pending)
+    assert s.active_picker is .None
+    assert !has_remaining_live_effects(s)
+
+    // Running picker returning Pending stays tracked and blocks clean shutdown ("file_picker").
+    let handle = bloodtoys.win32.PickerHandle.pending_for_test(99u64)
+    s.active_picker = .Some(.Running { target: .ResizerFiles, handle })
+    assert has_remaining_live_effects(s)
+    assert !can_skip_cached_shutdown(s, false)
+    assert !settle_active_picker_for_shutdown_with(mut s, |_h| .Pending)
+    assert s.active_picker is .Some(.Running { target: .ResizerFiles, .. })
+
+    // Once the OS dialog completes (.Done), shutdown retires it cleanly.
+    assert settle_active_picker_for_shutdown_with(mut s, |_h| .Done(.Cancelled))
+    assert s.active_picker is .None
+    assert !has_remaining_live_effects(s)
 }

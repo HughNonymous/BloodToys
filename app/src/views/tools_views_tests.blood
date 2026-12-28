@@ -274,7 +274,7 @@ test "Peek fits its smallest window and uses a larger one" {
             let noted = PeekViewState { status_note: .Some("No app on this PC opens this kind of file."), ..sample.clone() }
             let scene = tools_open(noted, w, h, draw_peek_view)
             assert tools_findings(scene) == ""
-            assert tools_speech(scene, [("peek/body/status/line/text", "No app on this PC opens this kind of file.")]) == ""
+            assert tools_speech(scene, [("peek/body/status/line/text/copy", "No app on this PC opens this kind of file.")]) == ""
         }
         let flac = tools_open(PeekViewState.sample_flac_showcase(), w, h, draw_peek_view)
         let .Some(bars) = flac.rect_of(tools_id("peek/body/desk/stage/audio/card/wave/bars")) else { assert false; return }
@@ -558,7 +558,7 @@ test "Apply needs a ready name, no conflict and the dry run off" {
     // A note has a line of its own and leaves the footer's advice alone.
     assert rename_hint(noted) == ""
     let told = tools_open(noted, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, draw_power_rename_view)
-    assert tools_speech(told, [("rename/body/status/line/text", "Renamed 7 files")]) == ""
+    assert tools_speech(told, [("rename/body/status/line/text/copy", "Renamed 7 files")]) == ""
     let none = PowerRenameState { items: [], existing_entries: [], plan: bloodtoys.utilities.plan_batch_with_existing([], [], clean), last_batch_undo_count: 0u64, ..PowerRenameState.sample_showcase() }
     for s in [ready, dry, idle, noted, none] { assert tools_lint_rename(s) == "" }
 }

@@ -697,6 +697,50 @@ pub fn center_panel_origin_on_monitor(
     ui.app.Point.new(x, y)
 }
 
+/// Computes the exact physical virtual-screen pixel bounds `(x, y, w, h)` covering every monitor
+/// for `ColorPickBackdrop`'s `SetWindowPos(..., HWND_TOPMOST, ...)` placement on mixed-DPI desktops.
+pub fn compute_color_backdrop_physical_rect(
+    virtual_rect: bloodtoys.win32.WinRect,
+    monitors: [bloodtoys.win32.MonitorWorkArea],
+    fallback: bloodtoys.win32.MonitorWorkArea,
+) -> bloodtoys.zones.Rect {
+    let vw = virtual_rect.right - virtual_rect.left
+    let vh = virtual_rect.bottom - virtual_rect.top
+    if vw > 0i32 && vh > 0i32 {
+        return bloodtoys.zones.Rect {
+            x: virtual_rect.left
+            y: virtual_rect.top
+            w: vw
+            h: vh
+        }
+    }
+    if !monitors.is_empty() {
+        let min_x = monitors[0u64].full_bounds.x
+        let min_y = monitors[0u64].full_bounds.y
+        let max_x = monitors[0u64].full_bounds.right()
+        let max_y = monitors[0u64].full_bounds.bottom()
+        for i in 1u64..monitors.len() {
+            let b = monitors[i].full_bounds
+            min_x = std.num.min<i32>(min_x, b.x)
+            min_y = std.num.min<i32>(min_y, b.y)
+            max_x = std.num.max<i32>(max_x, b.right())
+            max_y = std.num.max<i32>(max_y, b.bottom())
+        }
+        let uw = max_x - min_x
+        let uh = max_y - min_y
+        if uw > 0i32 && uh > 0i32 {
+            return bloodtoys.zones.Rect { x: min_x, y: min_y, w: uw, h: uh }
+        }
+    }
+    let fb = fallback.full_bounds
+    bloodtoys.zones.Rect {
+        x: fb.x
+        y: fb.y
+        w: std.num.max<i32>(fb.w, 1i32)
+        h: std.num.max<i32>(fb.h, 1i32)
+    }
+}
+
 /// Converts a physical virtual-screen bounding rectangle into `(origin, size)` for the
 /// full-desktop borderless `ColorPickBackdrop` click-capture shield.
 pub fn compute_color_backdrop_geometry(
@@ -704,17 +748,10 @@ pub fn compute_color_backdrop_geometry(
     monitors: [bloodtoys.win32.MonitorWorkArea],
     fallback: bloodtoys.win32.MonitorWorkArea,
 ) -> (ui.app.Point, ui.Size) {
-    let vw = virtual_rect.right - virtual_rect.left
-    let vh = virtual_rect.bottom - virtual_rect.top
-    let (vx, vy, pw, ph) = if vw > 0i32 && vh > 0i32 {
-        (virtual_rect.left, virtual_rect.top, vw, vh)
-    } else {
-        let fb = fallback.full_bounds
-        (fb.x, fb.y, std.num.max<i32>(fb.w, 1i32), std.num.max<i32>(fb.h, 1i32))
-    }
-    let anchor = find_monitor_for_point(monitors, vx, vy) ?? fallback
-    let origin = phys_point_on_monitor_to_logical(anchor, vx, vy)
-    let size = phys_size_on_monitor_to_logical(anchor, pw, ph)
+    let phys = compute_color_backdrop_physical_rect(virtual_rect, monitors, fallback)
+    let anchor = find_monitor_for_point(monitors, phys.x, phys.y) ?? fallback
+    let origin = phys_point_on_monitor_to_logical(anchor, phys.x, phys.y)
+    let size = phys_size_on_monitor_to_logical(anchor, phys.w, phys.h)
     (origin, size)
 }
 
@@ -911,6 +948,7 @@ pub struct AppRuntime {
     pub hotkey_retry_attempts: u32 = 0u32
     pub taskbar_restore_retry_needed: bool = false
     pub aot_unpin_retry_needed: bool = false
+    pub module_release_warning: Option<str> = .None
     pub folder_watch_attached: bool = false
     pub folder_watch_degraded: bool = false
     pub folder_watch_close_failed: bool = false
@@ -939,12 +977,15 @@ pub struct AppRuntime {
     // ColorPicker live state
     pub color_history: bloodtoys.color_peek.ColorHistory
     pub color_picker_active: bool = false
+    pub color_picker_return_to_inspector: bool = false
     pub loupe_origin: ui.app.Point = ui.app.Point.new(240.0, 240.0)
     pub color_backdrop_origin: ui.app.Point = ui.app.Point.new(0.0, 0.0)
     pub color_backdrop_size: ui.Size = ui.Size { w: 1920.0, h: 1080.0 }
+    pub color_backdrop_phys_rect: bloodtoys.zones.Rect = bloodtoys.zones.Rect.new(0, 0, 1920, 1080)
     pub color_backdrop_open: bool = false
     pub loupe_excluded_hwnd: u64 = 0u64
     pub backdrop_excluded_hwnd: u64 = 0u64
+    pub backdrop_positioned_hwnd: u64 = 0u64
     pub loupe_rgba: Vec<u8> = []
     pub loupe_tex_w: u32 = 0u32
     pub loupe_tex_h: u32 = 0u32
@@ -952,6 +993,7 @@ pub struct AppRuntime {
     pub loupe_capture_valid: bool = false
     pub loupe_prev_lbutton: bool = false
     pub loupe_prev_rbutton: bool = false
+    pub loupe_rbutton_cancel_armed: bool = false
     pub loupe_prev_enter: bool = false
     pub loupe_prev_escape: bool = false
     pub color_copy_clear_ticks: u32 = 0u32
@@ -1403,6 +1445,10 @@ priv fn apply_zones_config_to_presets(mut s: AppRuntime) {
             if sp_res is .Err(_) {
                 any_failed = true
             }
+            let sh_res = try bloodtoys.zones.set_show_spacing(mut merged[i], s.config.zones.show_spacing)
+            if sh_res is .Err(_) {
+                any_failed = true
+            }
         }
         let sens_res = try bloodtoys.zones.set_sensitivity(mut merged[i], sensitivity)
         if sens_res is .Err(_) {
@@ -1520,26 +1566,110 @@ pub fn apply_persisted_config_with_launch_policy(
     sync_hub_mirrors(mut s)
 }
 
+/// Sets or merges `addition` into `s.hub.status_banner`, preserving any active
+/// `s.module_release_warning` so hotkey, Emergency Exit, or informational notices NEVER
+/// overwrite an unresolved module-release failure warning.
+pub fn merge_status_banner(mut s: AppRuntime, addition: str) {
+    let clean = addition.trim()
+    if clean.is_empty() {
+        return
+    }
+    match s.module_release_warning {
+        .Some(rel_warn) => {
+            if clean == rel_warn || clean.contains(rel_warn) {
+                s.hub.status_banner = .Some(clean.clone())
+            } else if rel_warn.contains(clean) {
+                s.hub.status_banner = .Some(rel_warn.clone())
+            } else {
+                s.hub.status_banner = .Some("${rel_warn} | ${clean}")
+            }
+        }
+        .None => {
+            s.hub.status_banner = .Some(clean.clone())
+        }
+    }
+}
+
+/// Records or combines an active unresolved release-failure warning into `s.module_release_warning`
+/// and surfaces it in `s.hub.status_banner` without losing prior critical diagnostics.
+priv fn set_module_release_warning(mut s: AppRuntime, warning: str) {
+    let clean = warning.trim()
+    if clean.is_empty() {
+        return
+    }
+    let next = match s.module_release_warning {
+        .Some(existing) => {
+            if existing == clean || existing.contains(clean) {
+                existing.clone()
+            } else if clean.contains(existing) {
+                clean.clone()
+            } else {
+                "${existing} | ${clean}"
+            }
+        }
+        .None => clean.clone()
+    }
+    s.module_release_warning = .Some(next.clone())
+    match s.hub.status_banner {
+        .Some(cur) => {
+            if cur.contains("CRITICAL:") && !next.contains(cur) {
+                s.hub.status_banner = .Some("${next} | ${cur}")
+            } else {
+                s.hub.status_banner = .Some(next)
+            }
+        }
+        .None => {
+            s.hub.status_banner = .Some(next)
+        }
+    }
+}
+
+/// Clears `s.module_release_warning` once every pending release retry has verified clean.
+priv fn clear_module_release_warning_if_resolved(mut s: AppRuntime) {
+    if !s.taskbar_restore_retry_needed
+        && !s.aot_unpin_retry_needed
+        && s.taskbar_ctrl.modified_count() == 0u64
+        && (s.config.modules.always_on_top || s.aot_reg.is_empty())
+    {
+        s.module_release_warning = .None
+    }
+}
+
 /// Merges a reload-time taskbar restore failure into any existing module-reconcile warning banner
 /// so Taskbar, Always on Top, and Awake release warnings are NEVER overwritten.
 priv fn merge_reload_restore_failure_banner(mut s: AppRuntime, reconcile_ok: bool) {
     let tb_note = "taskbar restore failed before switching to Safe test"
     if reconcile_ok {
-        s.hub.status_banner = .Some(
+        set_module_release_warning(
+            mut s,
             "Warning: reload incomplete (${tb_note}). Retry via Emergency Restore All.",
         )
         return
     }
-    match s.hub.status_banner {
+    match s.module_release_warning {
         .Some(existing) => {
             if !existing.contains("taskbar restore failed") {
-                s.hub.status_banner = .Some("${existing} (${tb_note})")
+                let merged = "${existing} (${tb_note})"
+                s.module_release_warning = .Some(merged.clone())
+                s.hub.status_banner = .Some(move merged)
             }
         }
         .None => {
-            s.hub.status_banner = .Some(
-                "Warning: reload incomplete (${tb_note}). Retry via Emergency Restore All.",
-            )
+            match s.hub.status_banner {
+                .Some(existing) => {
+                    if !existing.contains("taskbar restore failed") {
+                        let merged = "${existing} (${tb_note})"
+                        s.module_release_warning = .Some(merged.clone())
+                        s.hub.status_banner = .Some(move merged)
+                    }
+                }
+                .None => {
+                    set_module_release_warning(
+                        mut s,
+                        "Warning: reload incomplete (${tb_note}). Retry via Emergency Restore All.",
+                    )
+                }
+            }
         }
     }
 }
@@ -1626,12 +1756,14 @@ pub fn finalize_module_reconcile_pure(
             }
             joined.push(errs[i])
         }
-        s.hub.status_banner = .Some(
+        set_module_release_warning(
+            mut s,
             "Warning: module disable incomplete (${joined}). Retry via Emergency Restore All.",
         )
         sync_hub_mirrors(mut s)
         return false
     }
+    clear_module_release_warning_if_resolved(mut s)
     sync_hub_mirrors(mut s)
     true
 }
@@ -1698,9 +1830,12 @@ pub fn reconcile_module_effects(mut s: AppRuntime) -> bool
     }
     if !s.config.modules.color_picker {
         s.color_picker_active = false
+        s.color_picker_return_to_inspector = false
+        s.loupe_rbutton_cancel_armed = false
         s.vis_color_loupe = false
         s.vis_color_backdrop = false
         s.color_backdrop_open = false
+        s.backdrop_positioned_hwnd = 0u64
         s.loupe_capture_valid = false
         s.vis_color_inspector = false
     }
@@ -1850,15 +1985,15 @@ pub fn AppRuntime.init_live(opts: LaunchOptions) -> AppRuntime
     s.last_folder_poll_ms = now
     s.awake.now_epoch_ms = wall_epoch_ms()
 
-    // Open requested --peek <file> immediately if provided (surface unreadable errors in Hub).
+    // Open requested --peek <file> immediately if provided (Peek always opens with a clean error
+    // state when reading fails, unless Peek itself is disabled in config.toml).
     if opts.peek_path is .Some(p) {
         if !s.config.modules.peek {
             s.hub.status_banner = .Some("Peek is disabled in config.toml.")
             s.vis_peek = false
             s.vis_hub = true
-        } else if !open_peek_file(mut s, p) {
-            s.vis_peek = false
-            s.vis_hub = true
+        } else {
+            let _ = open_peek_file(mut s, p)
         }
     }
 
@@ -2000,17 +2135,29 @@ pub fn apply_palette_msg_pure(mut s: AppRuntime, msg: PaletteMsg, now_ms: u64) {
         .SetPrefix(prefix) => apply_palette_set_prefix(mut s, prefix, now_ms)
         .Close => {
             if s.color_picker_active {
-                s.color_picker_active = false
-                s.vis_color_loupe = false
-                s.vis_color_backdrop = false
-                s.color_backdrop_open = false
-                s.loupe_capture_valid = false
+                abort_color_picker_pure(mut s, .None)
                 return
             }
             s.vis_palette = false
             sync_hub_mirrors(mut s)
         }
         .ExecuteSelected | .ExecuteIndex(_) => {}
+    }
+}
+
+/// Syncs an active-layout edit performed in Hub into persisted `s.config.zones.custom_layouts`,
+/// refreshes `s.zone_editor.layouts` (preserving any unsaved Zone Editor draft), and updates the
+/// active zones drag overlay.
+priv fn sync_active_hub_zone_edit(mut s: AppRuntime) {
+    if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+        let ix = s.hub.active_layout_idx
+        let edited_layout = s.hub.zone_presets[ix].clone()
+        upsert_custom_zone_layout(mut s.config.zones.custom_layouts, edited_layout.clone())
+        s.zone_editor.layouts = s.hub.zone_presets.clone()
+        if !s.zone_editor.edited && s.zone_editor.picked == ix {
+            s.zone_editor.draft = move edited_layout
+        }
+        refresh_active_zones_overlay(mut s)
     }
 }
 
@@ -2058,7 +2205,13 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
         .ZonesSelectLayout(ix) => {
             if ix < s.hub.zone_presets.len() {
                 s.hub.active_layout_idx = ix
-                s.config.zones.active_layout_name = s.hub.zone_presets[ix].name.clone()
+                let chosen = s.hub.zone_presets[ix]
+                s.config.zones.active_layout_name = chosen.name.clone()
+                s.config.zones.sensitivity_radius = chosen.sensitivity_radius
+                if chosen.kind is .Grid { spacing, show_spacing, .. } {
+                    s.config.zones.spacing = spacing
+                    s.config.zones.show_spacing = show_spacing
+                }
                 refresh_active_zones_overlay(mut s)
                 sync_hub_mirrors(mut s)
             }
@@ -2073,7 +2226,7 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
             if s.hub.active_layout_idx < s.hub.zone_presets.len() {
                 let res = try bloodtoys.zones.set_spacing(mut s.hub.zone_presets[s.hub.active_layout_idx], next)
                 if res is .Ok(_) {
-                    refresh_active_zones_overlay(mut s)
+                    sync_active_hub_zone_edit(mut s)
                 }
             }
             sync_hub_mirrors(mut s)
@@ -2088,7 +2241,7 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
             if s.hub.active_layout_idx < s.hub.zone_presets.len() {
                 let res = try bloodtoys.zones.set_sensitivity(mut s.hub.zone_presets[s.hub.active_layout_idx], next)
                 if res is .Ok(_) {
-                    refresh_active_zones_overlay(mut s)
+                    sync_active_hub_zone_edit(mut s)
                 }
             }
             sync_hub_mirrors(mut s)
@@ -2098,17 +2251,22 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
             sync_hub_mirrors(mut s)
         }
         .ZonesToggleShowSpacing => {
-            if s.hub.active_layout_idx < s.hub.zone_presets.len() {
-                let cur_shown = match s.hub.zone_presets[s.hub.active_layout_idx].kind {
-                    .Grid { show_spacing, .. } => show_spacing
-                    .Canvas { .. } => false
+            let next_shown = if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+                match s.hub.zone_presets[s.hub.active_layout_idx].kind {
+                    .Grid { show_spacing, .. } => !show_spacing
+                    .Canvas { .. } => !s.config.zones.show_spacing
                 }
+            } else {
+                !s.config.zones.show_spacing
+            }
+            s.config.zones.show_spacing = next_shown
+            if s.hub.active_layout_idx < s.hub.zone_presets.len() {
                 let res = try bloodtoys.zones.set_show_spacing(
                     mut s.hub.zone_presets[s.hub.active_layout_idx],
-                    !cur_shown,
+                    next_shown,
                 )
                 if res is .Ok(_) {
-                    refresh_active_zones_overlay(mut s)
+                    sync_active_hub_zone_edit(mut s)
                 }
             }
             sync_hub_mirrors(mut s)
@@ -2119,8 +2277,10 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
                 return
             }
             s.zone_editor.layouts = s.hub.zone_presets.clone()
-            s.zone_editor.status_note = .None
-            apply_zone_editor(mut s.zone_editor, .PickLayout { ix: s.hub.active_layout_idx })
+            if !(s.vis_zone_editor && s.zone_editor.edited) {
+                s.zone_editor.status_note = .None
+                apply_zone_editor(mut s.zone_editor, .PickLayout { ix: s.hub.active_layout_idx })
+            }
             s.vis_zone_editor = true
             sync_hub_mirrors(mut s)
         }
@@ -2147,14 +2307,11 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
         }
         .DismissBanner => {
             s.hub.status_banner = .None
+            s.module_release_warning = .None
         }
         .Close => {
             if s.color_picker_active {
-                s.color_picker_active = false
-                s.vis_color_loupe = false
-                s.vis_color_backdrop = false
-                s.color_backdrop_open = false
-                s.loupe_capture_valid = false
+                abort_color_picker_pure(mut s, .None)
                 return
             }
             s.vis_hub = false
@@ -2241,11 +2398,7 @@ pub fn apply_resizer_msg_pure(mut s: AppRuntime, msg: ResizerMsg) {
         }
         .Close => {
             if s.color_picker_active {
-                s.color_picker_active = false
-                s.vis_color_loupe = false
-                s.vis_color_backdrop = false
-                s.color_backdrop_open = false
-                s.loupe_capture_valid = false
+                abort_color_picker_pure(mut s, .None)
                 return
             }
             s.vis_resizer = false
@@ -2297,11 +2450,7 @@ pub fn apply_power_rename_msg_pure(mut s: AppRuntime, msg: PowerRenameMsg) {
         }
         .Close => {
             if s.color_picker_active {
-                s.color_picker_active = false
-                s.vis_color_loupe = false
-                s.vis_color_backdrop = false
-                s.color_backdrop_open = false
-                s.loupe_capture_valid = false
+                abort_color_picker_pure(mut s, .None)
                 return
             }
             s.vis_power_rename = false
@@ -2593,16 +2742,46 @@ pub struct LoupeInputSample {
     pub escape: bool = false
 }
 
-/// Pure rising-edge detector for non-blocking ColorPicker loupe commit (Left-Click / Enter)
-/// and cancel (Right-Click / Escape) input polled via `GetAsyncKeyState`.
+/// Pure edge detector for right-click cancel while `ColorPickBackdrop` is open: arms on
+/// right-button press and cancels ONLY on right-button release so the right-button-up never
+/// opens a context menu in an app underneath the backdrop.
+pub fn poll_backdrop_rbutton_cancel(
+    mut s: AppRuntime,
+    sample: LoupeInputSample,
+) -> LoupeInputAction {
+    if sample.rbutton && !s.loupe_prev_rbutton {
+        s.loupe_rbutton_cancel_armed = true
+    }
+    let rbutton_release = !sample.rbutton && s.loupe_prev_rbutton && s.loupe_rbutton_cancel_armed
+    if rbutton_release {
+        s.loupe_rbutton_cancel_armed = false
+    }
+    s.loupe_prev_lbutton = sample.lbutton
+    s.loupe_prev_rbutton = sample.rbutton
+    s.loupe_prev_enter = sample.enter
+    s.loupe_prev_escape = sample.escape
+    if rbutton_release { .Cancel } else { .None }
+}
+
+/// Pure edge detector for non-blocking ColorPicker loupe commit (Left-Click / Enter rising edge)
+/// and cancel (Escape rising edge, or Right-Click press-then-release falling edge so releasing
+/// right-click never opens a context menu underneath).
 pub fn poll_loupe_input_action(
     mut s: AppRuntime,
     sample: LoupeInputSample,
 ) -> LoupeInputAction {
-    let cancel_edge = (sample.rbutton && !s.loupe_prev_rbutton)
-        || (sample.escape && !s.loupe_prev_escape)
-    let commit_edge = (sample.lbutton && !s.loupe_prev_lbutton)
-        || (sample.enter && !s.loupe_prev_enter)
+    if sample.rbutton && !s.loupe_prev_rbutton {
+        s.loupe_rbutton_cancel_armed = true
+    }
+    let rbutton_release = !sample.rbutton && s.loupe_prev_rbutton && s.loupe_rbutton_cancel_armed
+    let escape_edge = sample.escape && !s.loupe_prev_escape
+    let cancel_edge = rbutton_release || escape_edge
+    if cancel_edge {
+        s.loupe_rbutton_cancel_armed = false
+    }
+    let commit_edge = !s.loupe_rbutton_cancel_armed
+        && ((sample.lbutton && !s.loupe_prev_lbutton)
+            || (sample.enter && !s.loupe_prev_enter))
     s.loupe_prev_lbutton = sample.lbutton
     s.loupe_prev_rbutton = sample.rbutton
     s.loupe_prev_enter = sample.enter
@@ -2654,11 +2833,56 @@ priv fn refresh_color_loupe_capture(mut s: AppRuntime) needs { bloodtoys.win32.W
     }
 }
 
+/// Pure ColorPicker entry transition: records whether ColorInspector was open ("Pick again" /
+/// hotkey while Inspector is visible) so cancel or sample failure restores Inspector instead of
+/// closing the app.
+pub fn begin_color_picker_state_pure(mut s: AppRuntime) -> bool {
+    if !s.config.modules.color_picker {
+        merge_status_banner(mut s, "Color Picker is disabled. Enable it in the Hub to pick colors.")
+        return false
+    }
+    s.color_picker_return_to_inspector = s.vis_color_inspector
+    s.color_backdrop_open = false
+    s.backdrop_positioned_hwnd = 0u64
+    s.loupe_capture_valid = false
+    s.loupe_rbutton_cancel_armed = false
+    s.color_picker_active = true
+    s.vis_color_inspector = false
+    s.vis_color_backdrop = true
+    s.vis_color_loupe = s.config.color_picker.show_loupe
+    true
+}
+
+/// Aborts an active ColorPicker session without picking (Esc, right-click cancel, failed pixel
+/// capture, or failed backdrop open). NEVER quits the app: restores ColorInspector if pick
+/// started from Inspector, otherwise restores Hub when `!background_mode` and zero interactive
+/// windows remain visible.
+pub fn abort_color_picker_pure(mut s: AppRuntime, banner: Option<str>) {
+    let return_to_inspector = s.color_picker_return_to_inspector
+    s.color_picker_return_to_inspector = false
+    s.color_picker_active = false
+    s.vis_color_loupe = false
+    s.vis_color_backdrop = false
+    s.color_backdrop_open = false
+    s.backdrop_positioned_hwnd = 0u64
+    s.loupe_capture_valid = false
+    s.loupe_rbutton_cancel_armed = false
+    if return_to_inspector {
+        s.vis_color_inspector = true
+    }
+    if !any_user_window_visible(s) && !s.background_mode && !s.quit_requested {
+        s.vis_hub = true
+    }
+    if banner is .Some(msg) {
+        merge_status_banner(mut s, msg)
+    }
+    sync_hub_mirrors(mut s)
+}
+
 /// Starts ColorPicker capture mode, sizing the full-virtual-screen click-capture shield
 /// (`WinId.ColorPickBackdrop`), seeding button/key states, and respecting `show_loupe`.
 priv fn start_color_picker_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
-    if !s.config.modules.color_picker {
-        s.hub.status_banner = .Some("Color Picker is disabled. Enable it in the Hub to pick colors.")
+    if !begin_color_picker_state_pure(mut s) {
         return
     }
     let mons = bloodtoys.win32.list_monitors()
@@ -2666,6 +2890,11 @@ priv fn start_color_picker_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32
         s.monitors = move mons
     }
     let vrect = bloodtoys.win32.get_virtual_screen_rect()
+    s.color_backdrop_phys_rect = compute_color_backdrop_physical_rect(
+        vrect,
+        s.monitors.view_of(),
+        fallback_monitor(s),
+    )
     let (bd_origin, bd_size) = compute_color_backdrop_geometry(
         vrect,
         s.monitors.view_of(),
@@ -2673,55 +2902,46 @@ priv fn start_color_picker_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32
     )
     s.color_backdrop_origin = bd_origin
     s.color_backdrop_size = bd_size
-    s.color_backdrop_open = false
     s.loupe_prev_lbutton = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_LBUTTON)
     s.loupe_prev_rbutton = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_RBUTTON)
     s.loupe_prev_enter = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_RETURN)
     s.loupe_prev_escape = bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_ESCAPE)
-    s.loupe_capture_valid = false
-    s.color_picker_active = true
-    s.vis_color_inspector = false
-    s.vis_color_backdrop = true
-    s.vis_color_loupe = s.config.color_picker.show_loupe
     refresh_color_loupe_capture(mut s)
 }
 
-/// Pure testable ColorPicker cancellation: closes loupe + click-capture backdrop and delegates
-/// empty-window shutdown checks to `finish_user_window_hide_with`.
+/// Pure testable ColorPicker cancellation: closes loupe + click-capture backdrop, restores
+/// ColorInspector (when started from Inspector) or Hub (when `!background_mode` and no other
+/// interactive window is open), and NEVER quits the app.
 pub fn cancel_color_picker_with(
     mut s: AppRuntime,
-    mut cmds: ui.Cmds<AppMsg>,
-    on_shutdown: (mut AppRuntime) -> bool from { on_shutdown },
+    mut _cmds: ui.Cmds<AppMsg>,
+    _on_shutdown: (mut AppRuntime) -> bool from { _on_shutdown },
 ) -> bool {
-    s.color_picker_active = false
-    s.vis_color_loupe = false
-    s.vis_color_backdrop = false
-    s.color_backdrop_open = false
-    s.loupe_capture_valid = false
-    let quit = finish_user_window_hide_with(mut s, mut cmds, on_shutdown)
-    sync_hub_mirrors(mut s)
-    quit
+    abort_color_picker_pure(mut s, .None)
+    false
 }
 
-/// Cancels an active ColorPicker session, closing both loupe and click-capture backdrop while
-/// keeping any open Hub/tool window intact (only quitting if zero interactive windows remain).
+/// Cancels an active ColorPicker session, closing both loupe and click-capture backdrop and
+/// restoring ColorInspector or Hub without ever quitting the app.
 pub fn cancel_color_picker_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
     needs { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys }
 {
     let _ = cancel_color_picker_with(mut s, mut cmds, |mut rt| shutdown_runtime(mut rt))
 }
 
-/// Commits the current ColorPicker loupe color into history, opens Inspector, and auto-copies if enabled.
-/// Refuses to commit a stale pixel if the most recent cursor query or `capture_screen_patch` failed.
-priv fn commit_color_pick_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+/// Pure testable ColorPicker commit helper: commits a valid sampled pixel into history and opens
+/// Inspector, or on failed pixel capture aborts cleanly via `abort_color_picker_pure` (restoring
+/// Inspector/Hub and NEVER quitting the app).
+pub fn commit_color_pick_with(
+    mut s: AppRuntime,
+    copy_fn: (AppRuntime, str) -> bool from { copy_fn },
+) -> bool {
     if !s.loupe_capture_valid {
-        s.color_picker_active = false
-        s.vis_color_loupe = false
-        s.vis_color_backdrop = false
-        s.color_backdrop_open = false
-        s.hub.status_banner = .Some("Could not sample screen pixel (cursor or screen capture unavailable).")
-        sync_hub_mirrors(mut s)
-        return
+        abort_color_picker_pure(
+            mut s,
+            .Some("Could not sample screen pixel (cursor or screen capture unavailable)."),
+        )
+        return false
     }
     let picked = s.color_loupe.color
     s.color_history.push(picked)
@@ -2730,42 +2950,120 @@ priv fn commit_color_pick_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32S
     if s.config.color_picker.copy_on_pick {
         let field = default_color_field(s.config.color_picker.default_format)
         let text = color_field_value(field, s.color_inspector.readout).to_owned()
-        if copy_to_clipboard_real(s, text) {
+        if copy_fn(s, text) {
             apply_color_inspector(mut s.color_inspector, .Copy { field })
             s.color_copy_clear_ticks = 90u32
         } else {
             s.color_inspector.copied_label = ""
-            s.hub.status_banner = .Some("Could not copy picked color to the Windows clipboard.")
+            merge_status_banner(mut s, "Could not copy picked color to the Windows clipboard.")
         }
     }
+    s.color_picker_return_to_inspector = false
     s.color_picker_active = false
     s.vis_color_loupe = false
     s.vis_color_backdrop = false
     s.color_backdrop_open = false
+    s.backdrop_positioned_hwnd = 0u64
     s.loupe_capture_valid = false
+    s.loupe_rbutton_cancel_armed = false
     s.vis_color_inspector = true
+    sync_hub_mirrors(mut s)
+    true
+}
+
+/// Commits the current ColorPicker loupe color into history, opens Inspector, and auto-copies if enabled.
+/// Refuses to commit a stale pixel if the most recent cursor query or `capture_screen_patch` failed.
+priv fn commit_color_pick_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    let _ = commit_color_pick_with(mut s, |rt, text| copy_to_clipboard_real(rt, text))
+}
+
+/// Opens Peek on a clean error/empty state so failed file reads, oversized files, or picker errors
+/// ALWAYS surface inside Peek (`vis_peek = true`, `is_sample = false`), NEVER leave stale preview
+/// content or actions from a prior file, and never cause the app to quit unexpectedly.
+pub fn show_peek_error_state(
+    mut s: AppRuntime,
+    failed_path: Option<str>,
+    err: str,
+    keep_siblings: bool,
+) {
+    let (filename, full_path) = match failed_path {
+        .Some(raw) => {
+            let clean = raw.trim()
+            if clean.is_empty() {
+                ("Peek", "")
+            } else {
+                let (_, leaf) = path_parent_and_leaf(clean)
+                let name = if leaf.is_empty() { clean.clone() } else { move leaf }
+                (move name, clean)
+            }
+        }
+        .None => ("Peek", "")
+    }
+    if !keep_siblings {
+        s.peek_siblings = []
+    }
+    let sibling_index = if keep_siblings { s.peek.sibling_index } else { 0u64 }
+    let sibling_total = if keep_siblings { s.peek_siblings.len() } else { 0u64 }
+    s.peek = PeekViewState {
+        filename: move filename
+        full_path: move full_path
+        byte_size: 0u64
+        sibling_index
+        sibling_total
+        preview: bloodtoys.color_peek.PeekPreview.BinaryPreview {
+            byte_len: 0u64
+            hex_head: []
+            magic_label: "Preview unavailable"
+        }
+        image_slot: .None
+        scale_milli: s.scale_milli
+        acrylic: panel_acrylic(s, .Peek)
+        is_sample: false
+        status_note: .Some(err.clone())
+    }
+    s.peek_upload_dirty = false
+    s.vis_peek = true
+    merge_status_banner(mut s, err)
     sync_hub_mirrors(mut s)
 }
 
-/// Opens a file on disk inside Peek (up to `PEEK_MAX_MEDIA_FILE_BYTES`, 64 MiB) and builds a
-/// cleanly sorted sibling list from its parent directory so `PeekMsg.PrevSibling` / `NextSibling`
-/// browse real sibling files. Reports unreadable files directly in `s.peek.status_note` (and
-/// `s.hub.status_banner`), keeping an open Peek window readable, and returns `false` on failure.
-pub fn open_peek_file(mut s: AppRuntime, full_path: str) -> bool needs { std.sys.Fs } {
+/// Internal Peek file loader supporting sibling-list preservation during Prev/Next browsing.
+priv fn open_peek_file_internal(
+    mut s: AppRuntime,
+    full_path: str,
+    preserve_siblings_on_error: bool,
+) -> bool needs { std.sys.Fs } {
     if !s.config.modules.peek {
         let msg = "Peek is disabled. Enable it in the Hub to preview files."
         s.peek.status_note = .Some(msg.clone())
-        s.hub.status_banner = .Some(move msg)
+        merge_status_banner(mut s, msg)
         return false
     }
     let clean = full_path.trim()
     if clean.is_empty() {
-        let msg = "No file path provided for Peek."
-        s.peek.status_note = .Some(msg.clone())
-        s.hub.status_banner = .Some(move msg)
+        show_peek_error_state(
+            mut s,
+            .None,
+            "No file path provided for Peek.",
+            preserve_siblings_on_error,
+        )
         return false
     }
     let (parent, filename) = path_parent_and_leaf(clean)
+    let file_stat_len: Option<u64> = try {
+        .Some(std.sys.Fs.stat(clean)?.len)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if file_stat_len is .Some(sz) && sz > bloodtoys.color_peek.PEEK_MAX_MEDIA_FILE_BYTES {
+        show_peek_error_state(
+            mut s,
+            .Some(clean),
+            "\"${filename}\" exceeds Peek's 64 MiB preview limit.",
+            preserve_siblings_on_error,
+        )
+        return false
+    }
     let read_res: Result<std.bytes.Bytes, str> = try {
         .Ok(std.sys.Fs.read_regular_bounded(
             clean,
@@ -2777,16 +3075,11 @@ pub fn open_peek_file(mut s: AppRuntime, full_path: str) -> bool needs { std.sys
     let bytes: std.bytes.Bytes = match move read_res {
         .Ok(b) => move b
         .Err(why) => {
-            s.peek.status_note = .Some(why.clone())
-            s.hub.status_banner = .Some(move why)
+            show_peek_error_state(mut s, .Some(clean), why, preserve_siblings_on_error)
             return false
         }
     }
-    let byte_size: u64 = try {
-        std.sys.Fs.stat(clean)?.len
-    } catch {
-        std.sys.IoError { .. } => bytes.len()
-    }
+    let byte_size = file_stat_len ?? bytes.len()
     let preview = bloodtoys.color_peek.build_preview(
         filename,
         bytes.view_of(),
@@ -2850,9 +3143,18 @@ pub fn open_peek_file(mut s: AppRuntime, full_path: str) -> bool needs { std.sys
     true
 }
 
+/// Opens a file on disk inside Peek (up to `PEEK_MAX_MEDIA_FILE_BYTES`, 64 MiB) and builds a
+/// cleanly sorted sibling list from its parent directory. On failure (missing, unreadable, or
+/// oversized), ALWAYS opens Peek on a clean error state (`vis_peek = true`, `is_sample = false`),
+/// clearing any stale preview content and setting `s.peek.status_note`.
+pub fn open_peek_file(mut s: AppRuntime, full_path: str) -> bool needs { std.sys.Fs } {
+    open_peek_file_internal(mut s, full_path, false)
+}
+
 /// Pure testable sibling navigation helper for Peek (`delta = -1` for Prev, `+1` for Next).
 /// Advances `s.peek.sibling_index` cleanly even when the requested neighbor fails to open,
-/// surfacing the error in `s.peek.status_note` so pressing Next/Prev again moves past failures.
+/// clearing any stale preview from the previous file and surfacing the error in `s.peek.status_note`
+/// so pressing Next/Prev again moves past failures.
 pub fn step_peek_sibling_with(
     mut s: AppRuntime,
     delta: i32,
@@ -2884,18 +3186,16 @@ pub fn step_peek_sibling_with(
         return false
     }
     let path = s.peek_siblings[ix].clone()
-    match open_target(mut s, path) {
+    match open_target(mut s, path.clone()) {
         .Ok(_) => {
             s.peek.is_sample = false
             s.peek.status_note = .None
             true
         }
         .Err(err) => {
+            show_peek_error_state(mut s, .Some(path), err, true)
             s.peek.sibling_index = ix
             s.peek.sibling_total = s.peek_siblings.len()
-            s.peek.is_sample = false
-            s.peek.status_note = .Some(err.clone())
-            s.hub.status_banner = .Some(move err)
             false
         }
     }
@@ -3477,14 +3777,28 @@ pub fn request_picker_pure(mut s: AppRuntime, target: PickerTarget) -> bool {
 }
 
 /// Routes a picker `.Failed(err)` message to the requesting tool's `status_note` AND Hub banner.
+/// For `.PeekFile` (when Peek is enabled), opens Peek on a clean error state so the error is
+/// visible immediately and the app never quits.
 pub fn apply_picker_error_pure(mut s: AppRuntime, target: PickerTarget, err: str) {
     let msg = "Could not open file picker: ${err}"
     match target {
-        .PeekFile => { s.peek.status_note = .Some(msg.clone()) }
-        .PowerRenameFolder => { s.power_rename.status_note = .Some(msg.clone()) }
-        .ResizerFiles => { s.resizer.status_note = .Some(msg.clone()) }
+        .PeekFile => {
+            if s.config.modules.peek {
+                show_peek_error_state(mut s, .None, msg, false)
+            } else {
+                s.peek.status_note = .Some(msg.clone())
+                merge_status_banner(mut s, msg)
+            }
+        }
+        .PowerRenameFolder => {
+            s.power_rename.status_note = .Some(msg.clone())
+            merge_status_banner(mut s, msg)
+        }
+        .ResizerFiles => {
+            s.resizer.status_note = .Some(msg.clone())
+            merge_status_banner(mut s, msg)
+        }
     }
-    s.hub.status_banner = .Some(move msg)
 }
 
 /// Applies a completed non-blocking STA picker outcome for `target` cleanly on the UI thread.
@@ -4008,18 +4322,47 @@ pub fn process_win_event_batch_with(
     taskbar_dirty
 }
 
+/// Directly checks whether Emergency Exit (`HOTKEY_ID_EMERGENCY_EXIT`) is OS-confirmed on the
+/// current non-zero `s.hub_hwnd` with the exact active modifiers and virtual-key code (never
+/// relying solely on cached `emergency_exit_missing` or a stale `hotkeys_bound_hwnd`).
+pub fn is_runtime_emergency_exit_confirmed(s: AppRuntime) -> bool {
+    if s.emergency_exit_missing || s.hub_hwnd == 0u64 {
+        return false
+    }
+    let .Some(reg) = s.hotkeys else {
+        return false
+    }
+    let emer = effective_hotkey_config(s).emergency_exit
+    bloodtoys.win32.is_emergency_exit_confirmed(
+        reg,
+        s.hub_hwnd,
+        emer.modifiers,
+        emer.vk,
+    )
+}
+
+/// Pure Live taskbar mutation gate: verifies runtime is not quitting, Taskbar is enabled,
+/// mode is Live, and Emergency Exit is directly confirmed on the current `s.hub_hwnd`.
+pub fn can_step_live_taskbar_mutation(s: AppRuntime) -> bool {
+    if s.quitting || s.quit_requested || !s.config.modules.taskbar {
+        return false
+    }
+    if !bloodtoys.win32.allows_live_taskbar(s.safety_mode) {
+        return false
+    }
+    is_runtime_emergency_exit_confirmed(s)
+}
+
 /// Guarded live taskbar tick: refuses to run once `quitting` / `quit_requested` is set, and
-/// refuses Live mutations unless Emergency Exit hotkey is confirmed on the active Hub HWND.
+/// refuses Live mutations unless Emergency Exit hotkey is directly confirmed on current `s.hub_hwnd`.
 pub fn step_taskbar_live(mut s: AppRuntime)
     needs { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys }
 {
     if s.quitting || s.quit_requested || !s.config.modules.taskbar {
         return
     }
-    if bloodtoys.win32.allows_live_taskbar(s.safety_mode) {
-        if s.emergency_exit_missing || s.hotkeys_bound_hwnd == 0u64 {
-            return
-        }
+    if bloodtoys.win32.allows_live_taskbar(s.safety_mode) && !can_step_live_taskbar_mutation(s) {
+        return
     }
     let _ = bloodtoys.win32.step_taskbar(mut s.taskbar_ctrl, s.safety_mode)
 }
@@ -4173,30 +4516,16 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
             escape: bloodtoys.win32.is_vk_down(bloodtoys.win32.VK_ESCAPE)
         }
         let action: LoupeInputAction = if s.color_backdrop_open {
-            let r_edge = sample.rbutton && !s.loupe_prev_rbutton
-            s.loupe_prev_lbutton = sample.lbutton
-            s.loupe_prev_rbutton = sample.rbutton
-            s.loupe_prev_enter = sample.enter
-            s.loupe_prev_escape = sample.escape
-            if r_edge { .Cancel } else { .None }
+            poll_backdrop_rbutton_cancel(mut s, sample)
         } else {
             poll_loupe_input_action(mut s, sample)
         }
         match action {
             .Commit => {
                 commit_color_pick_live(mut s)
-                if !s.vis_color_inspector {
-                    finish_user_window_hide(mut s, mut cmds)
-                }
-                if s.quitting || s.quit_requested {
-                    return
-                }
             }
             .Cancel => {
                 cancel_color_picker_live(mut s, mut cmds)
-                if s.quitting || s.quit_requested {
-                    return
-                }
             }
             .None => {}
         }
@@ -4267,9 +4596,11 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
             let rep = bloodtoys.win32.shutdown_restore_taskbar(mut s.taskbar_ctrl)
             if rep.failed == 0u64 && s.taskbar_ctrl.modified_count() == 0u64 {
                 s.taskbar_restore_retry_needed = false
+                clear_module_release_warning_if_resolved(mut s)
             }
         } else {
             s.taskbar_restore_retry_needed = false
+            clear_module_release_warning_if_resolved(mut s)
         }
     }
     if !high_cadence && s.aot_unpin_retry_needed && !s.config.modules.always_on_top {
@@ -4278,9 +4609,11 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
             if s.aot_reg.is_empty() {
                 s.aot_unpin_retry_needed = false
                 s.aot_active_hwnd = 0u64
+                clear_module_release_warning_if_resolved(mut s)
             }
         } else {
             s.aot_unpin_retry_needed = false
+            clear_module_release_warning_if_resolved(mut s)
         }
     }
     if s.config.modules.taskbar
@@ -4347,12 +4680,41 @@ pub fn folder_watch_teardown_unresolved(s: AppRuntime) -> Option<str> {
     }
 }
 
+/// Pure testable STA file-picker shutdown helper: drops unspawned `.PendingSpawn` entries cleanly,
+/// polls running picker handles via `poll_fn` (retiring when `.Done`), and returns `false` while
+/// an OS dialog thread is still open so shutdown reports `"file_picker"` honestly.
+pub fn settle_active_picker_for_shutdown_with(
+    mut s: AppRuntime,
+    poll_fn: (bloodtoys.win32.PickerHandle) -> bloodtoys.win32.PickerPoll from { poll_fn },
+) -> bool {
+    match move std.mem.replace(mut s.active_picker, .None) {
+        .None => true
+        .Some(.PendingSpawn { .. }) => true
+        .Some(.Running { target, handle }) => {
+            match poll_fn(handle) {
+                .Done(_) => true
+                .Pending => {
+                    s.active_picker = .Some(.Running { target, handle })
+                    false
+                }
+            }
+        }
+    }
+}
+
 /// Runs one verified teardown attempt across all live OS subsystems (Taskbar, AlwaysOnTop,
-/// Awake, WinEvents, Hotkeys, and FolderWatch status), returning any unresolved resource labels.
+/// Awake, WinEvents, Hotkeys, FolderWatch, and in-flight STA file picker), returning any
+/// unresolved resource labels.
 priv fn run_shutdown_attempt(mut s: AppRuntime) -> Vec<str>
     needs { bloodtoys.win32.Win32Sys, bloodtoys.win32.WinUserDynSys }
 {
     let unresolved: Vec<str> = []
+
+    // 0. Poll any in-flight non-blocking STA picker first (retiring if `.Done`, reporting
+    //    `"file_picker"` if a native OS dialog thread is still open).
+    if !settle_active_picker_for_shutdown_with(mut s, |h| bloodtoys.win32.poll_file_picker(h)) {
+        unresolved.push("file_picker")
+    }
 
     // 1. Restore only taskbars that were confirmed live-modified.
     if s.taskbar_ctrl.modified_count() > 0u64 {
@@ -4451,6 +4813,9 @@ pub fn has_remaining_live_effects(s: AppRuntime) -> bool {
     if s.folder_watch_attached || s.folder_watch_close_failed {
         return true
     }
+    if s.active_picker.is_some() {
+        return true
+    }
     false
 }
 
@@ -4480,10 +4845,13 @@ pub fn shutdown_runtime_with_watch(
     enter_quitting_mode(mut s)
     cancel_active_drag(mut s)
     s.color_picker_active = false
+    s.color_picker_return_to_inspector = false
     s.vis_color_loupe = false
     s.vis_color_backdrop = false
     s.color_backdrop_open = false
+    s.backdrop_positioned_hwnd = 0u64
     s.loupe_capture_valid = false
+    s.loupe_rbutton_cancel_armed = false
     s.aot_active_hwnd = 0u64
     s.vis_aot_frame = false
 
@@ -4522,10 +4890,13 @@ pub fn shutdown_runtime(mut s: AppRuntime) -> bool
     enter_quitting_mode(mut s)
     cancel_active_drag(mut s)
     s.color_picker_active = false
+    s.color_picker_return_to_inspector = false
     s.vis_color_loupe = false
     s.vis_color_backdrop = false
     s.color_backdrop_open = false
+    s.backdrop_positioned_hwnd = 0u64
     s.loupe_capture_valid = false
+    s.loupe_rbutton_cancel_armed = false
     s.aot_active_hwnd = 0u64
     s.vis_aot_frame = false
 
@@ -4922,15 +5293,16 @@ pub fn any_user_window_visible(s: AppRuntime) -> bool {
         || s.vis_awake
 }
 
-/// Checks whether entering Live taskbar mode is currently permitted.
+/// Checks whether entering Live taskbar mode is currently permitted, directly confirming
+/// Emergency Exit (`is_emergency_exit_confirmed`) on the current `s.hub_hwnd`.
 pub fn can_enable_live_taskbar(s: AppRuntime) -> Result<(), str> {
-    if s.quitting {
+    if s.quitting || s.quit_requested {
         return .Err("Cannot enable Live taskbar while BloodToys is shutting down.")
     }
     if !s.config.modules.taskbar {
         return .Err("Enable the Taskbar module before turning on Live taskbar.")
     }
-    if s.emergency_exit_missing {
+    if !is_runtime_emergency_exit_confirmed(s) {
         let emer = effective_hotkey_config(s).emergency_exit
         return .Err(
             "Cannot enable Live taskbar while Emergency Exit hotkey (${emer.label}) is unavailable.",
@@ -4939,10 +5311,36 @@ pub fn can_enable_live_taskbar(s: AppRuntime) -> Result<(), str> {
     .Ok(())
 }
 
+/// Pure handler whenever `s.hub_hwnd == 0u64`: ALWAYS invalidates cached Emergency Exit
+/// confirmation (`emergency_exit_missing = true`, `hotkeys_bound_hwnd = 0`, `needs_hotkeys_rebind = true`),
+/// even while in SafeTest with zero modified trays! If currently Live or holding modified trays,
+/// drops to SafeTest, surfaces the critical warning banner, and returns `true` so the caller
+/// restores modified trays immediately.
+pub fn handle_hub_hwnd_lost_pure(mut s: AppRuntime) -> bool {
+    s.emergency_exit_missing = true
+    s.hotkeys_bound_hwnd = 0u64
+    s.needs_hotkeys_rebind = true
+    if bloodtoys.win32.allows_live_taskbar(s.safety_mode)
+        || s.taskbar_ctrl.modified_count() > 0u64
+    {
+        let unresolved = if s.hotkeys is .Some(hk) { hk.unresolved_removal_count() } else { 0u64 }
+        apply_emergency_exit_status_pure(
+            mut s,
+            false,
+            .Some("Hub window handle unavailable"),
+            unresolved,
+        )
+    } else {
+        s.user_enabled_live_taskbar = false
+        sync_hub_mirrors(mut s)
+        false
+    }
+}
+
 /// Pure Emergency Exit confirmation enforcement: whenever `confirmed` is `false`, marks
 /// `s.emergency_exit_missing = true`, forces `SafeTest`/`ObserveOnly` (`user_enabled_live_taskbar = false`),
-/// refuses Live re-entry, surfaces a clear error banner, and returns `true` when the caller must
-/// immediately run `shutdown_restore_taskbar` because trays were modified or taskbar was Live.
+/// refuses Live re-entry, merges a clear error banner (preserving any active `module_release_warning`),
+/// and returns `true` when the caller must immediately run `shutdown_restore_taskbar`.
 pub fn apply_emergency_exit_status_pure(
     mut s: AppRuntime,
     confirmed: bool,
@@ -4953,7 +5351,8 @@ pub fn apply_emergency_exit_status_pure(
     if confirmed {
         s.emergency_exit_missing = false
         if unresolved_count > 0u64 {
-            s.hub.status_banner = .Some(
+            merge_status_banner(
+                mut s,
                 "${unresolved_count} previous shortcut(s) failed to unregister; retrying automatically. Active shortcuts and Emergency Exit (${emer.label}) remain bound.",
             )
         }
@@ -4972,7 +5371,8 @@ pub fn apply_emergency_exit_status_pure(
     } else {
         ""
     }
-    s.hub.status_banner = .Some(
+    merge_status_banner(
+        mut s,
         "CRITICAL: Emergency Exit hotkey (${emer.label}) is not confirmed (${why})${stuck_suffix}. Live taskbar disabled for safety.",
     )
     sync_hub_mirrors(mut s)
@@ -4980,9 +5380,10 @@ pub fn apply_emergency_exit_status_pure(
 }
 
 /// Pure testable secondary/primary window open-failure recovery: clears `vis_*` for every window
-/// in `failed`, reports an error banner, and if no interactive user window remains visible while
-/// `!background_mode`, restores Hub (unless Hub itself failed) or executes verified shutdown!
-/// Returns `true` when the caller must quit the app.
+/// in `failed`, aborts ColorPicker cleanly if `ColorPickBackdrop` failed to open (never leaving
+/// click-through polling active), merges an error banner, and if no interactive user window
+/// remains visible while `!background_mode`, restores Hub (unless Hub itself failed) or executes
+/// verified shutdown! Returns `true` when the caller must quit the app.
 pub fn handle_window_open_failures_with(
     mut s: AppRuntime,
     failed: [WinId],
@@ -4992,6 +5393,7 @@ pub fn handle_window_open_failures_with(
         return false
     }
     let hub_failed = false
+    let backdrop_failed = false
     let names = ""
     for i in 0u64..failed.len() {
         let wid = failed[i]
@@ -5014,13 +5416,11 @@ pub fn handle_window_open_failures_with(
             .ColorLoupe => {
                 s.vis_color_loupe = false
                 if !s.vis_color_backdrop {
-                    s.color_picker_active = false
-                    s.loupe_capture_valid = false
+                    backdrop_failed = true
                 }
             }
             .ColorPickBackdrop => {
-                s.vis_color_backdrop = false
-                s.color_backdrop_open = false
+                backdrop_failed = true
             }
             .ColorInspector => { s.vis_color_inspector = false }
             .Peek => { s.vis_peek = false }
@@ -5029,7 +5429,10 @@ pub fn handle_window_open_failures_with(
             .Awake => { s.vis_awake = false }
         }
     }
-    s.hub.status_banner = .Some("Could not open window: ${names}.")
+    if backdrop_failed {
+        abort_color_picker_pure(mut s, .None)
+    }
+    merge_status_banner(mut s, "Could not open window: ${names}.")
     if hub_failed {
         enter_quitting_mode(mut s)
         let _ = on_shutdown(mut s)
@@ -5063,8 +5466,9 @@ pub fn apply_zone_editor_draft_to_runtime(mut s: AppRuntime) {
     s.hub.active_layout_idx = ix
     s.config.zones.active_layout_name = applied.name.clone()
     s.config.zones.sensitivity_radius = applied.sensitivity_radius
-    if applied.kind is .Grid { spacing, .. } {
+    if applied.kind is .Grid { spacing, show_spacing, .. } {
         s.config.zones.spacing = spacing
+        s.config.zones.show_spacing = show_spacing
     }
     refresh_active_zones_overlay(mut s)
     sync_hub_mirrors(mut s)
@@ -5189,11 +5593,8 @@ pub fn handle_window_closed_with(
         .ZoneEditor => { s.vis_zone_editor = false }
         .AotFrame => { s.vis_aot_frame = false }
         .ColorLoupe | .ColorPickBackdrop => {
-            s.color_picker_active = false
-            s.vis_color_loupe = false
-            s.vis_color_backdrop = false
-            s.color_backdrop_open = false
-            s.loupe_capture_valid = false
+            abort_color_picker_pure(mut s, .None)
+            return false
         }
         .ColorInspector => { s.vis_color_inspector = false }
         .Peek => { s.vis_peek = false }
@@ -5296,12 +5697,14 @@ pub fn update_app(
                         s.taskbar_ctrl.set_mode(.ObserveOnly)
                         if rep.failed > 0u64 || s.taskbar_ctrl.modified_count() > 0u64 {
                             s.taskbar_restore_retry_needed = true
-                            s.hub.status_banner = .Some(
+                            set_module_release_warning(
+                                mut s,
                                 "Switched to Safe test, but could not restore ${s.taskbar_ctrl.modified_count()} taskbar(s). Retry via Restore taskbar now.",
                             )
                         } else {
                             s.taskbar_restore_retry_needed = false
-                            s.hub.status_banner = .Some("Returned to Safe test and restored the original taskbar.")
+                            clear_module_release_warning_if_resolved(mut s)
+                            merge_status_banner(mut s, "Returned to Safe test and restored the original taskbar.")
                         }
                     } else {
                         match can_enable_live_taskbar(s) {
@@ -5309,14 +5712,16 @@ pub fn update_app(
                                 s.user_enabled_live_taskbar = false
                                 s.safety_mode = .SafeTest
                                 s.taskbar_ctrl.set_mode(.ObserveOnly)
-                                s.hub.status_banner = .Some(move why)
+                                merge_status_banner(mut s, why)
                             }
                             .Ok(_) => {
                                 s.user_enabled_live_taskbar = true
                                 s.safety_mode = .Live
                                 s.taskbar_ctrl.set_mode(.Live)
-                                step_taskbar_live(mut s)
-                                s.hub.status_banner = .Some("Live taskbar enabled. Original style restores on exit.")
+                                if is_runtime_emergency_exit_confirmed(s) {
+                                    step_taskbar_live(mut s)
+                                }
+                                merge_status_banner(mut s, "Live taskbar enabled. Original style restores on exit.")
                             }
                         }
                     }
@@ -5330,12 +5735,16 @@ pub fn update_app(
                     s.taskbar_ctrl.set_mode(.ObserveOnly)
                     let ok = rep.failed == 0u64 && s.taskbar_ctrl.modified_count() == 0u64
                     s.taskbar_restore_retry_needed = !ok
-                    sync_hub_mirrors(mut s)
-                    s.hub.status_banner = if ok {
-                        .Some("Restored native Windows taskbar appearance and turned off Live taskbar.")
+                    if ok {
+                        clear_module_release_warning_if_resolved(mut s)
+                        merge_status_banner(mut s, "Restored native Windows taskbar appearance and turned off Live taskbar.")
                     } else {
-                        .Some("Warning: could not restore ${s.taskbar_ctrl.modified_count()} taskbar(s); retry restore or exit BloodToys.")
+                        set_module_release_warning(
+                            mut s,
+                            "Warning: could not restore ${s.taskbar_ctrl.modified_count()} taskbar(s); retry restore or exit BloodToys.",
+                        )
                     }
+                    sync_hub_mirrors(mut s)
                 }
                 .ZonesImportPowerToys => import_powertoys_zones_live(mut s)
                 .ColorPickerLaunch => start_color_picker_live(mut s)
@@ -5419,6 +5828,7 @@ pub fn update_app(
                     s.aot_unpin_retry_needed = aot_fail
                     sync_hub_mirrors(mut s)
                     if !tb_fail && !aot_fail && awake_ok {
+                        s.module_release_warning = .None
                         s.hub.status_banner = .Some("Restored taskbar, unpinned all windows, and released Awake.")
                     } else {
                         let _ = finalize_module_reconcile_pure(
@@ -5480,9 +5890,6 @@ pub fn update_app(
             match lmsg {
                 .Pick => {
                     commit_color_pick_live(mut s)
-                    if !s.vis_color_inspector {
-                        finish_user_window_hide(mut s, mut cmds)
-                    }
                 }
                 .Cancel => {
                     cancel_color_picker_live(mut s, mut cmds)
@@ -5512,7 +5919,7 @@ pub fn update_app(
             match pkmsg {
                 .PrevSibling => {
                     let _ = step_peek_sibling_with(mut s, -1i32, |mut rt, path| {
-                        if open_peek_file(mut rt, path) {
+                        if open_peek_file_internal(mut rt, path, true) {
                             .Ok(())
                         } else {
                             let err = match rt.peek.status_note {
@@ -5525,7 +5932,7 @@ pub fn update_app(
                 }
                 .NextSibling => {
                     let _ = step_peek_sibling_with(mut s, 1i32, |mut rt, path| {
-                        if open_peek_file(mut rt, path) {
+                        if open_peek_file_internal(mut rt, path, true) {
                             .Ok(())
                         } else {
                             let err = match rt.peek.status_note {
@@ -5554,12 +5961,14 @@ pub fn update_app(
                     }
                 }
                 .CopyPath => {
-                    if copy_to_clipboard_real(s, s.peek.full_path) {
-                        s.peek.status_note = .Some("Copied file path to clipboard.")
-                    } else {
-                        let copy_err = "Could not copy file path to the Windows clipboard."
-                        s.peek.status_note = .Some(copy_err.clone())
-                        s.hub.status_banner = .Some(move copy_err)
+                    if !s.peek.full_path.is_empty() {
+                        if copy_to_clipboard_real(s, s.peek.full_path) {
+                            s.peek.status_note = .Some("Copied file path to clipboard.")
+                        } else {
+                            let copy_err = "Could not copy file path to the Windows clipboard."
+                            s.peek.status_note = .Some(copy_err.clone())
+                            merge_status_banner(mut s, copy_err)
+                        }
                     }
                 }
                 .Close => handle_window_closed(mut s, .Peek, mut cmds)
@@ -5692,6 +6101,7 @@ priv fn sync_runner_post_turn(
                 s.loupe_excluded_hwnd = 0u64
             } else if wid == .ColorPickBackdrop {
                 s.backdrop_excluded_hwnd = 0u64
+                s.backdrop_positioned_hwnd = 0u64
                 s.color_backdrop_open = false
             }
             continue
@@ -5710,6 +6120,22 @@ priv fn sync_runner_post_turn(
                 if s.backdrop_excluded_hwnd != hwnd {
                     if bloodtoys.win32.exclude_window_from_capture(hwnd) {
                         s.backdrop_excluded_hwnd = hwnd
+                    }
+                }
+                if s.backdrop_positioned_hwnd != hwnd {
+                    let vrect = bloodtoys.win32.get_virtual_screen_rect()
+                    let phys = compute_color_backdrop_physical_rect(
+                        vrect,
+                        s.monitors.view_of(),
+                        fallback_monitor(s),
+                    )
+                    s.color_backdrop_phys_rect = phys
+                    if bloodtoys.win32.set_window_bounds_physical(hwnd, phys.x, phys.y, phys.w, phys.h) {
+                        s.backdrop_positioned_hwnd = hwnd
+                        let loupe_hwnd = win_hwnds[WinId.ColorLoupe.index()]
+                        if loupe_hwnd != 0u64 {
+                            let _ = bloodtoys.win32.raise_own_window_topmost(loupe_hwnd)
+                        }
                     }
                 }
             }
@@ -5863,17 +6289,8 @@ priv fn sync_runner_post_turn(
             }
             sync_hub_mirrors(mut s)
         }
-    } else if s.hub_hwnd == 0u64
-        && (bloodtoys.win32.allows_live_taskbar(s.safety_mode)
-            || s.taskbar_ctrl.modified_count() > 0u64)
-    {
-        let unresolved = if s.hotkeys is .Some(hk) { hk.unresolved_removal_count() } else { 0u64 }
-        let needs_tb_restore = apply_emergency_exit_status_pure(
-            mut s,
-            false,
-            .Some("Hub window handle unavailable"),
-            unresolved,
-        )
+    } else if s.hub_hwnd == 0u64 {
+        let needs_tb_restore = handle_hub_hwnd_lost_pure(mut s)
         if needs_tb_restore && s.taskbar_ctrl.modified_count() > 0u64 {
             let tb_rep = bloodtoys.win32.shutdown_restore_taskbar(mut s.taskbar_ctrl)
             if tb_rep.failed > 0u64 || s.taskbar_ctrl.modified_count() > 0u64 {

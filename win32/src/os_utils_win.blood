@@ -194,6 +194,21 @@ pub fn GlobalHotkeyRegistry.new(owner_hwnd: u64) -> GlobalHotkeyRegistry needs {
     }
 }
 
+/// Constructs an offline `GlobalHotkeyRegistry` seeded with exact confirmed/unresolved entries
+/// for pure cross-platform unit tests.
+pub fn GlobalHotkeyRegistry.with_confirmed_for_test(
+    owner_hwnd: u64,
+    confirmed: Vec<ConfirmedHotkey>,
+    unresolved_removals: Vec<UnresolvedRemoval>,
+) -> GlobalHotkeyRegistry {
+    GlobalHotkeyRegistry {
+        owner_hwnd
+        owner_thread_id: 0u32
+        confirmed: confirmed.clone()
+        unresolved_removals: unresolved_removals.clone()
+    }
+}
+
 /// Returns the Win32 `HWND` that owns `reg`.
 pub fn GlobalHotkeyRegistry.owner_hwnd(reg: GlobalHotkeyRegistry) -> u64 {
     reg.owner_hwnd
