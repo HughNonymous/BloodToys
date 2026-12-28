@@ -25,6 +25,7 @@ priv enum TbAction {
     DestroyMon2
     EvalNullHwnd
     ShutdownFail
+    ShutdownWcaOnlyOk
     ShutdownAckAll
 }
 
@@ -69,8 +70,10 @@ priv struct TbModelState {
     obs1: PolicyTag
     p2: PolicyTag
     obs2: PolicyTag
-    mod1: bool
-    mod2: bool
+    wca1: bool
+    ntf1: bool
+    wca2: bool
+    ntf2: bool
     violated_dry_run: bool
     violated_restore_pairing: bool
     violated_shutdown_idempotent: bool
@@ -109,7 +112,8 @@ priv fn controller_from_model_state(s: TbModelState) -> TaskbarController {
         s.pid1,
         tag_to_policy(s.p1),
         tag_to_policy(s.obs1),
-        s.mod1,
+        s.wca1,
+        s.ntf1,
     )
     controller_seed_tray(
         mut ctrl,
@@ -117,7 +121,8 @@ priv fn controller_from_model_state(s: TbModelState) -> TaskbarController {
         MODEL_PID_A,
         tag_to_policy(s.p2),
         tag_to_policy(s.obs2),
-        s.mod2,
+        s.wca2,
+        s.ntf2,
     )
     ctrl
 }
@@ -151,6 +156,7 @@ impl verify.Named<TbAction> for TbModel {
             .DestroyMon2 => "destroy_mon2"
             .EvalNullHwnd => "eval_null_hwnd"
             .ShutdownFail => "shutdown_fail"
+            .ShutdownWcaOnlyOk => "shutdown_wca_only_ok"
             .ShutdownAckAll => "shutdown_ack_all"
         }
     }
@@ -165,8 +171,10 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
             obs1: .None
             p2: .None
             obs2: .None
-            mod1: false
-            mod2: false
+            wca1: false
+            ntf1: false
+            wca2: false
+            ntf2: false
             violated_dry_run: false
             violated_restore_pairing: false
             violated_shutdown_idempotent: false
@@ -182,8 +190,10 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
             obs1: .None
             p2: .None
             obs2: .None
-            mod1: false
-            mod2: false
+            wca1: false
+            ntf1: false
+            wca2: false
+            ntf2: false
             violated_dry_run: false
             violated_restore_pairing: false
             violated_shutdown_idempotent: false
@@ -207,6 +217,7 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
         out.push(.DestroyMon2)
         out.push(.EvalNullHwnd)
         out.push(.ShutdownFail)
+        out.push(.ShutdownWcaOnlyOk)
         out.push(.ShutdownAckAll)
     }
 
@@ -305,54 +316,75 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
                 }
             }
             .ShutdownFail => {
-                let expected_h1 = s.mod1
-                let expected_h2 = s.mod2
+                let expected_count: u64 = (if s.wca1 { 1 } else { 0 })
+                    + (if s.ntf1 { 1 } else { 0 })
+                    + (if s.wca2 { 1 } else { 0 })
+                    + (if s.ntf2 { 1 } else { 0 })
                 let cmds = plan_shutdown_restore(mut ctrl)
                 if s.dry_run && !cmds.is_empty() {
                     violated_dry_run = true
                 }
-                let expected_count: u64 = (if expected_h1 { 2 } else { 0 })
-                    + (if expected_h2 { 2 } else { 0 })
                 if cmds.len() != expected_count {
                     violated_restore_pairing = true
                 }
                 // Without ack, failed restore MUST retain modified state and retry identically!
-                if expected_h1 && !ctrl.is_modified(MODEL_HWND_1) {
+                if (s.wca1 || s.ntf1) && !ctrl.is_modified(MODEL_HWND_1) {
                     violated_retry_on_fail = true
                 }
-                if expected_h2 && !ctrl.is_modified(MODEL_HWND_2) {
+                if (s.wca2 || s.ntf2) && !ctrl.is_modified(MODEL_HWND_2) {
                     violated_retry_on_fail = true
                 }
                 if plan_shutdown_restore(mut ctrl) != cmds {
                     violated_retry_on_fail = true
                 }
             }
-            .ShutdownAckAll => {
-                let expected_h1 = s.mod1
-                let expected_h2 = s.mod2
+            .ShutdownWcaOnlyOk => {
                 let cmds = plan_shutdown_restore(mut ctrl)
                 if s.dry_run && !cmds.is_empty() {
                     violated_dry_run = true
                 }
-                let expected_count: u64 = (if expected_h1 { 2 } else { 0 })
-                    + (if expected_h2 { 2 } else { 0 })
-                let h1_ok = if expected_h1 {
-                    contains_cmd(cmds, .RestoreTray { hwnd: MODEL_HWND_1 })
-                        && contains_cmd(cmds, .NotifyThemeChanged { hwnd: MODEL_HWND_1 })
-                } else {
-                    !contains_cmd(cmds, .RestoreTray { hwnd: MODEL_HWND_1 })
+                // Ack ONLY RestoreTray, simulating NotifyThemeChanged failure:
+                // subsequent plan_shutdown_restore MUST omit RestoreTray and emit ONLY NotifyThemeChanged!
+                for cmd in cmds {
+                    if cmd is .RestoreTray { hwnd } {
+                        ctrl.ack_wca_restored(hwnd)
+                    }
                 }
-                let h2_ok = if expected_h2 {
-                    contains_cmd(cmds, .RestoreTray { hwnd: MODEL_HWND_2 })
-                        && contains_cmd(cmds, .NotifyThemeChanged { hwnd: MODEL_HWND_2 })
-                } else {
-                    !contains_cmd(cmds, .RestoreTray { hwnd: MODEL_HWND_2 })
+                let retry = plan_shutdown_restore(mut ctrl)
+                for cmd in retry {
+                    if cmd is .RestoreTray { .. } {
+                        violated_restore_pairing = true
+                    }
                 }
+                let expected_notify: u64 = (if s.ntf1 { 1 } else { 0 }) + (if s.ntf2 { 1 } else { 0 })
+                if retry.len() != expected_notify {
+                    violated_restore_pairing = true
+                }
+            }
+            .ShutdownAckAll => {
+                let cmds = plan_shutdown_restore(mut ctrl)
+                if s.dry_run && !cmds.is_empty() {
+                    violated_dry_run = true
+                }
+                let expected_count: u64 = (if s.wca1 { 1 } else { 0 })
+                    + (if s.ntf1 { 1 } else { 0 })
+                    + (if s.wca2 { 1 } else { 0 })
+                    + (if s.ntf2 { 1 } else { 0 })
+                let h1_ok = (contains_cmd(cmds, .RestoreTray { hwnd: MODEL_HWND_1 }) == s.wca1)
+                    && (contains_cmd(cmds, .NotifyThemeChanged { hwnd: MODEL_HWND_1 }) == s.ntf1)
+                let h2_ok = (contains_cmd(cmds, .RestoreTray { hwnd: MODEL_HWND_2 }) == s.wca2)
+                    && (contains_cmd(cmds, .NotifyThemeChanged { hwnd: MODEL_HWND_2 }) == s.ntf2)
                 if cmds.len() != expected_count || !h1_ok || !h2_ok {
                     violated_restore_pairing = true
                 }
-                // Confirm all restores -> subsequent shutdown MUST be empty (idempotent AFTER ack)!
-                ack_all_commands(mut ctrl, s.pid1, cmds)
+                // Confirm each emitted command separately via ack_wca_restored / ack_notify_ok.
+                for cmd in cmds {
+                    match cmd {
+                        .RestoreTray { hwnd } => ctrl.ack_wca_restored(hwnd)
+                        .NotifyThemeChanged { hwnd } => ctrl.ack_notify_ok(hwnd)
+                        .ApplyPolicy { .. } | .LogDryRun { .. } => ()
+                    }
+                }
                 if !plan_shutdown_restore(mut ctrl).is_empty() {
                     violated_shutdown_idempotent = true
                 }
@@ -368,8 +400,10 @@ impl verify.Model<TbModelState, TbAction> for TbModel {
             obs1: policy_to_tag(obs1)
             p2: policy_to_tag(ctrl.applied_policy(MODEL_HWND_2))
             obs2: policy_to_tag(obs2)
-            mod1: ctrl.is_modified(MODEL_HWND_1)
-            mod2: ctrl.is_modified(MODEL_HWND_2)
+            wca1: ctrl.needs_wca_restore(MODEL_HWND_1)
+            ntf1: ctrl.needs_theme_notify(MODEL_HWND_1)
+            wca2: ctrl.needs_wca_restore(MODEL_HWND_2)
+            ntf2: ctrl.needs_theme_notify(MODEL_HWND_2)
             violated_dry_run
             violated_restore_pairing
             violated_shutdown_idempotent
@@ -576,10 +610,18 @@ test "verify property: confirmed ApplyPolicy(hwnd) pairs with RestoreTray(hwnd),
                             let _ = active_modified.insert(h)
                         }
                         .RestoreTray { hwnd: h } => {
-                            ctrl.ack_restore_ok(h)
-                            let _ = active_modified.remove(h)
+                            ctrl.ack_wca_restored(h)
+                            if !ctrl.is_modified(h) {
+                                let _ = active_modified.remove(h)
+                            }
                         }
-                        .NotifyThemeChanged { .. } | .LogDryRun { .. } => ()
+                        .NotifyThemeChanged { hwnd: h } => {
+                            ctrl.ack_notify_ok(h)
+                            if !ctrl.is_modified(h) {
+                                let _ = active_modified.remove(h)
+                            }
+                        }
+                        .LogDryRun { .. } => ()
                     }
                 }
                 // After ack, repeating identical snapshot MUST emit [].
@@ -650,10 +692,18 @@ test "verify property: mode switches and rule hot-reloads preserve dry-run and a
                                 let _ = active_modified.insert(h)
                             }
                             .RestoreTray { hwnd: h } => {
-                                ctrl.ack_restore_ok(h)
-                                let _ = active_modified.remove(h)
+                                ctrl.ack_wca_restored(h)
+                                if !ctrl.is_modified(h) {
+                                    let _ = active_modified.remove(h)
+                                }
                             }
-                            .NotifyThemeChanged { .. } | .LogDryRun { .. } => ()
+                            .NotifyThemeChanged { hwnd: h } => {
+                                ctrl.ack_notify_ok(h)
+                                if !ctrl.is_modified(h) {
+                                    let _ = active_modified.remove(h)
+                                }
+                            }
+                            .LogDryRun { .. } => ()
                         }
                     }
                 }

@@ -236,7 +236,7 @@ priv fn num_neg(v: NumberValue) -> Option<NumberValue> {
         .Int(i) => try {
             .Some(.Int(std.i64.checked_neg(i)?))
         } catch {
-            std.Overflow { .. } => num_float(-i.to_f64())
+            std.Overflow { .. } => .None
         }
         .Float(f) => num_float(-f),
     }
@@ -248,7 +248,7 @@ priv fn num_add(a: NumberValue, b: NumberValue) -> Option<NumberValue> {
             return try {
                 .Some(.Int(std.i64.checked_add(x, y)?))
             } catch {
-                std.Overflow { .. } => num_float(x.to_f64() + y.to_f64())
+                std.Overflow { .. } => .None
             }
         }
     }
@@ -261,7 +261,7 @@ priv fn num_sub(a: NumberValue, b: NumberValue) -> Option<NumberValue> {
             return try {
                 .Some(.Int(std.i64.checked_sub(x, y)?))
             } catch {
-                std.Overflow { .. } => num_float(x.to_f64() - y.to_f64())
+                std.Overflow { .. } => .None
             }
         }
     }
@@ -274,7 +274,7 @@ priv fn num_mul(a: NumberValue, b: NumberValue) -> Option<NumberValue> {
             return try {
                 .Some(.Int(std.i64.checked_mul(x, y)?))
             } catch {
-                std.Overflow { .. } => num_float(x.to_f64() * y.to_f64())
+                std.Overflow { .. } => .None
             }
         }
     }
@@ -293,8 +293,7 @@ priv fn num_div(a: NumberValue, b: NumberValue) -> Option<NumberValue> {
                     num_float(x.to_f64() / y.to_f64())
                 }
             } catch {
-                std.DivByZero { .. } => .None,
-                std.Overflow { .. } => num_float(x.to_f64() / y.to_f64()),
+                std.DivByZero { .. } | std.Overflow { .. } => .None,
             }
         }
     }
@@ -349,8 +348,9 @@ priv fn num_pow(base: NumberValue, exp: NumberValue) -> Option<NumberValue> {
     if base is .Int(b) {
         if exp is .Int(e) {
             if e >= 0i64 {
-                if checked_i64_pow(b, e.to_u64()) is .Some(exact) {
-                    return .Some(.Int(exact))
+                return match checked_i64_pow(b, e.to_u64()) {
+                    .Some(exact) => .Some(.Int(exact)),
+                    .None => .None,
                 }
             }
         }
@@ -662,7 +662,7 @@ priv fn parse_radix_literal(mut p: CalcParser, radix: u8) -> Option<NumberValue>
     if u <= std.i64.MAX.to_u64() {
         .Some(.Int(u.to_i64()))
     } else {
-        num_float(u.to_f64())
+        .None
     }
 }
 
@@ -742,8 +742,9 @@ priv fn parse_number(mut p: CalcParser) -> Option<NumberValue> {
         } catch {
             std.Malformed { .. } | std.Overflow { .. } => .None
         }
-        if int_parsed is .Some(i) {
-            return .Some(.Int(i))
+        return match int_parsed {
+            .Some(i) => .Some(.Int(i)),
+            .None => .None,
         }
     }
     let parsed: Option<f64> = try {

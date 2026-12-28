@@ -112,10 +112,23 @@ test "calc preserves exact checked i64 precision for >2^53 programmer expression
     let .Some(max_minus) = eval_calc("0x7FFFFFFFFFFFFFFF - 1") else { assert false; return }
     assert max_minus.formatted == "9223372036854775806"
 
-    // Exact i64.MIN edge cases never trap.
+    // Exact i64.MIN edge cases never trap, and i64 overflow is rejected instead of collapsing to lossy float.
     let .Some(min_rem) = eval_calc("(-9223372036854775807 - 1) % -1") else { assert false; return }
     assert min_rem.formatted == "0"
-    assert eval_calc("(-9223372036854775807 - 1) / -1").is_some()
+    assert eval_calc("(-9223372036854775807 - 1) / -1").is_none()
+    assert eval_calc("-(-9223372036854775807 - 1)").is_none()
+    assert eval_calc("(-9223372036854775807 - 1) - 1").is_none()
+
+    // Explicit programmer/integer arithmetic rejects i64 overflow rather than silently losing precision!
+    assert eval_calc("0x7FFFFFFFFFFFFFFF + 1 - 0x7FFFFFFFFFFFFFFF").is_none()
+    assert eval_calc("0x7FFFFFFFFFFFFFFF + 1").is_none()
+    assert eval_calc("9223372036854775807 + 1 - 9223372036854775807").is_none()
+    assert eval_calc("0x7FFFFFFFFFFFFFFF * 2").is_none()
+    assert eval_calc("0x8000000000000000").is_none()
+    assert eval_calc("0xFFFFFFFFFFFFFFFF - 0xFFFFFFFFFFFFFFFE").is_none()
+    assert eval_calc("2 ^ 63").is_none()
+    // Explicit float exponentiation still works when opted into float literals.
+    assert eval_calc("10.0 ^ 20").is_some()
 
     // Reject lossy/inexact float modulo and lossy float-to-radix conversions instead of garbage.
     assert eval_calc("1e20 % 3").is_none()

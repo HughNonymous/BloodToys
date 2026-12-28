@@ -17,6 +17,12 @@ priv enum KvToken {
     Str(str),
 }
 
+priv enum KvStep {
+    Token(KvToken),
+    Eof,
+    Malformed,
+}
+
 priv fn kv_start_pos(text: str) -> u64 {
     if text.len() >= 3u64
         && text.byte(0u64) == 0xEFu8
@@ -50,18 +56,23 @@ priv fn kv_skip_ws_and_comments(text: str, mut pos: u64) {
     }
 }
 
-priv fn kv_read_quoted(text: str, mut pos: u64) -> str {
+priv fn kv_read_quoted(text: str, mut pos: u64) -> Option<str> {
     let n = text.len()
     // Caller already verified `text.byte(pos) == '"'`.
     pos += 1u64
     let out = std.bytes.Bytes.new()
+    let closed = false
     while pos < n {
         let b = text.byte(pos)
         if b == '"' {
             pos += 1u64
+            closed = true
             break
         }
-        if b == '\\' && pos + 1u64 < n {
+        if b == '\\' {
+            if pos + 1u64 >= n {
+                return .None
+            }
             pos += 1u64
             let esc = text.byte(pos)
             pos += 1u64
@@ -81,7 +92,10 @@ priv fn kv_read_quoted(text: str, mut pos: u64) -> str {
             pos += 1u64
         }
     }
-    std.text.from_utf8_lossy(out.view_of())
+    if !closed {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
 }
 
 priv fn kv_read_bare(text: str, mut pos: u64) -> str {
@@ -101,24 +115,27 @@ priv fn kv_read_bare(text: str, mut pos: u64) -> str {
     slice.to_owned()
 }
 
-priv fn kv_next_token(text: str, mut pos: u64) -> Option<KvToken> {
+priv fn kv_next_token(text: str, mut pos: u64) -> KvStep {
     kv_skip_ws_and_comments(text, mut pos)
     if pos >= text.len() {
-        return .None
+        return .Eof
     }
     let b = text.byte(pos)
     if b == '{' {
         pos += 1u64
-        return .Some(.LBrace)
+        return .Token(.LBrace)
     }
     if b == '}' {
         pos += 1u64
-        return .Some(.RBrace)
+        return .Token(.RBrace)
     }
     if b == '"' {
-        return .Some(.Str(kv_read_quoted(text, mut pos)))
+        return match kv_read_quoted(text, mut pos) {
+            .Some(s) => .Token(.Str(move s)),
+            .None => .Malformed,
+        }
     }
-    .Some(.Str(kv_read_bare(text, mut pos)))
+    .Token(.Str(kv_read_bare(text, mut pos)))
 }
 
 /// Normalizes a Windows Steam path: converts `/` to `\`, collapses redundant internal `\\`
@@ -203,7 +220,12 @@ pub fn parse_library_folders_vdf(text: str) -> Vec<str> {
     let paths: Vec<str> = []
     let block_stack: Vec<str> = []
     let pending_key: Option<str> = .None
-    while kv_next_token(text, mut pos) is .Some(tok) {
+    loop {
+        let tok = match kv_next_token(text, mut pos) {
+            .Token(t) => t,
+            .Eof => break,
+            .Malformed => return [],
+        }
         match move tok {
             .LBrace => {
                 let block_name = match move pending_key {
@@ -215,9 +237,10 @@ pub fn parse_library_folders_vdf(text: str) -> Vec<str> {
             }
             .RBrace => {
                 pending_key = .None
-                if !block_stack.is_empty() {
-                    block_stack.truncate(block_stack.len() - 1u64)
+                if block_stack.is_empty() {
+                    return []
                 }
+                block_stack.truncate(block_stack.len() - 1u64)
             }
             .Str(val) => {
                 if pending_key is .Some(key) {
@@ -243,6 +266,9 @@ pub fn parse_library_folders_vdf(text: str) -> Vec<str> {
                 }
             }
         }
+    }
+    if !block_stack.is_empty() {
+        return []
     }
     paths
 }
@@ -295,7 +321,12 @@ pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
     let installdir: str = ""
     let size_on_disk: u64 = 0u64
 
-    while kv_next_token(text, mut pos) is .Some(tok) {
+    loop {
+        let tok = match kv_next_token(text, mut pos) {
+            .Token(t) => t,
+            .Eof => break,
+            .Malformed => return .None,
+        }
         match move tok {
             .LBrace => {
                 let block_name = match move pending_key {
@@ -370,7 +401,7 @@ pub fn parse_app_manifest_acf(text: str) -> Option<SteamGameMeta> {
         }
     }
 
-    if invalid_appid || !has_appid || name.is_empty() {
+    if !finished_app_state || !block_stack.is_empty() || invalid_appid || !has_appid || name.is_empty() {
         return .None
     }
     let is_tool = is_steam_runtime_tool(appid, name)

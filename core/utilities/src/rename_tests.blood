@@ -101,6 +101,32 @@ test "rename validates Windows filenames including superscript reserved device n
     assert validate_windows_filename("LPT².bin") is .Some(_)
     assert validate_windows_filename("LPT³") is .Some(_)
 
+    // Regression: multi-byte UTF-8 stems of 3/4/5/6 bytes MUST NEVER trap on byte slicing!
+    assert validate_windows_filename("abé.txt") is .None
+    assert validate_windows_filename("ab猫.txt") is .None
+    assert validate_windows_filename("ab🚀.txt") is .None
+    assert validate_windows_filename("a🚀.txt") is .None
+    assert validate_windows_filename("aé.txt") is .None
+    assert validate_windows_filename("猫.txt") is .None
+    assert validate_windows_filename("abé .txt") is .None
+    assert validate_windows_filename("ab猫 .txt") is .None
+
+    let utf8_plan = plan_batch(
+        [
+            RenameItemInput { dir: "C:\\Box", original_name: "abé.txt" },
+            RenameItemInput { dir: "C:\\Box", original_name: "ab猫.txt" },
+            RenameItemInput { dir: "C:\\Box", original_name: "ab🚀.txt" },
+            RenameItemInput { dir: "C:\\Box", original_name: "a🚀.txt" },
+        ],
+        RenameOptions { search: ".txt", replace: ".md", scope: RenameScope.NameAndExt },
+    )
+    assert !utf8_plan.has_errors()
+    assert utf8_plan.ready_count == 4u64
+    assert utf8_plan.previews[0u64].proposed_name == "abé.md"
+    assert utf8_plan.previews[1u64].proposed_name == "ab猫.md"
+    assert utf8_plan.previews[2u64].proposed_name == "ab🚀.md"
+    assert utf8_plan.previews[3u64].proposed_name == "a🚀.md"
+
     let sup_plan = plan_batch(
         [RenameItemInput { dir: "C:\\Box", original_name: "a.txt" }],
         RenameOptions { search: "a", replace: "COM¹", scope: RenameScope.NameOnly },
@@ -110,7 +136,13 @@ test "rename validates Windows filenames including superscript reserved device n
     assert sup_plan.previews[0u64].status is RenameStatus.InvalidName(_)
 }
 
-test "rename rejects path-bearing source names so traversal can never enter ordered_steps" {
+test "rename rejects invalid source names with full Windows filename validation" {
+    let nul_buf = std.bytes.Bytes.new()
+    nul_buf.push_str("bad")
+    nul_buf.push_byte(0u8)
+    nul_buf.push_str(".txt")
+    let nul_name = nul_buf.into_str_lossy()
+
     let bad_sources = [
         RenameItemInput { dir: "C:\\Box", original_name: "..\\outside.txt" },
         RenameItemInput { dir: "C:\\Box", original_name: "../outside.txt" },
@@ -119,26 +151,32 @@ test "rename rejects path-bearing source names so traversal can never enter orde
         RenameItemInput { dir: "C:\\Box", original_name: "C:escaped.txt" },
         RenameItemInput { dir: "C:\\Box", original_name: ".." },
         RenameItemInput { dir: "C:\\Box", original_name: "." },
+        RenameItemInput { dir: "C:\\Box", original_name: "CON.txt" },
+        RenameItemInput { dir: "C:\\Box", original_name: "COM¹.txt" },
+        RenameItemInput { dir: "C:\\Box", original_name: "trailing." },
+        RenameItemInput { dir: "C:\\Box", original_name: "trailing " },
+        RenameItemInput { dir: "C:\\Box", original_name: "wild*card.txt" },
+        RenameItemInput { dir: "C:\\Box", original_name: move nul_name },
         RenameItemInput { dir: "C:\\Box", original_name: "safe.txt" },
     ]
     let plan = plan_batch(bad_sources, RenameOptions { search: "txt", replace: "log" })
     assert plan.ready_count == 1u64
-    assert plan.error_count == 7u64
+    assert plan.error_count == 13u64
     assert plan.ordered_steps.len() == 1u64
     assert plan.ordered_steps[0u64].from_name == "safe.txt"
     assert plan.ordered_steps[0u64].to_name == "safe.log"
-    for i in 0u64..7u64 {
-        assert plan.previews[i].status == RenameStatus.InvalidName("source contains path separator")
+    for i in 0u64..13u64 {
+        assert plan.previews[i].status is RenameStatus.InvalidName(_)
     }
 
-    // Even when search does not match at all, path-bearing source names are still rejected.
+    // Even when search does not match at all, invalid source names are still rejected.
     let no_match = plan_batch(
         [RenameItemInput { dir: "C:\\Box", original_name: "..\\outside.txt" }],
         RenameOptions { search: "nomatch", replace: "x" },
     )
     assert no_match.has_errors()
     assert no_match.ordered_steps.is_empty()
-    assert no_match.previews[0u64].status == RenameStatus.InvalidName("source contains path separator")
+    assert no_match.previews[0u64].status is RenameStatus.InvalidName(_)
 }
 
 test "rename directory inventory catches unselected collisions and protects staging names" {
@@ -245,14 +283,50 @@ test "rename folds Unicode case across Latin-1, Latin Extended-A, Greek, and Cyr
     assert unicode_plan.ordered_steps.is_empty()
     assert unicode_plan.previews[0u64].status is RenameStatus.Collision(_)
 
-    // Optional OS-canonicalized comparison key catches collisions even for scripts outside built-in folding.
+    // Optional OS-canonicalized comparison key (even uppercase from LCMapStringEx) folds consistently
+    // across existing, source, proposed, and staging names!
     let os_key_plan = plan_batch_with_existing(
         [RenameItemInput { dir: "C:\\Box", original_name: "src.txt" }],
-        [RenameItemInput { dir: "C:\\Box", original_name: "exotic_existing.txt", canonical_name_key: "target.txt" }],
+        [RenameItemInput { dir: "C:\\Box", original_name: "exotic_existing.txt", canonical_name_key: "TARGET.TXT" }],
         RenameOptions { search: "src", replace: "target", scope: RenameScope.NameOnly },
     )
     assert os_key_plan.has_errors()
     assert os_key_plan.previews[0u64].status is RenameStatus.Collision(_)
+
+    // Case-only rename with explicit uppercase canonical_name_key preserves self-identity (no false collision).
+    let canonical_case_only = plan_batch_with_existing(
+        [RenameItemInput { dir: "C:\\Box", original_name: "foo.txt", canonical_name_key: "FOO.TXT" }],
+        [RenameItemInput { dir: "C:\\Box", original_name: "foo.txt", canonical_name_key: "FOO.TXT" }],
+        RenameOptions { scope: RenameScope.NameOnly, case_mode: CaseMode.Upper },
+    )
+    assert !canonical_case_only.has_errors()
+    assert canonical_case_only.ready_count == 1u64
+    assert canonical_case_only.ordered_steps.len() == 1u64
+    assert canonical_case_only.ordered_steps[0u64].to_name == "FOO.txt"
+
+    // Staging temp names also avoid uppercase canonical_name_key reservations on existing files!
+    let canonical_stage_plan = plan_batch_with_existing(
+        [
+            RenameItemInput { dir: "C:\\Swap", original_name: "alpha_beta.txt" },
+            RenameItemInput { dir: "C:\\Swap", original_name: "beta_alpha.txt" },
+        ],
+        [
+            RenameItemInput {
+                dir: "C:\\Swap",
+                original_name: "existing_other.dat",
+                canonical_name_key: "__BLOODTOYS_TMP_0_ALPHA_BETATXT",
+            },
+        ],
+        RenameOptions {
+            search: r#"([a-z]+)_([a-z]+)"#,
+            replace: r#"$2_$1"#,
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert !canonical_stage_plan.has_errors()
+    assert canonical_stage_plan.ordered_steps[0u64].is_staging
+    assert canonical_stage_plan.ordered_steps[0u64].to_name == "__bloodtoys_tmp_0_alpha_betatxt_1"
 }
 
 test "rename regex capture vs enumeration ordering and bounded output length" {
@@ -350,6 +424,49 @@ test "rename regex capture expansion, enumeration, and case modes" {
     assert bad.ordered_steps.is_empty()
     assert bad.undo_steps.is_empty()
     assert bad.previews[0u64].status is RenameStatus.RegexError(_)
+
+    // Unknown numeric capture reference (`$99`, `$3` when only 2 groups exist) -> RegexError!
+    let bad_num_cap = plan_batch(
+        items,
+        RenameOptions {
+            search: r#"img_(\d+)_([a-z]+)"#,
+            replace: r#"$1_$99"#,
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert bad_num_cap.has_errors()
+    assert bad_num_cap.error_count == 2u64
+    assert bad_num_cap.ordered_steps.is_empty()
+    assert bad_num_cap.previews[0u64].status is RenameStatus.RegexError(_)
+
+    // Unknown named capture reference (`${missing}`, `$missing`) -> RegexError!
+    let bad_named_cap = plan_batch(
+        items,
+        RenameOptions {
+            search: r#"img_(?P<num>\d+)_(?P<tag>[a-z]+)"#,
+            replace: r#"${num}_${missing}"#,
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert bad_named_cap.has_errors()
+    assert bad_named_cap.error_count == 2u64
+    assert bad_named_cap.ordered_steps.is_empty()
+    assert bad_named_cap.previews[0u64].status is RenameStatus.RegexError(_)
+
+    // Valid named captures (`${tag}_${num}`) succeed cleanly!
+    let ok_named_cap = plan_batch(
+        items,
+        RenameOptions {
+            search: r#"img_(?P<num>\d+)_(?P<tag>[a-z]+)"#,
+            replace: r#"${tag}_${num}"#,
+            use_regex: true,
+            scope: RenameScope.NameOnly,
+        },
+    )
+    assert !ok_named_cap.has_errors()
+    assert ok_named_cap.previews[0u64].proposed_name == "beach_001.JPG"
 }
 
 test "rename detects NTFS case-insensitive and cascading collisions" {

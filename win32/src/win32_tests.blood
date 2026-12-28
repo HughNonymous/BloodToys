@@ -20,6 +20,17 @@ test "repr(C) Win32 structs match Win64 x86_64 SDK sizes and alignments" {
     assert std.mem.size_of<WindowCompositionAttribData>() == 24u64
     assert std.mem.align_of<WindowCompositionAttribData>() == 8u64
 
+    assert std.mem.size_of<WinFileTime>() == 8u64
+    assert std.mem.align_of<WinFileTime>() == 4u64
+
+    assert std.mem.size_of<ByHandleFileInformation>() == 52u64
+    assert std.mem.align_of<ByHandleFileInformation>() == 4u64
+
+    // Win64 HKEY_CURRENT_USER sign-extension and non-colliding WM_APP_WINEVENT constants.
+    assert HKEY_CURRENT_USER == 0xFFFF_FFFF_8000_0001u64
+    assert WM_APP_WINEVENT == 0x8041u32
+    assert WM_APP_WINEVENT != (WM_APP + 1u32)
+
     assert std.mem.size_of<AccentPolicy>() == 16u64
     assert std.mem.align_of<AccentPolicy>() == 4u64
 
@@ -159,10 +170,26 @@ test "read-only live Windows probes: monitors, cursor, WCA proc, screen capture,
 
                 let opt_pt = try_get_cursor_pos()
                 assert opt_pt.is_some()
-                let (cx, cy) = get_cursor_pos()
-                if opt_pt is .Some(pt) {
-                    assert pt.x == cx
-                    assert pt.y == cy
+                let (_cx, _cy) = get_cursor_pos()
+
+                // Safe read-only HKCU probe proving Win64 sign-extended HKEY_CURRENT_USER works!
+                let hkcu_dec = read_hkcu_string("Control Panel\\International", "sDecimal")
+                assert hkcu_dec.is_some()
+                if hkcu_dec is .Some(dec) {
+                    assert !dec.is_empty()
+                }
+                assert read_hkcu_string("Software\\BloodToys_Nonexistent_Key_99999", "Missing").is_none()
+
+                // Process creation time + window generation token probe (read-only).
+                let self_pid = Win32Sys.get_current_process_id()
+                let self_ctime = try_get_process_creation_time(self_pid)
+                assert self_ctime.is_some()
+                if self_ctime is .Some(ct) {
+                    assert ct > 0u64
+                    let g1 = compute_window_generation(ct, "ClassA")
+                    let g2 = compute_window_generation(ct, "ClassB")
+                    let g3 = compute_window_generation(ct + 1u64, "ClassA")
+                    assert g1 != 0u64 && g1 != g2 && g1 != g3
                 }
 
                 // Dynamic @indirect export check (strictly read-only GetProcAddress).
@@ -208,9 +235,15 @@ test "read-only live taskbar observation, PID identity guard, and dry-run safety
                 assert trays[0u64].tray_hwnd != 0u64
                 assert trays[0u64].tray_pid != 0u32
 
-                // HWND + PID identity check accepts real tray and rejects mismatched PID.
+                // HWND + PID identity classification accepts real tray, rejects mismatched PID,
+                // and treats expected_pid == 0 as Unknown (NEVER Matches or Destroyed).
+                assert classify_window_identity(trays[0u64].tray_hwnd, trays[0u64].tray_pid) == .Matches
+                assert classify_window_identity(trays[0u64].tray_hwnd, trays[0u64].tray_pid + 1u32) == .Recycled
+                assert classify_window_identity(trays[0u64].tray_hwnd, 0u32) == .Unknown
+                assert classify_window_identity(0u64, trays[0u64].tray_pid) == .Destroyed
                 assert is_same_window_identity(trays[0u64].tray_hwnd, trays[0u64].tray_pid)
                 assert !is_same_window_identity(trays[0u64].tray_hwnd, trays[0u64].tray_pid + 1u32)
+                assert !is_same_window_identity(trays[0u64].tray_hwnd, 0u32)
                 assert !is_same_window_identity(0u64, 0u32)
 
                 // Dry-run step probes live desktop and NEVER mutates any taskbar.
@@ -223,17 +256,28 @@ test "read-only live taskbar observation, PID identity guard, and dry-run safety
                 assert rep.failed == 0u64
                 assert rep.dry_run_logged == trays.len()
                 assert ctrl.modified_count() == 0u64
+                // Shutdown after SafeTest with zero live modifications emits zero commands.
+                assert shutdown_restore_taskbar(mut ctrl).outcomes.is_empty()
 
-                // Explicit ApplyPolicy command is STILL blocked when mode != .Live.
-                let fake_cmd = bloodtoys.taskbar.TaskbarCommand.ApplyPolicy {
-                    hwnd: trays[0u64].tray_hwnd
-                    policy: bloodtoys.taskbar.TaskbarAppearance.clear().to_policy_spec(0x0078_D4FFu32)
-                }
-                let blocked = execute_taskbar_commands([fake_cmd], .SafeTest)
+                // ALL 3 mutating TaskbarCommands are blocked in DryRun and SafeTest.
+                let pol = bloodtoys.taskbar.TaskbarAppearance.clear().to_policy_spec(0x0078_D4FFu32)
+                let all_four: Vec<bloodtoys.taskbar.TaskbarCommand> = [
+                    .ApplyPolicy { hwnd: trays[0u64].tray_hwnd, policy: pol },
+                    .RestoreTray { hwnd: trays[0u64].tray_hwnd },
+                    .NotifyThemeChanged { hwnd: trays[0u64].tray_hwnd },
+                    .LogDryRun { hwnd: trays[0u64].tray_hwnd, policy: pol },
+                ]
+                let blocked = execute_taskbar_commands(all_four.view_of(), .SafeTest)
                 assert blocked.applied == 0u64
-                assert blocked.dry_run_logged == 1u64
-                assert blocked.outcomes.len() == 1u64
+                assert blocked.restored == 0u64
+                assert blocked.notified == 0u64
+                assert blocked.dry_run_logged == 2u64
+                assert blocked.failed == 2u64
+                assert blocked.outcomes.len() == 4u64
                 assert !blocked.outcomes[0u64].succeeded
+                assert !blocked.outcomes[1u64].succeeded
+                assert !blocked.outcomes[2u64].succeeded
+                assert blocked.outcomes[3u64].succeeded
 
                 // Read-only window list probe.
                 let wins = list_visible_windows()
@@ -250,17 +294,27 @@ test "read-only live taskbar observation, PID identity guard, and dry-run safety
     }
 }
 
-test "non-blocking WinEventListener installs, dispatches, polls, and tears down cleanly" {
+test "non-blocking WinEventListener preserves WM_APP+1 and WM_QUIT, tracks Atomic drops, and tears down cleanly" {
     provide { Win32Sys } {
         if std.os.target() is .Windows {
             let listener = WinEventListener.install()
             defer { let _ = listener.uninstall() }
             assert listener.is_active()
             assert listener.hook_count() == 2u64
+            assert listener.owner_thread_id() == Win32Sys.get_current_thread_id()
+            assert listener.dropped_event_count() == 0u64
+            assert dropped_event_count() == 0u64
+
+            let tid = Win32Sys.get_current_thread_id()
+            let ui_wake_msg: u32 = WM_APP + 1u32
+            // Queue WM_APP + 1 (Blood UI wake) AND WM_QUIT alongside our WM_APP_WINEVENT (0x8041).
+            assert Win32Sys.post_thread_message_w(tid, ui_wake_msg, 0xCAFEu64, 11i64) != 0
+            assert Win32Sys.post_thread_message_w(tid, WM_QUIT, 77u64, 0i64) != 0
 
             dispatch_win_event(EVENT_SYSTEM_FOREGROUND, 0x1234u64, OBJID_WINDOW, CHILDID_SELF)
             dispatch_win_event(EVENT_SYSTEM_FOREGROUND, 0x9999u64, 1i32, CHILDID_SELF)
 
+            // poll_events MUST dequeue ONLY WM_APP_WINEVENT (0x8041), leaving WM_APP+1 & WM_QUIT intact!
             let events = listener.poll_events(32u64)
             let saw_foreground = false
             for ev in events {
@@ -270,9 +324,32 @@ test "non-blocking WinEventListener installs, dispatches, polls, and tears down 
             }
             assert saw_foreground
 
+            let wake_msg = WinMsg {}
+            assert Win32Sys.peek_message_w(mut wake_msg, HWND_THREAD_MESSAGES, ui_wake_msg, ui_wake_msg, PM_REMOVE) != 0
+            assert wake_msg.message == ui_wake_msg
+            assert wake_msg.w_param == 0xCAFEu64
+
+            let quit_msg = WinMsg {}
+            assert Win32Sys.peek_message_w(mut quit_msg, HWND_THREAD_MESSAGES, WM_QUIT, WM_QUIT, PM_REMOVE) != 0
+            assert quit_msg.message == WM_QUIT
+            assert quit_msg.w_param == 77u64
+
+            // Trigger a real PostThreadMessageW failure (invalid target TID) -> Atomic<u64> increments!
+            assert !dispatch_win_event_to_thread(
+                0xFFFF_FFFEu32,
+                EVENT_SYSTEM_FOREGROUND,
+                0x5678u64,
+                OBJID_WINDOW,
+                CHILDID_SELF,
+            )
+            assert listener.dropped_event_count() == 1u64
+            assert dropped_event_count() == 1u64
+
             let removed = listener.uninstall()
             assert removed == 2u64
             assert !listener.is_active()
+            assert listener.dropped_event_count() == 1u64
+            assert dropped_event_count() == 0u64
             assert listener.uninstall() == 0u64
         } else {
             let listener = WinEventListener.install()
@@ -323,10 +400,21 @@ test "execute_rename_plan swaps cycles safely, blocks overwrites, and rolls back
             std.sys.Fs.write(b_path, [66u8])?
             std.sys.Fs.write(keep_path, [75u8])?
 
-            let dir_names = list_dir_filenames(dir)
+            let .Ok(dir_names) = try_list_dir_filenames(dir) else { assert false; return }
             assert dir_names.len() == 3u64
-            let dir_inputs = list_dir_rename_inputs(dir)
+            let .Ok(dir_inputs) = try_list_dir_rename_inputs(dir) else { assert false; return }
             assert dir_inputs.len() == 3u64
+
+            // Fail-closed inventory: non-existent directory MUST return Err (never empty Ok([])!).
+            let missing_dir = "${dir}\\does_not_exist_999"
+            assert try_list_dir_filenames(missing_dir).is_err()
+            assert try_list_dir_rename_inputs(missing_dir).is_err()
+            let missing_plan = plan_dir_rename(
+                missing_dir,
+                ["a.txt"],
+                bloodtoys.utilities.RenameOptions { search: "a", replace: "b" },
+            )
+            assert missing_plan.is_err()
 
             // 1. Cycle swap via MoveFileExW(..., 0): a.txt <-> b.txt, then exact undo.
             let items: Vec<bloodtoys.utilities.RenameItemInput> = [
@@ -390,13 +478,41 @@ test "execute_rename_plan swaps cycles safely, blocks overwrites, and rolls back
             assert !fail_rep.succeeded
             assert fail_rep.completed_steps == 1u64
             assert fail_rep.rolled_back_steps == 1u64
+            assert fail_rep.unrecovered_steps.is_empty()
             assert fail_rep.error_message.is_some()
             // Unselected keep.txt MUST NOT be overwritten, and b.txt MUST be restored!
             assert std.sys.Fs.read(keep_path)? == [75u8]
             assert std.sys.Fs.read(b_path)? == [65u8]
             assert !std.sys.Fs.exists("${dir}\\b_moved.txt")?
 
-            // 4. Path-traversal leaf guard rejects unsafe step names before touching disk.
+            // 4. Directory and leaf path-traversal guards reject unsafe inputs before touching disk.
+            assert is_safe_rename_dir(dir)
+            assert is_safe_rename_dir("C:\\")
+            assert is_safe_rename_dir("\\\\fileserver\\share\\docs")
+            assert !is_safe_rename_dir("relative\\dir")
+            assert !is_safe_rename_dir("C:drive_relative")
+            assert !is_safe_rename_dir("${dir}\\..\\outside")
+            assert !is_safe_rename_dir("\\\\?\\C:\\Temp")
+            assert !is_safe_rename_dir("\\\\.\\pipe\\x")
+            assert !is_safe_rename_dir("C:\\Temp\\ads:stream")
+            let nul_dir_buf = std.bytes.Bytes.new()
+            nul_dir_buf.push_str("C:\\Temp")
+            nul_dir_buf.push_byte(0u8)
+            nul_dir_buf.push_str("\\sub")
+            assert !is_safe_rename_dir(nul_dir_buf.into_str_lossy())
+
+            let bad_dir_steps: Vec<bloodtoys.utilities.RenameStep> = [
+                bloodtoys.utilities.RenameStep {
+                    dir: "${dir}\\..\\outside"
+                    from_name: "a.txt"
+                    to_name: "safe.txt"
+                    is_staging: false
+                },
+            ]
+            let bad_dir_rep = execute_rename_steps(bad_dir_steps.view_of())
+            assert !bad_dir_rep.succeeded
+            assert bad_dir_rep.completed_steps == 0u64
+
             let bad_steps: Vec<bloodtoys.utilities.RenameStep> = [
                 bloodtoys.utilities.RenameStep {
                     dir: dir.clone()
@@ -409,6 +525,39 @@ test "execute_rename_plan swaps cycles safely, blocks overwrites, and rolls back
             assert !bad_rep.succeeded
             assert bad_rep.completed_steps == 0u64
             assert bad_rep.error_message.is_some()
+
+            // 5. Rollback identity verification: if a moved file is replaced on disk by a DIFFERENT
+            //    file (different NTFS volume serial / file index), rollback refuses to move it back
+            //    and records the step in `unrecovered_steps`!
+            let orig_src = "${dir}\\id_src.txt"
+            let moved_dst = "${dir}\\id_dst.txt"
+            std.sys.Fs.write(orig_src, [1u8, 2u8, 3u8])?
+            let captured_id = query_file_identity(orig_src)
+            assert captured_id.is_some()
+            assert move_no_replace(orig_src, moved_dst).is_none()
+            // Simulate external replacement with a brand-new file at `moved_dst`.
+            let replacement_src = "${dir}\\replacement.txt"
+            std.sys.Fs.write(replacement_src, [9u8, 9u8, 9u8])?
+            std.sys.Fs.remove(moved_dst)?
+            assert move_no_replace(replacement_src, moved_dst).is_none()
+            let replaced_id = query_file_identity(moved_dst)
+            assert replaced_id.is_some()
+            if captured_id != replaced_id {
+                let fake_exec: Vec<ExecutedRenameStep> = [
+                    ExecutedRenameStep {
+                        from_name: "id_src.txt"
+                        to_name: "id_dst.txt"
+                        from_path: orig_src.clone()
+                        to_path: moved_dst.clone()
+                        file_id: captured_id
+                    },
+                ]
+                let (rb_ok, unrecovered) = rollback_executed_rename_steps(fake_exec.view_of())
+                assert rb_ok == 0u64
+                assert unrecovered == ["id_dst.txt -> id_src.txt"]
+                assert std.sys.Fs.read(moved_dst)? == [9u8, 9u8, 9u8]
+                assert !std.sys.Fs.exists(orig_src)?
+            }
         } else {
             let rep = execute_rename_steps([])
             assert rep.succeeded
@@ -416,54 +565,103 @@ test "execute_rename_plan swaps cycles safely, blocks overwrites, and rolls back
     }
 }
 
-test "GlobalHotkeyRegistry initial state and safe empty teardown" {
+test "GlobalHotkeyRegistry initial state, owner thread binding, and safe empty teardown" {
     provide { Win32Sys } {
         let reg = GlobalHotkeyRegistry.new(0u64)
         assert reg.active_count() == 0u64
         assert !reg.is_registered(HOTKEY_ID_LAUNCHER)
         assert !reg.unregister(HOTKEY_ID_LAUNCHER)
         assert reg.unregister_all() == 0u64
-    }
-}
-
-test "FolderWatch opens, polls non-blockingly, and closes cleanly on TempDir" {
-    provide { std.sys.Host, std.os.Libc } {
-        let tmp = std.test.TempDir.new()?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let opt_fw = FolderWatch.open([tmp.path()], 50u64)
-        assert opt_fw.is_some()
-        if move opt_fw is .Some(fw) {
-            assert fw.root_count() == 1u64
-            let _events = fw.poll_changes(0u64)
-            fw.close()
+        if std.os.target() is .Windows {
+            assert reg.owner_thread_id() == Win32Sys.get_current_thread_id()
         }
     }
 }
 
-test "AlwaysOnTop identity checks, InvalidWindow, step_aot_toggle, and shutdown_unpin_registry" {
+test "FolderWatch rejects zero roots, surfaces degraded partial roots, and closes cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        // Zero roots or all-missing roots MUST fail closed (.None).
+        if move FolderWatch.open([], 50u64) is .Some(fw) {
+            fw.close()
+            assert false
+        }
+        let missing = "${tmp.path()}\\nonexistent_watch_root_999"
+        if move FolderWatch.open([missing.clone()], 50u64) is .Some(fw) {
+            fw.close()
+            assert false
+        }
+
+        // Partial attach surfaces degraded=true and failed_root_count=1.
+        let partial = FolderWatch.open([tmp.path(), missing], 50u64)
+        if move partial is .Some(fw) {
+            assert fw.root_count() == 1u64
+            assert fw.failed_root_count() == 1u64
+            assert fw.is_degraded()
+            assert fw.poll_error_count() == 0u64
+            fw.close()
+        } else {
+            assert false
+        }
+
+        // Healthy watch reports degraded=false and poll_error_count=0.
+        let opt_fw = FolderWatch.open([tmp.path()], 50u64)
+        if move opt_fw is .Some(fw) {
+            assert fw.root_count() == 1u64
+            assert fw.failed_root_count() == 0u64
+            assert !fw.is_degraded()
+            assert fw.poll_error_count() == 0u64
+            let _events = fw.poll_changes(0u64)
+            fw.close()
+        } else {
+            assert false
+        }
+    }
+}
+
+test "AlwaysOnTop identity checks, shell rejection, InvalidWindow, step_aot_toggle, and shutdown_unpin_registry" {
     provide { Win32Sys } {
-        assert !apply_aot_action(.InvalidWindow, 0xD426_38FFu32)
-        assert !apply_aot_action_checked(.InvalidWindow, 1234u32, 0xD426_38FFu32)
+        assert !apply_aot_action_checked(.InvalidWindow, 1234u32, 0u64)
+        assert !apply_aot_action_checked(.Pin { hwnd: 0x1000u64 }, 0u32, 0u64)
+        assert is_aot_protected_shell_class("Shell_TrayWnd")
+        assert is_aot_protected_shell_class("Shell_SecondaryTrayWnd")
+        assert is_aot_protected_shell_class("Progman")
+        assert is_aot_protected_shell_class("WorkerW")
+        assert !is_aot_protected_shell_class("Notepad")
 
         let reg = bloodtoys.utilities.AotRegistry.new()
         let cfg = bloodtoys.utilities.AotConfig.default()
 
         // Null HWND returns InvalidWindow and never pollutes registry.
-        let null_out = step_aot_toggle(mut reg, 0u64, cfg, 0xD426_38FFu32)
+        let null_out = step_aot_toggle(mut reg, 0u64, cfg)
         assert null_out.action == .InvalidWindow
         assert !null_out.applied
         assert reg.is_empty()
 
         if std.os.target() is .Windows {
+            // Live Shell_TrayWnd MUST be rejected from AoT pinning without any OS mutation!
+            let trays = enumerate_taskbar_trays()
+            if !trays.is_empty() {
+                let tray = trays[0u64]
+                let tray_out = step_aot_toggle(mut reg, tray.tray_hwnd, cfg)
+                assert tray_out.action == .InvalidWindow
+                assert !tray_out.applied
+                assert reg.is_empty()
+                assert !apply_aot_action_checked(.Pin { hwnd: tray.tray_hwnd }, tray.tray_pid, 0u64)
+            }
+
             // Non-existent HWND tracked in registry is evicted by step_aot_toggle and shutdown_unpin_registry.
             let dead_hwnd: u64 = 0x0000_0000_0001_FFFDu64
             if !is_window_valid(dead_hwnd) {
                 let _ = reg.ack_pinned(bloodtoys.utilities.AotTargetWindow {
                     hwnd: dead_hwnd
                     pid: 424242u32
+                    generation: 11u64
                 })
                 assert reg.is_pinned(dead_hwnd)
-                let dead_out = step_aot_toggle(mut reg, dead_hwnd, cfg, 0xD426_38FFu32)
+                let dead_out = step_aot_toggle(mut reg, dead_hwnd, cfg)
                 assert dead_out.action == .InvalidWindow
                 assert !dead_out.applied
                 assert !reg.is_pinned(dead_hwnd)
@@ -473,19 +671,32 @@ test "AlwaysOnTop identity checks, InvalidWindow, step_aot_toggle, and shutdown_
                 let _ = reg.ack_pinned(bloodtoys.utilities.AotTargetWindow {
                     hwnd: dead_hwnd
                     pid: 424242u32
+                    generation: 11u64
                 })
-                let trays = enumerate_taskbar_trays()
                 if !trays.is_empty() {
                     let tray = trays[0u64]
                     let _ = reg.ack_pinned(bloodtoys.utilities.AotTargetWindow {
                         hwnd: tray.tray_hwnd
                         pid: tray.tray_pid + 1u32
+                        generation: 99u64
                     })
                 }
                 let restored = shutdown_unpin_registry(mut reg)
                 assert restored == 0u64
                 assert reg.is_empty()
                 assert shutdown_unpin_registry(mut reg) == 0u64
+            }
+        }
+    }
+}
+
+test "copy_text_to_clipboard requires a valid non-null owner HWND without touching the clipboard" {
+    provide { Win32Sys } {
+        assert !copy_text_to_clipboard(0u64, "hello")
+        if std.os.target() is .Windows {
+            let dead_hwnd: u64 = 0x0000_0000_0001_FFFDu64
+            if !is_window_valid(dead_hwnd) {
+                assert !copy_text_to_clipboard(dead_hwnd, "hello")
             }
         }
     }
@@ -583,7 +794,10 @@ test "plan_dir_rename collision guard, execute_rename_plan rollback prefix, and 
                 replace: "keep"
                 scope: .NameOnly
             }
-            let collide_plan = plan_dir_rename(dir, ["a.txt"], bad_opts)
+            let .Ok(collide_plan) = plan_dir_rename(dir, ["a.txt"], bad_opts) else {
+                assert false
+                return
+            }
             assert collide_plan.has_errors()
             let refused = execute_rename_plan(collide_plan)
             assert !refused.succeeded
@@ -591,13 +805,16 @@ test "plan_dir_rename collision guard, execute_rename_plan rollback prefix, and 
 
             // Plan valid two-file rename ("a.txt" -> "a_new.txt", "b.txt" -> "b_new.txt"), then
             // simulate a concurrent file appearing at "b_new.txt" before execution so step 0
-            // succeeds and step 1 fails, triggering rollback_steps_for_completed(plan, 1).
+            // succeeds and step 1 fails, triggering reverse identity-verified prefix rollback.
             let ok_opts = bloodtoys.utilities.RenameOptions {
                 search: ".txt"
                 replace: "_new.txt"
                 scope: .NameAndExt
             }
-            let valid_plan = plan_dir_rename(dir, ["a.txt", "b.txt"], ok_opts)
+            let .Ok(valid_plan) = plan_dir_rename(dir, ["a.txt", "b.txt"], ok_opts) else {
+                assert false
+                return
+            }
             assert !valid_plan.has_errors()
             assert valid_plan.ordered_steps.len() == 2u64
 
@@ -607,41 +824,522 @@ test "plan_dir_rename collision guard, execute_rename_plan rollback prefix, and 
             assert !partial_rep.succeeded
             assert partial_rep.completed_steps == 1u64
             assert partial_rep.rolled_back_steps == 1u64
+            assert partial_rep.unrecovered_steps.is_empty()
             assert std.sys.Fs.read(a_path)? == [65u8]
             assert std.sys.Fs.read(b_path)? == [66u8]
             assert std.sys.Fs.read(race_path)? == [82u8]
             assert !std.sys.Fs.exists("${dir}\\a_new.txt")?
 
-            // 2. Thread-affine Awake step + expiry + shutdown release with ack tracking.
-            defer { let _ = release_awake_flags() }
+            // 2. Thread-affine AwakeSession binds GetCurrentThreadId() and refuses wrong-thread calls!
+            let session = AwakeSession.new()
+            defer { let _ = session.release() }
+            assert session.is_owner_thread()
+            let wrong_session = AwakeSession { owner_thread_id: session.owner_thread_id + 1u32 }
+            assert !wrong_session.is_owner_thread()
+            assert !wrong_session.apply_flags(bloodtoys.utilities.ExecutionFlags.for_awake(false))
+            assert !wrong_session.release()
+
             let st = bloodtoys.utilities.AwakeState.new(false)
             let _ = st.set_mode(.Timed { remaining_ms: 500u64 }, false)
-            assert step_awake(mut st, 100u64, 1000u64)
+            // Wrong-thread step refuses apply and keeps pending_flags set for retry!
+            assert !step_awake(wrong_session, mut st, 0u64, 900u64)
+            assert st.pending_flags().is_some()
+
+            assert step_awake(session, mut st, 100u64, 1000u64)
             assert st.applied_flags == bloodtoys.utilities.ExecutionFlags.for_awake(false)
             assert st.pending_flags().is_none()
 
             // No-op tick when unchanged remains converged.
-            assert step_awake(mut st, 100u64, 1100u64)
+            assert step_awake(session, mut st, 100u64, 1100u64)
             assert st.is_active()
 
             // Expiry transitions to Off and applies release flags.
-            assert step_awake(mut st, 400u64, 1500u64)
+            assert step_awake(session, mut st, 400u64, 1500u64)
             assert !st.is_active()
             assert st.applied_flags == bloodtoys.utilities.ExecutionFlags.release()
             assert st.pending_flags().is_none()
 
-            // Indefinite mode + explicit shutdown_awake releases cleanly.
+            // Indefinite mode + wrong-thread shutdown refused + owner-thread shutdown releases cleanly.
             let _ = st.set_mode(.Indefinite, true)
-            assert step_awake(mut st, 0u64, 1600u64)
+            assert step_awake(session, mut st, 0u64, 1600u64)
             assert st.applied_flags == bloodtoys.utilities.ExecutionFlags.for_awake(true)
-            assert shutdown_awake(mut st)
+            assert !shutdown_awake(wrong_session, mut st)
+            assert st.pending_flags().is_some()
+            assert shutdown_awake(session, mut st)
             assert !st.is_active()
             assert st.applied_flags == bloodtoys.utilities.ExecutionFlags.release()
             assert st.pending_flags().is_none()
         } else {
+            let session = AwakeSession.new()
             let st = bloodtoys.utilities.AwakeState.new(false)
-            assert !shutdown_awake(mut st)
+            assert !shutdown_awake(session, mut st)
             assert st.pending_flags().is_some()
         }
     }
+}
+
+// --- Deterministic mocked regression tests for taskbar, AlwaysOnTop, hooks, hotkeys & GDI capture ---
+
+@derive(Copy)
+priv struct MockTaskbarState {
+    classify_calls: u64 = 0u64
+    apply_wca_calls: u64 = 0u64
+    notify_calls: u64 = 0u64
+    identity_code: u32 = 0u32
+    apply_ok: bool = true
+    notify_ok: bool = true
+}
+
+priv layer MockTaskbarOps(box_id: u64): TaskbarOps {
+    fn classify_identity(_hwnd: u64, expected_pid: u32) -> WindowIdentityState {
+        std.hot.with_box_mut<MockTaskbarState, WindowIdentityState>(box_id, |mut st| {
+            st.classify_calls += 1u64
+            if expected_pid == 0u32 {
+                .Unknown
+            } else {
+                match st.identity_code {
+                    0u32 => .Matches
+                    1u32 => .Destroyed
+                    2u32 => .Recycled
+                    _ => .Unknown
+                }
+            }
+        })
+    }
+    fn apply_wca(_hwnd: u64, _expected_pid: u32, _policy: AccentPolicy) -> bool {
+        std.hot.with_box_mut<MockTaskbarState, bool>(box_id, |mut st| {
+            st.apply_wca_calls += 1u64
+            st.apply_ok
+        })
+    }
+    fn notify_theme_changed(_hwnd: u64, _expected_pid: u32) -> bool {
+        std.hot.with_box_mut<MockTaskbarState, bool>(box_id, |mut st| {
+            st.notify_calls += 1u64
+            st.notify_ok
+        })
+    }
+}
+
+test "mocked taskbar: zero OS mutations in DryRun/SafeTest, split WCA/notify ack, and Unknown identity preservation" {
+    let box_id = std.hot.box_new<MockTaskbarState>(MockTaskbarState {})
+    defer std.hot.box_drop<MockTaskbarState>(box_id)
+    let pol = bloodtoys.taskbar.TaskbarAppearance.clear().to_policy_spec(0x0078_D4FFu32)
+    let all_cmds: Vec<bloodtoys.taskbar.TaskbarCommand> = [
+        .ApplyPolicy { hwnd: 0xAA01u64, policy: pol },
+        .RestoreTray { hwnd: 0xAA01u64 },
+        .NotifyThemeChanged { hwnd: 0xAA01u64 },
+        .LogDryRun { hwnd: 0xAA01u64, policy: pol },
+    ]
+
+    provide { TaskbarOps = MockTaskbarOps(box_id) } {
+        // 1. ALL 4 TaskbarCommand variants emit ZERO OS mutations in BOTH DryRun and SafeTest!
+        for mode in [SafetyMode.DryRun, SafetyMode.SafeTest] {
+            for cmd in all_cmds {
+                let ok = execute_one_taskbar_command_with_ops(cmd, 1234u32, mode)
+                if cmd is .LogDryRun { .. } {
+                    assert ok
+                } else {
+                    assert !ok
+                }
+            }
+            let r1 = execute_taskbar_commands_with_ops(all_cmds.view_of(), mode)
+            assert r1.applied == 0u64 && r1.restored == 0u64 && r1.notified == 0u64
+            let c_safe = bloodtoys.taskbar.TaskbarController.new_live(
+                bloodtoys.taskbar.TaskbarRules.default(),
+            )
+            let r2 = execute_taskbar_commands_acked_with_ops(mut c_safe, all_cmds.view_of(), mode)
+            assert r2.applied == 0u64 && r2.restored == 0u64 && r2.notified == 0u64
+            assert c_safe.modified_count() == 0u64
+            // Shutdown after DryRun/SafeTest with nothing live-modified emits ZERO OS calls!
+            let r_shut = shutdown_restore_taskbar_with_ops(mut c_safe)
+            assert r_shut.outcomes.is_empty()
+        }
+        let (c0, a0, n0) = std.hot.with_box<MockTaskbarState, (u64, u64, u64)>(box_id, |st| {
+            (st.classify_calls, st.apply_wca_calls, st.notify_calls)
+        })
+        assert c0 == 0u64 && a0 == 0u64 && n0 == 0u64
+
+        // 2. Live split restore: RestoreTray succeeds, NotifyThemeChanged fails -> ONLY NotifyThemeChanged retried!
+        let ctrl = bloodtoys.taskbar.TaskbarController.new_live(
+            bloodtoys.taskbar.TaskbarRules.default(),
+        )
+        ctrl.ack_apply_ok(0xAA01u64, 1234u32, pol)
+        std.hot.with_box_mut<MockTaskbarState, ()>(box_id, |mut st| { st.notify_ok = false })
+
+        let shut1 = shutdown_restore_taskbar_with_ops(mut ctrl)
+        assert shut1.restored == 1u64
+        assert shut1.notified == 0u64
+        assert shut1.failed == 1u64
+        let (a1, n1) = std.hot.with_box<MockTaskbarState, (u64, u64)>(box_id, |st| {
+            (st.apply_wca_calls, st.notify_calls)
+        })
+        assert a1 == 1u64 && n1 == 1u64
+        assert !ctrl.needs_wca_restore(0xAA01u64)
+        assert ctrl.needs_theme_notify(0xAA01u64)
+        assert ctrl.is_modified(0xAA01u64)
+
+        // 3. WindowIdentityState.Unknown MUST NOT clear modified tracking!
+        std.hot.with_box_mut<MockTaskbarState, ()>(box_id, |mut st| { st.identity_code = 3u32 })
+        let shut_unk = shutdown_restore_taskbar_with_ops(mut ctrl)
+        assert shut_unk.notified == 0u64
+        assert shut_unk.failed == 1u64
+        assert ctrl.needs_theme_notify(0xAA01u64)
+        assert ctrl.is_modified(0xAA01u64)
+        // Zero WCA or notify OS calls while Unknown!
+        let (a_unk, n_unk) = std.hot.with_box<MockTaskbarState, (u64, u64)>(box_id, |st| {
+            (st.apply_wca_calls, st.notify_calls)
+        })
+        assert a_unk == 1u64 && n_unk == 1u64
+
+        // 4. Identity returns to Matches and NotifyThemeChanged succeeds -> NO redundant WCA call!
+        std.hot.with_box_mut<MockTaskbarState, ()>(box_id, |mut st| {
+            st.identity_code = 0u32
+            st.notify_ok = true
+        })
+        let shut2 = shutdown_restore_taskbar_with_ops(mut ctrl)
+        assert shut2.restored == 0u64
+        assert shut2.notified == 1u64
+        assert shut2.failed == 0u64
+        let (a2, n2) = std.hot.with_box<MockTaskbarState, (u64, u64)>(box_id, |st| {
+            (st.apply_wca_calls, st.notify_calls)
+        })
+        assert a2 == 1u64 && n2 == 2u64
+        assert ctrl.modified_count() == 0u64
+        assert shutdown_restore_taskbar_with_ops(mut ctrl).outcomes.is_empty()
+    }
+}
+
+@derive(Copy)
+priv struct MockAotState {
+    is_valid: bool = true
+    is_hung: bool = false
+    style_known: bool = true
+    topmost: bool = false
+    set_pos_ok: bool = true
+    set_pos_updates_style: bool = true
+    pid: u32 = 500u32
+    generation: u64 = 777u64
+    identity_code: u32 = 0u32
+    set_pos_calls: u64 = 0u64
+    is_shell_class: bool = false
+}
+
+priv layer MockAotOps(box_id: u64): AotWinOps {
+    fn is_window(_hwnd: u64) -> bool {
+        std.hot.with_box<MockAotState, bool>(box_id, |st| st.is_valid)
+    }
+    fn get_shell_window() -> u64 { 0x9999u64 }
+    fn get_window_pid(_hwnd: u64) -> u32 {
+        std.hot.with_box<MockAotState, u32>(box_id, |st| st.pid)
+    }
+    fn classify_identity(_hwnd: u64, expected_pid: u32) -> WindowIdentityState {
+        std.hot.with_box<MockAotState, WindowIdentityState>(box_id, |st| {
+            if expected_pid == 0u32 {
+                .Unknown
+            } else {
+                match st.identity_code {
+                    0u32 => if st.pid == expected_pid { .Matches } else { .Recycled }
+                    1u32 => .Destroyed
+                    2u32 => .Recycled
+                    _ => .Unknown
+                }
+            }
+        })
+    }
+    fn get_window_class(_hwnd: u64) -> str {
+        let is_shell = std.hot.with_box<MockAotState, bool>(box_id, |st| st.is_shell_class)
+        if is_shell { "WorkerW" } else { "Notepad" }
+    }
+    fn get_window_process_name(_hwnd: u64) -> str { "notepad.exe" }
+    fn try_observe_generation(_hwnd: u64, _expected_pid: u32) -> Option<u64> {
+        let g = std.hot.with_box<MockAotState, u64>(box_id, |st| st.generation)
+        if g == 0u64 { .None } else { .Some(g) }
+    }
+    fn try_is_topmost(_hwnd: u64) -> Option<bool> {
+        std.hot.with_box<MockAotState, Option<bool>>(box_id, |st| {
+            if st.style_known { .Some(st.topmost) } else { .None }
+        })
+    }
+    fn is_hung(_hwnd: u64) -> bool {
+        std.hot.with_box<MockAotState, bool>(box_id, |st| st.is_hung)
+    }
+    fn is_fullscreen_game() -> bool { false }
+    fn set_topmost_sync(_hwnd: u64, topmost: bool) -> bool {
+        std.hot.with_box_mut<MockAotState, bool>(box_id, |mut st| {
+            st.set_pos_calls += 1u64
+            if !st.set_pos_ok {
+                false
+            } else {
+                if st.set_pos_updates_style {
+                    st.topmost = topmost
+                }
+                true
+            }
+        })
+    }
+}
+
+test "mocked AlwaysOnTop: shell guard, style observation, hung check, sync verify, and generation recycling" {
+    let box_id = std.hot.box_new<MockAotState>(MockAotState {})
+    defer std.hot.box_drop<MockAotState>(box_id)
+    let cfg = bloodtoys.utilities.AotConfig.default()
+    let reg = bloodtoys.utilities.AotRegistry.new()
+
+    provide { AotWinOps = MockAotOps(box_id) } {
+        // 1. Shell class (WorkerW) rejected with zero SetWindowPos calls.
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.is_shell_class = true })
+        let o_shell = step_aot_toggle_with_ops(mut reg, 0x2000u64, cfg)
+        assert o_shell.action == .InvalidWindow && !o_shell.applied
+        assert std.hot.with_box<MockAotState, u64>(box_id, |st| st.set_pos_calls) == 0u64
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.is_shell_class = false })
+
+        // 2. Unobservable style (`try_is_topmost == None`) refuses to pin!
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.style_known = false })
+        let o_style = step_aot_toggle_with_ops(mut reg, 0x2000u64, cfg)
+        assert o_style.action == .InvalidWindow && !o_style.applied
+        assert std.hot.with_box<MockAotState, u64>(box_id, |st| st.set_pos_calls) == 0u64
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.style_known = true })
+
+        // 3. Hung window refuses SetWindowPos!
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.is_hung = true })
+        let o_hung = step_aot_toggle_with_ops(mut reg, 0x2000u64, cfg)
+        assert !o_hung.applied && reg.is_empty()
+        assert std.hot.with_box<MockAotState, u64>(box_id, |st| st.set_pos_calls) == 0u64
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.is_hung = false })
+
+        // 4. SetWindowPos returns true but WS_EX_TOPMOST did NOT change -> MUST NOT ack_applied!
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.set_pos_updates_style = false })
+        let o_unverified = step_aot_toggle_with_ops(mut reg, 0x2000u64, cfg)
+        assert !o_unverified.applied && reg.is_empty()
+        assert std.hot.with_box<MockAotState, u64>(box_id, |st| st.set_pos_calls) == 1u64
+
+        // 5. Synchronous SetWindowPos + verified WS_EX_TOPMOST commits pin with real generation!
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.set_pos_updates_style = true })
+        let o_pin = step_aot_toggle_with_ops(mut reg, 0x2000u64, cfg)
+        assert o_pin.applied && reg.is_pinned(0x2000u64)
+        assert reg.verify_identity(0x2000u64, 500u32, 777u64)
+
+        // 6. Same-PID recycled HWND (generation changes 777 -> 888) -> shutdown evicts with ZERO SetWindowPos!
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.generation = 888u64 })
+        let before_shut = std.hot.with_box<MockAotState, u64>(box_id, |st| st.set_pos_calls)
+        assert shutdown_unpin_registry_with_ops(mut reg) == 0u64
+        assert reg.is_empty()
+        assert std.hot.with_box<MockAotState, u64>(box_id, |st| st.set_pos_calls) == before_shut
+
+        // 7. Pin again and verify clean synchronous shutdown unpin!
+        std.hot.with_box_mut<MockAotState, ()>(box_id, |mut st| { st.topmost = false })
+        let o_pin2 = step_aot_toggle_with_ops(mut reg, 0x2000u64, cfg)
+        assert o_pin2.applied && reg.is_pinned(0x2000u64)
+        assert shutdown_unpin_registry_with_ops(mut reg) == 1u64
+        assert reg.is_empty()
+        assert !std.hot.with_box<MockAotState, bool>(box_id, |st| st.topmost)
+    }
+}
+
+@derive(Copy)
+priv struct MockHookState {
+    tid: u32 = 100u32
+    fail_hook: u64 = 202u64
+    unhook_calls: u64 = 0u64
+    destroy_calls: u64 = 0u64
+}
+
+priv layer MockWinEventOps(box_id: u64): WinEventOps {
+    fn current_thread_id() -> u32 {
+        std.hot.with_box<MockHookState, u32>(box_id, |st| st.tid)
+    }
+    fn unhook_win_event(hook: u64) -> bool {
+        std.hot.with_box_mut<MockHookState, bool>(box_id, |mut st| {
+            st.unhook_calls += 1u64
+            hook != st.fail_hook
+        })
+    }
+    fn destroy_window(_hwnd: u64) -> bool {
+        std.hot.with_box_mut<MockHookState, bool>(box_id, |mut st| {
+            st.destroy_calls += 1u64
+            true
+        })
+    }
+}
+
+@derive(Copy)
+priv struct MockHotkeyState {
+    tid: u32 = 42u32
+    fail_unreg_id: i32 = HOTKEY_ID_LAUNCHER
+    reg_calls: u64 = 0u64
+    unreg_calls: u64 = 0u64
+}
+
+priv layer MockHotkeyOps(box_id: u64): HotkeyOps {
+    fn current_thread_id() -> u32 {
+        std.hot.with_box<MockHotkeyState, u32>(box_id, |st| st.tid)
+    }
+    fn register_hot_key(_hwnd: u64, _id: i32, _mods: u32, _vk: u32) -> bool {
+        std.hot.with_box_mut<MockHotkeyState, bool>(box_id, |mut st| {
+            st.reg_calls += 1u64
+            true
+        })
+    }
+    fn unregister_hot_key(_hwnd: u64, id: i32) -> bool {
+        std.hot.with_box_mut<MockHotkeyState, bool>(box_id, |mut st| {
+            st.unreg_calls += 1u64
+            id != st.fail_unreg_id
+        })
+    }
+    fn last_error() -> u32 { 0u32 }
+}
+
+test "mocked hooks and hotkeys: owner thread enforcement and failed teardown retention" {
+    // 1. WinEventListener wrong-thread refusal & failed UnhookWinEvent handle retention.
+    let h_box = std.hot.box_new<MockHookState>(MockHookState {})
+    defer std.hot.box_drop<MockHookState>(h_box)
+    let listener = WinEventListener {
+        hooks: [101u64, 202u64]
+        owner_thread_id: 100u32
+        drop_box_id: 0u64
+        drop_hwnd: 0xABCDu64
+        dropped_snapshot: std.sync.Atomic.new(0u64)
+    }
+    provide { WinEventOps = MockWinEventOps(h_box) } {
+        // Wrong thread refuses teardown completely.
+        std.hot.with_box_mut<MockHookState, ()>(h_box, |mut st| { st.tid = 999u32 })
+        assert uninstall_win_event_listener_with_ops(mut listener) == 0u64
+        assert listener.hook_count() == 2u64
+        assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.unhook_calls) == 0u64
+
+        // Owner thread unhooks 101 but retains failed 202 (does not destroy drop window yet!).
+        std.hot.with_box_mut<MockHookState, ()>(h_box, |mut st| { st.tid = 100u32 })
+        assert uninstall_win_event_listener_with_ops(mut listener) == 1u64
+        assert listener.is_active()
+        assert listener.hook_count() == 1u64
+        assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.destroy_calls) == 0u64
+
+        // Retry once 202 succeeds -> completes teardown cleanly.
+        std.hot.with_box_mut<MockHookState, ()>(h_box, |mut st| { st.fail_hook = 0u64 })
+        assert uninstall_win_event_listener_with_ops(mut listener) == 1u64
+        assert !listener.is_active()
+        assert std.hot.with_box<MockHookState, u64>(h_box, |st| st.destroy_calls) == 1u64
+    }
+
+    // 2. GlobalHotkeyRegistry wrong-thread refusal & failed UnregisterHotKey retention + refused re-register.
+    let k_box = std.hot.box_new<MockHotkeyState>(MockHotkeyState {})
+    defer std.hot.box_drop<MockHotkeyState>(k_box)
+    let reg = GlobalHotkeyRegistry { owner_hwnd: 0u64, owner_thread_id: 42u32, active_ids: [] }
+    let binding = bloodtoys.utilities.HotkeyConfig.for_preset(.SafeTest).launcher
+    provide { HotkeyOps = MockHotkeyOps(k_box) } {
+        assert hotkey_register_with_ops(mut reg, HOTKEY_ID_LAUNCHER, binding) == .Registered
+        assert reg.is_registered(HOTKEY_ID_LAUNCHER)
+
+        // Wrong thread refuses register, unregister, and unregister_all!
+        std.hot.with_box_mut<MockHotkeyState, ()>(k_box, |mut st| { st.tid = 99u32 })
+        assert hotkey_register_with_ops(mut reg, HOTKEY_ID_HUB, binding) == .Failed(ERROR_INVALID_THREAD_ID)
+        assert !hotkey_unregister_with_ops(mut reg, HOTKEY_ID_LAUNCHER)
+        assert hotkey_unregister_all_with_ops(mut reg) == 0u64
+        assert reg.is_registered(HOTKEY_ID_LAUNCHER)
+
+        // Owner thread: UnregisterHotKey fails -> ID is RETAINED and re-registering it is REFUSED!
+        std.hot.with_box_mut<MockHotkeyState, ()>(k_box, |mut st| { st.tid = 42u32 })
+        assert !hotkey_unregister_with_ops(mut reg, HOTKEY_ID_LAUNCHER)
+        assert reg.is_registered(HOTKEY_ID_LAUNCHER)
+        let regs_before = std.hot.with_box<MockHotkeyState, u64>(k_box, |st| st.reg_calls)
+        assert hotkey_register_with_ops(mut reg, HOTKEY_ID_LAUNCHER, binding) == .AlreadyRegistered
+        assert std.hot.with_box<MockHotkeyState, u64>(k_box, |st| st.reg_calls) == regs_before
+        assert hotkey_unregister_all_with_ops(mut reg) == 0u64
+        assert reg.is_registered(HOTKEY_ID_LAUNCHER)
+
+        // Once UnregisterHotKey succeeds, removal succeeds and re-registration works again!
+        std.hot.with_box_mut<MockHotkeyState, ()>(k_box, |mut st| { st.fail_unreg_id = 0i32 })
+        assert hotkey_unregister_all_with_ops(mut reg) == 1u64
+        assert reg.active_count() == 0u64
+        assert hotkey_register_with_ops(mut reg, HOTKEY_ID_LAUNCHER, binding) == .Registered
+        assert hotkey_unregister_all_with_ops(mut reg) == 1u64
+    }
+}
+
+@derive(Copy)
+priv struct MockGdiState {
+    unselect_ok: bool = false
+    dib_lines: i32 = 4i32
+    dib_calls: u64 = 0u64
+    seq: u64 = 0u64
+    delete_dc_seq: u64 = 0u64
+    delete_obj_seq: u64 = 0u64
+}
+
+priv layer MockGdiOps(box_id: u64): GdiCaptureOps {
+    fn get_dc(_hwnd: u64) -> u64 { 10u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) -> i32 { 1i32 }
+    fn create_compatible_dc(_hdc: u64) -> u64 { 20u64 }
+    fn delete_dc(_hdc: u64) -> i32 {
+        std.hot.with_box_mut<MockGdiState, i32>(box_id, |mut st| {
+            st.seq += 1u64
+            st.delete_dc_seq = st.seq
+            1i32
+        })
+    }
+    fn create_compatible_bitmap(_hdc: u64, _cx: i32, _cy: i32) -> u64 { 30u64 }
+    fn select_object(_hdc: u64, hobj: u64) -> u64 {
+        if hobj == 30u64 {
+            40u64
+        } else if std.hot.with_box<MockGdiState, bool>(box_id, |st| st.unselect_ok) {
+            30u64
+        } else {
+            0u64
+        }
+    }
+    fn delete_object(_hobj: u64) -> i32 {
+        std.hot.with_box_mut<MockGdiState, i32>(box_id, |mut st| {
+            st.seq += 1u64
+            st.delete_obj_seq = st.seq
+            1i32
+        })
+    }
+    fn bit_blt(
+        _hdc_dst: u64,
+        _x: i32,
+        _y: i32,
+        _cx: i32,
+        _cy: i32,
+        _hdc_src: u64,
+        _x1: i32,
+        _y1: i32,
+        _rop: u32,
+    ) -> i32 { 1i32 }
+    fn get_di_bits(
+        _hdc: u64,
+        _hbm: u64,
+        _start: u32,
+        _c_lines: u32,
+        mut _bits: [u8],
+        mut _bmi: BitmapInfo,
+        _usage: u32,
+    ) -> i32 {
+        std.hot.with_box_mut<MockGdiState, i32>(box_id, |mut st| {
+            st.dib_calls += 1u64
+            st.dib_lines
+        })
+    }
+}
+
+test "mocked GDI capture: unselect failure deletes mem_dc before hbmp and partial GetDIBits returns None" {
+    // 1. SelectObject(mem_dc, old) fails -> DeleteDC MUST run BEFORE DeleteObject, GetDIBits NOT called!
+    let b_fail = std.hot.box_new<MockGdiState>(MockGdiState { unselect_ok: false, dib_lines: 4i32 })
+    defer std.hot.box_drop<MockGdiState>(b_fail)
+    provide { GdiCaptureOps = MockGdiOps(b_fail) } {
+        assert capture_screen_patch_with_ops(0, 0, 4, 4).is_none()
+    }
+    let (dc_calls, dc_seq, obj_seq) = std.hot.with_box<MockGdiState, (u64, u64, u64)>(b_fail, |st| {
+        (st.dib_calls, st.delete_dc_seq, st.delete_obj_seq)
+    })
+    assert dc_calls == 0u64
+    assert dc_seq == 1u64
+    assert obj_seq == 2u64
+
+    // 2. Partial GetDIBits (`lines == 3 != height == 4`) MUST return None!
+    let b_partial = std.hot.box_new<MockGdiState>(MockGdiState { unselect_ok: true, dib_lines: 3i32 })
+    defer std.hot.box_drop<MockGdiState>(b_partial)
+    provide { GdiCaptureOps = MockGdiOps(b_partial) } {
+        assert capture_screen_patch_with_ops(0, 0, 4, 4).is_none()
+    }
+    assert std.hot.with_box<MockGdiState, u64>(b_partial, |st| st.dib_calls) == 1u64
 }

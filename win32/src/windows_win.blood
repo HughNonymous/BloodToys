@@ -10,11 +10,24 @@ pub struct MonitorWorkArea {
     pub is_primary: bool
 }
 
-/// HWND paired with its owning Win32 process ID to guard against HWND reuse/recycling.
+/// HWND paired with its owning Win32 process ID and observed lifetime generation token
+/// to guard against Windows HWND and PID recycling.
 @derive(Copy, Eq, Show)
 pub struct WindowIdentity {
     pub hwnd: u64
     pub pid: u32 = 0u32
+    pub generation: u64 = 0u64
+}
+
+/// Classification of a live `HWND` against an expected process ID.
+/// `Unknown` (e.g. `expected_pid == 0` or `GetWindowThreadProcessId` failing on a still-valid
+/// window due to UIPI / access denial) MUST NEVER be treated as confirmed `Destroyed`.
+@derive(Copy, Eq, Show)
+pub enum WindowIdentityState {
+    Matches
+    Destroyed
+    Recycled
+    Unknown
 }
 
 /// Snapshot of a visible top-level desktop window.
@@ -54,9 +67,117 @@ pub enum DesktopEvent {
     Hotkey { id: i32, modifiers: u32, vk: u32 }
 }
 
-/// Non-blocking out-of-context `SetWinEventHook` listener owning hook handles for deterministic teardown.
+/// Non-blocking out-of-context `SetWinEventHook` listener owning hook handles and an atomic
+/// dropped-event counter bound to the installing Win32 thread for deterministic teardown.
 pub struct WinEventListener {
     priv hooks: Vec<u64> = []
+    priv owner_thread_id: u32 = 0u32
+    priv drop_box_id: u64 = 0u64
+    priv drop_hwnd: u64 = 0u64
+    priv dropped_snapshot: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+}
+
+/// Internal service isolating hook teardown & thread-ID checks for deterministic unit testing.
+priv service WinEventOps {
+    fn current_thread_id() -> u32
+    fn unhook_win_event(hook: u64) -> bool
+    fn destroy_window(hwnd: u64) -> bool
+}
+
+priv layer LiveWinEventOps: WinEventOps needs { Win32Sys } {
+    fn current_thread_id() -> u32 {
+        if std.os.target() is .Windows { Win32Sys.get_current_thread_id() } else { 0u32 }
+    }
+    fn unhook_win_event(hook: u64) -> bool {
+        std.os.target() is .Windows && Win32Sys.unhook_win_event(hook) != 0
+    }
+    fn destroy_window(hwnd: u64) -> bool {
+        std.os.target() is .Windows && Win32Sys.destroy_window(hwnd) != 0
+    }
+}
+
+/// Builds the per-process, per-thread message-only window title holding the dropped-event `Atomic<u64>` box ID.
+priv fn drop_counter_window_title(pid: u32, tid: u32) -> str {
+    "bt_we_drop_${pid}_${tid}"
+}
+
+/// Creates a message-only `STATIC` window on the current thread storing `drop_box_id` in `GWLP_USERDATA`.
+/// Creating an `HWND_MESSAGE` window also ensures this thread's Win32 message queue is initialized.
+priv fn create_drop_counter_window(tid: u32, drop_box_id: u64) -> u64 needs { Win32Sys } {
+    if !(std.os.target() is .Windows) || tid == 0u32 || drop_box_id == 0u64 {
+        return 0u64
+    }
+    let pid = Win32Sys.get_current_process_id()
+    let cls_w = to_wide_nul("STATIC")
+    defer keep_buf(cls_w)
+    let title_w = to_wide_nul(drop_counter_window_title(pid, tid))
+    defer keep_buf(title_w)
+    let hwnd = Win32Sys.create_window_ex_w(
+        0u32,
+        cls_w.view_of(),
+        .Some(title_w.view_of()),
+        0u32,
+        0i32,
+        0i32,
+        0i32,
+        0i32,
+        HWND_MESSAGE,
+        0u64,
+        0u64,
+        0u64,
+    )
+    if hwnd != 0u64 {
+        let _ = Win32Sys.set_window_long_ptr_w(hwnd, GWLP_USERDATA, drop_box_id.to_i64())
+    }
+    hwnd
+}
+
+/// Looks up the active `Atomic<u64>` dropped-event box ID attached to `tid` on this process.
+priv fn find_drop_counter_box_for_thread(tid: u32) -> u64 needs { Win32Sys } {
+    if !(std.os.target() is .Windows) || tid == 0u32 {
+        return 0u64
+    }
+    let pid = Win32Sys.get_current_process_id()
+    let cls_w = to_wide_nul("STATIC")
+    defer keep_buf(cls_w)
+    let title_w = to_wide_nul(drop_counter_window_title(pid, tid))
+    defer keep_buf(title_w)
+    let hwnd = Win32Sys.find_window_ex_w(
+        HWND_MESSAGE,
+        0u64,
+        .Some(cls_w.view_of()),
+        .Some(title_w.view_of()),
+    )
+    if hwnd == 0u64 {
+        return 0u64
+    }
+    Win32Sys.get_window_long_ptr_w(hwnd, GWLP_USERDATA).to_u64()
+}
+
+/// Atomically increments the dropped `PostThreadMessageW` counter for `tid` if a listener is active.
+priv fn record_dropped_win_event(tid: u32) needs { Win32Sys } {
+    let box_id = find_drop_counter_box_for_thread(tid)
+    if box_id != 0u64 {
+        let _ = std.hot.try_with_box<std.sync.Atomic<u64>, u64>(box_id, |a| {
+            a.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        })
+    }
+}
+
+/// Returns the number of WinEvent callbacks dropped because `PostThreadMessageW` failed on the
+/// calling thread's active `WinEventListener`.
+pub fn dropped_event_count() -> u64 needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return 0u64
+    }
+    let tid = Win32Sys.get_current_thread_id()
+    let box_id = find_drop_counter_box_for_thread(tid)
+    if box_id == 0u64 {
+        return 0u64
+    }
+    std.hot.try_with_box<std.sync.Atomic<u64>, u64>(box_id, |a| {
+        a.load(std.sync.Ordering.Acquire)
+    }) ?? 0u64
 }
 
 /// Decodes a raw Win32 `EVENT_*` identifier into `DesktopEventKind`.
@@ -75,20 +196,41 @@ pub fn decode_win_event_kind(raw_event: u32) -> DesktopEventKind {
     }
 }
 
+/// Posts a filtered window-level WinEvent (`WM_APP_WINEVENT` = `WM_APP + 0x41`) to `target_tid`,
+/// recording any dropped `PostThreadMessageW` failure in the calling thread's `Atomic<u64>` counter.
+priv fn dispatch_win_event_to_thread(
+    target_tid: u32,
+    event: u32,
+    hwnd: u64,
+    id_object: i32,
+    id_child: i32,
+) -> bool needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        if id_object == OBJID_WINDOW && id_child == CHILDID_SELF && hwnd != 0u64 {
+            if target_tid == 0u32 {
+                record_dropped_win_event(Win32Sys.get_current_thread_id())
+                return false
+            }
+            if Win32Sys.post_thread_message_w(
+                target_tid,
+                WM_APP_WINEVENT,
+                event.to_u64(),
+                hwnd.to_i64(),
+            ) == 0 {
+                record_dropped_win_event(Win32Sys.get_current_thread_id())
+                return false
+            }
+            return true
+        }
+    }
+    false
+}
+
 /// Plain Blood dispatch body shared by `@c_fn("bt_win_event_proc")` and unit tests.
 pub fn dispatch_win_event(event: u32, hwnd: u64, id_object: i32, id_child: i32) needs { Win32Sys } {
     if std.os.target() is .Windows {
-        if id_object == OBJID_WINDOW && id_child == CHILDID_SELF && hwnd != 0u64 {
-            let tid = Win32Sys.get_current_thread_id()
-            if tid != 0u32 {
-                let _ = Win32Sys.post_thread_message_w(
-                    tid,
-                    WM_APP_WINEVENT,
-                    event.to_u64(),
-                    hwnd.to_i64(),
-                )
-            }
-        }
+        let tid = Win32Sys.get_current_thread_id()
+        let _ = dispatch_win_event_to_thread(tid, event, hwnd, id_object, id_child)
     }
 }
 
@@ -107,11 +249,16 @@ pub fn bt_win_event_proc(
     dispatch_win_event(event, hwnd, id_object, id_child)
 }
 
-/// Installs non-blocking `WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS` listeners on the current thread.
+/// Installs non-blocking `WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS` listeners on the current
+/// thread, binding `owner_thread_id` and an `Atomic<u64>` dropped-event counter.
 /// Never installs `WH_KEYBOARD_LL` or `WH_MOUSE_LL`.
 pub fn WinEventListener.install() -> WinEventListener needs { Win32Sys } {
     let hooks: Vec<u64> = []
+    let owner_thread_id: u32 = 0u32
+    let drop_box_id: u64 = 0u64
+    let drop_hwnd: u64 = 0u64
     if std.os.target() is .Windows {
+        owner_thread_id = Win32Sys.get_current_thread_id()
         let cb = Win32Sys.win_event_proc_sym()
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
         let h_sys = Win32Sys.set_win_event_hook(
@@ -138,8 +285,22 @@ pub fn WinEventListener.install() -> WinEventListener needs { Win32Sys } {
         if h_obj != 0u64 {
             hooks.push(h_obj)
         }
+        if !hooks.is_empty() {
+            drop_box_id = std.hot.box_new_shared<std.sync.Atomic<u64>>(std.sync.Atomic.new(0u64))
+            drop_hwnd = create_drop_counter_window(owner_thread_id, drop_box_id)
+            if drop_hwnd == 0u64 {
+                let _ = std.hot.try_box_drop<std.sync.Atomic<u64>>(drop_box_id)
+                drop_box_id = 0u64
+            }
+        }
     }
-    WinEventListener { hooks: move hooks }
+    WinEventListener {
+        hooks: move hooks
+        owner_thread_id
+        drop_box_id
+        drop_hwnd
+        dropped_snapshot: std.sync.Atomic.new(0u64)
+    }
 }
 
 /// Returns `true` if at least one WinEvent hook handle is currently installed.
@@ -152,9 +313,27 @@ pub fn WinEventListener.hook_count(listener: WinEventListener) -> u64 {
     listener.hooks.len()
 }
 
-/// Non-blockingly pumps up to `max_events` queued WinEvent / Hotkey messages from the current thread.
+/// Returns the Win32 thread ID that installed `listener` (`0` on non-Windows).
+pub fn WinEventListener.owner_thread_id(listener: WinEventListener) -> u32 {
+    listener.owner_thread_id
+}
+
+/// Returns the number of dropped `PostThreadMessageW` callbacks observed by `listener`.
+pub fn WinEventListener.dropped_event_count(listener: WinEventListener) -> u64 {
+    if listener.drop_box_id != 0u64 {
+        std.hot.try_with_box<std.sync.Atomic<u64>, u64>(listener.drop_box_id, |a| {
+            a.load(std.sync.Ordering.Acquire)
+        }) ?? listener.dropped_snapshot.load(std.sync.Ordering.Acquire)
+    } else {
+        listener.dropped_snapshot.load(std.sync.Ordering.Acquire)
+    }
+}
+
+/// Non-blockingly drains up to `max_events` queued `WM_APP_WINEVENT` (`WM_APP + 0x41`) thread
+/// messages using `PeekMessageW(..., (HWND)-1, WM_APP_WINEVENT, WM_APP_WINEVENT, PM_REMOVE)`.
+/// Never dequeues `WM_QUIT`, Blood UI's `WM_APP + 1`, or any window message.
 pub fn WinEventListener.poll_events(
-    _listener: WinEventListener,
+    listener: WinEventListener,
     max_events: u64,
 ) -> Vec<DesktopEvent> needs { Win32Sys } {
     let out: Vec<DesktopEvent> = []
@@ -162,44 +341,86 @@ pub fn WinEventListener.poll_events(
         return out
     }
     if std.os.target() is .Windows {
+        if listener.owner_thread_id != 0u32
+            && Win32Sys.get_current_thread_id() != listener.owner_thread_id
+        {
+            return out
+        }
         let pumped: u64 = 0u64
         let msg = WinMsg {}
-        while pumped < max_events && Win32Sys.peek_message_w(mut msg, 0u64, 0u32, 0u32, PM_REMOVE) != 0 {
+        while pumped < max_events
+            && Win32Sys.peek_message_w(
+                mut msg,
+                HWND_THREAD_MESSAGES,
+                WM_APP_WINEVENT,
+                WM_APP_WINEVENT,
+                PM_REMOVE,
+            ) != 0
+        {
             pumped += 1u64
-            if msg.message == WM_APP_WINEVENT {
-                let ev_code = (msg.w_param & 0xFFFF_FFFFu64).to_u32()
-                let hwnd = msg.l_param.to_u64()
-                out.push(DesktopEvent.WinEvent {
-                    kind: decode_win_event_kind(ev_code)
-                    hwnd
-                })
-            } else if msg.message == WM_HOTKEY {
-                let raw_lp = msg.l_param.to_u64()
-                let mods = (raw_lp & 0xFFFFu64).to_u32()
-                let vk = ((raw_lp >> 16u64) & 0xFFFFu64).to_u32()
-                let id = (msg.w_param & 0xFFFF_FFFFu64).to_i32()
-                out.push(DesktopEvent.Hotkey { id, modifiers: mods, vk })
-            } else {
-                let _ = Win32Sys.translate_message(msg)
-                let _ = Win32Sys.dispatch_message_w(msg)
-            }
+            let ev_code = (msg.w_param & 0xFFFF_FFFFu64).to_u32()
+            let hwnd = msg.l_param.to_u64()
+            out.push(DesktopEvent.WinEvent {
+                kind: decode_win_event_kind(ev_code)
+                hwnd
+            })
         }
     }
     out
 }
 
-/// Unhooks every active WinEvent hook held by `listener` (idempotent). Returns hooks unhooked.
-pub fn WinEventListener.uninstall(mut listener: WinEventListener) -> u64 needs { Win32Sys } {
+/// Internal thread-checked teardown retaining any hook whose `UnhookWinEvent` fails.
+priv fn uninstall_win_event_listener_with_ops(
+    mut listener: WinEventListener,
+) -> u64 needs { WinEventOps } {
+    if listener.hooks.is_empty() {
+        return 0u64
+    }
+    if listener.owner_thread_id != 0u32
+        && WinEventOps.current_thread_id() != listener.owner_thread_id
+    {
+        return 0u64
+    }
     let removed: u64 = 0u64
-    if std.os.target() is .Windows {
-        for hook in listener.hooks {
-            if hook != 0u64 && Win32Sys.unhook_win_event(hook) != 0 {
-                removed += 1u64
-            }
+    let retained: Vec<u64> = []
+    for hook in listener.hooks {
+        if hook == 0u64 {
+            continue
+        }
+        if WinEventOps.unhook_win_event(hook) {
+            removed += 1u64
+        } else {
+            retained.push(hook)
         }
     }
-    listener.hooks.clear()
+    listener.hooks = move retained
+    if listener.hooks.is_empty() {
+        let final_drops = listener.dropped_event_count()
+        listener.dropped_snapshot.store(final_drops, std.sync.Ordering.Release)
+        if listener.drop_hwnd != 0u64 {
+            let _ = WinEventOps.destroy_window(listener.drop_hwnd)
+            listener.drop_hwnd = 0u64
+        }
+        if listener.drop_box_id != 0u64 {
+            let _ = std.hot.try_box_drop<std.sync.Atomic<u64>>(listener.drop_box_id)
+            listener.drop_box_id = 0u64
+        }
+    }
     removed
+}
+
+/// Unhooks every active WinEvent hook held by `listener` on `owner_thread_id`.
+/// Refuses cross-thread teardown and retains any hook handle whose `UnhookWinEvent` fails
+/// so a subsequent retry can complete cleanup. Returns the count of hooks unhooked.
+pub fn WinEventListener.uninstall(mut listener: WinEventListener) -> u64 needs { Win32Sys } {
+    if std.os.target() is .Windows {
+        provide { WinEventOps = LiveWinEventOps } {
+            uninstall_win_event_listener_with_ops(mut listener)
+        }
+    } else {
+        listener.hooks.clear()
+        0u64
+    }
 }
 
 /// Enumerates all attached display monitors in physical pixels (primary monitor ordered first).
@@ -337,19 +558,115 @@ pub fn is_window_valid(hwnd: u64) -> bool needs { Win32Sys } {
     }
 }
 
-/// Revalidates that `hwnd` is still a live window and, when `expected_pid != 0`, still belongs to
-/// `expected_pid` (protecting against Windows HWND reuse/recycling before mutating OS state).
+/// Classifies `hwnd` against `expected_pid`, distinguishing confirmed `Destroyed` / `Recycled`
+/// windows from `Unknown` (`expected_pid == 0`, non-Windows, or `GetWindowThreadProcessId`
+/// returning `0` while `IsWindow(hwnd)` is still true).
+pub fn classify_window_identity(hwnd: u64, expected_pid: u32) -> WindowIdentityState needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .Unknown
+    }
+    if hwnd == 0u64 {
+        return .Destroyed
+    }
+    if Win32Sys.is_window(hwnd) == 0 {
+        return .Destroyed
+    }
+    if expected_pid == 0u32 {
+        return .Unknown
+    }
+    Win32Sys.set_last_error(0u32)
+    let pid: u32 = 0u32
+    let tid = Win32Sys.get_window_thread_process_id(hwnd, mut pid)
+    if tid == 0u32 || pid == 0u32 {
+        if Win32Sys.is_window(hwnd) == 0 {
+            return .Destroyed
+        }
+        return .Unknown
+    }
+    if pid == expected_pid {
+        .Matches
+    } else {
+        .Recycled
+    }
+}
+
+/// Revalidates that `hwnd` is still a live window and strictly belongs to non-zero `expected_pid`
+/// (rejecting `expected_pid == 0` so no wildcard bypass is possible).
 pub fn is_same_window_identity(hwnd: u64, expected_pid: u32) -> bool needs { Win32Sys } {
-    if !is_window_valid(hwnd) {
+    classify_window_identity(hwnd, expected_pid) is .Matches
+}
+
+/// Returns `true` if Windows considers `hwnd` hung/unresponsive (`IsHungAppWindow(hwnd) != 0`).
+pub fn is_hung_app_window(hwnd: u64) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
         return false
     }
-    if expected_pid != 0u32 {
-        let live_pid = get_window_pid(hwnd)
-        if live_pid == 0u32 || live_pid != expected_pid {
-            return false
-        }
+    Win32Sys.is_hung_app_window(hwnd) != 0
+}
+
+/// Computes an FNV-1a 64-bit hash of `s`.
+@overflow(wrap)
+priv fn fnv1a_hash_str(s: str) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 0x0000_0100_0000_01B3u64
     }
-    true
+    h
+}
+
+/// Mixes process creation time (100ns FILETIME ticks) with the window class name hash into a
+/// non-zero 64-bit lifetime generation token so recycled PIDs and same-PID recycled HWNDs never collide.
+@overflow(wrap)
+pub fn compute_window_generation(creation_time_100ns: u64, class_name: str) -> u64 {
+    let cls_hash = fnv1a_hash_str(class_name)
+    let rot_cls = (cls_hash << 13u64) | (cls_hash >> 51u64)
+    let mixed = creation_time_100ns ^ rot_cls
+    let z = (mixed ^ (mixed >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2 = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    let out = z2 ^ (z2 >> 31u64)
+    if out == 0u64 { 1u64 } else { out }
+}
+
+/// Queries the process creation timestamp (100ns ticks since 1601-01-01) for `pid` via
+/// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessTimes`.
+pub fn try_get_process_creation_time(pid: u32) -> Option<u64> needs { Win32Sys } {
+    if pid == 0u32 || !(std.os.target() is .Windows) {
+        return .None
+    }
+    let hproc = Win32Sys.open_process(PROCESS_QUERY_LIMITED_INFORMATION, 0i32, pid)
+    if hproc == 0u64 {
+        return .None
+    }
+    defer { let _ = Win32Sys.close_handle(hproc) }
+
+    let creation = WinFileTime {}
+    let exit_time = WinFileTime {}
+    let kernel_time = WinFileTime {}
+    let user_time = WinFileTime {}
+    if Win32Sys.get_process_times(
+        hproc,
+        mut creation,
+        mut exit_time,
+        mut kernel_time,
+        mut user_time,
+    ) == 0 {
+        return .None
+    }
+    .Some(creation.as_u64())
+}
+
+/// Observes the live lifetime `generation: u64` for `(hwnd, expected_pid)` from `GetProcessTimes`
+/// mixed with the window class name hash. Returns `.None` if identity or observation fails.
+pub fn try_observe_window_generation(hwnd: u64, expected_pid: u32) -> Option<u64> needs { Win32Sys } {
+    if !(classify_window_identity(hwnd, expected_pid) is .Matches) {
+        return .None
+    }
+    let cls = get_window_class(hwnd)
+    if cls.is_empty() {
+        return .None
+    }
+    let creation = try_get_process_creation_time(expected_pid)?
+    .Some(compute_window_generation(creation, cls))
 }
 
 /// Reads the executable basename (e.g. `notepad.exe`) owning `hwnd`, or `""` if inaccessible.
@@ -399,17 +716,29 @@ pub fn is_window_cloaked(hwnd: u64) -> bool needs { Win32Sys } {
     }
 }
 
+/// Observes `WS_EX_TOPMOST` via `SetLastError(0)` + `GetWindowLongW(hwnd, GWL_EXSTYLE)`.
+/// Returns `.None` if `hwnd` is invalid or `GetWindowLongW` failed (`raw == 0 && GetLastError() != 0`).
+pub fn try_is_window_topmost(hwnd: u64) -> Option<bool> needs { Win32Sys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return .None
+    }
+    if !is_window_valid(hwnd) {
+        return .None
+    }
+    Win32Sys.set_last_error(0u32)
+    let raw = Win32Sys.get_window_long_w(hwnd, GWL_EXSTYLE)
+    if raw == 0i32 {
+        let err = Win32Sys.get_last_error()
+        if err != 0u32 || !is_window_valid(hwnd) {
+            return .None
+        }
+    }
+    .Some((raw.to_u32() & WS_EX_TOPMOST) != 0u32)
+}
+
 /// Returns `true` if `hwnd` currently carries the `WS_EX_TOPMOST` extended style bit.
 pub fn is_window_topmost(hwnd: u64) -> bool needs { Win32Sys } {
-    if hwnd == 0u64 {
-        return false
-    }
-    if std.os.target() is .Windows {
-        let ex_style = Win32Sys.get_window_long_w(hwnd, GWL_EXSTYLE).to_u32()
-        (ex_style & WS_EX_TOPMOST) != 0u32
-    } else {
-        false
-    }
+    try_is_window_topmost(hwnd) ?? false
 }
 
 /// Reads the outer `GetWindowRect` bounds of `hwnd` in physical pixels.
@@ -444,12 +773,17 @@ pub fn get_window_extended_bounds(hwnd: u64) -> Option<bloodtoys.zones.Rect> nee
     }
 }
 
-/// Returns `true` if `class_name` identifies Windows shell chrome excluded from normal window lists.
-priv fn is_shell_chrome_class(class_name: str) -> bool {
+/// Returns `true` if `class_name` identifies a protected Windows shell window that AlwaysOnTop must never pin.
+pub fn is_aot_protected_shell_class(class_name: str) -> bool {
     std.text.eq_ignore_ascii_case(class_name, "Shell_TrayWnd")
         || std.text.eq_ignore_ascii_case(class_name, "Shell_SecondaryTrayWnd")
         || std.text.eq_ignore_ascii_case(class_name, "Progman")
         || std.text.eq_ignore_ascii_case(class_name, "WorkerW")
+}
+
+/// Returns `true` if `class_name` identifies Windows shell chrome excluded from normal window lists.
+priv fn is_shell_chrome_class(class_name: str) -> bool {
+    is_aot_protected_shell_class(class_name)
         || std.text.eq_ignore_ascii_case(class_name, "Windows.UI.Core.CoreWindow")
 }
 
@@ -549,7 +883,8 @@ pub fn window_summaries_to_launcher_entries(
 }
 
 /// Snaps `hwnd` into `target_zone` with DWM invisible drop-shadow compensation.
-/// Restores maximized or minimized windows first so `SetWindowPos` applies exact bounds.
+/// Restores maximized or minimized windows asynchronously (`ShowWindowAsync`) first so
+/// `SetWindowPos` applies exact bounds without blocking on a hung target window.
 pub fn snap_window_to_zone(hwnd: u64, target_zone: bloodtoys.zones.Rect) -> bool needs { Win32Sys } {
     if hwnd == 0u64 || target_zone.is_empty() {
         return false
@@ -559,7 +894,7 @@ pub fn snap_window_to_zone(hwnd: u64, target_zone: bloodtoys.zones.Rect) -> bool
             return false
         }
         if Win32Sys.is_zoomed(hwnd) != 0 || Win32Sys.is_iconic(hwnd) != 0 {
-            let _ = Win32Sys.show_window(hwnd, SW_RESTORE)
+            let _ = Win32Sys.show_window_async(hwnd, SW_RESTORE)
         }
         let insets = match (get_window_rect(hwnd), get_window_extended_bounds(hwnd)) {
             (.Some(wr), .Some(ext)) => bloodtoys.zones.dwm_shadow_insets(wr, ext)
@@ -581,7 +916,7 @@ pub fn snap_window_to_zone(hwnd: u64, target_zone: bloodtoys.zones.Rect) -> bool
     }
 }
 
-/// Restores `hwnd` if minimized and brings it to the foreground.
+/// Restores `hwnd` asynchronously (`ShowWindowAsync`) if minimized and brings it to the foreground.
 pub fn focus_window(hwnd: u64) -> bool needs { Win32Sys } {
     if hwnd == 0u64 {
         return false
@@ -591,7 +926,7 @@ pub fn focus_window(hwnd: u64) -> bool needs { Win32Sys } {
             return false
         }
         if Win32Sys.is_iconic(hwnd) != 0 {
-            let _ = Win32Sys.show_window(hwnd, SW_RESTORE)
+            let _ = Win32Sys.show_window_async(hwnd, SW_RESTORE)
         }
         let _ = Win32Sys.bring_window_to_top(hwnd)
         Win32Sys.set_foreground_window(hwnd) != 0
@@ -618,131 +953,221 @@ pub struct AotToggleOutcome {
     pub applied: bool
 }
 
-/// Internal identity-verified AlwaysOnTop executor supporting optional border frame painting.
-priv fn apply_aot_action_inner(
-    action: bloodtoys.utilities.AotAction,
-    expected_pid: u32,
-    frame_enabled: bool,
-    accent_rgba: u32,
-) -> bool needs { Win32Sys } {
-    if std.os.target() is .Windows {
-        let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-        match action {
-            .Pin { hwnd } => {
-                if !is_same_window_identity(hwnd, expected_pid) {
-                    return false
-                }
-                let ok = Win32Sys.set_window_pos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0i32,
-                    0i32,
-                    0i32,
-                    0i32,
-                    swp_flags,
-                ) != 0
-                if ok && frame_enabled {
-                    let color_attr = WinU32Attr { value: rgba_to_colorref(accent_rgba) }
-                    let _ = Win32Sys.dwm_set_window_u32(hwnd, DWMWA_BORDER_COLOR, color_attr, 4u32)
-                }
-                ok
-            }
-            .Unpin { hwnd, restore_notopmost } => {
-                if !is_same_window_identity(hwnd, expected_pid) {
-                    return false
-                }
-                let default_attr = WinU32Attr { value: DWMWA_COLOR_DEFAULT }
-                let _ = Win32Sys.dwm_set_window_u32(hwnd, DWMWA_BORDER_COLOR, default_attr, 4u32)
-                if restore_notopmost {
-                    Win32Sys.set_window_pos(
-                        hwnd,
-                        HWND_NOTOPMOST,
-                        0i32,
-                        0i32,
-                        0i32,
-                        0i32,
-                        swp_flags,
-                    ) != 0
-                } else {
-                    true
-                }
-            }
-            .SuppressedGameMode | .ExcludedApp | .InvalidWindow => false
+/// Internal mockable Win32 boundary for AlwaysOnTop so recycling, hung-window checks, shell-window
+/// rejection, synchronous `SetWindowPos`, and post-call `WS_EX_TOPMOST` verification can be tested
+/// deterministically without mutating live desktop windows.
+priv service AotWinOps {
+    fn is_window(hwnd: u64) -> bool
+    fn get_shell_window() -> u64
+    fn get_window_pid(hwnd: u64) -> u32
+    fn classify_identity(hwnd: u64, expected_pid: u32) -> WindowIdentityState
+    fn get_window_class(hwnd: u64) -> str
+    fn get_window_process_name(hwnd: u64) -> str
+    fn try_observe_generation(hwnd: u64, expected_pid: u32) -> Option<u64>
+    fn try_is_topmost(hwnd: u64) -> Option<bool>
+    fn is_hung(hwnd: u64) -> bool
+    fn is_fullscreen_game() -> bool
+    fn set_topmost_sync(hwnd: u64, topmost: bool) -> bool
+}
+
+priv layer LiveAotWinOps: AotWinOps needs { Win32Sys } {
+    fn is_window(hwnd: u64) -> bool { is_window_valid(hwnd) }
+    fn get_shell_window() -> u64 {
+        if std.os.target() is .Windows { Win32Sys.get_shell_window() } else { 0u64 }
+    }
+    fn get_window_pid(hwnd: u64) -> u32 { get_window_pid(hwnd) }
+    fn classify_identity(hwnd: u64, expected_pid: u32) -> WindowIdentityState {
+        classify_window_identity(hwnd, expected_pid)
+    }
+    fn get_window_class(hwnd: u64) -> str { get_window_class(hwnd) }
+    fn get_window_process_name(hwnd: u64) -> str { get_window_process_name(hwnd) }
+    fn try_observe_generation(hwnd: u64, expected_pid: u32) -> Option<u64> {
+        try_observe_window_generation(hwnd, expected_pid)
+    }
+    fn try_is_topmost(hwnd: u64) -> Option<bool> { try_is_window_topmost(hwnd) }
+    fn is_hung(hwnd: u64) -> bool { is_hung_app_window(hwnd) }
+    fn is_fullscreen_game() -> bool { is_fullscreen_game_active() }
+    fn set_topmost_sync(hwnd: u64, topmost: bool) -> bool {
+        if !(std.os.target() is .Windows) {
+            return false
         }
-    } else {
-        false
+        // Strictly synchronous SetWindowPos (NO SWP_ASYNCWINDOWPOS) and NO DWMWA_BORDER_COLOR
+        // mutation on foreign windows (BloodToys renders its own OverlayHud accent frame).
+        let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }
+        Win32Sys.set_window_pos(hwnd, insert_after, 0i32, 0i32, 0i32, 0i32, swp_flags) != 0
     }
 }
 
-/// Applies an `AotAction` (`Pin` / `Unpin`) after verifying `(hwnd, expected_pid)` to prevent
-/// mutating a recycled HWND belonging to a different process.
+/// Checks whether `(hwnd, expected_pid, expected_generation)` still matches the live window and
+/// is safe to mutate. Rejects `expected_pid == 0`, shell chrome windows (when `for_pin`), and hung windows.
+priv fn verify_aot_target_live(
+    hwnd: u64,
+    expected_pid: u32,
+    expected_generation: u64,
+    for_pin: bool,
+) -> bool needs { AotWinOps } {
+    if hwnd == 0u64 || expected_pid == 0u32 {
+        return false
+    }
+    if !(AotWinOps.classify_identity(hwnd, expected_pid) is .Matches) {
+        return false
+    }
+    if for_pin {
+        if hwnd == AotWinOps.get_shell_window() {
+            return false
+        }
+        let cls = AotWinOps.get_window_class(hwnd)
+        if cls.is_empty() || is_aot_protected_shell_class(cls) {
+            return false
+        }
+    }
+    if expected_generation != 0u64 {
+        match AotWinOps.try_observe_generation(hwnd, expected_pid) {
+            .Some(live_gen) => {
+                if live_gen != expected_generation {
+                    return false
+                }
+            }
+            .None => return false
+        }
+    }
+    !AotWinOps.is_hung(hwnd)
+}
+
+/// Returns `true` ONLY when `(hwnd, expected_pid, expected_generation)` is confirmed destroyed or
+/// recycled (never on transient `Unknown` errors).
+priv fn is_aot_target_confirmed_gone(
+    hwnd: u64,
+    expected_pid: u32,
+    expected_generation: u64,
+) -> bool needs { AotWinOps } {
+    match AotWinOps.classify_identity(hwnd, expected_pid) {
+        .Destroyed | .Recycled => true
+        .Unknown => false
+        .Matches => {
+            if expected_generation != 0u64 {
+                match AotWinOps.try_observe_generation(hwnd, expected_pid) {
+                    .Some(live_gen) => live_gen != expected_generation
+                    .None => false
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Executes an `AotAction` through `AotWinOps` with strict non-zero PID + lifetime generation
+/// verification, hung-window guard, synchronous `SetWindowPos`, and post-call `WS_EX_TOPMOST`
+/// confirmation. Never writes `DWMWA_BORDER_COLOR` on foreign windows.
+priv fn apply_aot_action_with_ops(
+    action: bloodtoys.utilities.AotAction,
+    expected_pid: u32,
+    expected_generation: u64,
+) -> bool needs { AotWinOps } {
+    if expected_pid == 0u32 {
+        return false
+    }
+    match action {
+        .Pin { hwnd } => {
+            if !verify_aot_target_live(hwnd, expected_pid, expected_generation, true) {
+                return false
+            }
+            if !AotWinOps.set_topmost_sync(hwnd, true) {
+                return false
+            }
+            AotWinOps.try_is_topmost(hwnd) == .Some(true)
+        }
+        .Unpin { hwnd, restore_notopmost } => {
+            if !verify_aot_target_live(hwnd, expected_pid, expected_generation, false) {
+                return false
+            }
+            if !restore_notopmost {
+                return true
+            }
+            if !AotWinOps.set_topmost_sync(hwnd, false) {
+                return false
+            }
+            AotWinOps.try_is_topmost(hwnd) == .Some(false)
+        }
+        .SuppressedGameMode | .ExcludedApp | .InvalidWindow => false
+    }
+}
+
+/// Applies an `AotAction` (`Pin` / `Unpin`) after strictly verifying non-zero `expected_pid`,
+/// optional lifetime `expected_generation`, non-shell/non-hung state, synchronous `SetWindowPos`,
+/// and post-call `WS_EX_TOPMOST` verification. Never modifies foreign `DWMWA_BORDER_COLOR`.
 pub fn apply_aot_action_checked(
     action: bloodtoys.utilities.AotAction,
     expected_pid: u32,
-    accent_rgba: u32,
+    expected_generation: u64,
 ) -> bool needs { Win32Sys } {
-    apply_aot_action_inner(action, expected_pid, true, accent_rgba)
+    if !(std.os.target() is .Windows) || expected_pid == 0u32 {
+        return false
+    }
+    provide { AotWinOps = LiveAotWinOps } {
+        apply_aot_action_with_ops(action, expected_pid, expected_generation)
+    }
 }
 
-/// Applies an `AotAction` (`Pin` / `Unpin`) using non-blocking `SetWindowPos` and `DWMWA_BORDER_COLOR`.
-pub fn apply_aot_action(
-    action: bloodtoys.utilities.AotAction,
-    accent_rgba: u32,
-) -> bool needs { Win32Sys } {
-    apply_aot_action_checked(action, 0u32, accent_rgba)
-}
-
-/// Probes live window identity and state for `hwnd`, plans an AlwaysOnTop toggle via `plan_toggle`,
-/// executes the identity-checked Win32 call, and commits `ack_applied` only upon OS confirmation
-/// (evicting destroyed or PID-recycled entries via `remove_closed`).
-pub fn step_aot_toggle(
+/// Internal testable AlwaysOnTop toggle step driving `plan_toggle`, identity/generation/style/hung
+/// checks, synchronous `SetWindowPos`, post-call `WS_EX_TOPMOST` verification, and `ack_applied`.
+priv fn step_aot_toggle_with_ops(
     mut reg: bloodtoys.utilities.AotRegistry,
     hwnd: u64,
     cfg: bloodtoys.utilities.AotConfig,
-    accent_rgba: u32,
-) -> AotToggleOutcome needs { Win32Sys } {
-    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+) -> AotToggleOutcome needs { AotWinOps } {
+    if hwnd == 0u64 {
         return AotToggleOutcome { action: .InvalidWindow, applied: false }
     }
-    if !is_window_valid(hwnd) {
+    if !AotWinOps.is_window(hwnd) {
         let _ = reg.remove_closed(hwnd)
         return AotToggleOutcome { action: .InvalidWindow, applied: false }
     }
-    let pid = get_window_pid(hwnd)
+    if hwnd == AotWinOps.get_shell_window() {
+        return AotToggleOutcome { action: .InvalidWindow, applied: false }
+    }
+    let cls = AotWinOps.get_window_class(hwnd)
+    if cls.is_empty() || is_aot_protected_shell_class(cls) {
+        return AotToggleOutcome { action: .InvalidWindow, applied: false }
+    }
+    let pid = AotWinOps.get_window_pid(hwnd)
     if pid == 0u32 {
-        if !is_window_valid(hwnd) {
+        if !AotWinOps.is_window(hwnd) {
             let _ = reg.remove_closed(hwnd)
         }
+        return AotToggleOutcome { action: .InvalidWindow, applied: false }
+    }
+    let .Some(was_already_topmost) = AotWinOps.try_is_topmost(hwnd) else {
+        return AotToggleOutcome { action: .InvalidWindow, applied: false }
+    }
+    let .Some(generation) = AotWinOps.try_observe_generation(hwnd, pid) else {
         return AotToggleOutcome { action: .InvalidWindow, applied: false }
     }
 
     let target = bloodtoys.utilities.AotTargetWindow {
         hwnd
-        was_already_topmost: is_window_topmost(hwnd)
-        process_name: get_window_process_name(hwnd)
-        in_fullscreen_game: is_fullscreen_game_active()
+        was_already_topmost
+        process_name: AotWinOps.get_window_process_name(hwnd)
+        in_fullscreen_game: AotWinOps.is_fullscreen_game()
         pid
-        generation: 0u64
+        generation
     }
     let action = bloodtoys.utilities.plan_toggle(mut reg, target, cfg)
     match action {
         .Pin { .. } => {
-            let border_rgba = if cfg.use_accent_color {
-                accent_rgba
-            } else {
-                cfg.custom_color_rgba
-            }
-            let applied = apply_aot_action_inner(action, pid, cfg.frame_enabled, border_rgba)
+            let applied = apply_aot_action_with_ops(action, pid, generation)
             if applied {
                 let _ = reg.ack_applied(target, action)
             }
             AotToggleOutcome { action, applied }
         }
         .Unpin { .. } => {
-            let applied = apply_aot_action_inner(action, pid, cfg.frame_enabled, accent_rgba)
+            let applied = apply_aot_action_with_ops(action, pid, generation)
             if applied {
                 let _ = reg.ack_applied(target, action)
-            } else if !is_same_window_identity(hwnd, pid) {
+            } else if is_aot_target_confirmed_gone(hwnd, pid, generation) {
                 let _ = reg.remove_closed(hwnd)
             }
             AotToggleOutcome { action, applied }
@@ -753,99 +1178,101 @@ pub fn step_aot_toggle(
     }
 }
 
-/// Unpins every identity-verified window tracked in `reg` on shutdown using
-/// `pending_shutdown_unpin_identities`, calling `ack_unpinned` after OS confirmation or
-/// `remove_closed` for destroyed / PID-recycled windows. Live windows whose OS unpin fails
-/// stay tracked in `reg` so shutdown retries remain safe.
-pub fn shutdown_unpin_registry(
+/// Probes live window identity (`pid` + `GetProcessTimes`/class `generation`) and `WS_EX_TOPMOST`
+/// via `try_is_window_topmost`, rejects shell windows and hung windows, executes synchronous
+/// `SetWindowPos` without touching `DWMWA_BORDER_COLOR`, and commits `ack_applied` only after
+/// verifying the resulting `WS_EX_TOPMOST` bit.
+pub fn step_aot_toggle(
     mut reg: bloodtoys.utilities.AotRegistry,
-) -> u64 needs { Win32Sys } {
-    let restored: u64 = 0u64
-    if !(std.os.target() is .Windows) {
-        return 0u64
+    hwnd: u64,
+    cfg: bloodtoys.utilities.AotConfig,
+) -> AotToggleOutcome needs { Win32Sys } {
+    if hwnd == 0u64 || !(std.os.target() is .Windows) {
+        return AotToggleOutcome { action: .InvalidWindow, applied: false }
     }
-    let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-    let default_attr = WinU32Attr { value: DWMWA_COLOR_DEFAULT }
+    provide { AotWinOps = LiveAotWinOps } {
+        step_aot_toggle_with_ops(mut reg, hwnd, cfg)
+    }
+}
 
+/// Internal testable shutdown unpin routine verifying `(hwnd, pid, generation)` and post-call
+/// `WS_EX_TOPMOST == false` before acknowledging each restored window.
+priv fn shutdown_unpin_registry_with_ops(
+    mut reg: bloodtoys.utilities.AotRegistry,
+) -> u64 needs { AotWinOps } {
+    let restored: u64 = 0u64
     let pending = bloodtoys.utilities.pending_shutdown_unpin_identities(reg)
     for entry in pending {
-        if !is_window_valid(entry.hwnd) || !is_same_window_identity(entry.hwnd, entry.pid) {
+        if entry.pid == 0u32 {
+            continue
+        }
+        if is_aot_target_confirmed_gone(entry.hwnd, entry.pid, entry.generation) {
             let _ = reg.remove_closed(entry.hwnd)
             continue
         }
-        let _ = Win32Sys.dwm_set_window_u32(entry.hwnd, DWMWA_BORDER_COLOR, default_attr, 4u32)
-        if Win32Sys.set_window_pos(
-            entry.hwnd,
-            HWND_NOTOPMOST,
-            0i32,
-            0i32,
-            0i32,
-            0i32,
-            swp_flags,
-        ) != 0 {
+        if !verify_aot_target_live(entry.hwnd, entry.pid, entry.generation, false) {
+            continue
+        }
+        if AotWinOps.set_topmost_sync(entry.hwnd, false)
+            && AotWinOps.try_is_topmost(entry.hwnd) == .Some(false)
+        {
             let _ = reg.ack_unpinned(entry.hwnd)
             restored += 1u64
-        } else if !is_same_window_identity(entry.hwnd, entry.pid) {
+        } else if is_aot_target_confirmed_gone(entry.hwnd, entry.pid, entry.generation) {
             let _ = reg.remove_closed(entry.hwnd)
         }
     }
 
-    // Clear DWM border color for windows that were already topmost before BloodToys pinned them,
-    // without ever stripping their native `WS_EX_TOPMOST` style.
-    let already_topmost: Vec<(u64, u32)> = []
+    // Drop tracking for windows that were already topmost before BloodToys pinned them,
+    // without touching their native `WS_EX_TOPMOST` or foreign `DWMWA_BORDER_COLOR`.
+    let already_topmost: Vec<u64> = []
     for entry in reg.entries_view() {
         if entry.was_already_topmost {
-            already_topmost.push((entry.hwnd, entry.pid))
+            already_topmost.push(entry.hwnd)
         }
     }
-    for pair in already_topmost {
-        let (hwnd, pid) = pair
-        if !is_window_valid(hwnd) || !is_same_window_identity(hwnd, pid) {
-            let _ = reg.remove_closed(hwnd)
-        } else {
-            let _ = Win32Sys.dwm_set_window_u32(hwnd, DWMWA_BORDER_COLOR, default_attr, 4u32)
-            let _ = reg.ack_unpinned(hwnd)
-        }
+    for hwnd in already_topmost {
+        let _ = reg.ack_unpinned(hwnd)
     }
 
     restored
 }
 
-/// Unpins every identity-verified live window in `targets`, clearing `HWND_NOTOPMOST` and
-/// `DWMWA_BORDER_COLOR` while skipping closed or PID-recycled handles.
+/// Unpins every identity-verified (`pid` + `generation`) window tracked in `reg` on shutdown,
+/// calling `ack_unpinned` only after synchronous `SetWindowPos` + `try_is_window_topmost == Some(false)`.
+/// Confirmed destroyed/recycled entries are evicted via `remove_closed`; hung or `Unknown`-identity
+/// windows remain tracked without mutating foreign state.
+pub fn shutdown_unpin_registry(
+    mut reg: bloodtoys.utilities.AotRegistry,
+) -> u64 needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return 0u64
+    }
+    provide { AotWinOps = LiveAotWinOps } {
+        shutdown_unpin_registry_with_ops(mut reg)
+    }
+}
+
+/// Unpins every identity-verified live window in `targets` (`pid != 0`, matching `generation` when
+/// non-zero, non-hung), verifying `try_is_window_topmost == Some(false)` after synchronous unpin.
 pub fn shutdown_unpin_identities(targets: [WindowIdentity]) -> u64 needs { Win32Sys } {
-    let restored: u64 = 0u64
-    if std.os.target() is .Windows {
-        let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-        let default_attr = WinU32Attr { value: DWMWA_COLOR_DEFAULT }
+    if !(std.os.target() is .Windows) {
+        return 0u64
+    }
+    provide { AotWinOps = LiveAotWinOps } {
+        let restored: u64 = 0u64
         for target in targets {
-            if !is_same_window_identity(target.hwnd, target.pid) {
+            if !verify_aot_target_live(target.hwnd, target.pid, target.generation, false) {
                 continue
             }
-            let _ = Win32Sys.dwm_set_window_u32(target.hwnd, DWMWA_BORDER_COLOR, default_attr, 4u32)
-            if Win32Sys.set_window_pos(
-                target.hwnd,
-                HWND_NOTOPMOST,
-                0i32,
-                0i32,
-                0i32,
-                0i32,
-                swp_flags,
-            ) != 0 {
+            if AotWinOps.set_topmost_sync(target.hwnd, false)
+                && AotWinOps.try_is_topmost(target.hwnd) == .Some(false)
+            {
                 restored += 1u64
             }
         }
+        restored
     }
-    restored
-}
-
-/// Unpins every still-live window in `hwnds`, clearing `HWND_NOTOPMOST` and `DWMWA_BORDER_COLOR`.
-pub fn shutdown_unpin_all(hwnds: [u64]) -> u64 needs { Win32Sys } {
-    let ids: Vec<WindowIdentity> = Vec.with_capacity(hwnds.len())
-    for hwnd in hwnds {
-        ids.push(WindowIdentity { hwnd, pid: 0u32 })
-    }
-    shutdown_unpin_identities(ids.view_of())
 }
 
 /// Queries the current physical screen cursor position, or `.None` on failure.

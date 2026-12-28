@@ -184,7 +184,13 @@ test "parse_app_manifest_acf rejects missing appid, zero appid, non-AppState roo
     assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"0\" \"name\" \"Bad\" }").is_none()
     assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"abc\" \"name\" \"Bad\" }").is_none()
     assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"730\" }").is_none()
-    assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"730\" \"name\" \"unterminated").is_some()
+    // Truncated / malformed manifests (unterminated quotes, trailing escapes, unclosed braces) MUST be rejected!
+    assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"730\" \"name\" \"unterminated").is_none()
+    assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"730\" \"name\" \"Portal 2\"").is_none()
+    assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"730\" \"name\" \"Portal 2\" \"UserConfig\" { \"a\" \"b\" }").is_none()
+    assert parse_app_manifest_acf("\"AppState\" { \"appid\" \"730\" \"name\" \"esc\\").is_none()
+    assert parse_library_folders_vdf("\"libraryfolders\" { \"0\" { \"path\" \"C:\\\\Steam\" }").is_empty()
+    assert parse_library_folders_vdf("\"libraryfolders\" { \"0\" { \"path\" \"unterminated").is_empty()
 
     // Non-AppState root or rootless top-level fields must be rejected.
     assert parse_app_manifest_acf("\"NotAppState\" { \"appid\" \"730\" \"name\" \"Fake\" }").is_none()

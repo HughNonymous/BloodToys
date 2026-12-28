@@ -5,6 +5,7 @@ namespace bloodtoys.win32
 pub const HWND_TOPMOST: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 pub const HWND_NOTOPMOST: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
 pub const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFDu64
+pub const HWND_THREAD_MESSAGES: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 // --- SetWindowPos flags ---
 pub const SWP_NOSIZE: u32 = 0x0001u32
@@ -22,6 +23,7 @@ pub const SW_RESTORE: i32 = 9i32
 
 // --- Window styles & ancestor queries ---
 pub const GWL_EXSTYLE: i32 = -20i32
+pub const GWLP_USERDATA: i32 = -21i32
 pub const WS_EX_TOPMOST: u32 = 0x0000_0008u32
 pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
 pub const WS_EX_APPWINDOW: u32 = 0x0004_0000u32
@@ -54,11 +56,12 @@ pub const WM_HOTKEY: u32 = 0x0312u32
 pub const WM_THEMECHANGED: u32 = 0x031Au32
 pub const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031Eu32
 pub const WM_APP: u32 = 0x8000u32
-pub const WM_APP_WINEVENT: u32 = 0x8001u32
+pub const WM_APP_WINEVENT: u32 = 0x8041u32
 pub const PM_REMOVE: u32 = 0x0001u32
 pub const QS_ALLINPUT: u32 = 0x1CFFu32
 pub const SMTO_ABORTIFHUNG: u32 = 0x0002u32
 pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409u32
+pub const ERROR_INVALID_THREAD_ID: u32 = 1444u32
 pub const ERROR_MORE_DATA: i32 = 234i32
 
 // --- WinEvent hook constants (non-blocking out-of-context only) ---
@@ -97,10 +100,17 @@ pub const CF_UNICODETEXT: u32 = 13u32
 pub const GMEM_MOVEABLE: u32 = 0x0002u32
 pub const HEAP_ZERO_MEMORY: u32 = 0x0000_0008u32
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
-pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001u64
 pub const RRF_RT_REG_SZ: u32 = 0x0000_0002u32
 pub const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004u32
 pub const SYSTEM_STATUS_FLAG_POWER_SAVER: u8 = 0x01u8
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
+pub const FILE_SHARE_WRITE: u32 = 0x0000_0002u32
+pub const FILE_SHARE_DELETE: u32 = 0x0000_0004u32
+pub const OPEN_EXISTING: u32 = 3u32
+pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000u32
+pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000u32
 
 /// Win32 `RECT` (16 bytes, align 4).
 @repr(C)
@@ -146,7 +156,36 @@ pub struct AccentPolicy {
 pub struct WindowCompositionAttribData {
     pub attrib: u32 = WCA_ACCENT_POLICY
     pub pv_data: u64 = 0u64
-    pub cb_data: u64 = 0u64
+    pub cb_data: u32 = 0u32
+}
+
+/// Win32 `FILETIME` (8 bytes, align 4).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WinFileTime {
+    pub dw_low_date_time: u32 = 0u32
+    pub dw_high_date_time: u32 = 0u32
+}
+
+/// Converts a Win32 `FILETIME` into a single 64-bit count of 100-nanosecond intervals since 1601-01-01.
+pub fn WinFileTime.as_u64(ft: WinFileTime) -> u64 {
+    (ft.dw_high_date_time.to_u64() << 32u64) | ft.dw_low_date_time.to_u64()
+}
+
+/// Win32 `BY_HANDLE_FILE_INFORMATION` (52 bytes, align 4).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct ByHandleFileInformation {
+    pub dw_file_attributes: u32 = 0u32
+    pub ft_creation_time: WinFileTime = WinFileTime {}
+    pub ft_last_access_time: WinFileTime = WinFileTime {}
+    pub ft_last_write_time: WinFileTime = WinFileTime {}
+    pub dw_volume_serial_number: u32 = 0u32
+    pub n_file_size_high: u32 = 0u32
+    pub n_file_size_low: u32 = 0u32
+    pub n_number_of_links: u32 = 0u32
+    pub n_file_index_high: u32 = 0u32
+    pub n_file_index_low: u32 = 0u32
 }
 
 /// Win32 `BITMAPINFOHEADER` (40 bytes, align 4).
@@ -254,7 +293,25 @@ pub shareable extern service Win32Sys {
     fn get_foreground_window() -> u64 = "GetForegroundWindow"
     fn set_foreground_window(hwnd: u64) -> i32 = "SetForegroundWindow"
     fn bring_window_to_top(hwnd: u64) -> i32 = "BringWindowToTop"
-    fn show_window(hwnd: u64, cmd_show: i32) -> i32 = "ShowWindow"
+    fn show_window_async(hwnd: u64, cmd_show: i32) -> i32 = "ShowWindowAsync"
+    fn is_hung_app_window(hwnd: u64) -> i32 = "IsHungAppWindow"
+    fn create_window_ex_w(
+        ex_style: u32,
+        @ptr class_name: [u16],
+        @ptr window_name: Option<[u16]>,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: u64,
+        menu: u64,
+        instance: u64,
+        param: u64,
+    ) -> u64 = "CreateWindowExW"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn set_window_long_ptr_w(hwnd: u64, index: i32, new_long: i64) -> i64 = "SetWindowLongPtrW"
+    fn get_window_long_ptr_w(hwnd: u64, index: i32) -> i64 = "GetWindowLongPtrW"
     fn get_window_rect(hwnd: u64, mut rect: WinRect) -> i32 = "GetWindowRect"
     fn set_window_pos(
         hwnd: u64,
@@ -350,7 +407,9 @@ pub shareable extern service Win32Sys {
 
     // --- kernel32 & crt ---
     fn get_last_error() -> u32 = "GetLastError"
+    fn set_last_error(err_code: u32) = "SetLastError"
     fn get_current_thread_id() -> u32 = "GetCurrentThreadId"
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId"
     fn get_process_heap() -> u64 = "GetProcessHeap"
     fn heap_alloc(h_heap: u64, flags: u32, bytes: std.ffi.CSize) -> u64 = "HeapAlloc"
     fn heap_free(h_heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
@@ -359,17 +418,38 @@ pub shareable extern service Win32Sys {
     fn global_unlock(hmem: u64) -> i32 = "GlobalUnlock"
     fn global_free(hmem: u64) -> u64 = "GlobalFree"
     fn open_process(desired_access: u32, inherit_handle: i32, pid: u32) -> u64 = "OpenProcess"
+    fn get_process_times(
+        hproc: u64,
+        mut creation: WinFileTime,
+        mut exit_time: WinFileTime,
+        mut kernel_time: WinFileTime,
+        mut user_time: WinFileTime,
+    ) -> i32 = "GetProcessTimes"
     fn query_full_process_image_name_w(
         hproc: u64,
         flags: u32,
         @ptr mut buf: [u16],
         mut size: u32,
     ) -> i32 = "QueryFullProcessImageNameW"
+    fn create_file_w(
+        @ptr file_name: [u16],
+        desired_access: u32,
+        share_mode: u32,
+        security_attrs: u64,
+        creation_disposition: u32,
+        flags_and_attrs: u32,
+        template_file: u64,
+    ) -> u64 = "CreateFileW"
+    fn get_file_information_by_handle(
+        hfile: u64,
+        mut info: ByHandleFileInformation,
+    ) -> i32 = "GetFileInformationByHandle"
     fn close_handle(handle: u64) -> i32 = "CloseHandle"
     fn get_system_power_status(mut status: SystemPowerStatus) -> i32 = "GetSystemPowerStatus"
     fn set_thread_execution_state(flags: u32) -> u32 = "SetThreadExecutionState"
     fn move_file_ex_w(@ptr existing: [u16], @ptr new_name: [u16], flags: u32) -> i32 = "MoveFileExW"
     fn memmove_u16_to_raw(dst: u64, @ptr src: [u16], bytes: std.ffi.CSize) -> u64 = "memmove"
+    fn memmove_accent_to_raw(dst: u64, src: AccentPolicy, bytes: std.ffi.CSize) -> u64 = "memmove"
 
     // --- shell32 ---
     fn sh_query_user_notification_state(mut state: u32) -> i32 = "SHQueryUserNotificationState"

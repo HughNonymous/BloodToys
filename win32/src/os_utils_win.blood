@@ -31,6 +31,7 @@ pub struct PowerToysImportSnapshot {
 pub struct RenameExecReport {
     pub completed_steps: u64 = 0u64
     pub rolled_back_steps: u64 = 0u64
+    pub unrecovered_steps: Vec<str> = []
     pub succeeded: bool = true
     pub error_message: Option<str> = .None
 }
@@ -54,15 +55,52 @@ pub struct HotkeyRegistration {
     pub outcome: HotkeyRegOutcome
 }
 
-/// Safe `RegisterHotKey` / `UnregisterHotKey` registry tracking all active IDs for guaranteed teardown.
+/// Internal mockable Win32 boundary for global hotkeys so wrong-thread enforcement, failed
+/// `UnregisterHotKey` retention, and refused re-registration can be tested deterministically.
+priv service HotkeyOps {
+    fn current_thread_id() -> u32
+    fn register_hot_key(hwnd: u64, id: i32, modifiers: u32, vk: u32) -> bool
+    fn unregister_hot_key(hwnd: u64, id: i32) -> bool
+    fn last_error() -> u32
+}
+
+priv layer LiveHotkeyOps: HotkeyOps needs { Win32Sys } {
+    fn current_thread_id() -> u32 {
+        if std.os.target() is .Windows { Win32Sys.get_current_thread_id() } else { 0u32 }
+    }
+    fn register_hot_key(hwnd: u64, id: i32, modifiers: u32, vk: u32) -> bool {
+        std.os.target() is .Windows && Win32Sys.register_hot_key(hwnd, id, modifiers, vk) != 0
+    }
+    fn unregister_hot_key(hwnd: u64, id: i32) -> bool {
+        std.os.target() is .Windows && Win32Sys.unregister_hot_key(hwnd, id) != 0
+    }
+    fn last_error() -> u32 {
+        if std.os.target() is .Windows { Win32Sys.get_last_error() } else { 0u32 }
+    }
+}
+
+/// Safe `RegisterHotKey` / `UnregisterHotKey` registry tracking `owner_thread_id` and all active
+/// IDs (retaining any ID whose `UnregisterHotKey` fails so re-registration is refused until removed).
 pub struct GlobalHotkeyRegistry {
     priv owner_hwnd: u64 = 0u64
+    priv owner_thread_id: u32 = 0u32
     priv active_ids: Vec<i32> = []
 }
 
-/// Creates a hotkey registry targeting `owner_hwnd` (`0` binds to the current thread's message queue).
-pub fn GlobalHotkeyRegistry.new(owner_hwnd: u64) -> GlobalHotkeyRegistry {
-    GlobalHotkeyRegistry { owner_hwnd, active_ids: [] }
+/// Creates a hotkey registry bound to the calling Win32 thread (`GetCurrentThreadId()`).
+/// `owner_hwnd == 0` binds hotkeys to the calling thread's message queue.
+pub fn GlobalHotkeyRegistry.new(owner_hwnd: u64) -> GlobalHotkeyRegistry needs { Win32Sys } {
+    let tid = if std.os.target() is .Windows {
+        Win32Sys.get_current_thread_id()
+    } else {
+        0u32
+    }
+    GlobalHotkeyRegistry { owner_hwnd, owner_thread_id: tid, active_ids: [] }
+}
+
+/// Returns the Win32 thread ID that owns `reg` (`0` on non-Windows).
+pub fn GlobalHotkeyRegistry.owner_thread_id(reg: GlobalHotkeyRegistry) -> u32 {
+    reg.owner_thread_id
 }
 
 /// Returns the number of currently registered hotkeys tracked by `reg`.
@@ -80,26 +118,90 @@ pub fn GlobalHotkeyRegistry.is_registered(reg: GlobalHotkeyRegistry, id: i32) ->
     false
 }
 
-/// Registers a single global hotkey binding, degrading gracefully on `ERROR_HOTKEY_ALREADY_REGISTERED`.
+/// Internal thread-checked hotkey registration retaining any ID whose prior removal failed.
+priv fn hotkey_register_with_ops(
+    mut reg: GlobalHotkeyRegistry,
+    id: i32,
+    binding: bloodtoys.utilities.HotkeyBinding,
+) -> HotkeyRegOutcome needs { HotkeyOps } {
+    if reg.owner_thread_id != 0u32 && HotkeyOps.current_thread_id() != reg.owner_thread_id {
+        return .Failed(ERROR_INVALID_THREAD_ID)
+    }
+    if reg.is_registered(id) {
+        if !hotkey_unregister_with_ops(mut reg, id) {
+            return .AlreadyRegistered
+        }
+    }
+    if HotkeyOps.register_hot_key(reg.owner_hwnd, id, binding.modifiers, binding.vk) {
+        reg.active_ids.push(id)
+        .Registered
+    } else {
+        let err = HotkeyOps.last_error()
+        if err == ERROR_HOTKEY_ALREADY_REGISTERED {
+            .AlreadyRegistered
+        } else {
+            .Failed(err)
+        }
+    }
+}
+
+/// Internal thread-checked hotkey removal retaining `id` whenever `UnregisterHotKey` fails.
+priv fn hotkey_unregister_with_ops(
+    mut reg: GlobalHotkeyRegistry,
+    id: i32,
+) -> bool needs { HotkeyOps } {
+    if !reg.is_registered(id) {
+        return false
+    }
+    if reg.owner_thread_id != 0u32 && HotkeyOps.current_thread_id() != reg.owner_thread_id {
+        return false
+    }
+    if !HotkeyOps.unregister_hot_key(reg.owner_hwnd, id) {
+        return false
+    }
+    let kept: Vec<i32> = Vec.with_capacity(reg.active_ids.len())
+    for active in reg.active_ids {
+        if active != id {
+            kept.push(active)
+        }
+    }
+    reg.active_ids = move kept
+    true
+}
+
+/// Internal thread-checked batch removal retaining every ID whose `UnregisterHotKey` fails.
+priv fn hotkey_unregister_all_with_ops(
+    mut reg: GlobalHotkeyRegistry,
+) -> u64 needs { HotkeyOps } {
+    if reg.active_ids.is_empty() {
+        return 0u64
+    }
+    if reg.owner_thread_id != 0u32 && HotkeyOps.current_thread_id() != reg.owner_thread_id {
+        return 0u64
+    }
+    let removed: u64 = 0u64
+    let retained: Vec<i32> = []
+    for id in reg.active_ids {
+        if HotkeyOps.unregister_hot_key(reg.owner_hwnd, id) {
+            removed += 1u64
+        } else {
+            retained.push(id)
+        }
+    }
+    reg.active_ids = move retained
+    removed
+}
+
+/// Registers a single global hotkey binding on `reg.owner_thread_id`, degrading gracefully on
+/// `ERROR_HOTKEY_ALREADY_REGISTERED` and refusing re-registration if removing a prior `id` failed.
 pub fn GlobalHotkeyRegistry.register(
     mut reg: GlobalHotkeyRegistry,
     id: i32,
     binding: bloodtoys.utilities.HotkeyBinding,
 ) -> HotkeyRegOutcome needs { Win32Sys } {
     if std.os.target() is .Windows {
-        if reg.is_registered(id) {
-            let _ = reg.unregister(id)
-        }
-        if Win32Sys.register_hot_key(reg.owner_hwnd, id, binding.modifiers, binding.vk) != 0 {
-            reg.active_ids.push(id)
-            .Registered
-        } else {
-            let err = Win32Sys.get_last_error()
-            if err == ERROR_HOTKEY_ALREADY_REGISTERED {
-                .AlreadyRegistered
-            } else {
-                .Failed(err)
-            }
+        provide { HotkeyOps = LiveHotkeyOps } {
+            hotkey_register_with_ops(mut reg, id, binding)
         }
     } else {
         .UnsupportedPlatform
@@ -143,66 +245,81 @@ pub fn GlobalHotkeyRegistry.register_config(
     results
 }
 
-/// Unregisters a single tracked hotkey `id`, returning `true` if Windows accepted the call.
+/// Unregisters a single tracked hotkey `id` on `reg.owner_thread_id`.
+/// Retains `id` in `reg` if called from the wrong thread or if `UnregisterHotKey` fails.
 pub fn GlobalHotkeyRegistry.unregister(
     mut reg: GlobalHotkeyRegistry,
     id: i32,
 ) -> bool needs { Win32Sys } {
-    let kept: Vec<i32> = Vec.with_capacity(reg.active_ids.len())
-    let found = false
-    for active in reg.active_ids {
-        if active == id {
-            found = true
-        } else {
-            kept.push(active)
-        }
-    }
-    reg.active_ids = move kept
-    if !found {
-        return false
-    }
     if std.os.target() is .Windows {
-        Win32Sys.unregister_hot_key(reg.owner_hwnd, id) != 0
+        provide { HotkeyOps = LiveHotkeyOps } {
+            hotkey_unregister_with_ops(mut reg, id)
+        }
     } else {
         false
     }
 }
 
-/// Idempotently unregisters every active hotkey tracked by `reg`. Returns count unregistered.
+/// Unregisters every active hotkey tracked by `reg` on `reg.owner_thread_id`.
+/// Retains any ID whose `UnregisterHotKey` fails (or all IDs if called on the wrong thread).
 pub fn GlobalHotkeyRegistry.unregister_all(
     mut reg: GlobalHotkeyRegistry,
 ) -> u64 needs { Win32Sys } {
-    let removed: u64 = 0u64
     if std.os.target() is .Windows {
-        for id in reg.active_ids {
-            if Win32Sys.unregister_hot_key(reg.owner_hwnd, id) != 0 {
-                removed += 1u64
-            }
+        provide { HotkeyOps = LiveHotkeyOps } {
+            hotkey_unregister_all_with_ops(mut reg)
         }
-    }
-    reg.active_ids.clear()
-    removed
-}
-
-/// Applies thread-affine `SetThreadExecutionState` flags from `bloodtoys.utilities.ExecutionFlags`.
-/// Must be called on the same thread that will later call `release_awake_flags()`.
-pub fn apply_awake_flags(flags: bloodtoys.utilities.ExecutionFlags) -> bool needs { Win32Sys } {
-    if std.os.target() is .Windows {
-        Win32Sys.set_thread_execution_state(flags.raw_win32_mask) != 0u32
     } else {
-        false
+        reg.active_ids.clear()
+        0u64
     }
 }
 
-/// Releases Awake sleep locks on the calling thread (`ES_CONTINUOUS` only).
-pub fn release_awake_flags() -> bool needs { Win32Sys } {
-    apply_awake_flags(bloodtoys.utilities.ExecutionFlags.release())
+/// Thread-affine Awake execution session binding `SetThreadExecutionState` apply and release calls
+/// to the Win32 thread that created it (`owner_thread_id`).
+@derive(Copy, Eq, Show)
+pub struct AwakeSession {
+    pub owner_thread_id: u32 = 0u32
 }
 
-/// Advances `st` by `elapsed_ms` at `now_ms`, applying any pending `SetThreadExecutionState`
-/// flags on the calling thread and calling `st.ack_applied` / `st.ack_failed` so failures retry.
-/// Returns `true` when the OS state is converged (no change needed or apply succeeded).
-pub fn step_awake(
+/// Creates a new `AwakeSession` bound to the calling thread (`GetCurrentThreadId()`).
+pub fn AwakeSession.new() -> AwakeSession needs { Win32Sys } {
+    let tid = if std.os.target() is .Windows {
+        Win32Sys.get_current_thread_id()
+    } else {
+        0u32
+    }
+    AwakeSession { owner_thread_id: tid }
+}
+
+/// Returns `true` when the calling thread matches `session.owner_thread_id` (and is non-zero).
+pub fn AwakeSession.is_owner_thread(session: AwakeSession) -> bool needs { Win32Sys } {
+    if !(std.os.target() is .Windows) || session.owner_thread_id == 0u32 {
+        return false
+    }
+    Win32Sys.get_current_thread_id() == session.owner_thread_id
+}
+
+/// Applies `SetThreadExecutionState` flags ONLY on `session.owner_thread_id` (refuses wrong thread).
+pub fn AwakeSession.apply_flags(
+    session: AwakeSession,
+    flags: bloodtoys.utilities.ExecutionFlags,
+) -> bool needs { Win32Sys } {
+    if !session.is_owner_thread() {
+        return false
+    }
+    Win32Sys.set_thread_execution_state(flags.raw_win32_mask) != 0u32
+}
+
+/// Releases Awake sleep locks (`ES_CONTINUOUS` only) ONLY on `session.owner_thread_id`.
+pub fn AwakeSession.release(session: AwakeSession) -> bool needs { Win32Sys } {
+    session.apply_flags(bloodtoys.utilities.ExecutionFlags.release())
+}
+
+/// Advances `st` by `elapsed_ms` at `now_ms`, applying pending flags ONLY on `session.owner_thread_id`
+/// and calling `st.ack_applied` / `st.ack_failed` so wrong-thread or OS failures retry safely.
+pub fn AwakeSession.step(
+    session: AwakeSession,
     mut st: bloodtoys.utilities.AwakeState,
     elapsed_ms: u64,
     now_ms: u64,
@@ -210,7 +327,7 @@ pub fn step_awake(
     match st.tick(elapsed_ms, now_ms) {
         .None => true
         .Some(flags) => {
-            if apply_awake_flags(flags) {
+            if session.apply_flags(flags) {
                 st.ack_applied(flags)
                 true
             } else {
@@ -221,17 +338,38 @@ pub fn step_awake(
     }
 }
 
-/// Forces `st` to `AwakeMode.Off`, releases thread-affine Awake sleep locks (`ES_CONTINUOUS` only),
-/// and acknowledges the OS result via `st.ack_applied` / `st.ack_failed`.
-pub fn shutdown_awake(mut st: bloodtoys.utilities.AwakeState) -> bool needs { Win32Sys } {
+/// Forces `st` to `AwakeMode.Off` and releases sleep locks (`ES_CONTINUOUS` only) ONLY on
+/// `session.owner_thread_id`, acknowledging via `st.ack_applied` / `st.ack_failed`.
+pub fn AwakeSession.shutdown(
+    session: AwakeSession,
+    mut st: bloodtoys.utilities.AwakeState,
+) -> bool needs { Win32Sys } {
     let rel = st.shutdown()
-    if apply_awake_flags(rel) {
+    if session.apply_flags(rel) {
         st.ack_applied(rel)
         true
     } else {
         st.ack_failed()
         false
     }
+}
+
+/// Free-function alias for `AwakeSession.step`.
+pub fn step_awake(
+    session: AwakeSession,
+    mut st: bloodtoys.utilities.AwakeState,
+    elapsed_ms: u64,
+    now_ms: u64,
+) -> bool needs { Win32Sys } {
+    session.step(mut st, elapsed_ms, now_ms)
+}
+
+/// Free-function alias for `AwakeSession.shutdown`.
+pub fn shutdown_awake(
+    session: AwakeSession,
+    mut st: bloodtoys.utilities.AwakeState,
+) -> bool needs { Win32Sys } {
+    session.shutdown(mut st)
 }
 
 /// Launches `path` with optional `args` via `ShellExecuteW("open", ...)`.
@@ -564,16 +702,25 @@ pub fn index_user_folders(limit: u64) -> Vec<bloodtoys.launcher.LauncherEntry> n
 }
 
 /// Live directory watcher wrapper built on `pkg/watch` for hot-reloading folders and config files.
+/// Refuses zero attached roots and surfaces partial-attach or polling I/O errors via `degraded`
+/// and `poll_error_count`.
 pub linear struct FolderWatch {
     priv inner: watch.Watch
     priv watched_roots: u64
+    priv failed_roots: u64
+    priv degraded: bool
+    priv poll_error_count: u64
 }
 
 /// Opens a live directory watcher attached to every existing path in `roots`.
+/// Returns `.None` if `roots` is empty, opening the OS watch fails, or zero roots attach cleanly.
 pub fn FolderWatch.open(
     roots: [str],
     coalesce_ms: u64,
 ) -> Option<FolderWatch> needs { std.sys.Fs } {
+    if roots.is_empty() {
+        return .None
+    }
     let cfg = watch.Config.new()
     cfg.coalesce_ms = coalesce_ms
     cfg.gitignore = false
@@ -584,14 +731,25 @@ pub fn FolderWatch.open(
     }
     let .Some(w) = move res else { return .None }
     let attached: u64 = 0u64
+    let failed: u64 = 0u64
     for root in roots {
-        if path_exists_quiet(root) {
-            if w.attach(root).is_some() {
-                attached += 1u64
-            }
+        if path_exists_quiet(root) && w.attach(root).is_some() {
+            attached += 1u64
+        } else {
+            failed += 1u64
         }
     }
-    .Some(FolderWatch { inner: move w, watched_roots: attached })
+    if attached == 0u64 {
+        w.close()
+        return .None
+    }
+    .Some(FolderWatch {
+        inner: move w
+        watched_roots: attached
+        failed_roots: failed
+        degraded: failed > 0u64
+        poll_error_count: 0u64
+    })
 }
 
 /// Returns how many root directories were successfully attached to `fw`.
@@ -599,7 +757,23 @@ pub fn FolderWatch.root_count(fw: FolderWatch) -> u64 {
     fw.watched_roots
 }
 
+/// Returns how many requested roots failed to attach when `fw` was opened.
+pub fn FolderWatch.failed_root_count(fw: FolderWatch) -> u64 {
+    fw.failed_roots
+}
+
+/// Returns `true` if any requested root failed to attach or any `poll_changes` call hit an I/O error.
+pub fn FolderWatch.is_degraded(fw: FolderWatch) -> bool {
+    fw.degraded
+}
+
+/// Returns the cumulative number of `std.sys.IoError` failures observed during `poll_changes`.
+pub fn FolderWatch.poll_error_count(fw: FolderWatch) -> u64 {
+    fw.poll_error_count
+}
+
 /// Polls up to one coalesced batch of filesystem events, waiting at most `wait_ms` milliseconds.
+/// Records any `std.sys.IoError` by marking `fw.degraded = true` and incrementing `poll_error_count`.
 pub fn FolderWatch.poll_changes(
     mut fw: FolderWatch,
     wait_ms: u64,
@@ -609,7 +783,11 @@ pub fn FolderWatch.poll_changes(
         let _ = fw.inner.next_batch(mut out, wait_ms)?
         true
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } => {
+            fw.degraded = true
+            fw.poll_error_count += 1u64
+            false
+        }
     }
     out
 }
@@ -662,26 +840,40 @@ pub fn discover_powertoys_imports() -> PowerToysImportSnapshot needs { std.sys.E
     snap
 }
 
-/// Lists all immediate entry filenames in `dir` so PowerRename can check unselected collisions.
-pub fn list_dir_filenames(dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let listing: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(dir)?
+/// Lists all immediate entry filenames in `dir`, failing closed with `.Err(...)` on any I/O error
+/// (never silently returning an empty inventory).
+pub fn try_list_dir_filenames(dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if !is_safe_rename_dir(dir) {
+        return .Err("invalid directory path for PowerRename inventory")
+    }
+    let listing: Result<Vec<std.sys.DirEntry>, str> = try {
+        .Ok(std.sys.Fs.list(dir)?)
     } catch {
-        std.sys.IoError { .. } => []
+        std.sys.IoError { path, kind } => {
+            .Err("failed to list directory '${path}': ${kind}")
+        }
     }
-    let out: Vec<str> = Vec.with_capacity(listing.len())
-    for item in listing {
-        out.push(item.name.clone())
+    match move listing {
+        .Ok(entries) => {
+            let out: Vec<str> = Vec.with_capacity(entries.len())
+            for item in entries {
+                out.push(item.name.clone())
+            }
+            .Ok(move out)
+        }
+        .Err(msg) => .Err(move msg)
     }
-    out
 }
 
 /// Lists all immediate entries in `dir` as `bloodtoys.utilities.RenameItemInput` records for
-/// collision-aware directory inventory planning.
-pub fn list_dir_rename_inputs(
+/// collision-aware directory inventory planning, failing closed on any I/O error.
+pub fn try_list_dir_rename_inputs(
     dir: str,
-) -> Vec<bloodtoys.utilities.RenameItemInput> needs { std.sys.Fs } {
-    let names = list_dir_filenames(dir)
+) -> Result<Vec<bloodtoys.utilities.RenameItemInput>, str> needs { std.sys.Fs } {
+    let names = match try_list_dir_filenames(dir) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(move msg)
+    }
     let out: Vec<bloodtoys.utilities.RenameItemInput> = Vec.with_capacity(names.len())
     for name in move names {
         out.push(bloodtoys.utilities.RenameItemInput {
@@ -689,17 +881,21 @@ pub fn list_dir_rename_inputs(
             original_name: move name
         })
     }
-    out
+    .Ok(move out)
 }
 
 /// Plans a PowerRename batch for `selected_names` inside `dir` using the full live directory
-/// inventory (`list_dir_rename_inputs(dir)`) so targets and staging names never collide with
-/// unselected sibling files.
+/// inventory (`try_list_dir_rename_inputs(dir)`), failing closed on any directory I/O error so
+/// unselected sibling collisions can never be missed.
 pub fn plan_dir_rename(
     dir: str,
     selected_names: [str],
     opts: bloodtoys.utilities.RenameOptions,
-) -> bloodtoys.utilities.RenamePlan needs { std.sys.Fs } {
+) -> Result<bloodtoys.utilities.RenamePlan, str> needs { std.sys.Fs } {
+    let existing = match try_list_dir_rename_inputs(dir) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(move msg)
+    }
     let selected: Vec<bloodtoys.utilities.RenameItemInput> = Vec.with_capacity(selected_names.len())
     for name in selected_names {
         selected.push(bloodtoys.utilities.RenameItemInput {
@@ -707,12 +903,52 @@ pub fn plan_dir_rename(
             original_name: name.clone()
         })
     }
-    let existing = list_dir_rename_inputs(dir)
-    bloodtoys.utilities.plan_batch_with_existing(
+    .Ok(bloodtoys.utilities.plan_batch_with_existing(
         selected.view_of(),
         existing.view_of(),
         opts,
+    ))
+}
+
+/// Volume serial + 64-bit NTFS file index identifying one on-disk object across renames.
+@derive(Copy, Eq, Show)
+priv struct WinFileIdentity {
+    volume_serial: u32
+    file_index_high: u32
+    file_index_low: u32
+}
+
+/// Queries the NTFS `(volume_serial, file_index)` identity of `path` via `CreateFileW` (metadata
+/// access `0`, full share mode, backup semantics + no reparse follow) + `GetFileInformationByHandle`.
+priv fn query_file_identity(path: str) -> Option<WinFileIdentity> needs { Win32Sys } {
+    if !(std.os.target() is .Windows) || path.is_empty() {
+        return .None
+    }
+    let path_w = to_wide_nul(path)
+    defer keep_buf(path_w)
+    let h = Win32Sys.create_file_w(
+        path_w.view_of(),
+        0u32,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        0u64,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        0u64,
     )
+    if h == 0u64 || h == INVALID_HANDLE_VALUE {
+        return .None
+    }
+    defer { let _ = Win32Sys.close_handle(h) }
+
+    let info = ByHandleFileInformation {}
+    if Win32Sys.get_file_information_by_handle(h, mut info) == 0 {
+        return .None
+    }
+    .Some(WinFileIdentity {
+        volume_serial: info.dw_volume_serial_number
+        file_index_high: info.n_file_index_high
+        file_index_low: info.n_file_index_low
+    })
 }
 
 /// Performs one atomic non-replacing rename (`MoveFileExW(..., dwFlags = 0)` on Windows — NEVER
@@ -735,71 +971,205 @@ priv fn move_no_replace(from_path: str, to_path: str) -> Option<str> needs { Win
     }
 }
 
-/// Validates that a rename leaf component contains no path separators or traversal markers.
-priv fn is_safe_leaf_name(name: str) -> bool {
-    if name.is_empty() || name == "." || name == ".." {
+/// Validates a single directory path segment (rejects `..`, `.`, forbidden Windows chars, and `:`).
+priv fn is_safe_dir_component(seg: [u8]) -> bool {
+    if seg.is_empty() {
         return false
     }
-    for i in 0u64..name.len() {
-        let b = name.byte(i)
-        if b == '\\' || b == '/' || b == ':' || b == 0u8 {
+    if seg.len() == 1u64 && seg[0u64] == '.' {
+        return false
+    }
+    if seg.len() == 2u64 && seg[0u64] == '.' && seg[1u64] == '.' {
+        return false
+    }
+    for i in 0u64..seg.len() {
+        let b = seg[i]
+        if b < 32u8
+            || b == '<'
+            || b == '>'
+            || b == ':'
+            || b == '"'
+            || b == '|'
+            || b == '?'
+            || b == '*'
+        {
             return false
         }
     }
     true
 }
 
-/// Executes an ordered sequence of `RenameStep`s atomically with `MoveFileExW(..., 0)` (no overwrite),
-/// rolling back ONLY the completed forward prefix in strict reverse order if any step fails mid-batch.
+/// Validates that `dir` is an absolute Windows drive (`X:\...`) or UNC (`\\server\share...`) path
+/// with zero `..` traversal components, zero embedded NULs or control characters, and no device
+/// prefix (`\\?\`, `\\.\`).
+pub fn is_safe_rename_dir(dir: str) -> bool {
+    let bytes: [u8] = dir
+    let n = bytes.len()
+    if n < 3u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if bytes[i] < 32u8 {
+            return false
+        }
+    }
+    let pos: u64 = 0u64
+    let is_drive = std.text.is_ascii_alpha(bytes[0u64])
+        && bytes[1u64] == ':'
+        && (bytes[2u64] == '\\' || bytes[2u64] == '/')
+    if is_drive {
+        pos = 3u64
+    } else if bytes[0u64] == '\\' && bytes[1u64] == '\\' {
+        // UNC path: require `\\server\share` (reject `\\?\`, `\\.\`, `\\\...`).
+        pos = 2u64
+        if pos >= n || bytes[pos] == '\\' || bytes[pos] == '/' || bytes[pos] == '?' || bytes[pos] == '.' {
+            return false
+        }
+        let srv_start = pos
+        while pos < n && bytes[pos] != '\\' && bytes[pos] != '/' {
+            pos += 1u64
+        }
+        if !is_safe_dir_component(bytes[srv_start..pos]) || pos >= n {
+            return false
+        }
+        pos += 1u64
+        let share_start = pos
+        while pos < n && bytes[pos] != '\\' && bytes[pos] != '/' {
+            pos += 1u64
+        }
+        if !is_safe_dir_component(bytes[share_start..pos]) {
+            return false
+        }
+        if pos < n {
+            pos += 1u64
+        }
+    } else {
+        return false
+    }
+
+    while pos < n {
+        if bytes[pos] == '\\' || bytes[pos] == '/' {
+            pos += 1u64
+            continue
+        }
+        let seg_start = pos
+        while pos < n && bytes[pos] != '\\' && bytes[pos] != '/' {
+            pos += 1u64
+        }
+        if !is_safe_dir_component(bytes[seg_start..pos]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Record of one completed forward rename step paired with its pre-move on-disk file identity.
+priv struct ExecutedRenameStep {
+    from_name: str
+    to_name: str
+    from_path: str
+    to_path: str
+    file_id: Option<WinFileIdentity>
+}
+
+/// Rolls back `executed` in strict reverse order, verifying each destination file still exists
+/// with the same NTFS `(volume_serial, file_index)` before moving back via `MoveFileExW(..., 0)`.
+/// Returns `(rolled_back_count, unrecovered_step_labels)`.
+priv fn rollback_executed_rename_steps(
+    executed: [ExecutedRenameStep],
+) -> (u64, Vec<str>) needs { Win32Sys } {
+    let rolled: u64 = 0u64
+    let unrecovered: Vec<str> = []
+    let rev = executed.len()
+    while rev > 0u64 {
+        rev -= 1u64
+        let done = executed[rev]
+        let cur_id = query_file_identity(done.to_path)
+        let identity_ok = match (done.file_id, cur_id) {
+            (.Some(expected), .Some(actual)) => expected == actual
+            (.None, .Some(_)) => true
+            _ => false
+        }
+        if !identity_ok {
+            unrecovered.push("${done.to_name} -> ${done.from_name}")
+            continue
+        }
+        if move_no_replace(done.to_path, done.from_path).is_none() {
+            rolled += 1u64
+        } else {
+            unrecovered.push("${done.to_name} -> ${done.from_name}")
+        }
+    }
+    (rolled, move unrecovered)
+}
+
+/// Executes an ordered sequence of `RenameStep`s atomically with `MoveFileExW(..., 0)` (no overwrite).
+/// Validates every `step.dir` (absolute drive/UNC, zero `..`, zero NULs) and every leaf filename
+/// before touching disk. On mid-batch failure, rolls back ONLY the completed forward prefix in
+/// strict reverse order after verifying each file's NTFS `(volume_serial, file_index)` identity,
+/// recording any unrecovered steps in `RenameExecReport.unrecovered_steps`.
 pub fn execute_rename_steps(
     steps: [bloodtoys.utilities.RenameStep],
 ) -> RenameExecReport needs { Win32Sys } {
     for step in steps {
-        if !is_safe_leaf_name(step.from_name) || !is_safe_leaf_name(step.to_name) {
+        if !is_safe_rename_dir(step.dir) {
             return RenameExecReport {
                 completed_steps: 0u64
                 rolled_back_steps: 0u64
+                unrecovered_steps: []
+                succeeded: false
+                error_message: .Some("rename step contains unsafe or non-absolute directory path")
+            }
+        }
+        if bloodtoys.utilities.validate_windows_filename(step.from_name) is .Some(_)
+            || bloodtoys.utilities.validate_windows_filename(step.to_name) is .Some(_)
+        {
+            return RenameExecReport {
+                completed_steps: 0u64
+                rolled_back_steps: 0u64
+                unrecovered_steps: []
                 succeeded: false
                 error_message: .Some("rename step contains unsafe filename or path separator")
             }
         }
     }
-    let executed: Vec<(str, str)> = Vec.with_capacity(steps.len())
+    let executed: Vec<ExecutedRenameStep> = Vec.with_capacity(steps.len())
     for step in steps {
         let from_path = join_win_path(step.dir, step.from_name)
         let to_path = join_win_path(step.dir, step.to_name)
+        let src_id = query_file_identity(from_path)
         if move_no_replace(from_path, to_path) is .Some(reason) {
-            let rolled: u64 = 0u64
-            let rev = executed.len()
-            while rev > 0u64 {
-                rev -= 1u64
-                let (orig_from, orig_to) = executed[rev].clone()
-                if move_no_replace(orig_to, orig_from).is_none() {
-                    rolled += 1u64
-                }
-            }
+            let (rolled, unrecovered) = rollback_executed_rename_steps(executed.view_of())
             return RenameExecReport {
                 completed_steps: executed.len()
                 rolled_back_steps: rolled
+                unrecovered_steps: move unrecovered
                 succeeded: false
                 error_message: .Some(
                     "rename failed (${step.from_name} -> ${step.to_name}): ${reason}",
                 )
             }
         }
-        executed.push((move from_path, move to_path))
+        executed.push(ExecutedRenameStep {
+            from_name: step.from_name.clone()
+            to_name: step.to_name.clone()
+            from_path: move from_path
+            to_path: move to_path
+            file_id: src_id
+        })
     }
     RenameExecReport {
         completed_steps: executed.len()
         rolled_back_steps: 0u64
+        unrecovered_steps: []
         succeeded: true
         error_message: .None
     }
 }
 
 /// Executes a validated `bloodtoys.utilities.RenamePlan`, refusing plans with validation/collision
-/// errors and rolling back ONLY the completed prefix via `rollback_steps_for_completed` if any OS
-/// rename fails mid-batch.
+/// errors and delegating to `execute_rename_steps` for validated directories, atomic no-replace
+/// moves, and identity-verified reverse prefix rollback.
 pub fn execute_rename_plan(
     plan: bloodtoys.utilities.RenamePlan,
 ) -> RenameExecReport needs { Win32Sys } {
@@ -807,51 +1177,10 @@ pub fn execute_rename_plan(
         return RenameExecReport {
             completed_steps: 0u64
             rolled_back_steps: 0u64
+            unrecovered_steps: []
             succeeded: false
             error_message: .Some("rename plan contains ${plan.error_count} error(s)")
         }
     }
-    for step in plan.ordered_steps {
-        if !is_safe_leaf_name(step.from_name) || !is_safe_leaf_name(step.to_name) {
-            return RenameExecReport {
-                completed_steps: 0u64
-                rolled_back_steps: 0u64
-                succeeded: false
-                error_message: .Some("rename step contains unsafe filename or path separator")
-            }
-        }
-    }
-    let completed: u64 = 0u64
-    for step in plan.ordered_steps {
-        let from_path = join_win_path(step.dir, step.from_name)
-        let to_path = join_win_path(step.dir, step.to_name)
-        if move_no_replace(from_path, to_path) is .Some(reason) {
-            let rollback = bloodtoys.utilities.rollback_steps_for_completed(plan, completed)
-            let rolled: u64 = 0u64
-            for rb in rollback {
-                if is_safe_leaf_name(rb.from_name) && is_safe_leaf_name(rb.to_name) {
-                    let rb_from = join_win_path(rb.dir, rb.from_name)
-                    let rb_to = join_win_path(rb.dir, rb.to_name)
-                    if move_no_replace(rb_from, rb_to).is_none() {
-                        rolled += 1u64
-                    }
-                }
-            }
-            return RenameExecReport {
-                completed_steps: completed
-                rolled_back_steps: rolled
-                succeeded: false
-                error_message: .Some(
-                    "rename failed (${step.from_name} -> ${step.to_name}): ${reason}",
-                )
-            }
-        }
-        completed += 1u64
-    }
-    RenameExecReport {
-        completed_steps: completed
-        rolled_back_steps: 0u64
-        succeeded: true
-        error_message: .None
-    }
+    execute_rename_steps(plan.ordered_steps.view_of())
 }

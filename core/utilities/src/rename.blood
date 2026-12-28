@@ -202,6 +202,18 @@ pub fn fold_filename_case(name: str) -> str {
     out.into_str_lossy()
 }
 
+/// Compares the first 3 raw bytes of `bytes` (length >= 3) against uppercase ASCII `(a, b, c)`
+/// without slicing `str`, preventing UTF-8 boundary traps on multi-byte stems like `"abé"`.
+priv fn eq_ascii_prefix_3(bytes: [u8], a: u8, b: u8, c: u8) -> bool {
+    let b0 = bytes[0u64]
+    let b1 = bytes[1u64]
+    let b2 = bytes[2u64]
+    let u0 = if b0 >= 97u8 && b0 <= 122u8 { b0 - 32u8 } else { b0 }
+    let u1 = if b1 >= 97u8 && b1 <= 122u8 { b1 - 32u8 } else { b1 }
+    let u2 = if b2 >= 97u8 && b2 <= 122u8 { b2 - 32u8 } else { b2 }
+    u0 == a && u1 == b && u2 == c
+}
+
 /// Checks whether a dot-trimmed base stem is a Windows reserved DOS device name,
 /// including superscript COM/LPT variants (`COM¹`, `COM²`, `COM³`, `LPT¹`, `LPT²`, `LPT³`).
 priv fn is_windows_reserved_device_name(stem_raw: str) -> bool {
@@ -212,23 +224,24 @@ priv fn is_windows_reserved_device_name(stem_raw: str) -> bool {
         end = end - 1u64
     }
     if end == 3u64 {
-        let trimmed: view str = stem_raw[0u64..3u64]
-        let up = ascii_upper_str(trimmed.to_owned())
-        return up == "CON" || up == "PRN" || up == "AUX" || up == "NUL"
+        return eq_ascii_prefix_3(bytes, 'C', 'O', 'N')
+            || eq_ascii_prefix_3(bytes, 'P', 'R', 'N')
+            || eq_ascii_prefix_3(bytes, 'A', 'U', 'X')
+            || eq_ascii_prefix_3(bytes, 'N', 'U', 'L')
     }
     if end == 4u64 {
-        let prefix_v: view str = stem_raw[0u64..3u64]
-        let prefix = ascii_upper_str(prefix_v.to_owned())
-        if prefix != "COM" && prefix != "LPT" {
+        let is_port = eq_ascii_prefix_3(bytes, 'C', 'O', 'M')
+            || eq_ascii_prefix_3(bytes, 'L', 'P', 'T')
+        if !is_port {
             return false
         }
         let d = bytes[3u64]
         return d >= 49u8 && d <= 57u8
     }
     if end == 5u64 {
-        let prefix_v: view str = stem_raw[0u64..3u64]
-        let prefix = ascii_upper_str(prefix_v.to_owned())
-        if prefix != "COM" && prefix != "LPT" {
+        let is_port = eq_ascii_prefix_3(bytes, 'C', 'O', 'M')
+            || eq_ascii_prefix_3(bytes, 'L', 'P', 'T')
+        if !is_port {
             return false
         }
         // UTF-8 superscripts: ¹ (C2 B9), ² (C2 B2), ³ (C2 B3).
@@ -238,25 +251,10 @@ priv fn is_windows_reserved_device_name(stem_raw: str) -> bool {
     false
 }
 
-/// Validates a source filename so path-bearing or traversal names can never enter `ordered_steps`.
+/// Validates a source filename with full Windows/NTFS rules so path-bearing, traversal, NUL,
+/// trailing-dot/space, or reserved DOS device names can never enter `ordered_steps`.
 priv fn validate_source_filename(name: str) -> Option<str> {
-    let bytes: [u8] = name
-    if bytes.len() == 0u64 {
-        return .Some("source filename cannot be empty")
-    }
-    if name == "." || name == ".." {
-        return .Some("source contains path separator")
-    }
-    for i in 0u64..bytes.len() {
-        let b = bytes[i]
-        if b == 92u8 || b == 47u8 || b == 58u8 {
-            return .Some("source contains path separator")
-        }
-        if b < 32u8 {
-            return .Some("source filename contains a control character")
-        }
-    }
-    .None
+    validate_windows_filename(name)
 }
 
 /// Validates a single Windows filename (not a path).
@@ -327,13 +325,46 @@ priv fn normalize_dir_key(dir: str) -> str {
     view_s.to_owned()
 }
 
-/// Builds the collision-tracking key for an input entry, preferring an explicit OS-canonicalized key.
+/// Builds the canonical case-folded collision key for a directory entry, consistently running
+/// `fold_filename_case` over explicit OS-canonicalized keys as well as raw filenames so existing,
+/// source, proposed, and staging keys always share the exact same canonical space.
 priv fn entry_name_key(dir_key: str, name: str, canonical_key: str) -> str {
-    if !canonical_key.is_empty() {
-        "$dir_key\n$canonical_key"
+    let folded = if !canonical_key.is_empty() {
+        fold_filename_case(canonical_key)
     } else {
-        "$dir_key\n${fold_filename_case(name)}"
+        fold_filename_case(name)
     }
+    "$dir_key\n$folded"
+}
+
+/// Computes the canonical case-folded key for a proposed or staging filename within `dir_key`.
+priv fn plain_name_key(dir_key: str, name: str) -> str {
+    "$dir_key\n${fold_filename_case(name)}"
+}
+
+/// Validates every capture reference in `tokens` against `matcher.capture_names()` / `capture_index()`,
+/// returning `.Some(error_reason)` on unknown numeric (`$99`) or named (`${missing}`) groups.
+priv fn validate_regex_capture_refs(
+    matcher: regex.Matcher,
+    tokens: [ReplaceToken],
+) -> Option<str> {
+    let max_group_idx = matcher.capture_names().len()
+    for i in 0u64..tokens.len() {
+        match tokens[i] {
+            ReplaceToken.CaptureIndex(gidx) => {
+                if gidx > max_group_idx {
+                    return .Some("unknown regex capture group index: ${gidx}")
+                }
+            },
+            ReplaceToken.CaptureName(gname) => {
+                if matcher.capture_index(gname).is_none() {
+                    return .Some("unknown regex capture group name: ${gname}")
+                }
+            },
+            ReplaceToken.Literal(_) | ReplaceToken.Enumerate => (),
+        }
+    }
+    .None
 }
 
 /// Splits a filename into `(stem, ext, has_dot)` treating leading-only dotfiles as extensionless.
@@ -776,7 +807,7 @@ priv fn make_staging_name(
     let candidate = stem.clone()
     let suffix: u64 = 1u64
     loop {
-        let key = "$dir_key\n${fold_filename_case(candidate)}"
+        let key = plain_name_key(dir_key, candidate)
         if !used_folded.contains(key) && validate_windows_filename(candidate) is .None {
             return candidate
         }
@@ -826,6 +857,7 @@ priv struct ReadyNode {
 priv fn build_safe_steps(
     previews: [RenameItemPreview],
     item_src_keys: [str],
+    item_dst_keys: [str],
     mut used: std.SecureMap<str, bool>,
 ) -> (Vec<RenameStep>, Vec<RenameStep>) {
     let nodes: Vec<ReadyNode> = []
@@ -836,7 +868,7 @@ priv fn build_safe_steps(
         if p.status is RenameStatus.Ready {
             let dk = normalize_dir_key(p.dir)
             let sk = item_src_keys[i].clone()
-            let tk = "$dk\n${fold_filename_case(p.proposed_name)}"
+            let tk = item_dst_keys[i].clone()
             let node_idx = nodes.len()
             nodes.push(ReadyNode {
                 index: p.index,
@@ -845,7 +877,7 @@ priv fn build_safe_steps(
                 src_name: p.original_name.clone(),
                 dst_name: p.proposed_name.clone(),
                 src_key: sk.clone(),
-                dst_key: tk.clone(),
+                dst_key: move tk,
                 done: false,
             })
             src_to_node.insert(move sk, node_idx)
@@ -918,7 +950,7 @@ priv fn build_safe_steps(
             nodes[start].src_name,
             used,
         )
-        let tmp_key = "${nodes[start].dir_key}\n${fold_filename_case(tmp_name)}"
+        let tmp_key = plain_name_key(nodes[start].dir_key, tmp_name)
         used.insert(move tmp_key, true)
 
         // Stage `start` out of the way so `nodes[start].src_name` becomes free.
@@ -985,8 +1017,29 @@ pub fn plan_batch_with_existing(
         }
         match move res {
             .Ok(m) => {
+                let parsed_tokens = parse_regex_template(opts.replace, opts.enumerate_items)
+                if validate_regex_capture_refs(m, parsed_tokens.view_of()) is .Some(cap_err) {
+                    let err_previews: Vec<RenameItemPreview> = Vec.with_capacity(items.len())
+                    for idx in 0u64..items.len() {
+                        err_previews.push(RenameItemPreview {
+                            index: idx,
+                            dir: items[idx].dir.clone(),
+                            original_name: items[idx].original_name.clone(),
+                            proposed_name: items[idx].original_name.clone(),
+                            changed: false,
+                            status: RenameStatus.RegexError(cap_err.clone()),
+                        })
+                    }
+                    return RenamePlan {
+                        previews: move err_previews,
+                        ordered_steps: [],
+                        undo_steps: [],
+                        ready_count: 0u64,
+                        error_count: items.len(),
+                    }
+                }
                 compiled_matcher = .Some(move m)
-                regex_tokens = parse_regex_template(opts.replace, opts.enumerate_items)
+                regex_tokens = move parsed_tokens
             },
             .Err(err_msg) => {
                 let err_previews: Vec<RenameItemPreview> = Vec.with_capacity(items.len())
@@ -1014,19 +1067,23 @@ pub fn plan_batch_with_existing(
     // Pass 1: Validate sources, compute bounded proposed names, and validate destinations.
     let previews: Vec<RenameItemPreview> = Vec.with_capacity(items.len())
     let item_src_keys: Vec<str> = Vec.with_capacity(items.len())
+    let item_dst_keys: Vec<str> = Vec.with_capacity(items.len())
     let item_source_valid: Vec<bool> = Vec.with_capacity(items.len())
     let enum_counter: u64 = 1u64
     let all_used_keys: std.SecureMap<str, bool> = new_secure_map<bool>()
     let orig_counts: std.SecureMap<str, u64> = new_secure_map<u64>()
+    let selected_plain_keys: std.SecureMap<str, bool> = new_secure_map<bool>()
 
     for idx in 0u64..items.len() {
         let dir = items[idx].dir.clone()
         let orig = items[idx].original_name.clone()
         let dk = normalize_dir_key(dir)
         let orig_key = entry_name_key(dk, orig, items[idx].canonical_name_key)
+        let plain_orig_key = plain_name_key(dk, orig)
 
         if validate_source_filename(orig) is .Some(src_err) {
-            item_src_keys.push(move orig_key)
+            item_src_keys.push(orig_key.clone())
+            item_dst_keys.push(move orig_key)
             item_source_valid.push(false)
             previews.push(RenameItemPreview {
                 index: idx,
@@ -1041,9 +1098,11 @@ pub fn plan_batch_with_existing(
 
         item_source_valid.push(true)
         all_used_keys.insert(orig_key.clone(), true)
+        all_used_keys.insert(plain_orig_key.clone(), true)
+        selected_plain_keys.insert(plain_orig_key.clone(), true)
         let prev_orig = orig_counts.get_cloned(orig_key) ?? 0u64
         orig_counts.insert(orig_key.clone(), prev_orig + 1u64)
-        item_src_keys.push(move orig_key)
+        item_src_keys.push(orig_key.clone())
 
         let (stem, ext, has_dot) = split_name_ext(orig)
         let target_seg = match opts.scope {
@@ -1108,8 +1167,14 @@ pub fn plan_batch_with_existing(
             },
         }
 
-        let prop_key = "$dk\n${fold_filename_case(proposed)}"
-        all_used_keys.insert(move prop_key, true)
+        let plain_prop_key = plain_name_key(dk, proposed)
+        let prop_key = if plain_prop_key == plain_orig_key {
+            orig_key.clone()
+        } else {
+            plain_prop_key
+        }
+        all_used_keys.insert(prop_key.clone(), true)
+        item_dst_keys.push(move prop_key)
 
         let changed = proposed != orig
         let status = if exceeded {
@@ -1133,7 +1198,8 @@ pub fn plan_batch_with_existing(
         })
     }
 
-    // Reserve ALL unselected existing directory entries so neither targets nor staging names collide.
+    // Reserve ALL unselected existing directory entries under both their folded canonical key and
+    // their folded raw filename key so neither targets nor staging names can collide with them.
     let unselected_existing_keys: std.SecureMap<str, bool> = new_secure_map<bool>()
     for e_idx in 0u64..existing_dir_entries.len() {
         let entry = existing_dir_entries[e_idx]
@@ -1142,9 +1208,15 @@ pub fn plan_batch_with_existing(
         }
         let dk = normalize_dir_key(entry.dir)
         let ex_key = entry_name_key(dk, entry.original_name, entry.canonical_name_key)
+        let ex_plain = plain_name_key(dk, entry.original_name)
         all_used_keys.insert(ex_key.clone(), true)
-        if !orig_counts.contains(ex_key) {
+        all_used_keys.insert(ex_plain.clone(), true)
+        let is_selected = orig_counts.contains(ex_key)
+            || orig_counts.contains(ex_plain)
+            || selected_plain_keys.contains(ex_plain)
+        if !is_selected {
             unselected_existing_keys.insert(move ex_key, true)
+            unselected_existing_keys.insert(move ex_plain, true)
         }
     }
 
@@ -1173,12 +1245,13 @@ pub fn plan_batch_with_existing(
                 continue
             }
             if previews[i].status is RenameStatus.Ready {
-                let dk = normalize_dir_key(previews[i].dir)
-                let tk = "$dk\n${fold_filename_case(previews[i].proposed_name)}"
+                let tk = item_dst_keys[i].clone()
                 let c = target_counts.get_cloned(tk) ?? 0u64
                 target_counts.insert(move tk, c + 1u64)
             } else {
                 stationary_keys.insert(item_src_keys[i].clone(), true)
+                let dk = normalize_dir_key(previews[i].dir)
+                stationary_keys.insert(plain_name_key(dk, previews[i].original_name), true)
             }
         }
 
@@ -1186,8 +1259,7 @@ pub fn plan_batch_with_existing(
             if !(previews[i].status is RenameStatus.Ready) {
                 continue
             }
-            let dk = normalize_dir_key(previews[i].dir)
-            let tk = "$dk\n${fold_filename_case(previews[i].proposed_name)}"
+            let tk = item_dst_keys[i]
             if (target_counts.get_cloned(tk) ?? 0u64) > 1u64 {
                 previews[i].status = RenameStatus.Collision(
                     "duplicate target filename: ${previews[i].proposed_name}",
@@ -1222,6 +1294,7 @@ pub fn plan_batch_with_existing(
     let (ordered_steps, undo_steps) = build_safe_steps(
         previews.view_of(),
         item_src_keys.view_of(),
+        item_dst_keys.view_of(),
         mut all_used_keys,
     )
 

@@ -250,7 +250,8 @@ pub enum TaskbarCommand {
     LogDryRun { hwnd: u64, policy: AccentPolicySpec }
 }
 
-/// Per-tray state separating desired policy, OS-confirmed applied policy, and restore requirement.
+/// Per-tray state separating desired policy, OS-confirmed applied policy, and separate
+/// WCA restore vs Explorer theme-change notification completion tracking.
 @derive(Eq, Hash, Show)
 priv struct TrayRecord {
     tray_pid: u32 = 0
@@ -258,7 +259,12 @@ priv struct TrayRecord {
     applied_policy: Option<AccentPolicySpec> = .None
     last_observed_policy: Option<AccentPolicySpec> = .None
     last_state: Option<RuleState> = .None
-    needs_restore: bool = false
+    needs_wca_restore: bool = false
+    needs_theme_notify: bool = false
+}
+
+priv fn tray_has_pending_restore(rec: TrayRecord) -> bool {
+    rec.needs_wca_restore || rec.needs_theme_notify
 }
 
 /// Pure stateful tracker separating per-tray desired vs OS-confirmed applied policies,
@@ -371,12 +377,14 @@ pub fn TaskbarController.ack_apply_ok(
     }
     rec.applied_policy = .Some(policy)
     if policy.is_disabled() {
-        rec.needs_restore = false
+        rec.needs_wca_restore = false
+        rec.needs_theme_notify = false
         if ctrl.modified_set.remove(hwnd) {
             ctrl.modified_hwnds.retain({ h => h != hwnd })
         }
     } else {
-        rec.needs_restore = true
+        rec.needs_wca_restore = true
+        rec.needs_theme_notify = true
         if ctrl.modified_set.insert(hwnd) {
             ctrl.modified_hwnds.push(hwnd)
         }
@@ -384,9 +392,9 @@ pub fn TaskbarController.ack_apply_ok(
     ctrl.trays.insert(hwnd, rec)
 }
 
-/// Records that applying or restoring a policy to `hwnd` failed on the OS.
-/// Preserves the last confirmed `applied_policy` and `needs_restore` so the next `evaluate` or
-/// `plan_shutdown_restore` automatically retries.
+/// Records that applying, restoring, or notifying `hwnd` failed on the OS.
+/// Preserves the last confirmed `applied_policy` and pending restore/notify flags so the next
+/// `evaluate` or `plan_shutdown_restore` automatically retries only what remains incomplete.
 pub fn TaskbarController.ack_apply_failed(mut ctrl: TaskbarController, hwnd: u64) {
     if hwnd == 0 {
         return
@@ -396,14 +404,50 @@ pub fn TaskbarController.ack_apply_failed(mut ctrl: TaskbarController, hwnd: u64
     }
 }
 
-/// Confirms that Win32 restored `hwnd` back to `ACCENT_DISABLED` (`Normal`) and notified DWM.
+/// Confirms that Win32 restored `hwnd` back to `ACCENT_DISABLED` (`RestoreTray` succeeded)
+/// while leaving `needs_theme_notify` pending until `ack_notify_ok` confirms theme notification.
+pub fn TaskbarController.ack_wca_restored(mut ctrl: TaskbarController, hwnd: u64) {
+    if hwnd == 0 {
+        return
+    }
+    let rec = ctrl.trays.get_cloned(hwnd) ?? TrayRecord {}
+    rec.applied_policy = .Some(AccentPolicySpec.disabled())
+    rec.needs_wca_restore = false
+    if !tray_has_pending_restore(rec) {
+        if ctrl.modified_set.remove(hwnd) {
+            ctrl.modified_hwnds.retain({ h => h != hwnd })
+        }
+    }
+    ctrl.trays.insert(hwnd, rec)
+}
+
+/// Confirms that Win32 delivered Explorer theme/DWM notifications (`NotifyThemeChanged` succeeded)
+/// while leaving `needs_wca_restore` pending if WCA disable has not yet succeeded.
+pub fn TaskbarController.ack_notify_ok(mut ctrl: TaskbarController, hwnd: u64) {
+    if hwnd == 0 {
+        return
+    }
+    let rec = ctrl.trays.get_cloned(hwnd) ?? TrayRecord {}
+    rec.needs_theme_notify = false
+    if !tray_has_pending_restore(rec) {
+        if ctrl.modified_set.remove(hwnd) {
+            ctrl.modified_hwnds.retain({ h => h != hwnd })
+        }
+    }
+    ctrl.trays.insert(hwnd, rec)
+}
+
+/// Confirms that Win32 BOTH restored `hwnd` back to `ACCENT_DISABLED` (`Normal`) AND delivered
+/// Explorer theme notifications. Callers executing commands individually should prefer
+/// `ack_wca_restored` + `ack_notify_ok`.
 pub fn TaskbarController.ack_restore_ok(mut ctrl: TaskbarController, hwnd: u64) {
     if hwnd == 0 {
         return
     }
     let rec = ctrl.trays.get_cloned(hwnd) ?? TrayRecord {}
     rec.applied_policy = .Some(AccentPolicySpec.disabled())
-    rec.needs_restore = false
+    rec.needs_wca_restore = false
+    rec.needs_theme_notify = false
     if ctrl.modified_set.remove(hwnd) {
         ctrl.modified_hwnds.retain({ h => h != hwnd })
     }
@@ -424,16 +468,15 @@ pub fn TaskbarController.remove_stale_tray(mut ctrl: TaskbarController, hwnd: u6
     ctrl.ack_tray_destroyed(hwnd)
 }
 
-/// Prunes records for trays that have already been confirmed restored (`!needs_restore`).
-/// Never removes trays whose restoration has not yet been confirmed via `ack_restore_ok` or
-/// `ack_tray_destroyed`.
+/// Prunes records for trays that have already been confirmed fully restored (`!needs_wca_restore
+/// && !needs_theme_notify`). Never removes trays with pending restore or theme notification.
 pub fn TaskbarController.clear_restored(mut ctrl: TaskbarController) {
     let kept: Map<u64, TrayRecord> = Map.new()
     let keys = ctrl.trays.keys_view()
     for i in 0..keys.len() {
         let hwnd = keys[i]
         if ctrl.trays.get_cloned(hwnd) is .Some(rec) {
-            if rec.needs_restore {
+            if tray_has_pending_restore(rec) {
                 kept.insert(hwnd, rec)
             }
         }
@@ -483,7 +526,7 @@ pub fn TaskbarController.pending_policy(
     let .Some(rec) = ctrl.trays.get_view(hwnd) else { return .None }
     let .Some(desired) = rec.desired_policy else { return .None }
     if desired.is_disabled() {
-        if rec.needs_restore { .Some(desired) } else { .None }
+        if rec.needs_wca_restore || rec.needs_theme_notify { .Some(desired) } else { .None }
     } else if rec.applied_policy == .Some(desired) {
         .None
     } else {
@@ -508,9 +551,21 @@ pub fn TaskbarController.is_modified(ctrl: TaskbarController, hwnd: u64) -> bool
     ctrl.modified_set.contains(hwnd)
 }
 
-/// Returns `true` if `hwnd` requires restoration to `ACCENT_DISABLED` on shutdown or Normal state.
+/// Returns `true` if `hwnd` requires restoration (`RestoreTray` and/or `NotifyThemeChanged`).
 pub fn TaskbarController.needs_restore(ctrl: TaskbarController, hwnd: u64) -> bool {
     ctrl.modified_set.contains(hwnd)
+}
+
+/// Returns `true` if `hwnd` still needs `RestoreTray` (`ACCENT_DISABLED`) applied.
+pub fn TaskbarController.needs_wca_restore(ctrl: TaskbarController, hwnd: u64) -> bool {
+    let .Some(rec) = ctrl.trays.get_view(hwnd) else { return false }
+    rec.needs_wca_restore
+}
+
+/// Returns `true` if `hwnd` still needs `NotifyThemeChanged` delivered to Explorer/DWM.
+pub fn TaskbarController.needs_theme_notify(ctrl: TaskbarController, hwnd: u64) -> bool {
+    let .Some(rec) = ctrl.trays.get_view(hwnd) else { return false }
+    rec.needs_theme_notify
 }
 
 /// Returns the number of tray HWNDs awaiting restoration on shutdown.
@@ -559,6 +614,16 @@ pub fn ack_apply_ok(
 /// Free-function alias for `TaskbarController.ack_apply_failed`.
 pub fn ack_apply_failed(mut ctrl: TaskbarController, hwnd: u64) {
     ctrl.ack_apply_failed(hwnd)
+}
+
+/// Free-function alias for `TaskbarController.ack_wca_restored`.
+pub fn ack_wca_restored(mut ctrl: TaskbarController, hwnd: u64) {
+    ctrl.ack_wca_restored(hwnd)
+}
+
+/// Free-function alias for `TaskbarController.ack_notify_ok`.
+pub fn ack_notify_ok(mut ctrl: TaskbarController, hwnd: u64) {
+    ctrl.ack_notify_ok(hwnd)
 }
 
 /// Free-function alias for `TaskbarController.ack_restore_ok`.
@@ -617,18 +682,20 @@ pub fn evaluate(mut ctrl: TaskbarController, snapshot: DesktopSnapshot) -> Vec<T
         return [TaskbarCommand.LogDryRun { hwnd, policy }]
     }
 
-    let needs_restore = rec.needs_restore
+    let needs_wca = rec.needs_wca_restore
+    let needs_notify = rec.needs_theme_notify
     let applied_matches = rec.applied_policy == .Some(policy)
     ctrl.trays.insert(hwnd, move rec)
 
     if policy.is_disabled() {
-        if !needs_restore {
-            return []
+        let cmds: Vec<TaskbarCommand> = []
+        if needs_wca {
+            cmds.push(TaskbarCommand.RestoreTray { hwnd })
         }
-        return [
-            TaskbarCommand.RestoreTray { hwnd },
-            TaskbarCommand.NotifyThemeChanged { hwnd },
-        ]
+        if needs_notify {
+            cmds.push(TaskbarCommand.NotifyThemeChanged { hwnd })
+        }
+        return cmds
     }
 
     if applied_matches {
@@ -653,9 +720,10 @@ pub fn evaluate_batch(
 
 /// Plans shutdown restoration for every tray HWND with unconfirmed/active live modifications.
 ///
-/// Emits `RestoreTray` (`ACCENT_DISABLED`) followed by `NotifyThemeChanged` per modified HWND.
-/// Does NOT clear `modified_hwnds` until the Win32 layer confirms each tray with `ack_restore_ok`
-/// or `ack_tray_destroyed`, ensuring failed restores are retained and retried safely.
+/// Emits `RestoreTray` (`ACCENT_DISABLED`) ONLY when `needs_wca_restore` is true and
+/// `NotifyThemeChanged` ONLY when `needs_theme_notify` is true.
+/// Does NOT clear `modified_hwnds` until the Win32 layer confirms each step via
+/// `ack_wca_restored` + `ack_notify_ok` (or `ack_restore_ok` / `ack_tray_destroyed`).
 /// Once all modified trays are acknowledged, repeated calls return `[]`.
 pub fn plan_shutdown_restore(mut ctrl: TaskbarController) -> Vec<TaskbarCommand> {
     let count = ctrl.modified_hwnds.len()
@@ -663,6 +731,8 @@ pub fn plan_shutdown_restore(mut ctrl: TaskbarController) -> Vec<TaskbarCommand>
     for i in 0..count {
         let hwnd = ctrl.modified_hwnds[i]
         if ctrl.trays.get_cloned(hwnd) is .Some(rec) {
+            let need_wca = rec.needs_wca_restore
+            let need_notify = rec.needs_theme_notify
             ctrl.trays.insert(
                 hwnd,
                 TrayRecord {
@@ -670,9 +740,13 @@ pub fn plan_shutdown_restore(mut ctrl: TaskbarController) -> Vec<TaskbarCommand>
                     ..rec
                 },
             )
+            if need_wca {
+                cmds.push(TaskbarCommand.RestoreTray { hwnd })
+            }
+            if need_notify {
+                cmds.push(TaskbarCommand.NotifyThemeChanged { hwnd })
+            }
         }
-        cmds.push(TaskbarCommand.RestoreTray { hwnd })
-        cmds.push(TaskbarCommand.NotifyThemeChanged { hwnd })
     }
     cmds
 }
@@ -914,9 +988,11 @@ priv fn controller_seed_tray(
     tray_pid: u32,
     applied_policy: Option<AccentPolicySpec>,
     observed_policy: Option<AccentPolicySpec>,
-    needs_restore: bool,
+    needs_wca_restore: bool,
+    needs_theme_notify: bool,
 ) {
-    if tray_pid == 0 && applied_policy is .None && observed_policy is .None && !needs_restore {
+    let pending = needs_wca_restore || needs_theme_notify
+    if tray_pid == 0 && applied_policy is .None && observed_policy is .None && !pending {
         return
     }
     ctrl.trays.insert(
@@ -927,10 +1003,11 @@ priv fn controller_seed_tray(
             applied_policy
             last_observed_policy: observed_policy
             last_state: .None
-            needs_restore
+            needs_wca_restore
+            needs_theme_notify
         },
     )
-    if needs_restore && ctrl.modified_set.insert(hwnd) {
+    if pending && ctrl.modified_set.insert(hwnd) {
         ctrl.modified_hwnds.push(hwnd)
     }
 }

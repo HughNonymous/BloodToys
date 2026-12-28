@@ -51,106 +51,208 @@ pub fn CapturedPatch.to_loupe(
     bloodtoys.color_peek.build_loupe_grid(patch.bgra.view_of(), w, h, cx, cy, dim, scale)
 }
 
+/// Mockable GDI screen capture boundary so error cleanup order and short `GetDIBits` reads
+/// can be verified deterministically in tests.
+priv service GdiCaptureOps {
+    fn get_dc(hwnd: u64) -> u64
+    fn release_dc(hwnd: u64, hdc: u64) -> i32
+    fn create_compatible_dc(hdc: u64) -> u64
+    fn delete_dc(hdc: u64) -> i32
+    fn create_compatible_bitmap(hdc: u64, cx: i32, cy: i32) -> u64
+    fn select_object(hdc: u64, hobj: u64) -> u64
+    fn delete_object(hobj: u64) -> i32
+    fn bit_blt(
+        hdc_dst: u64,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdc_src: u64,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> i32
+    fn get_di_bits(
+        hdc: u64,
+        hbm: u64,
+        start: u32,
+        c_lines: u32,
+        mut bits: [u8],
+        mut bmi: BitmapInfo,
+        usage: u32,
+    ) -> i32
+}
+
+priv layer LiveGdiCaptureOps: GdiCaptureOps needs { Win32Sys } {
+    fn get_dc(hwnd: u64) -> u64 { Win32Sys.get_dc(hwnd) }
+    fn release_dc(hwnd: u64, hdc: u64) -> i32 { Win32Sys.release_dc(hwnd, hdc) }
+    fn create_compatible_dc(hdc: u64) -> u64 { Win32Sys.create_compatible_dc(hdc) }
+    fn delete_dc(hdc: u64) -> i32 { Win32Sys.delete_dc(hdc) }
+    fn create_compatible_bitmap(hdc: u64, cx: i32, cy: i32) -> u64 {
+        Win32Sys.create_compatible_bitmap(hdc, cx, cy)
+    }
+    fn select_object(hdc: u64, hobj: u64) -> u64 { Win32Sys.select_object(hdc, hobj) }
+    fn delete_object(hobj: u64) -> i32 { Win32Sys.delete_object(hobj) }
+    fn bit_blt(
+        hdc_dst: u64,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdc_src: u64,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> i32 {
+        Win32Sys.bit_blt(hdc_dst, x, y, cx, cy, hdc_src, x1, y1, rop)
+    }
+    fn get_di_bits(
+        hdc: u64,
+        hbm: u64,
+        start: u32,
+        c_lines: u32,
+        mut bits: [u8],
+        mut bmi: BitmapInfo,
+        usage: u32,
+    ) -> i32 {
+        Win32Sys.get_di_bits(hdc, hbm, start, c_lines, mut bits, mut bmi, usage)
+    }
+}
+
+/// Core GDI capture algorithm parameterized over `GdiCaptureOps`.
+/// Enforces:
+/// - `SelectObject(mem_dc, old_obj) != 0` verified BEFORE `GetDIBits`.
+/// - If unselecting fails, `DeleteDC(mem_dc)` runs BEFORE `DeleteObject(hbmp)` so a selected
+///   bitmap is never deleted while bound to an active DC.
+/// - `GetDIBits` must return all `height` scanlines (`lines == height`).
+priv fn capture_screen_patch_with_ops(
+    center_x: i32,
+    center_y: i32,
+    width: i32,
+    height: i32,
+) -> Option<CapturedPatch> needs { GdiCaptureOps } {
+    if width <= 0 || height <= 0 || width > 4096 || height > 4096 {
+        return .None
+    }
+    let left64 = center_x.to_i64() - (width.to_i64() / 2i64)
+    let top64 = center_y.to_i64() - (height.to_i64() / 2i64)
+    let left = std.num.clamp(left64, -2_147_483_648i64, 2_147_483_647i64).to_i32()
+    let top = std.num.clamp(top64, -2_147_483_648i64, 2_147_483_647i64).to_i32()
+
+    let screen_dc = GdiCaptureOps.get_dc(0u64)
+    if screen_dc == 0u64 {
+        return .None
+    }
+    defer { let _ = GdiCaptureOps.release_dc(0u64, screen_dc) }
+
+    let mem_dc = GdiCaptureOps.create_compatible_dc(screen_dc)
+    if mem_dc == 0u64 {
+        return .None
+    }
+    let mem_dc_deleted = false
+    defer {
+        if !mem_dc_deleted {
+            let _ = GdiCaptureOps.delete_dc(mem_dc)
+        }
+    }
+
+    let hbmp = GdiCaptureOps.create_compatible_bitmap(screen_dc, width, height)
+    if hbmp == 0u64 {
+        return .None
+    }
+    defer { let _ = GdiCaptureOps.delete_object(hbmp) }
+
+    let old_obj = GdiCaptureOps.select_object(mem_dc, hbmp)
+    if old_obj == 0u64 {
+        return .None
+    }
+    let blt_ok = GdiCaptureOps.bit_blt(
+        mem_dc,
+        0i32,
+        0i32,
+        width,
+        height,
+        screen_dc,
+        left,
+        top,
+        SRCCOPY | CAPTUREBLT,
+    ) != 0
+    // Verify unselecting the bitmap succeeds BEFORE GetDIBits; if it fails, delete `mem_dc`
+    // immediately so `mem_dc` is destroyed strictly before `defer DeleteObject(hbmp)` runs.
+    if GdiCaptureOps.select_object(mem_dc, old_obj) == 0u64 {
+        let _ = GdiCaptureOps.delete_dc(mem_dc)
+        mem_dc_deleted = true
+        return .None
+    }
+    if !blt_ok {
+        return .None
+    }
+
+    let byte_count = width.to_u64() * height.to_u64() * 4u64
+    let bgra: Vec<u8> = Vec.with_capacity(byte_count)
+    for _ in 0u64..byte_count {
+        bgra.push(0u8)
+    }
+
+    let bmi = BitmapInfo {
+        bmi_header: BitmapInfoHeader {
+            bi_size: 40u32
+            bi_width: width
+            bi_height: -height
+            bi_planes: 1u16
+            bi_bit_count: 32u16
+            bi_compression: BI_RGB
+            bi_size_image: byte_count.to_u32()
+        }
+        bmi_color_0: 0u32
+    }
+    let lines = GdiCaptureOps.get_di_bits(
+        mem_dc,
+        hbmp,
+        0u32,
+        height.to_u32(),
+        mut bgra,
+        mut bmi,
+        DIB_RGB_COLORS,
+    )
+    if lines != height {
+        return .None
+    }
+    .Some(CapturedPatch {
+        x: left
+        y: top
+        width
+        height
+        bgra: move bgra
+    })
+}
+
 /// Captures a `width x height` 32-bit top-down BGRA patch centered at `(center_x, center_y)`.
-/// Enforces strict reverse-order `defer` GDI cleanup and unselects the bitmap before `GetDIBits`.
+/// Enforces strict GDI cleanup ordering, verifies bitmap unselection before `GetDIBits`, and
+/// requires all `height` scanlines from `GetDIBits`.
 pub fn capture_screen_patch(
     center_x: i32,
     center_y: i32,
     width: i32,
     height: i32,
 ) -> Option<CapturedPatch> needs { Win32Sys } {
-    if width <= 0 || height <= 0 || width > 4096 || height > 4096 {
-        return .None
-    }
     if std.os.target() is .Windows {
-        let left64 = center_x.to_i64() - (width.to_i64() / 2i64)
-        let top64 = center_y.to_i64() - (height.to_i64() / 2i64)
-        let left = std.num.clamp(left64, -2_147_483_648i64, 2_147_483_647i64).to_i32()
-        let top = std.num.clamp(top64, -2_147_483_648i64, 2_147_483_647i64).to_i32()
-
-        let screen_dc = Win32Sys.get_dc(0u64)
-        if screen_dc == 0u64 {
-            return .None
+        provide { GdiCaptureOps = LiveGdiCaptureOps } {
+            capture_screen_patch_with_ops(center_x, center_y, width, height)
         }
-        defer { let _ = Win32Sys.release_dc(0u64, screen_dc) }
-
-        let mem_dc = Win32Sys.create_compatible_dc(screen_dc)
-        if mem_dc == 0u64 {
-            return .None
-        }
-        defer { let _ = Win32Sys.delete_dc(mem_dc) }
-
-        let hbmp = Win32Sys.create_compatible_bitmap(screen_dc, width, height)
-        if hbmp == 0u64 {
-            return .None
-        }
-        defer { let _ = Win32Sys.delete_object(hbmp) }
-
-        let old_obj = Win32Sys.select_object(mem_dc, hbmp)
-        if old_obj == 0u64 {
-            return .None
-        }
-        let blt_ok = Win32Sys.bit_blt(
-            mem_dc,
-            0i32,
-            0i32,
-            width,
-            height,
-            screen_dc,
-            left,
-            top,
-            SRCCOPY | CAPTUREBLT,
-        ) != 0
-        // Restore prior bitmap BEFORE GetDIBits and BEFORE defer DeleteObject/DeleteDC.
-        let _ = Win32Sys.select_object(mem_dc, old_obj)
-        if !blt_ok {
-            return .None
-        }
-
-        let byte_count = width.to_u64() * height.to_u64() * 4u64
-        let bgra: Vec<u8> = Vec.with_capacity(byte_count)
-        for _ in 0u64..byte_count {
-            bgra.push(0u8)
-        }
-
-        let bmi = BitmapInfo {
-            bmi_header: BitmapInfoHeader {
-                bi_size: 40u32
-                bi_width: width
-                bi_height: -height
-                bi_planes: 1u16
-                bi_bit_count: 32u16
-                bi_compression: BI_RGB
-                bi_size_image: byte_count.to_u32()
-            }
-            bmi_color_0: 0u32
-        }
-        let lines = Win32Sys.get_di_bits(
-            mem_dc,
-            hbmp,
-            0u32,
-            height.to_u32(),
-            mut bgra,
-            mut bmi,
-            DIB_RGB_COLORS,
-        )
-        if lines <= 0 {
-            return .None
-        }
-        .Some(CapturedPatch {
-            x: left
-            y: top
-            width
-            height
-            bgra: move bgra
-        })
     } else {
         .None
     }
 }
 
 /// Copies UTF-8 `text` onto the Windows clipboard as `CF_UNICODETEXT` with leak-free error handling.
-pub fn copy_text_to_clipboard(text: str) -> bool needs { Win32Sys } {
+/// Requires a valid non-null `owner_hwnd` (`owner_hwnd != 0 && is_window_valid(owner_hwnd)`)
+/// BEFORE calling `OpenClipboard(owner_hwnd)` / `EmptyClipboard()`, returning `false` without
+/// touching the clipboard when `owner_hwnd` is invalid.
+pub fn copy_text_to_clipboard(owner_hwnd: u64, text: str) -> bool needs { Win32Sys } {
+    if owner_hwnd == 0u64 || !is_window_valid(owner_hwnd) {
+        return false
+    }
     if std.os.target() is .Windows {
         let wide = to_wide_nul(text)
         defer keep_buf(wide)
@@ -167,7 +269,7 @@ pub fn copy_text_to_clipboard(text: str) -> bool needs { Win32Sys } {
         let _ = Win32Sys.memmove_u16_to_raw(locked, wide.view_of(), std.ffi.CSize.from_u64(byte_len))
         let _ = Win32Sys.global_unlock(hmem)
 
-        if Win32Sys.open_clipboard(0u64) == 0 {
+        if Win32Sys.open_clipboard(owner_hwnd) == 0 {
             let _ = Win32Sys.global_free(hmem)
             return false
         }

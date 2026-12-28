@@ -6,8 +6,9 @@ priv fn ack_all_commands(mut ctrl: TaskbarController, tray_pid: u32, cmds: [Task
     for i in 0..cmds.len() {
         match cmds[i] {
             .ApplyPolicy { hwnd, policy } => ctrl.ack_apply_ok(hwnd, tray_pid, policy)
-            .RestoreTray { hwnd } => ctrl.ack_restore_ok(hwnd)
-            .NotifyThemeChanged { .. } | .LogDryRun { .. } => ()
+            .RestoreTray { hwnd } => ctrl.ack_wca_restored(hwnd)
+            .NotifyThemeChanged { hwnd } => ctrl.ack_notify_ok(hwnd)
+            .LogDryRun { .. } => ()
         }
     }
 }
@@ -744,6 +745,62 @@ test "TranslucentTB importer handles empty, partial, null, and malformed JSON sa
     assert bom_rules.overrides[0].appearance.style == .Blur
     assert bom_rules.overrides[0].appearance.color_rgba == 0x1122_3344
     assert bom_rules.overrides[0].appearance.show_line
+}
+
+test "separate ack_wca_restored and ack_notify_ok emit only incomplete restore commands" {
+    let ctrl = TaskbarController.new_live(TaskbarRules.default())
+    let snap_clear = DesktopSnapshot { monitor_id: 1, tray_hwnd: 0x9100, tray_pid: 700 }
+
+    let c1 = evaluate(mut ctrl, snap_clear)
+    assert c1.len() == 1
+    ack_all_commands(mut ctrl, 700, c1)
+    assert ctrl.needs_wca_restore(0x9100)
+    assert ctrl.needs_theme_notify(0x9100)
+    assert ctrl.is_modified(0x9100)
+
+    // Transition to Normal emits BOTH RestoreTray and NotifyThemeChanged.
+    let snap_normal = DesktopSnapshot { start_open: true, ..snap_clear.clone() }
+    let r1 = evaluate(mut ctrl, snap_normal)
+    assert r1 == [
+        TaskbarCommand.RestoreTray { hwnd: 0x9100 },
+        TaskbarCommand.NotifyThemeChanged { hwnd: 0x9100 },
+    ]
+
+    // WCA restore succeeds, but NotifyThemeChanged fails!
+    ack_wca_restored(mut ctrl, 0x9100)
+    assert !ctrl.needs_wca_restore(0x9100)
+    assert ctrl.needs_theme_notify(0x9100)
+    assert ctrl.is_modified(0x9100)
+    assert ctrl.modified_count() == 1
+    assert ctrl.pending_policy(0x9100) == .Some(AccentPolicySpec.disabled())
+
+    // Next evaluate and plan_shutdown_restore MUST emit ONLY NotifyThemeChanged (no redundant RestoreTray)!
+    assert evaluate(mut ctrl, snap_normal) == [TaskbarCommand.NotifyThemeChanged { hwnd: 0x9100 }]
+    assert plan_shutdown_restore(mut ctrl) == [TaskbarCommand.NotifyThemeChanged { hwnd: 0x9100 }]
+
+    // clear_restored MUST NOT drop trays still needing NotifyThemeChanged.
+    clear_restored(mut ctrl)
+    assert ctrl.needs_theme_notify(0x9100)
+
+    // Now NotifyThemeChanged succeeds -> tray is fully restored and removed from modified tracking!
+    ack_notify_ok(mut ctrl, 0x9100)
+    assert !ctrl.needs_wca_restore(0x9100)
+    assert !ctrl.needs_theme_notify(0x9100)
+    assert !ctrl.is_modified(0x9100)
+    assert ctrl.modified_count() == 0
+    assert evaluate(mut ctrl, snap_normal).is_empty()
+    assert plan_shutdown_restore(mut ctrl).is_empty()
+
+    // Reverse order: if NotifyThemeChanged succeeded before RestoreTray, only RestoreTray remains!
+    let c2 = evaluate(mut ctrl, snap_clear)
+    ack_all_commands(mut ctrl, 700, c2)
+    ack_notify_ok(mut ctrl, 0x9100)
+    assert ctrl.needs_wca_restore(0x9100)
+    assert !ctrl.needs_theme_notify(0x9100)
+    assert plan_shutdown_restore(mut ctrl) == [TaskbarCommand.RestoreTray { hwnd: 0x9100 }]
+    ack_wca_restored(mut ctrl, 0x9100)
+    assert !ctrl.is_modified(0x9100)
+    assert plan_shutdown_restore(mut ctrl).is_empty()
 }
 
 test "built-in OLED presets resolve cleanly by name" {

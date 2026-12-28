@@ -251,109 +251,173 @@ pub fn probe_desktop_snapshots(
     snapshots
 }
 
-/// Invokes `user32.dll!SetWindowCompositionAttribute(hwnd, WCA_ACCENT_POLICY, ...)` via `@indirect`
-/// after verifying `(hwnd, expected_pid)` identity. Frees the 16-byte buffer unconditionally via `defer HeapFree`.
+/// Internal mockable Win32 taskbar boundary used by deterministic unit tests.
+priv service TaskbarOps {
+    fn classify_identity(hwnd: u64, expected_pid: u32) -> WindowIdentityState
+    fn apply_wca(hwnd: u64, expected_pid: u32, policy: AccentPolicy) -> bool
+    fn notify_theme_changed(hwnd: u64, expected_pid: u32) -> bool
+}
+
+/// Raw Win32 WCA executor (private — reachable only through `apply_wca_accent_policy`).
+priv fn live_apply_wca_raw(
+    hwnd: u64,
+    expected_pid: u32,
+    policy: AccentPolicy,
+) -> bool needs { Win32Sys, WinUserDynSys } {
+    if hwnd == 0u64 || expected_pid == 0u32 || !(std.os.target() is .Windows) {
+        return false
+    }
+    if !(classify_window_identity(hwnd, expected_pid) is .Matches) {
+        return false
+    }
+    let .Some(fp) = resolve_set_wca_proc() else { return false }
+    let heap = Win32Sys.get_process_heap()
+    if heap == 0u64 {
+        return false
+    }
+    let raw = Win32Sys.heap_alloc(heap, HEAP_ZERO_MEMORY, std.ffi.CSize.from_u64(16u64))
+    if raw == 0u64 {
+        return false
+    }
+    defer { let _ = Win32Sys.heap_free(heap, 0u32, raw) }
+
+    let _ = Win32Sys.memmove_accent_to_raw(raw, policy, std.ffi.CSize.from_u64(16u64))
+
+    let data = WindowCompositionAttribData {
+        attrib: WCA_ACCENT_POLICY
+        pv_data: raw
+        cb_data: 16u32
+    }
+    WinUserDynSys.call_set_wca(fp, hwnd, data) != 0
+}
+
+/// Raw Win32 theme-change notifier (private — reachable only through `notify_tray_theme_changed`).
+/// Requires BOTH `WM_THEMECHANGED` AND `WM_DWMCOMPOSITIONCHANGED` (`ok1 && ok2`).
+priv fn live_notify_theme_changed_raw(
+    hwnd: u64,
+    expected_pid: u32,
+) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 || expected_pid == 0u32 || !(std.os.target() is .Windows) {
+        return false
+    }
+    if !(classify_window_identity(hwnd, expected_pid) is .Matches) {
+        return false
+    }
+    let res1: u64 = 0u64
+    let ok1 = Win32Sys.send_message_timeout_w(
+        hwnd,
+        WM_THEMECHANGED,
+        0u64,
+        0i64,
+        SMTO_ABORTIFHUNG,
+        250u32,
+        mut res1,
+    ) != 0i64
+    let res2: u64 = 0u64
+    let ok2 = Win32Sys.send_message_timeout_w(
+        hwnd,
+        WM_DWMCOMPOSITIONCHANGED,
+        0u64,
+        0i64,
+        SMTO_ABORTIFHUNG,
+        250u32,
+        mut res2,
+    ) != 0i64
+    // Require BOTH WM_THEMECHANGED and WM_DWMCOMPOSITIONCHANGED before confirming notification.
+    ok1 && ok2
+}
+
+/// Lowest WCA mutation boundary (private): enforces `allows_live_taskbar(mode)`, non-zero
+/// `expected_pid`, and `WindowIdentityState.Matches` before invoking `apply_fn`.
+priv fn apply_wca_accent_policy(
+    hwnd: u64,
+    expected_pid: u32,
+    policy: AccentPolicy,
+    mode: SafetyMode,
+    classify_fn: (u64, u32) -> WindowIdentityState from { classify_fn },
+    apply_fn: (u64, u32, AccentPolicy) -> bool from { apply_fn },
+) -> bool {
+    if !allows_live_taskbar(mode) || hwnd == 0u64 || expected_pid == 0u32 {
+        return false
+    }
+    if !(classify_fn(hwnd, expected_pid) is .Matches) {
+        return false
+    }
+    apply_fn(hwnd, expected_pid, policy)
+}
+
+/// Lowest Explorer theme-change notification boundary (private): enforces `allows_live_taskbar(mode)`,
+/// non-zero `expected_pid`, and `WindowIdentityState.Matches` before invoking `notify_fn`.
+priv fn notify_tray_theme_changed(
+    hwnd: u64,
+    expected_pid: u32,
+    mode: SafetyMode,
+    classify_fn: (u64, u32) -> WindowIdentityState from { classify_fn },
+    notify_fn: (u64, u32) -> bool from { notify_fn },
+) -> bool {
+    if !allows_live_taskbar(mode) || hwnd == 0u64 || expected_pid == 0u32 {
+        return false
+    }
+    if !(classify_fn(hwnd, expected_pid) is .Matches) {
+        return false
+    }
+    notify_fn(hwnd, expected_pid)
+}
+
+/// Invokes `SetWindowCompositionAttribute` ONLY when `allows_live_taskbar(mode)` and `(hwnd,
+/// expected_pid)` (`expected_pid != 0`) strictly matches live window identity.
 pub fn apply_wca_accent_policy_checked(
     hwnd: u64,
     expected_pid: u32,
     policy: AccentPolicy,
-) -> bool needs { Win32Sys, WinUserDynSys, std.Unsafe } {
-    if hwnd == 0u64 {
-        return false
-    }
-    if std.os.target() is .Windows {
-        if !is_same_window_identity(hwnd, expected_pid) {
-            return false
-        }
-        let .Some(fp) = resolve_set_wca_proc() else { return false }
-        let heap = Win32Sys.get_process_heap()
-        if heap == 0u64 {
-            return false
-        }
-        let raw = Win32Sys.heap_alloc(heap, HEAP_ZERO_MEMORY, std.ffi.CSize.from_u64(16u64))
-        if raw == 0u64 {
-            return false
-        }
-        defer { let _ = Win32Sys.heap_free(heap, 0u32, raw) }
-
-        let ptr = std.ffi.MutPtr.from_raw<AccentPolicy>(raw)
-        ptr.write(policy)
-
-        let data = WindowCompositionAttribData {
-            attrib: WCA_ACCENT_POLICY
-            pv_data: raw
-            cb_data: 16u64
-        }
-        WinUserDynSys.call_set_wca(fp, hwnd, data) != 0
-    } else {
-        false
-    }
+    mode: SafetyMode,
+) -> bool needs { Win32Sys, WinUserDynSys } {
+    apply_wca_accent_policy(
+        hwnd,
+        expected_pid,
+        policy,
+        mode,
+        |h, pid| classify_window_identity(h, pid),
+        |h, pid, pol| live_apply_wca_raw(h, pid, pol),
+    )
 }
 
-/// Invokes `user32.dll!SetWindowCompositionAttribute(hwnd, WCA_ACCENT_POLICY, ...)` via `@indirect`.
-pub fn apply_wca_accent_policy(
+/// Sends non-blocking `WM_THEMECHANGED` AND `WM_DWMCOMPOSITIONCHANGED` (`ok1 && ok2`) ONLY when
+/// `allows_live_taskbar(mode)` and `(hwnd, expected_pid)` (`expected_pid != 0`) strictly matches.
+pub fn notify_tray_theme_changed_checked(
     hwnd: u64,
-    policy: AccentPolicy,
-) -> bool needs { Win32Sys, WinUserDynSys, std.Unsafe } {
-    apply_wca_accent_policy_checked(hwnd, 0u32, policy)
+    expected_pid: u32,
+    mode: SafetyMode,
+) -> bool needs { Win32Sys } {
+    notify_tray_theme_changed(
+        hwnd,
+        expected_pid,
+        mode,
+        |h, pid| classify_window_identity(h, pid),
+        |h, pid| live_notify_theme_changed_raw(h, pid),
+    )
 }
 
-/// Sends non-blocking `WM_THEMECHANGED` and `WM_DWMCOMPOSITIONCHANGED` (`SMTO_ABORTIFHUNG`, 250ms)
-/// after verifying `(hwnd, expected_pid)` identity.
-pub fn notify_tray_theme_changed_checked(hwnd: u64, expected_pid: u32) -> bool needs { Win32Sys } {
-    if hwnd == 0u64 {
-        return false
-    }
-    if std.os.target() is .Windows {
-        if !is_same_window_identity(hwnd, expected_pid) {
-            return false
-        }
-        let res1: u64 = 0u64
-        let ok1 = Win32Sys.send_message_timeout_w(
-            hwnd,
-            WM_THEMECHANGED,
-            0u64,
-            0i64,
-            SMTO_ABORTIFHUNG,
-            250u32,
-            mut res1,
-        ) != 0i64
-        let res2: u64 = 0u64
-        let ok2 = Win32Sys.send_message_timeout_w(
-            hwnd,
-            WM_DWMCOMPOSITIONCHANGED,
-            0u64,
-            0i64,
-            SMTO_ABORTIFHUNG,
-            250u32,
-            mut res2,
-        ) != 0i64
-        ok1 || ok2
-    } else {
-        false
-    }
-}
-
-/// Sends non-blocking `WM_THEMECHANGED` and `WM_DWMCOMPOSITIONCHANGED` (`SMTO_ABORTIFHUNG`, 250ms)
-/// to notify Explorer and TranslucentTB to repaint native taskbar state.
-pub fn notify_tray_theme_changed(hwnd: u64) -> bool needs { Win32Sys } {
-    notify_tray_theme_changed_checked(hwnd, 0u32)
-}
-
-/// Executes one `TaskbarCommand` with optional PID identity revalidation, returning `true` on success.
-/// `ApplyPolicy` is strictly blocked (returns `false`, zero OS mutation) unless `allows_live_taskbar(mode)`.
-pub fn execute_one_taskbar_command(
+/// Core single-command executor enforcing `allows_live_taskbar(mode)` at the lowest mutation
+/// boundary for EVERY mutating command (`ApplyPolicy`, `RestoreTray`, `NotifyThemeChanged`).
+priv fn execute_one_taskbar_command_with(
     cmd: bloodtoys.taskbar.TaskbarCommand,
     expected_pid: u32,
     mode: SafetyMode,
-) -> bool needs { Win32Sys, WinUserDynSys, std.Unsafe } {
+    classify_fn: (u64, u32) -> WindowIdentityState from { classify_fn },
+    apply_fn: (u64, u32, AccentPolicy) -> bool from { apply_fn },
+    notify_fn: (u64, u32) -> bool from { notify_fn },
+) -> bool {
     match cmd {
         .ApplyPolicy { hwnd, policy } => {
-            if !allows_live_taskbar(mode) {
-                false
-            } else {
-                apply_wca_accent_policy_checked(hwnd, expected_pid, policy_spec_to_win32(policy))
-            }
+            apply_wca_accent_policy(
+                hwnd,
+                expected_pid,
+                policy_spec_to_win32(policy),
+                mode,
+                classify_fn,
+                apply_fn,
+            )
         }
         .RestoreTray { hwnd } => {
             let disabled = AccentPolicy {
@@ -362,19 +426,59 @@ pub fn execute_one_taskbar_command(
                 gradient_color: 0u32
                 animation_id: 0u32
             }
-            apply_wca_accent_policy_checked(hwnd, expected_pid, disabled)
+            apply_wca_accent_policy(hwnd, expected_pid, disabled, mode, classify_fn, apply_fn)
         }
-        .NotifyThemeChanged { hwnd } => notify_tray_theme_changed_checked(hwnd, expected_pid)
+        .NotifyThemeChanged { hwnd } => {
+            notify_tray_theme_changed(hwnd, expected_pid, mode, classify_fn, notify_fn)
+        }
         .LogDryRun { .. } => true
     }
 }
 
-/// Executes commands emitted by `bloodtoys.taskbar.TaskbarController`, recording per-command outcomes.
-/// `ApplyPolicy` only calls `SetWindowCompositionAttribute` when `allows_live_taskbar(mode)` is `true`.
-pub fn execute_taskbar_commands(
+/// Testable wrapper around `execute_one_taskbar_command_with` using `TaskbarOps`.
+priv fn execute_one_taskbar_command_with_ops(
+    cmd: bloodtoys.taskbar.TaskbarCommand,
+    expected_pid: u32,
+    mode: SafetyMode,
+) -> bool needs { TaskbarOps } {
+    execute_one_taskbar_command_with(
+        cmd,
+        expected_pid,
+        mode,
+        |h, pid| TaskbarOps.classify_identity(h, pid),
+        |h, pid, pol| TaskbarOps.apply_wca(h, pid, pol),
+        |h, pid| TaskbarOps.notify_theme_changed(h, pid),
+    )
+}
+
+/// Executes one `TaskbarCommand` with strict safety mode (`allows_live_taskbar(mode)`) and
+/// non-zero PID identity revalidation. All three OS-mutating commands return `false` with zero
+/// OS mutations in `DryRun` and `SafeTest`.
+pub fn execute_one_taskbar_command(
+    cmd: bloodtoys.taskbar.TaskbarCommand,
+    expected_pid: u32,
+    mode: SafetyMode,
+) -> bool needs { Win32Sys, WinUserDynSys } {
+    execute_one_taskbar_command_with(
+        cmd,
+        expected_pid,
+        mode,
+        |h, pid| classify_window_identity(h, pid),
+        |h, pid, pol| live_apply_wca_raw(h, pid, pol),
+        |h, pid| live_notify_theme_changed_raw(h, pid),
+    )
+}
+
+/// Core stateless batch executor routing every mutating command through the lowest boundary
+/// (`execute_one_taskbar_command_with`) so `DryRun`/`SafeTest` and `expected_pid == 0` fail closed
+/// with zero OS mutations.
+priv fn execute_taskbar_commands_with(
     cmds: [bloodtoys.taskbar.TaskbarCommand],
     mode: SafetyMode,
-) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys, std.Unsafe } {
+    classify_fn: (u64, u32) -> WindowIdentityState from { classify_fn },
+    apply_fn: (u64, u32, AccentPolicy) -> bool from { apply_fn },
+    notify_fn: (u64, u32) -> bool from { notify_fn },
+) -> TaskbarExecReport {
     let report = TaskbarExecReport {}
     for cmd in cmds {
         match cmd {
@@ -385,7 +489,14 @@ pub fn execute_taskbar_commands(
                     report.dry_run_entries.push(dry_cmd)
                     report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
                 } else {
-                    let ok = execute_one_taskbar_command(cmd, 0u32, mode)
+                    let ok = execute_one_taskbar_command_with(
+                        cmd,
+                        0u32,
+                        mode,
+                        classify_fn,
+                        apply_fn,
+                        notify_fn,
+                    )
                     if ok {
                         report.applied += 1u64
                     } else {
@@ -395,7 +506,14 @@ pub fn execute_taskbar_commands(
                 }
             }
             .RestoreTray { .. } => {
-                let ok = execute_one_taskbar_command(cmd, 0u32, mode)
+                let ok = execute_one_taskbar_command_with(
+                    cmd,
+                    0u32,
+                    mode,
+                    classify_fn,
+                    apply_fn,
+                    notify_fn,
+                )
                 if ok {
                     report.restored += 1u64
                 } else {
@@ -404,7 +522,14 @@ pub fn execute_taskbar_commands(
                 report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
             }
             .NotifyThemeChanged { .. } => {
-                let ok = execute_one_taskbar_command(cmd, 0u32, mode)
+                let ok = execute_one_taskbar_command_with(
+                    cmd,
+                    0u32,
+                    mode,
+                    classify_fn,
+                    apply_fn,
+                    notify_fn,
+                )
                 if ok {
                     report.notified += 1u64
                 } else {
@@ -425,16 +550,34 @@ pub fn execute_taskbar_commands(
     report
 }
 
-/// Returns `true` on Windows when `hwnd` is no longer valid or its owning PID no longer matches
-/// `expected_pid` (when non-zero). Always `false` on non-Windows targets.
-priv fn is_tray_destroyed_or_recycled(hwnd: u64, expected_pid: u32) -> bool needs { Win32Sys } {
-    if !(std.os.target() is .Windows) {
-        return false
-    }
-    if !is_window_valid(hwnd) {
-        return true
-    }
-    expected_pid != 0u32 && !is_same_window_identity(hwnd, expected_pid)
+/// Testable wrapper around `execute_taskbar_commands_with` using `TaskbarOps`.
+priv fn execute_taskbar_commands_with_ops(
+    cmds: [bloodtoys.taskbar.TaskbarCommand],
+    mode: SafetyMode,
+) -> TaskbarExecReport needs { TaskbarOps } {
+    execute_taskbar_commands_with(
+        cmds,
+        mode,
+        |h, pid| TaskbarOps.classify_identity(h, pid),
+        |h, pid, pol| TaskbarOps.apply_wca(h, pid, pol),
+        |h, pid| TaskbarOps.notify_theme_changed(h, pid),
+    )
+}
+
+/// Executes commands emitted by `bloodtoys.taskbar.TaskbarController`, recording per-command outcomes.
+/// Enforces `allows_live_taskbar(mode)` for EVERY command and fails closed without verified PIDs
+/// (prefer `execute_taskbar_commands_acked` / `step_taskbar` for PID-verified live execution).
+pub fn execute_taskbar_commands(
+    cmds: [bloodtoys.taskbar.TaskbarCommand],
+    mode: SafetyMode,
+) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
+    execute_taskbar_commands_with(
+        cmds,
+        mode,
+        |h, pid| classify_window_identity(h, pid),
+        |h, pid, pol| live_apply_wca_raw(h, pid, pol),
+        |h, pid| live_notify_theme_changed_raw(h, pid),
+    )
 }
 
 /// Extracts the target tray HWND carried by a `TaskbarCommand`.
@@ -447,17 +590,49 @@ priv fn taskbar_command_hwnd(cmd: bloodtoys.taskbar.TaskbarCommand) -> u64 {
     }
 }
 
-/// Executes `cmds` against Win32 with identity verification and feeds exact OS results back into
-/// `ctrl` (`ack_apply_ok`, `ack_apply_failed`, `ack_restore_ok`, `ack_tray_destroyed`).
-///
-/// Failed live applies stay pending for retry on the next tick, and shutdown restores retain
-/// ownership until `ack_restore_ok` or `ack_tray_destroyed` confirms completion.
-pub fn execute_taskbar_commands_acked(
+/// Core ack-driven taskbar executor enforcing:
+/// - Zero OS calls for ALL 4 `TaskbarCommand` variants in `DryRun` and `SafeTest`.
+/// - Strict `WindowIdentityState` handling: ONLY `.Destroyed | .Recycled` invokes
+///   `ack_tray_destroyed`; `.Unknown` preserves tracking via `ack_apply_failed`.
+/// - Separate `ack_wca_restored` (for `RestoreTray`) and `ack_notify_ok` (for `NotifyThemeChanged`,
+///   which itself requires `WM_THEMECHANGED && WM_DWMCOMPOSITIONCHANGED`).
+priv fn execute_taskbar_commands_acked_with(
     mut ctrl: bloodtoys.taskbar.TaskbarController,
     cmds: [bloodtoys.taskbar.TaskbarCommand],
     mode: SafetyMode,
-) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys, std.Unsafe } {
+    classify_fn: (u64, u32) -> WindowIdentityState from { classify_fn },
+    apply_fn: (u64, u32, AccentPolicy) -> bool from { apply_fn },
+    notify_fn: (u64, u32) -> bool from { notify_fn },
+) -> TaskbarExecReport {
     let report = TaskbarExecReport {}
+    if !allows_live_taskbar(mode) {
+        for cmd in cmds {
+            match cmd {
+                .ApplyPolicy { hwnd, policy } => {
+                    report.dry_run_logged += 1u64
+                    report.dry_run_entries.push(bloodtoys.taskbar.TaskbarCommand.LogDryRun {
+                        hwnd
+                        policy
+                    })
+                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
+                }
+                .RestoreTray { .. } | .NotifyThemeChanged { .. } => {
+                    report.failed += 1u64
+                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
+                }
+                .LogDryRun { hwnd, policy } => {
+                    report.dry_run_logged += 1u64
+                    report.dry_run_entries.push(bloodtoys.taskbar.TaskbarCommand.LogDryRun {
+                        hwnd
+                        policy
+                    })
+                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: true })
+                }
+            }
+        }
+        return report
+    }
+
     let expected_pids: Map<u64, u32> = Map.new()
     for cmd in cmds {
         let h = taskbar_command_hwnd(cmd)
@@ -472,88 +647,135 @@ pub fn execute_taskbar_commands_acked(
     for cmd in cmds {
         match cmd {
             .ApplyPolicy { hwnd, policy } => {
-                if !allows_live_taskbar(mode) {
-                    report.dry_run_logged += 1u64
-                    let dry_cmd = bloodtoys.taskbar.TaskbarCommand.LogDryRun { hwnd, policy }
-                    report.dry_run_entries.push(dry_cmd)
+                let expected_pid = expected_pids.get_cloned(hwnd) ?? 0u32
+                if destroyed_hwnds.contains(hwnd) {
+                    report.failed += 1u64
                     report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
                 } else {
-                    let expected_pid = expected_pids.get_cloned(hwnd) ?? 0u32
-                    if destroyed_hwnds.contains(hwnd)
-                        || is_tray_destroyed_or_recycled(hwnd, expected_pid)
-                    {
-                        destroyed_hwnds.insert(hwnd)
-                        ctrl.ack_tray_destroyed(hwnd)
-                        report.failed += 1u64
-                        report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
-                    } else {
-                        let live_pid = if expected_pid != 0u32 {
-                            expected_pid
-                        } else if std.os.target() is .Windows {
-                            get_window_pid(hwnd)
-                        } else {
-                            0u32
-                        }
-                        let ok = execute_one_taskbar_command(cmd, live_pid, mode)
-                        if ok {
-                            ctrl.ack_apply_ok(hwnd, live_pid, policy)
-                            report.applied += 1u64
-                        } else {
-                            if is_tray_destroyed_or_recycled(hwnd, live_pid) {
-                                destroyed_hwnds.insert(hwnd)
-                                ctrl.ack_tray_destroyed(hwnd)
-                            } else {
-                                ctrl.ack_apply_failed(hwnd)
-                            }
+                    match classify_fn(hwnd, expected_pid) {
+                        .Destroyed | .Recycled => {
+                            destroyed_hwnds.insert(hwnd)
+                            ctrl.ack_tray_destroyed(hwnd)
                             report.failed += 1u64
+                            report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
                         }
-                        report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
+                        .Unknown => {
+                            ctrl.ack_apply_failed(hwnd)
+                            report.failed += 1u64
+                            report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
+                        }
+                        .Matches => {
+                            let ok = execute_one_taskbar_command_with(
+                                cmd,
+                                expected_pid,
+                                mode,
+                                classify_fn,
+                                apply_fn,
+                                notify_fn,
+                            )
+                            if ok {
+                                ctrl.ack_apply_ok(hwnd, expected_pid, policy)
+                                report.applied += 1u64
+                            } else {
+                                if classify_fn(hwnd, expected_pid) is .Destroyed | .Recycled {
+                                    destroyed_hwnds.insert(hwnd)
+                                    ctrl.ack_tray_destroyed(hwnd)
+                                } else {
+                                    ctrl.ack_apply_failed(hwnd)
+                                }
+                                report.failed += 1u64
+                            }
+                            report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
+                        }
                     }
                 }
             }
             .RestoreTray { hwnd } => {
                 let expected_pid = expected_pids.get_cloned(hwnd) ?? 0u32
-                if destroyed_hwnds.contains(hwnd)
-                    || is_tray_destroyed_or_recycled(hwnd, expected_pid)
-                {
-                    destroyed_hwnds.insert(hwnd)
-                    ctrl.ack_tray_destroyed(hwnd)
+                if destroyed_hwnds.contains(hwnd) {
                     report.failed += 1u64
                     report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
                 } else {
-                    let ok = execute_one_taskbar_command(cmd, expected_pid, mode)
-                    if ok {
-                        ctrl.ack_restore_ok(hwnd)
-                        report.restored += 1u64
-                    } else {
-                        if is_tray_destroyed_or_recycled(hwnd, expected_pid) {
+                    match classify_fn(hwnd, expected_pid) {
+                        .Destroyed | .Recycled => {
                             destroyed_hwnds.insert(hwnd)
                             ctrl.ack_tray_destroyed(hwnd)
-                        } else {
-                            ctrl.ack_apply_failed(hwnd)
+                            report.failed += 1u64
+                            report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
                         }
-                        report.failed += 1u64
+                        .Unknown => {
+                            ctrl.ack_apply_failed(hwnd)
+                            report.failed += 1u64
+                            report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
+                        }
+                        .Matches => {
+                            let ok = execute_one_taskbar_command_with(
+                                cmd,
+                                expected_pid,
+                                mode,
+                                classify_fn,
+                                apply_fn,
+                                notify_fn,
+                            )
+                            if ok {
+                                ctrl.ack_wca_restored(hwnd)
+                                report.restored += 1u64
+                            } else {
+                                if classify_fn(hwnd, expected_pid) is .Destroyed | .Recycled {
+                                    destroyed_hwnds.insert(hwnd)
+                                    ctrl.ack_tray_destroyed(hwnd)
+                                } else {
+                                    ctrl.ack_apply_failed(hwnd)
+                                }
+                                report.failed += 1u64
+                            }
+                            report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
+                        }
                     }
-                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
                 }
             }
             .NotifyThemeChanged { hwnd } => {
                 let expected_pid = expected_pids.get_cloned(hwnd) ?? 0u32
-                if destroyed_hwnds.contains(hwnd)
-                    || is_tray_destroyed_or_recycled(hwnd, expected_pid)
-                {
-                    destroyed_hwnds.insert(hwnd)
-                    ctrl.ack_tray_destroyed(hwnd)
+                if destroyed_hwnds.contains(hwnd) {
                     report.failed += 1u64
                     report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
                 } else {
-                    let ok = execute_one_taskbar_command(cmd, expected_pid, mode)
-                    if ok {
-                        report.notified += 1u64
-                    } else {
-                        report.failed += 1u64
+                    match classify_fn(hwnd, expected_pid) {
+                        .Destroyed | .Recycled => {
+                            destroyed_hwnds.insert(hwnd)
+                            ctrl.ack_tray_destroyed(hwnd)
+                            report.failed += 1u64
+                            report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
+                        }
+                        .Unknown => {
+                            ctrl.ack_apply_failed(hwnd)
+                            report.failed += 1u64
+                            report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: false })
+                        }
+                        .Matches => {
+                            let ok = execute_one_taskbar_command_with(
+                                cmd,
+                                expected_pid,
+                                mode,
+                                classify_fn,
+                                apply_fn,
+                                notify_fn,
+                            )
+                            if ok {
+                                ctrl.ack_notify_ok(hwnd)
+                                report.notified += 1u64
+                            } else {
+                                if classify_fn(hwnd, expected_pid) is .Destroyed | .Recycled {
+                                    destroyed_hwnds.insert(hwnd)
+                                    ctrl.ack_tray_destroyed(hwnd)
+                                } else {
+                                    ctrl.ack_apply_failed(hwnd)
+                                }
+                                report.failed += 1u64
+                            }
+                            report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
+                        }
                     }
-                    report.outcomes.push(TaskbarExecOutcome { cmd, succeeded: ok })
                 }
             }
             .LogDryRun { hwnd, policy } => {
@@ -569,12 +791,46 @@ pub fn execute_taskbar_commands_acked(
     report
 }
 
+/// Testable wrapper around `execute_taskbar_commands_acked_with` using `TaskbarOps`.
+priv fn execute_taskbar_commands_acked_with_ops(
+    mut ctrl: bloodtoys.taskbar.TaskbarController,
+    cmds: [bloodtoys.taskbar.TaskbarCommand],
+    mode: SafetyMode,
+) -> TaskbarExecReport needs { TaskbarOps } {
+    execute_taskbar_commands_acked_with(
+        mut ctrl,
+        cmds,
+        mode,
+        |h, pid| TaskbarOps.classify_identity(h, pid),
+        |h, pid, pol| TaskbarOps.apply_wca(h, pid, pol),
+        |h, pid| TaskbarOps.notify_theme_changed(h, pid),
+    )
+}
+
+/// Executes `cmds` against Win32 with strict safety-mode gating and identity verification, feeding
+/// exact OS results back into `ctrl` (`ack_apply_ok`, `ack_apply_failed`, `ack_wca_restored`,
+/// `ack_notify_ok`, `ack_tray_destroyed`).
+pub fn execute_taskbar_commands_acked(
+    mut ctrl: bloodtoys.taskbar.TaskbarController,
+    cmds: [bloodtoys.taskbar.TaskbarCommand],
+    mode: SafetyMode,
+) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
+    execute_taskbar_commands_acked_with(
+        mut ctrl,
+        cmds,
+        mode,
+        |h, pid| classify_window_identity(h, pid),
+        |h, pid, pol| live_apply_wca_raw(h, pid, pol),
+        |h, pid| live_notify_theme_changed_raw(h, pid),
+    )
+}
+
 /// Runs one live probe + pure `TaskbarController` evaluation + guarded Win32 command execution
 /// cycle with explicit controller acknowledgments.
 pub fn step_taskbar(
     mut ctrl: bloodtoys.taskbar.TaskbarController,
     mode: SafetyMode,
-) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys, std.Unsafe } {
+) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
     if !allows_live_taskbar(mode) {
         ctrl.set_mode(.ObserveOnly)
     }
@@ -583,7 +839,7 @@ pub fn step_taskbar(
         let stale: Vec<u64> = []
         for h in ctrl.modified_hwnds_view() {
             let expected_pid = ctrl.tray_pid(h) ?? 0u32
-            if is_tray_destroyed_or_recycled(h, expected_pid) {
+            if classify_window_identity(h, expected_pid) is .Destroyed | .Recycled {
                 stale.push(h)
             }
         }
@@ -595,11 +851,55 @@ pub fn step_taskbar(
     execute_taskbar_commands_acked(mut ctrl, cmds.view_of(), mode)
 }
 
-/// Restores every tray HWND modified by `ctrl` back to native Windows 11 styling, confirming each
-/// tray via `ack_restore_ok` / `ack_tray_destroyed` so failed restores stay tracked for retry.
+/// Core authorized shutdown cleanup executing ONLY restore/notify commands for trays that `ctrl`
+/// confirmed live-modified (`ctrl.modified_count() > 0`). Emits ZERO OS calls when nothing was
+/// live-modified (such as after `DryRun` or `SafeTest`).
+priv fn shutdown_restore_taskbar_with(
+    mut ctrl: bloodtoys.taskbar.TaskbarController,
+    classify_fn: (u64, u32) -> WindowIdentityState from { classify_fn },
+    apply_fn: (u64, u32, AccentPolicy) -> bool from { apply_fn },
+    notify_fn: (u64, u32) -> bool from { notify_fn },
+) -> TaskbarExecReport {
+    if ctrl.modified_count() == 0u64 {
+        return TaskbarExecReport {}
+    }
+    let cmds = ctrl.plan_shutdown_restore()
+    if cmds.is_empty() {
+        return TaskbarExecReport {}
+    }
+    execute_taskbar_commands_acked_with(
+        mut ctrl,
+        cmds.view_of(),
+        .Live,
+        classify_fn,
+        apply_fn,
+        notify_fn,
+    )
+}
+
+/// Testable wrapper around `shutdown_restore_taskbar_with` using `TaskbarOps`.
+priv fn shutdown_restore_taskbar_with_ops(
+    mut ctrl: bloodtoys.taskbar.TaskbarController,
+) -> TaskbarExecReport needs { TaskbarOps } {
+    shutdown_restore_taskbar_with(
+        mut ctrl,
+        |h, pid| TaskbarOps.classify_identity(h, pid),
+        |h, pid, pol| TaskbarOps.apply_wca(h, pid, pol),
+        |h, pid| TaskbarOps.notify_theme_changed(h, pid),
+    )
+}
+
+/// Restores ONLY trays that `ctrl` actually confirmed live-modified back to native Windows 11
+/// styling, confirming WCA disable (`ack_wca_restored`) and Explorer notifications (`ack_notify_ok`)
+/// separately. Emits zero WCA or Explorer notifications in `DryRun` or `SafeTest` when nothing was
+/// live-modified.
 pub fn shutdown_restore_taskbar(
     mut ctrl: bloodtoys.taskbar.TaskbarController,
-) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys, std.Unsafe } {
-    let cmds = ctrl.plan_shutdown_restore()
-    execute_taskbar_commands_acked(mut ctrl, cmds.view_of(), .Live)
+) -> TaskbarExecReport needs { Win32Sys, WinUserDynSys } {
+    shutdown_restore_taskbar_with(
+        mut ctrl,
+        |h, pid| classify_window_identity(h, pid),
+        |h, pid, pol| live_apply_wca_raw(h, pid, pol),
+        |h, pid| live_notify_theme_changed_raw(h, pid),
+    )
 }
