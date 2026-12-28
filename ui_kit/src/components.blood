@@ -293,7 +293,7 @@ pub fn action_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Butt
             v.decorative()
         }
         if button.icon is .Some(icon) {
-            overlay_icon(mut v, "icon", icon, slot, button.height, ICON_16, s.ink, s.hover_ink)
+            overlay_icon(mut v, th, "icon", icon, slot, button.height, ICON_16, s.ink, s.hover_ink)
         }
         if button.trailing is .Some(icon) {
             v.row("trail", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
@@ -316,6 +316,8 @@ pub struct IconButton {
     pub size: f32 = CONTROL_32
     pub glyph: f32 = ICON_16
     pub disabled: bool = false
+    /// Colors the glyph for a result the button reports, such as the green check after a copy.
+    pub tone: Option<Tone> = Option.None
 }
 
 /// Square icon button sending `on_press`. The control is `<key>/action`.
@@ -323,11 +325,17 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: IconBu
     let s = button_style(th.pal, button.variant, button.disabled)
     let action_id = v.scope_id().child(key).child("action")
     let action_st = spoken_button_style(mut v)
+    let (ink, hover_ink) = if button.tone is .Some(tone) {
+        let lit = tone_colors(th.pal, tone).ink
+        (lit, lit)
+    } else {
+        (s.ink, s.hover_ink)
+    }
     v.stack(key, ui.Box { w: .Fixed { pt: button.size }, h: .Fixed { pt: button.size } }) { mut v =>
         control_face(mut v, th, s, RADIUS_SM, action_id)
         v.button_box("action", button.name, .Fill, .Fill, action_st, move on_press)
         if button.disabled { v.describe(ui.DISABLED, "") }
-        overlay_icon(mut v, "icon", button.icon, button.size, button.size, button.glyph, s.ink, s.hover_ink)
+        overlay_icon(mut v, th, "icon", button.icon, button.size, button.size, button.glyph, ink, hover_ink)
     }
 }
 
@@ -592,7 +600,7 @@ pub fn nav_rail_item<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, item: NavRai
         control_face(mut v, th, face, RADIUS_SM, action_id)
         v.button_box("action", item.label, .Fill, .Fill, action_st, move on_open)
         v.describe(if item.active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, spoken)
-        overlay_icon(mut v, "icon", item.icon, icon_slot, CONTROL_36, ICON_16, rest_ink, p.text_primary)
+        overlay_icon(mut v, th, "icon", item.icon, icon_slot, CONTROL_36, ICON_16, rest_ink, p.text_primary)
         if item.active {
             v.col("lead", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fill, style: lead_st }) { mut v =>
                 v.decorative()

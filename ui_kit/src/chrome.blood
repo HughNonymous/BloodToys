@@ -128,7 +128,7 @@ fn search_trigger<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, width: f32, sho
     v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: CONTROL_24 } }) { mut v =>
         control_face(mut v, th, face, RADIUS_SM, action_id)
         v.button_box("action", "Search", .Fill, .Fill, action_st, move on_search)
-        overlay_icon(mut v, "icon", .Search, 28.0, CONTROL_24, ICON_12, p.text_muted, p.text_primary)
+        overlay_icon(mut v, th, "icon", .Search, 28.0, CONTROL_24, ICON_12, p.text_muted, p.text_primary)
         if shortcut.len() > 0u64 {
             v.row("chord", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: chord_st }) { mut v =>
                 v.decorative()
@@ -144,7 +144,7 @@ fn search_trigger<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, width: f32, sho
 
 /// Sheet holding the current view. It rises one tonal step off the chrome with a rounded,
 /// one-pixel edge where the titlebar and rail meet it, so no divider lines are needed.
-/// Content lives under `<key>/sheet`.
+/// Content lives under `<key>/sheet`, a stack, so a `bottom_fade` can lie over a scroll region.
 @inline
 pub fn content_sheet<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, body: |mut ui.View<Msg>| -> ()) {
     let p = th.pal
@@ -160,7 +160,7 @@ pub fn content_sheet<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, body: |mut u
         clip_children: true
     })
     v.col(key, ui.Box { w: .Fill, h: .Fill, style: edge_st }) { mut v =>
-        v.col("sheet", ui.Box { w: .Fill, h: .Fill, style: sheet_st }) { mut v =>
+        v.stack("sheet", ui.Box { w: .Fill, h: .Fill, style: sheet_st }) { mut v =>
             body(mut v)
         }
     }

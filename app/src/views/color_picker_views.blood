@@ -2,10 +2,10 @@
 namespace bloodtoys.app
 
 /// Size of the loupe window.
-pub const COLOR_LOUPE_SIZE: ui.Size = ui.Size { w: 236.0, h: 280.0 }
+pub const COLOR_LOUPE_SIZE: ui.Size = ui.Size { w: 236.0, h: 308.0 }
 
 /// Size of the inspector panel.
-pub const COLOR_INSPECTOR_SIZE: ui.Size = ui.Size { w: 500.0, h: 700.0 }
+pub const COLOR_INSPECTOR_SIZE: ui.Size = ui.Size { w: 520.0, h: 688.0 }
 
 /// Side of the magnified square.
 const LENS_SIDE: f32 = 204.0
@@ -125,11 +125,11 @@ priv fn draw_color_loupe(s: ColorLoupeState, mut v: ui.View<ColorLoupeMsg>) {
         border_w: th.hair
         border: .Some(p.border_default)
         radius: bloodtoys.ui_kit.RADIUS_LG
-        pad: ui.Insets { left: 6.0, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 }
         shadow_blur: 16.0
         shadow_dy: 4.0
         shadow_alpha: 0.40
     })
+    let line_st = v.style(ui.Style { pad: ui.Insets { left: 6.0, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 } })
     let where_st = v.style(ui.Style {
         color: .Some(p.text_muted)
         font: ui.Font.aligned(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_TABULAR_MONO, .Right)
@@ -137,9 +137,15 @@ priv fn draw_color_loupe(s: ColorLoupeState, mut v: ui.View<ColorLoupeMsg>) {
     })
     v.col("loupe", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_8, style: root_st }) { mut v =>
         draw_lens(s, th, mut v)
-        v.row("readout", ui.Box { w: .Fixed { pt: LENS_SIDE }, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_4, align: .Center, style: card_st }) { mut v =>
-            bloodtoys.ui_kit.swatch_chip(mut v, th, "color", paint_of(s.color), "#${hex_digits(s.color)}", false, .Pick)
-            v.text_box("at", coordinate_label(s.x, s.y), .Fill, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, where_st)
+        v.col("readout", ui.Box { w: .Fixed { pt: LENS_SIDE }, h: .Hug, style: card_st }) { mut v =>
+            v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: bloodtoys.ui_kit.SP_4, align: .Center, style: line_st }) { mut v =>
+                bloodtoys.ui_kit.swatch_chip(mut v, th, "color", .Hug, paint_of(s.color), "#${hex_digits(s.color)}", false, .Pick)
+                v.text_box("at", coordinate_label(s.x, s.y), .Fill, .Fixed { pt: bloodtoys.ui_kit.LINE_CAPTION }, where_st)
+            }
+            bloodtoys.ui_kit.divider_h(mut v, th, "rule")
+            v.row("keys", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_28 }, align: .Center, justify: .Center }) { mut v =>
+                bloodtoys.ui_kit.text_hug(mut v, "hint", "Click to pick  •  Esc to cancel", bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
+            }
         }
     }
     v.key(ui.KeyIn.Enter, ui.Mods {}, .Pick)
@@ -310,6 +316,8 @@ pub struct ColorInspectorState {
     /// What was just copied, such as `HEX`. The host clears it when the confirmation has been seen.
     pub copied_label: str = ""
     pub scale_milli: u32 = 1250u32
+    /// The window has a live OS Acrylic backdrop, so the panel lets some of it through.
+    pub acrylic: bool = false
 }
 
 /// Inspector showing `c`.
@@ -357,8 +365,8 @@ priv fn draw_color_inspector_view(s: ColorInspectorState, mut v: ui.View<ColorIn
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
     let side = bloodtoys.ui_kit.SP_16
     let hero_st = v.style(ui.Style { pad: ui.Insets { left: side, top: bloodtoys.ui_kit.SP_12, right: side, bottom: 0.0 } })
-    bloodtoys.ui_kit.overlay_panel(mut v, th, "inspector", bloodtoys.ui_kit.OverlayPanel { h: .Fill, pad: 0.0, gap: 0.0 }) { mut v =>
-        draw_inspector_header(s, th, mut v)
+    bloodtoys.ui_kit.overlay_panel(mut v, th, "inspector", bloodtoys.ui_kit.OverlayPanel { h: .Fill, pad: 0.0, gap: 0.0, acrylic: s.acrylic }) { mut v =>
+        draw_inspector_header(th, mut v)
         bloodtoys.ui_kit.divider_h(mut v, th, "rule")
         v.col("top", ui.Box { w: .Fill, h: .Hug, style: hero_st }) { mut v =>
             draw_hero_swatch(s, th, mut v)
@@ -374,19 +382,13 @@ priv fn draw_color_inspector_view(s: ColorInspectorState, mut v: ui.View<ColorIn
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
 }
 
-/// Title and actions. The copy confirmation floats in the free space between them, so it never
-/// covers a value or moves a button.
-priv fn draw_inspector_header(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
+priv fn draw_inspector_header(th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
     let p = th.pal
     let st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_16, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 } })
     v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: bloodtoys.ui_kit.SP_8, align: .Center, style: st }) { mut v =>
         bloodtoys.ui_kit.text_hug(mut v, "title", "Color Picker", bloodtoys.ui_kit.font_subtitle(), bloodtoys.ui_kit.LINE_SUBTITLE, p.text_primary)
         v.describe_heading()
-        v.row("note", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            if s.copied_label.len() > 0u64 {
-                bloodtoys.ui_kit.toast_pill(mut v, th, "toast", "Copied ${s.copied_label}", .Emerald)
-            }
-        }
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         // The kit has no eyedropper glyph; the palette is its Color Picker icon everywhere else.
         bloodtoys.ui_kit.action_button(mut v, th, "again", bloodtoys.ui_kit.Button { label: "Pick again", icon: .Some(bloodtoys.ui_kit.UiIcon.Color) }, .PickAgain)
         bloodtoys.ui_kit.icon_button(mut v, th, "close", bloodtoys.ui_kit.IconButton { name: "Close inspector", icon: .Close }, .Close)
@@ -466,10 +468,15 @@ priv fn draw_history(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: 
         for line in 0u64..((shown + HISTORY_PER_ROW - 1u64) / HISTORY_PER_ROW) {
             v.row_ix(line, ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
                 let first = line * HISTORY_PER_ROW
-                for i in first..std.num.min<u64>(shown, first + HISTORY_PER_ROW) {
+                for i in first..(first + HISTORY_PER_ROW) {
+                    // A short line keeps its empty places, so every chip sits under a shade.
+                    if i >= shown {
+                        v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+                        continue
+                    }
                     let c = s.history.items[i]
-                    v.col_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v =>
-                        bloodtoys.ui_kit.swatch_chip(mut v, th, "chip", paint_of(c), hex_digits(c), c == s.readout.rgb, .Select { color: c })
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        bloodtoys.ui_kit.swatch_chip(mut v, th, "chip", .Fill, paint_of(c), "#${hex_digits(c)}", c == s.readout.rgb, .Select { color: c })
                     }
                 }
             }
@@ -477,13 +484,15 @@ priv fn draw_history(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: 
     }
 }
 
+/// Every notation with its copy button. The row that was just copied says so in place.
 priv fn draw_readouts(s: ColorInspectorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ColorInspectorMsg>) {
     let row_st = v.style(ui.Style { pad: ui.Insets { left: bloodtoys.ui_kit.SP_8, top: 0.0, right: 0.0, bottom: 0.0 } })
     bloodtoys.ui_kit.card(mut v, th, "values", bloodtoys.ui_kit.CardSpec { pad: bloodtoys.ui_kit.SP_4, gap: 0.0 }) { mut v =>
         for i in 0u64..COLOR_FIELDS.len() {
             let field = COLOR_FIELDS[i]
+            let label = color_field_label(field)
             v.col_ix(i, ui.Box { w: .Fill, h: .Hug, style: row_st }) { mut v =>
-                bloodtoys.ui_kit.readout_copy_row(mut v, th, "row", color_field_label(field), color_field_value(field, s.readout), .Copy { field })
+                bloodtoys.ui_kit.readout_copy_row(mut v, th, "row", label, color_field_value(field, s.readout), s.copied_label == label, .Copy { field })
             }
         }
     }

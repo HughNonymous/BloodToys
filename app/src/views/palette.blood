@@ -5,13 +5,22 @@
 namespace bloodtoys.app
 
 /// Results on one page while there is no calculator answer above them.
-pub const PALETTE_PAGE_ROWS: u64 = 7u64
+pub const PALETTE_PAGE_ROWS: u64 = 8u64
+
+/// Size of the palette window. `palette_panel_h` gives the shorter one a lone answer needs.
+pub const PALETTE_PANEL_W: f32 = 720.0
+pub const PALETTE_PANEL_H: f32 = 480.0
 
 /// Most results `from_catalog` keeps.
 pub const PALETTE_MAX_HITS: u64 = 56u64
 
 priv const RESULT_ROW_H: f32 = 44.0
+/// Answer card above other results. It takes the room of two rows.
 priv const CALC_CARD_H: f32 = 88.0
+/// Answer card with nothing below it.
+priv const CALC_HERO_H: f32 = 112.0
+/// Decimal places the calculator keeps. An answer that fills them all was cut off.
+priv const CALC_DECIMALS: u64 = 10u64
 
 // ---------------------------------------------------------------------------
 // Messages and state
@@ -153,7 +162,7 @@ fn calc_hit_index(s: PaletteViewState) -> Option<u64> {
     .None
 }
 
-/// Page holding the selection. The answer card takes the room of one row.
+/// Page holding the selection.
 fn PalettePage.of(s: PaletteViewState) -> PalettePage {
     let card = calc_hit_index(s)
     let rows: Vec<u64> = Vec.with_capacity(s.hits.len())
@@ -163,10 +172,75 @@ fn PalettePage.of(s: PaletteViewState) -> PalettePage {
         if i == s.selected { at = rows.len() }
         rows.push(i)
     }
-    let size = if s.calc_preview is .Some(_) { PALETTE_PAGE_ROWS - 1u64 } else { PALETTE_PAGE_ROWS }
+    let size = if s.calc_preview is .Some(_) { PALETTE_PAGE_ROWS - 2u64 } else { PALETTE_PAGE_ROWS }
     let first = at / size * size
     let end = std.num.min<u64>(first + size, rows.len())
     PalettePage { rows, first, end, size }
+}
+
+/// `true` when the answer is the only thing to show.
+fn answer_only(s: PaletteViewState) -> bool {
+    s.calc_preview is .Some(_) && PalettePage.of(s).rows.is_empty()
+}
+
+/// Height the palette needs: short for a lone answer, the full window for everything else.
+pub fn palette_panel_h(s: PaletteViewState) -> f32 {
+    if !answer_only(s) { return PALETTE_PANEL_H }
+    let pad = bloodtoys.ui_kit.SP_8
+    pad * 2.0 + bloodtoys.ui_kit.CONTROL_48 + pad + CALC_HERO_H + pad + bloodtoys.ui_kit.CONTROL_28
+}
+
+// ---------------------------------------------------------------------------
+// Calculator wording
+// ---------------------------------------------------------------------------
+
+/// Digits after the point in the number `text` starts with.
+@budget(max_heap_allocs: 0)
+priv fn decimal_places(text: str) -> u64 {
+    let places: u64 = 0u64
+    let after_point = false
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if c == '.' {
+            after_point = true
+        } else if c < '0' || c > '9' {
+            if i > 0u64 || c != '-' { break }
+        } else if after_point {
+            places += 1u64
+        }
+    }
+    places
+}
+
+/// Answer with thousands separators: `3072` is `3,072` and `-1536.5 MiB` is `-1,536.5 MiB`.
+/// Hexadecimal, binary and exponent forms stay as they are.
+fn group_answer(text: str) -> str {
+    let n = text.len()
+    let from: u64 = if n > 0u64 && text.byte(0u64) == '-' { 1u64 } else { 0u64 }
+    let end = from
+    while end < n && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1u64 }
+    if end == from { return text.clone() }
+    if end < n && text.byte(end) != '.' && text.byte(end) != ' ' { return text.clone() }
+    let tail: view str = text[end..n]
+    let out = ""
+    if from == 1u64 { out.push("-") }
+    for i in from..end {
+        if i > from && (end - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(text[i..(i + 1u64)])
+    }
+    out.push(tail)
+    out
+}
+
+/// What was worked out, without the answer again: `3840 / 1.25  •  Exact` or `1 GB  •  Rounded`.
+fn calc_caption(calc: bloodtoys.launcher.CalcResult) -> str {
+    let .Some(sides) = (try calc.subtitle.split_once(" = ")).ok() else { return calc.subtitle.clone() }
+    let asked: str = sides.before
+    if decimal_places(calc.formatted) >= CALC_DECIMALS { return "$asked  •  Rounded" }
+    // The calculator trims its answer, so the answer is checked against the sum before saying so.
+    let check = bloodtoys.launcher.eval_calc("($asked) - (${calc.copy_value})")
+    if check is .Some(left) && left.formatted == "0" { return "$asked  •  Exact" }
+    asked
 }
 
 /// Merges matched character offsets into byte ranges, so `Con` highlights as one run.
@@ -210,13 +284,30 @@ priv fn fitted_len(mut v: ui.View<PaletteMsg>, text: str, font: ui.Font, max_w: 
 // Results
 // ---------------------------------------------------------------------------
 
+/// Whether a file result is a folder. The file scan says so in the subtitle; anything else is a
+/// folder when the last part of its path has no extension.
+fn hit_is_folder(hit: bloodtoys.launcher.SearchHit) -> bool {
+    if hit.subtitle == "Folder" { return true }
+    if hit.subtitle == "File" { return false }
+    let .OpenPath(path) = hit.target else { return false }
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = path.byte(i)
+        if c == '\\' || c == '/' { return true }
+        // A leading dot, as in `.gitignore`, names a file too.
+        if c == '.' { return false }
+    }
+    true
+}
+
 @budget(max_heap_allocs: 0)
-priv fn kind_icon(kind: bloodtoys.launcher.EntryKind) -> bloodtoys.ui_kit.UiIcon {
+priv fn kind_icon(kind: bloodtoys.launcher.EntryKind, folder: bool) -> bloodtoys.ui_kit.UiIcon {
     match kind {
-        .App => .OpenExternal
+        .App => .App
         .Window => .Window
         .SteamGame => .Play
-        .FileFolder => .Folder
+        .FileFolder => if folder { .Folder } else { .File }
         .Action => .Command
         .Calculator => .Plus
         .WebUrl => .Link
@@ -224,12 +315,12 @@ priv fn kind_icon(kind: bloodtoys.launcher.EntryKind) -> bloodtoys.ui_kit.UiIcon
 }
 
 @budget(max_heap_allocs: 0)
-priv fn kind_tag(kind: bloodtoys.launcher.EntryKind) -> str {
+priv fn kind_tag(kind: bloodtoys.launcher.EntryKind, folder: bool) -> str {
     match kind {
         .App => "App"
         .Window => "Window"
         .SteamGame => "Steam"
-        .FileFolder => "File"
+        .FileFolder => if folder { "Folder" } else { "File" }
         .Action => "Command"
         .Calculator => "Calc"
         .WebUrl => "Web"
@@ -276,7 +367,8 @@ priv fn result_title(mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, tit
 priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, hit: bloodtoys.launcher.SearchHit, ix: u64, selected: bool, title_w: f32) {
     let p = th.pal
     let action_id = v.scope_id().child(key).child("action")
-    let tag = kind_tag(hit.kind)
+    let folder = hit_is_folder(hit)
+    let tag = kind_tag(hit.kind, folder)
     let face_st = v.style(ui.Style {
         bg: .Some(if selected { p.bg_elevated } else { ui.Color.clear() })
         hover_bg: .Some(if selected { p.bg_elevated } else { p.bg_surface })
@@ -297,7 +389,7 @@ priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Th
         v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_12, align: .Center, style: line_st }) { mut v =>
             v.decorative()
             v.rect("rail", ui.Box { w: .Fixed { pt: th.snap(3.0) }, h: .Fixed { pt: 20.0 }, style: rail_st })
-            bloodtoys.ui_kit.icon_tile(mut v, "tile", kind_icon(hit.kind), bloodtoys.ui_kit.CONTROL_28,
+            bloodtoys.ui_kit.icon_tile(mut v, "tile", kind_icon(hit.kind, folder), bloodtoys.ui_kit.CONTROL_28,
                 if selected { p.bg_active } else { p.bg_elevated }, if selected { p.text_primary } else { p.text_secondary })
             result_title(mut v, th, hit.title, hit.match_positions, title_w)
             bloodtoys.ui_kit.text_line(mut v, "detail", hit.subtitle, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
@@ -307,27 +399,29 @@ priv fn result_row(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Th
     }
 }
 
-/// The answer in large tabular figures. The control is `<key>/action`.
-priv fn calc_card(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, calc: bloodtoys.launcher.CalcResult, ix: u64, selected: bool) {
+/// The answer in large tabular figures under what was asked. The control is `<key>/action`.
+priv fn calc_card(mut v: ui.View<PaletteMsg>, key: str, th: bloodtoys.ui_kit.Theme, calc: bloodtoys.launcher.CalcResult, ix: u64, selected: bool, alone: bool) {
     let p = th.pal
     let action_id = v.scope_id().child(key).child("action")
-    let line_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) })
+    let answer = group_answer(calc.formatted)
+    let size: f32 = if alone { 36.0 } else { bloodtoys.ui_kit.TYPE_DISPLAY }
+    let line: f32 = if alone { 44.0 } else { bloodtoys.ui_kit.LINE_DISPLAY }
+    let line_st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_20, 0.0) })
     let spoken = spoken_style(mut v)
-    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: CALC_CARD_H } }) { mut v =>
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: if alone { CALC_HERO_H } else { CALC_CARD_H } } }) { mut v =>
         pick_face(mut v, th, selected, bloodtoys.ui_kit.RADIUS_LG, action_id)
-        v.button_box("action", calc.formatted, .Fill, .Fill, spoken, .ExecuteIndex(ix))
+        v.button_box("action", answer, .Fill, .Fill, spoken, .ExecuteIndex(ix))
         v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Copy, ${calc.subtitle}")
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ExecuteIndex(ix))
         v.row("line", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_16, align: .Center, style: line_st }) { mut v =>
             v.decorative()
             v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
-                bloodtoys.ui_kit.text_line(mut v, "formula", calc.subtitle, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
-                bloodtoys.ui_kit.text_line(mut v, "answer", calc.formatted, bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_DISPLAY), bloodtoys.ui_kit.LINE_DISPLAY, p.text_primary)
+                bloodtoys.ui_kit.text_line(mut v, "formula", calc_caption(calc), bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_secondary)
+                bloodtoys.ui_kit.text_line(mut v, "answer", answer, bloodtoys.ui_kit.font_tabular(size), line, p.text_primary)
             }
-            if selected {
-                bloodtoys.ui_kit.status_pill(mut v, th, "hint", "Enter to copy", .Emerald)
-            } else {
-                bloodtoys.ui_kit.status_pill(mut v, th, "hint", "Click to copy", .Neutral)
+            v.row("hint", ui.Box { w: .Hug, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
+                if selected { bloodtoys.ui_kit.keycap(mut v, th, "enter", "Enter") }
+                bloodtoys.ui_kit.text_hug(mut v, "copy", if selected { "Copy" } else { "Click to copy" }, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
             }
         }
     }
@@ -371,11 +465,9 @@ priv fn nothing_found(query: str) -> bloodtoys.ui_kit.EmptyState {
 priv fn draw_results(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th: bloodtoys.ui_kit.Theme, page: PalettePage) {
     if page.rows.len() == 0u64 {
         v.col("none", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
-            if s.calc_preview is .None {
-                bloodtoys.ui_kit.empty_state(mut v, th, "empty", nothing_found(s.query)) { mut v =>
-                    if s.query.len() > 0u64 {
-                        bloodtoys.ui_kit.action_button(mut v, th, "clear", bloodtoys.ui_kit.Button { label: "Clear search" }, .ClearQuery)
-                    }
+            bloodtoys.ui_kit.empty_state(mut v, th, "empty", nothing_found(s.query)) { mut v =>
+                if s.query.len() > 0u64 {
+                    bloodtoys.ui_kit.action_button(mut v, th, "clear", bloodtoys.ui_kit.Button { label: "Clear search" }, .ClearQuery)
                 }
             }
         }
@@ -453,21 +545,28 @@ priv fn draw_palette_footer(s: PaletteViewState, mut v: ui.View<PaletteMsg>, th:
 // Frame
 // ---------------------------------------------------------------------------
 
-/// Draws the palette into the whole window, designed for 720 × 480. Up, Down and the page keys move
-/// the selection, `Enter` runs it and `Escape` closes.
+/// Draws the palette into the whole window, designed for `PALETTE_PANEL_W` × `palette_panel_h`. Up,
+/// Down and the page keys move the selection, `Enter` runs it and `Escape` closes.
 pub fn draw_palette_view(s: PaletteViewState, mut v: ui.View<PaletteMsg>) {
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
     let page = PalettePage.of(s)
     let card = calc_hit_index(s)
+    let alone = answer_only(s)
+    let spare = v.vp().h - palette_panel_h(s)
     bloodtoys.ui_kit.overlay_panel(mut v, th, "palette", bloodtoys.ui_kit.OverlayPanel { h: .Fill, gap: bloodtoys.ui_kit.SP_8, acrylic: s.acrylic }) { mut v =>
         v.row("search", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
-            bloodtoys.ui_kit.search_field(mut v, th, "field", "Search apps, windows, games and files", s.query, .ClearQuery, { move text => PaletteMsg.QueryChanged(move text) })
+            bloodtoys.ui_kit.query_field(mut v, th, "field", "Search apps, windows, games and files", s.query, .ClearQuery, { move text => PaletteMsg.QueryChanged(move text) })
             bloodtoys.ui_kit.status_pill(mut v, th, "scope", s.scope_label, if s.scope_label == "All" { .Neutral } else { .Ice })
         }
         if s.calc_preview is .Some(calc) {
-            calc_card(mut v, "answer", th, calc, card ?? 0u64, s.hits.is_empty() || card == .Some(s.selected))
+            calc_card(mut v, "answer", th, calc, card ?? 0u64, s.hits.is_empty() || card == .Some(s.selected), alone)
         }
-        draw_results(s, mut v, th, page)
+        if !alone {
+            draw_results(s, mut v, th, page)
+        } else if spare > bloodtoys.ui_kit.SP_8 {
+            // A window taller than the answer needs keeps the footer at its foot.
+            v.spacer("spare", .Fill, .Fill)
+        }
         draw_palette_footer(s, mut v, th, page)
     }
     v.key(ui.KeyIn.Up, ui.Mods {}, .MoveUp)

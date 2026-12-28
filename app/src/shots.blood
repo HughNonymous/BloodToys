@@ -69,6 +69,11 @@ priv fn palette_calc_showcase() -> PaletteViewState {
     s
 }
 
+/// Palette showcases drawn at the size each one asks for.
+priv fn palette_shot(out_dir: str, filename: str, title: str, s: PaletteViewState) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    render_and_verify_shot(out_dir, filename, PALETTE_PANEL_W, palette_panel_h(s), title, s, draw_palette_view)
+}
+
 /// Verifies `palette_input_id()` resolves inside a standalone `draw_palette_view` scene.
 priv fn verify_palette_input_focus_target(s: PaletteViewState) -> bool {
     let scene = ui.Scene.open<PaletteMsg>(SHOT_NODE_CAP, 720.0, 480.0)
@@ -133,33 +138,17 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
     if !verify_palette_input_focus_target(fuzzy_palette) {
         ok = false
     }
-    if !render_and_verify_shot(
-        out_dir,
-        "04_palette_fuzzy.png",
-        720.0,
-        480.0,
-        "BloodToys Command Palette",
-        fuzzy_palette,
-        draw_palette_view,
-    ) {
+    if !palette_shot(out_dir, "04_palette_fuzzy.png", "BloodToys Command Palette", fuzzy_palette) {
         ok = false
     }
-    if !render_and_verify_shot(
-        out_dir,
-        "05_palette_calc.png",
-        720.0,
-        480.0,
-        "BloodToys Command Palette Calculator",
-        palette_calc_showcase(),
-        draw_palette_view,
-    ) {
+    if !palette_shot(out_dir, "05_palette_calc.png", "BloodToys Command Palette Calculator", palette_calc_showcase()) {
         ok = false
     }
     if !render_and_verify_shot(
         out_dir,
         "06_zones_overlay.png",
-        1280.0,
-        720.0,
+        ZONES_OVERLAY_SHOWCASE_SIZE.w,
+        ZONES_OVERLAY_SHOWCASE_SIZE.h,
         "BloodToys Window Zones Overlay",
         zones_overlay_showcase(),
         draw_zones_overlay,
@@ -169,8 +158,8 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
     if !render_and_verify_shot(
         out_dir,
         "07_zone_editor.png",
-        980.0,
-        640.0,
+        ZONE_EDITOR_SIZE.w,
+        ZONE_EDITOR_SIZE.h,
         "BloodToys Window Zones Editor",
         zone_editor_showcase(),
         draw_zone_editor_view,
@@ -180,8 +169,8 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
     if !render_and_verify_shot(
         out_dir,
         "08_aot_frame.png",
-        960.0,
-        640.0,
+        AOT_SHOWCASE_SIZE.w,
+        AOT_SHOWCASE_SIZE.h,
         "BloodToys Always on Top Frame",
         aot_frame_showcase(),
         draw_aot_frame,
@@ -191,8 +180,8 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
     if !render_and_verify_shot(
         out_dir,
         "09_color_loupe.png",
-        236.0,
-        280.0,
+        COLOR_LOUPE_SIZE.w,
+        COLOR_LOUPE_SIZE.h,
         "BloodToys Color Loupe",
         color_loupe_showcase(),
         draw_color_loupe,
@@ -202,8 +191,8 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
     if !render_and_verify_shot(
         out_dir,
         "10_color_inspector.png",
-        500.0,
-        700.0,
+        COLOR_INSPECTOR_SIZE.w,
+        COLOR_INSPECTOR_SIZE.h,
         "BloodToys Color Inspector",
         color_inspector_showcase(),
         draw_color_inspector_view,
@@ -213,8 +202,8 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
     if !render_and_verify_shot(
         out_dir,
         "11_peek_code.png",
-        960.0,
-        660.0,
+        PEEK_PANEL_W,
+        PEEK_PANEL_H,
         "BloodToys Peek Code",
         PeekViewState.sample_code_showcase(),
         draw_peek_view,
@@ -224,8 +213,8 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
     if !render_and_verify_shot(
         out_dir,
         "12_peek_flac.png",
-        960.0,
-        660.0,
+        PEEK_PANEL_W,
+        PEEK_PANEL_H,
         "BloodToys Peek FLAC",
         PeekViewState.sample_flac_showcase(),
         draw_peek_view,
@@ -235,8 +224,8 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
     if !render_and_verify_shot(
         out_dir,
         "13_power_rename.png",
-        960.0,
-        620.0,
+        POWER_RENAME_PANEL_W,
+        POWER_RENAME_PANEL_H,
         "BloodToys PowerRename",
         PowerRenameState.sample_showcase(),
         draw_power_rename_view,
@@ -246,8 +235,8 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
     if !render_and_verify_shot(
         out_dir,
         "14_image_resizer.png",
-        660.0,
-        580.0,
+        RESIZER_PANEL_W,
+        RESIZER_PANEL_H,
         "BloodToys Image Resizer",
         ResizerViewState.sample_showcase(),
         draw_resizer_view,
@@ -257,8 +246,8 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
     if !render_and_verify_shot(
         out_dir,
         "15_awake.png",
-        440.0,
-        340.0,
+        AWAKE_PANEL_W,
+        AWAKE_PANEL_H,
         "BloodToys Awake",
         AwakePanelState.sample_showcase(),
         draw_awake_view,

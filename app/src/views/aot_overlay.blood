@@ -5,11 +5,11 @@ namespace bloodtoys.app
 /// on every side.
 pub const AOT_SHOWCASE_SIZE: ui.Size = ui.Size { w: 960.0, h: 600.0 }
 
-/// Thickest frame drawn, in points.
-pub const AOT_FRAME_MAX_THICKNESS_PT: f32 = 32.0
-
-/// Clear space around the sample window. The badge sits in the top margin.
+/// Clear space around the sample window.
 const AOT_SHOWCASE_MARGIN: f32 = 64.0
+
+/// Thinnest frame, in physical pixels, with room for its edge lines.
+const AOT_BEVEL_MIN_PX: f32 = 4.0
 
 /// Message type of the frame's window. The frame is click-through and draws no controls, so
 /// `draw_aot_frame` never sends one; the host uses it when the pin hotkey is pressed.
@@ -21,8 +21,8 @@ pub enum AotFrameMsg {
 /// What the frame looks like and which window it belongs to.
 @derive(Eq)
 pub struct AotFrameState {
-    /// Stroke width in points: `12` is 15 physical pixels at 125%.
-    pub thickness_pt: f32 = 12.0
+    /// Stroke width in points: `4` is 5 physical pixels at 125%.
+    pub thickness_pt: f32 = 4.0
     /// Follow the rounded corners of a Windows 11 window. Off draws square corners.
     pub round_corners: bool = true
     /// Stroke color as `0xRRGGBBAA`.
@@ -34,20 +34,21 @@ pub struct AotFrameState {
     pub showcase_backdrop: bool = false
 }
 
-/// A 15 pixel Ice frame around a sample editor window at 125%.
+/// A 5 pixel Ice frame around a sample editor window at 125%.
 priv fn aot_frame_showcase() -> AotFrameState {
     AotFrameState { window_title: "snap.blood", showcase_backdrop: true }
 }
 
-/// Stroke width in whole physical pixels, from one pixel up to `AOT_FRAME_MAX_THICKNESS_PT`.
+/// Stroke width in whole physical pixels, from one pixel up to `AOT_MAX_THICKNESS`. The frame's
+/// window grows by the same thickness, so the stroke always reaches the window it frames.
 @budget(max_heap_allocs: 0)
 priv fn aot_stroke(th: bloodtoys.ui_kit.Theme, thickness_pt: f32) -> f32 {
     if !std.f32.is_finite(thickness_pt) { return th.hair }
-    std.num.max<f32>(th.hair, th.snap(std.f32.clamp(thickness_pt, 0.0, AOT_FRAME_MAX_THICKNESS_PT)))
+    std.num.max<f32>(th.hair, th.snap(std.f32.clamp(thickness_pt, 0.0, AOT_MAX_THICKNESS.to_f32() * th.hair)))
 }
 
-/// Draws the frame. Live, that is only the stroke: everything inside it stays at alpha 0, so the
-/// pinned window shows through.
+/// Draws the frame and nothing else: everything inside it stays at alpha 0, so the pinned window
+/// shows through. A showcase puts a desktop and a sample window under the very same frame.
 priv fn draw_aot_frame(s: AotFrameState, mut v: ui.View<AotFrameMsg>) {
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
     let size = v.vp()
@@ -60,30 +61,51 @@ priv fn draw_aot_frame(s: AotFrameState, mut v: ui.View<AotFrameMsg>) {
     }
     let margin = AOT_SHOWCASE_MARGIN
     let desk_st = v.style(ui.Style { pad: ui.Insets.all(margin) })
-    let corner_st = v.style(ui.Style { pad: ui.Insets { left: margin, top: th.snap((margin - bloodtoys.ui_kit.CONTROL_28) * 0.5), right: margin, bottom: 0.0 } })
     v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         desktop_backdrop(mut v, th)
+        draw_window_below(th, ui.Rect.new(margin * 3.0, margin * 0.5, size.w - margin * 3.5, size.h - margin), mut v)
         v.col("desk", ui.Box { w: .Fill, h: .Fill, style: desk_st }) { mut v =>
             aot_perimeter(s, th, size.h - margin * 2.0, mut v)
-        }
-        v.row("corner", ui.Box { w: .Fill, h: .Fill, justify: .End, style: corner_st }) { mut v =>
-            draw_pinned_badge(th, mut v)
         }
     }
 }
 
-/// Hollow frame `outer_h` tall with the parent's width.
+/// Hollow frame `outer_h` tall with the parent's width: a band of the accent between a dark outer
+/// edge, which parts it from whatever is behind, and a bright line where it meets the window.
 priv fn aot_perimeter(s: AotFrameState, th: bloodtoys.ui_kit.Theme, outer_h: f32, mut v: ui.View<AotFrameMsg>) {
     let stroke = aot_stroke(th, s.thickness_pt)
     let accent = bloodtoys.ui_kit.from_u32_rgba(s.accent_rgba)
     let hole_h = std.num.max<f32>(0.0, outer_h - stroke * 2.0)
-    if s.round_corners {
-        // No gap: the stroke's inner corner is the window's own corner.
-        let frame = bloodtoys.ui_kit.AccentFrame { color: accent, thickness: stroke, gap: 0.0, radius: bloodtoys.ui_kit.RADIUS_MD }
-        bloodtoys.ui_kit.accent_frame_box(mut v, th, "frame", frame) { mut v => draw_framed_area(s, th, hole_h, mut v) }
+    v.stack("frame", ui.Box { w: .Fill, h: .Fixed { pt: outer_h } }) { mut v =>
+        v.decorative()
+        if s.round_corners {
+            // No gap: the stroke's inner corner is the window's own corner.
+            let frame = bloodtoys.ui_kit.AccentFrame { color: accent, thickness: stroke, gap: 0.0, radius: bloodtoys.ui_kit.RADIUS_MD }
+            bloodtoys.ui_kit.accent_frame_box(mut v, th, "band", frame) { mut v => draw_framed_area(s, th, hole_h, mut v) }
+        } else {
+            let st = v.style(ui.Style { border_w: stroke, border: .Some(accent), corners: .Sharp, pad: ui.Insets.all(stroke) })
+            v.col("band", ui.Box { w: .Fill, h: .Hug, style: st }) { mut v => draw_framed_area(s, th, hole_h, mut v) }
+        }
+        if stroke >= th.hair * (AOT_BEVEL_MIN_PX - 0.5) {
+            let shade = bloodtoys.ui_kit.lerp_color(accent, bloodtoys.ui_kit.rgb(0u8, 0u8, 0u8), 0.52).with_alpha(accent.a)
+            let shine = bloodtoys.ui_kit.lerp_color(accent, bloodtoys.ui_kit.rgb(255u8, 255u8, 255u8), 0.58).with_alpha(accent.a)
+            aot_edge(s, th, "outer", 0.0, stroke, shade, mut v)
+            aot_edge(s, th, "inner", stroke - th.hair, th.hair, shine, mut v)
+        }
+    }
+}
+
+/// One-pixel line `inset` points inside the frame's outer edge and `reach` points out from the
+/// window's corner.
+priv fn aot_edge(s: AotFrameState, th: bloodtoys.ui_kit.Theme, key: str, inset: f32, reach: f32, ink: ui.Color, mut v: ui.View<AotFrameMsg>) {
+    let place = v.style(ui.Style { pad: ui.Insets.all(inset) })
+    let line = if s.round_corners {
+        v.style(ui.Style { border_w: th.hair, border: .Some(ink), radius: bloodtoys.ui_kit.concentric_radius(bloodtoys.ui_kit.RADIUS_MD, reach) })
     } else {
-        let st = v.style(ui.Style { border_w: stroke, border: .Some(accent), corners: .Sharp, pad: ui.Insets.all(stroke) })
-        v.col("frame", ui.Box { w: .Fill, h: .Hug, style: st }) { mut v => draw_framed_area(s, th, hole_h, mut v) }
+        v.style(ui.Style { border_w: th.hair, border: .Some(ink), corners: .Sharp })
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: place }) { mut v =>
+        v.rect("line", ui.Box { w: .Fill, h: .Fill, style: line })
     }
 }
 
@@ -94,18 +116,22 @@ priv fn draw_framed_area(s: AotFrameState, th: bloodtoys.ui_kit.Theme, h: f32, m
     }
 }
 
-priv fn draw_pinned_badge(th: bloodtoys.ui_kit.Theme, mut v: ui.View<AotFrameMsg>) {
+/// Dim outline of another app's window under the pinned one.
+priv fn draw_window_below(th: bloodtoys.ui_kit.Theme, r: ui.Rect, mut v: ui.View<AotFrameMsg>) {
     let p = th.pal
-    let st = v.style(ui.Style {
-        bg: .Some(p.bg_glass)
+    let place = layer_at(mut v, r)
+    let window_st = v.style(ui.Style {
+        bg: .Some(p.bg_base)
         border_w: th.hair
-        border: .Some(p.border_default)
-        corners: .Capsule
-        pad: ui.Insets { left: 10.0, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: 0.0 }
+        border: .Some(p.border_subtle)
+        radius: bloodtoys.ui_kit.RADIUS_MD
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.40
     })
-    v.row("badge", ui.Box { w: .Hug, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_28 }, gap: bloodtoys.ui_kit.SP_8, align: .Center, style: st }) { mut v =>
-        bloodtoys.ui_kit.ui_icon(mut v, "pin", .Pinned, bloodtoys.ui_kit.ICON_12, p.accent_ice)
-        bloodtoys.ui_kit.text_hug(mut v, "label", "Pinned • Always on Top", bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
+    v.col("below", ui.Box { w: .Fill, h: .Fill, style: place }) { mut v =>
+        v.decorative()
+        v.rect("window", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: window_st })
     }
 }
 
@@ -158,7 +184,10 @@ priv fn draw_sample_code(th: bloodtoys.ui_kit.Theme, mut v: ui.View<AotFrameMsg>
     let gutter: f32 = 24.0
     bloodtoys.ui_kit.code_line_row(mut v, th, "l1", 12u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "/// Zone under the pointer, if any.", ink: .Comment }])
     bloodtoys.ui_kit.code_line_row(mut v, th, "l2", 13u64, gutter, 0u64, [
-        bloodtoys.ui_kit.CodeSpan { text: "pub fn ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "zone_at" }, bloodtoys.ui_kit.CodeSpan { text: "(zones: [Rect], at: Point) -> Option<u64> {", ink: .Name },
+        bloodtoys.ui_kit.CodeSpan { text: "pub fn ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "zone_at" }, bloodtoys.ui_kit.CodeSpan { text: "(zones: [" },
+        bloodtoys.ui_kit.CodeSpan { text: "Rect", ink: .TypeName }, bloodtoys.ui_kit.CodeSpan { text: "], at: " }, bloodtoys.ui_kit.CodeSpan { text: "Point", ink: .TypeName },
+        bloodtoys.ui_kit.CodeSpan { text: ") -> " }, bloodtoys.ui_kit.CodeSpan { text: "Option", ink: .TypeName }, bloodtoys.ui_kit.CodeSpan { text: "<" },
+        bloodtoys.ui_kit.CodeSpan { text: "u64", ink: .TypeName }, bloodtoys.ui_kit.CodeSpan { text: "> {" },
     ])
     bloodtoys.ui_kit.code_line_row(mut v, th, "l3", 14u64, gutter, 4u64, [
         bloodtoys.ui_kit.CodeSpan { text: "for ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "i " }, bloodtoys.ui_kit.CodeSpan { text: "in ", ink: .Keyword },
@@ -166,19 +195,32 @@ priv fn draw_sample_code(th: bloodtoys.ui_kit.Theme, mut v: ui.View<AotFrameMsg>
     ])
     bloodtoys.ui_kit.code_line_row(mut v, th, "l4", 15u64, gutter, 8u64, [
         bloodtoys.ui_kit.CodeSpan { text: "if ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "rect_contains(zones[i], at) { " },
-        bloodtoys.ui_kit.CodeSpan { text: "return ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: ".Some(i) }" },
+        bloodtoys.ui_kit.CodeSpan { text: "return ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: ".Some", ink: .Constant }, bloodtoys.ui_kit.CodeSpan { text: "(i) }" },
     ])
     bloodtoys.ui_kit.code_line_row(mut v, th, "l5", 16u64, gutter, 4u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
-    bloodtoys.ui_kit.code_line_row(mut v, th, "l6", 17u64, gutter, 4u64, [bloodtoys.ui_kit.CodeSpan { text: ".None" }])
+    bloodtoys.ui_kit.code_line_row(mut v, th, "l6", 17u64, gutter, 4u64, [bloodtoys.ui_kit.CodeSpan { text: ".None", ink: .Constant }])
     bloodtoys.ui_kit.code_line_row(mut v, th, "l7", 18u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
     bloodtoys.ui_kit.code_line_row(mut v, th, "l8", 19u64, gutter, 0u64, [])
     bloodtoys.ui_kit.code_line_row(mut v, th, "l9", 20u64, gutter, 0u64, [
         bloodtoys.ui_kit.CodeSpan { text: "test ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "\"the pointer finds its zone\"", ink: .Text }, bloodtoys.ui_kit.CodeSpan { text: " {" },
     ])
     bloodtoys.ui_kit.code_line_row(mut v, th, "l10", 21u64, gutter, 4u64, [
-        bloodtoys.ui_kit.CodeSpan { text: "assert ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "zone_at(zones, Point { x: " }, bloodtoys.ui_kit.CodeSpan { text: "850", ink: .Number },
-        bloodtoys.ui_kit.CodeSpan { text: ", y: " }, bloodtoys.ui_kit.CodeSpan { text: "853", ink: .Number }, bloodtoys.ui_kit.CodeSpan { text: " }) == .Some(" },
+        bloodtoys.ui_kit.CodeSpan { text: "assert ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "zone_at(zones, " }, bloodtoys.ui_kit.CodeSpan { text: "Point", ink: .TypeName },
+        bloodtoys.ui_kit.CodeSpan { text: " { x: " }, bloodtoys.ui_kit.CodeSpan { text: "850", ink: .Number },
+        bloodtoys.ui_kit.CodeSpan { text: ", y: " }, bloodtoys.ui_kit.CodeSpan { text: "853", ink: .Number }, bloodtoys.ui_kit.CodeSpan { text: " }) == " },
+        bloodtoys.ui_kit.CodeSpan { text: ".Some", ink: .Constant }, bloodtoys.ui_kit.CodeSpan { text: "(" },
         bloodtoys.ui_kit.CodeSpan { text: "0", ink: .Number }, bloodtoys.ui_kit.CodeSpan { text: ")" },
     ])
     bloodtoys.ui_kit.code_line_row(mut v, th, "l11", 22u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
+    bloodtoys.ui_kit.code_line_row(mut v, th, "l12", 23u64, gutter, 0u64, [])
+    bloodtoys.ui_kit.code_line_row(mut v, th, "l13", 24u64, gutter, 0u64, [
+        bloodtoys.ui_kit.CodeSpan { text: "test ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "\"the gap between zones is nobody's\"", ink: .Text }, bloodtoys.ui_kit.CodeSpan { text: " {" },
+    ])
+    bloodtoys.ui_kit.code_line_row(mut v, th, "l14", 25u64, gutter, 4u64, [
+        bloodtoys.ui_kit.CodeSpan { text: "assert ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: "zone_at(zones, " }, bloodtoys.ui_kit.CodeSpan { text: "Point", ink: .TypeName },
+        bloodtoys.ui_kit.CodeSpan { text: " { x: " }, bloodtoys.ui_kit.CodeSpan { text: "1700", ink: .Number },
+        bloodtoys.ui_kit.CodeSpan { text: ", y: " }, bloodtoys.ui_kit.CodeSpan { text: "853", ink: .Number }, bloodtoys.ui_kit.CodeSpan { text: " }) " },
+        bloodtoys.ui_kit.CodeSpan { text: "is ", ink: .Keyword }, bloodtoys.ui_kit.CodeSpan { text: ".None", ink: .Constant },
+    ])
+    bloodtoys.ui_kit.code_line_row(mut v, th, "l15", 26u64, gutter, 0u64, [bloodtoys.ui_kit.CodeSpan { text: "}" }])
 }

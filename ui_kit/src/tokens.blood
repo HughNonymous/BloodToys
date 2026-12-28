@@ -21,13 +21,15 @@ pub const FACE_LIGHT: u8 = ui.FACE_LIGHT
 pub const FACE_TABULAR_MONO: u8 = ui.FACE_TABULAR_MONO
 
 // ---------------------------------------------------------------------------
-// Type scale (logical pt): 12 / 14 / 16 / 20 / 28
+// Type scale (logical pt): 12 / 14 / 16 / 20 / 28, plus 18 for the command palette's query
 // ---------------------------------------------------------------------------
 
 /// View title, one per view.
 pub const TYPE_DISPLAY: f32 = 28.0
 /// Feature title and headline numbers.
 pub const TYPE_TITLE: f32 = 20.0
+/// The command palette's query, read from further away than the rest.
+pub const TYPE_QUERY: f32 = 18.0
 /// Card and group title.
 pub const TYPE_SUBTITLE: f32 = 16.0
 /// Body copy, control labels, list rows.
@@ -39,6 +41,7 @@ pub const TYPE_CAPTION: f32 = 12.0
 // neighbouring hairline off the physical pixel grid at 100, 125, 150 or 200%.
 pub const LINE_DISPLAY: f32 = 36.0
 pub const LINE_TITLE: f32 = 28.0
+pub const LINE_QUERY: f32 = 24.0
 pub const LINE_SUBTITLE: f32 = 24.0
 pub const LINE_BODY: f32 = 20.0
 pub const LINE_CAPTION: f32 = 16.0
@@ -167,6 +170,10 @@ pub fn font_subtitle() -> ui.Font { ui.Font.sized(TYPE_SUBTITLE, FACE_SEMIBOLD) 
 
 @inline(always)
 @budget(max_heap_allocs: 0)
+pub fn font_query() -> ui.Font { ui.Font.sized(TYPE_QUERY, FACE_REGULAR) }
+
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn font_body() -> ui.Font { ui.Font.sized(TYPE_BODY, FACE_REGULAR) }
 
 @inline(always)
@@ -267,7 +274,8 @@ pub struct OledPalette {
     pub text_secondary: ui.Color
     /// Metadata; AA on every surface up to `bg_hover`.
     pub text_muted: ui.Color
-    /// Label of an unavailable control.
+    /// Label of an unavailable control: about 4:1 on its fill, so it still reads, and well under
+    /// `text_muted`, so it never looks pressable.
     pub text_disabled: ui.Color
     /// Label on Crimson or the On green.
     pub text_on_accent: ui.Color
@@ -317,7 +325,7 @@ pub const HEX_SHEEN_TOP: u32 = 0xFFFFFFu32
 pub const HEX_TEXT_PRIMARY: u32 = 0xF1F4F9u32
 pub const HEX_TEXT_SECONDARY: u32 = 0xB0B9CAu32
 pub const HEX_TEXT_MUTED: u32 = 0x8E99AEu32
-pub const HEX_TEXT_DISABLED: u32 = 0x566079u32
+pub const HEX_TEXT_DISABLED: u32 = 0x6C778Fu32
 pub const HEX_TEXT_ON_ACCENT: u32 = 0xFFFFFFu32
 pub const HEX_ACCENT_CRIMSON: u32 = 0xD42638u32
 pub const HEX_ACCENT_CRIMSON_HOVER: u32 = 0xDE3244u32
@@ -331,6 +339,14 @@ pub const HEX_SIGNAL_EMERALD: u32 = 0x34D399u32
 pub const HEX_SIGNAL_AMBER: u32 = 0xF59E0Bu32
 pub const HEX_SIGNAL_AMBER_INK: u32 = 0xFBBF24u32
 pub const HEX_SIGNAL_ROSE: u32 = 0xFB7185u32
+
+// Syntax inks of `code_ink`, all at least 5:1 on a card.
+pub const HEX_CODE_KEYWORD: u32 = 0xFF5C6Au32
+pub const HEX_CODE_TYPE: u32 = 0x4CC9F0u32
+pub const HEX_CODE_TEXT: u32 = 0x34D399u32
+pub const HEX_CODE_NUMBER: u32 = 0xF59E0Bu32
+pub const HEX_CODE_CONSTANT: u32 = 0xC4B5FDu32
+pub const HEX_CODE_COMMENT: u32 = 0x7E8A9Eu32
 
 /// Opacity of `bg_glass` when the OS backdrop is off.
 pub const GLASS_FALLBACK_ALPHA: f32 = 0.96
@@ -357,7 +373,7 @@ pub const OLED_DARK: OledPalette = OledPalette {
     text_primary: ui.Color { r: 0.8796224, g: 0.9046612, b: 0.9473065, a: 1.0 }
     text_secondary: ui.Color { r: 0.43415365, g: 0.48514995, b: 0.59061885, a: 1.0 }
     text_muted: ui.Color { r: 0.2704978, g: 0.31854677, b: 0.42326766, a: 1.0 }
-    text_disabled: ui.Color { r: 0.093058966, g: 0.116970666, b: 0.19120169, a: 1.0 }
+    text_disabled: ui.Color { r: 0.14995979, g: 0.18447499, b: 0.2746773, a: 1.0 }
     text_on_accent: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
     accent_crimson: ui.Color { r: 0.65837485, g: 0.019382361, b: 0.039546236, a: 1.0 }
     accent_crimson_hover: ui.Color { r: 0.73046076, g: 0.031896032, b: 0.05780543, a: 1.0 }

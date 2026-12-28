@@ -231,11 +231,11 @@ priv fn draw_states(s: Showcase, mut v: ui.View<TestMsg>) {
                 action_button(mut v, th, "fix", Button { label: "Change" }, .Press { ix: 23u64 })
             }
             card(mut v, th, "color", CardSpec { gap: SP_4 }) { mut v =>
-                readout_copy_row(mut v, th, "hex", "HEX", "#4CC9F0", .Press { ix: 24u64 })
-                readout_copy_row(mut v, th, "oklch", "OKLCH", "78.4% 0.120 219.6", .Press { ix: 25u64 })
+                readout_copy_row(mut v, th, "hex", "HEX", "#4CC9F0", true, .Press { ix: 24u64 })
+                readout_copy_row(mut v, th, "oklch", "OKLCH", "78.4% 0.120 219.6", false, .Press { ix: 25u64 })
                 v.row("history", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
-                    swatch_chip(mut v, th, "ice", from_hex(0x4CC9F0u32), "4CC9F0", true, .Press { ix: 26u64 })
-                    swatch_chip(mut v, th, "amber", from_hex(0xF59E0Bu32), "F59E0B", false, .Press { ix: 27u64 })
+                    swatch_chip(mut v, th, "ice", .Hug, from_hex(0x4CC9F0u32), "#4CC9F0", true, .Press { ix: 26u64 })
+                    swatch_chip(mut v, th, "amber", .Hug, from_hex(0xF59E0Bu32), "#F59E0B", false, .Press { ix: 27u64 })
                     v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
                     contrast_badge(mut v, th, "contrast", p.accent_ice, p.bg_base)
                 }
@@ -719,8 +719,9 @@ test "every other component says its name, role and state" {
         ("root/right/palette/body/r0/action", "Color Picker, button, Pick a color, selected"),
         ("root/right/palette/body/r2/action", "Paint, button"),
         ("root/right/conflict/actions/fix/action", "Change, button"),
-        ("root/right/color/body/hex/copy/action", "Copy HEX, button"),
-        ("root/right/color/body/history/ice/action", "4CC9F0, button, selected"),
+        ("root/right/color/body/hex/copy/action", "Copied HEX, button"),
+        ("root/right/color/body/oklch/copy/action", "Copy OKLCH, button"),
+        ("root/right/color/body/history/ice/action", "#4CC9F0, button, selected"),
         ("root/right/empty/copy/title", "No matches, heading"),
     ])
     assert diff == ""

@@ -66,26 +66,30 @@ test "the zones overlay lights the hovered zone and names its size" {
     let scene = view_scene(s, ZONES_OVERLAY_SHOWCASE_SIZE, draw_zones_overlay)
     assert view_lint(scene, true) == ""
     let diff = view_speech(scene, [
-        ("overlay/target/badge/pill/size", "Zone 1  •  1621 × 1636, text"),
-        ("overlay/hud/pill/body/line/name", "1 Big + 2 Small, text"),
-        ("overlay/hud/pill/body/line/area", "3072 × 1728, text"),
-        ("overlay/hud/pill/body/line/hint", "Shift Drag  •  Ctrl to span, text"),
+        ("overlay/target/badge/pill/size", "Zone 1  •  2026 × 2045, text"),
+        ("overlay/hud/host/pill/body/line/name", "1 Big + 2 Small, text"),
+        ("overlay/hud/host/pill/body/line/area", "3840 × 2160 • 125%, text"),
+        ("overlay/hud/host/pill/body/line/hint", "Drop to snap  •  Hold Ctrl to span, text"),
     ])
     assert diff == ""
-    // The lit area is the zone at half size, on whole pixels, and the zone is not drawn twice.
+    // The lit area is the zone at a third of its size, on whole pixels, and the zone is not drawn twice.
     let .Some(lit) = scene.rect_of(view_id("overlay/target/fill/mark")) else { assert false; return }
-    assert on_pixel(lit.x) && on_pixel(lit.w) && (lit.w - 810.5).abs() < 0.8
+    assert on_pixel(lit.x) && on_pixel(lit.w) && (lit.w - 2026.0 / 3.0).abs() < 0.8
     assert scene.rect_of(view_id("overlay/zones/#0/zone")) is .None
     assert scene.rect_of(view_id("overlay/zones/#1/zone")) is .Some(_)
     let .Some(badge) = scene.rect_of(view_id("overlay/target/badge/pill")) else { assert false; return }
     assert (badge.x + badge.w * 0.5 - (lit.x + lit.w * 0.5)).abs() <= 0.8
+    // The information pill keeps clear of the badge and of every zone edge.
+    let .Some(hud) = scene.rect_of(view_id("overlay/hud/host/pill")) else { assert false; return }
+    assert hud.x > lit.x + 16.0 && hud.right() < lit.right() - 16.0
+    assert hud.y > badge.bottom() + 16.0 && hud.bottom() < lit.bottom() - 16.0
 }
 
 test "a span lights the union and lists its zones" {
     let s = sample_span()
     let scene = view_scene(s, ZONES_OVERLAY_SHOWCASE_SIZE, draw_zones_overlay)
     assert view_lint(scene, true) == ""
-    assert scene.a11y.speak(view_id("overlay/target/badge/pill/size")) == spoken("Zones 2 + 3  •  1304 × 1636, text")
+    assert scene.a11y.speak(view_id("overlay/target/badge/pill/size")) == spoken("Zones 2 + 3  •  1630 × 2045, text")
     assert scene.rect_of(view_id("overlay/target/members/#1/zone")) is .Some(_)
     assert scene.rect_of(view_id("overlay/target/members/#2/zone")) is .Some(_)
 }
@@ -142,7 +146,7 @@ test "the zone editor is clean and says what every control does" {
     let main = "editor/body/main"
     let diff = view_speech(scene, [
         ("editor/body/header/title", "Window Zones Editor, heading"),
-        ("editor/body/header/monitor/txt", "3840 × 2160 @ 125%, text"),
+        ("editor/body/header/monitor/txt", "3840 × 2160 • 125%, text"),
         ("editor/body/header/import/action", "Import PowerToys, button"),
         ("editor/body/header/apply/action", "Apply layout, button"),
         ("editor/body/header/close/action", "Close editor, button"),
@@ -201,6 +205,23 @@ test "the monitor keeps its proportions and leaves room for the taskbar" {
     assert scene.rect_of(view_id("$stage/#3/zone")) is .Some(low) && frame.bottom() - 8.0 - low.bottom() > (frame.h - 16.0) * 0.045
 }
 
+test "the editor widens gaps in the picture and keeps the glow inside its zone" {
+    let s = zone_editor_showcase()
+    let scene = view_scene(s, ZONE_EDITOR_SIZE, draw_zone_editor_view)
+    let stage = "editor/body/main/workspace/stage/monitor"
+    let .Some(first) = scene.rect_of(view_id("$stage/#0/zone")) else { assert false; return }
+    let .Some(active) = scene.rect_of(view_id("$stage/#1/zone")) else { assert false; return }
+    let gap = active.x - first.right()
+    assert gap >= EDITOR_GAP_BOOST && gap <= EDITOR_GAP_BOOST * 3.0
+    // Without spacing the zones touch, so what is drawn never claims a gap there isn't.
+    let shown = s.clone()
+    apply_zone_editor(mut shown, .SetSpacing { px: 0 })
+    let tight = view_scene(shown, ZONE_EDITOR_SIZE, draw_zone_editor_view)
+    let .Some(a) = tight.rect_of(view_id("$stage/#0/zone")) else { assert false; return }
+    let .Some(b) = tight.rect_of(view_id("$stage/#1/zone")) else { assert false; return }
+    assert (b.x - a.right()).abs() < 0.9
+}
+
 test "clicks in the editor edit the draft" {
     let app = zone_editor_showcase()
     let scene = view_scene(app, ZONE_EDITOR_SIZE, draw_zone_editor_view)
@@ -257,22 +278,26 @@ test "editor messages merge, refuse and recover" {
 // Always on Top frame
 // ---------------------------------------------------------------------------
 
-test "a live frame is only a 15 pixel stroke around an empty middle" {
+test "a live frame is only a stroke around an empty middle, at every thickness" {
     let size = ui.Size { w: 1000.0, h: 700.0 }
-    for round_corners in [true, false] {
-        let s = AotFrameState { round_corners, window_title: "snap.blood" }
+    let frames: [(bool, i32); 6] = [(true, 1), (true, 5), (true, AOT_MAX_THICKNESS), (false, 1), (false, 5), (false, AOT_MAX_THICKNESS)]
+    for (round_corners, px) in frames {
+        let s = AotFrameState { round_corners, thickness_pt: px.to_f32() * 0.8, window_title: "snap.blood" }
         let scene = view_scene(s, size, draw_aot_frame)
         assert view_lint(scene, false) == ""
         let .Some(frame) = scene.rect_of(view_id("root/frame")) else { assert false; return }
-        let .Some(hole) = scene.rect_of(view_id("root/frame/window")) else { assert false; return }
+        let .Some(hole) = scene.rect_of(view_id("root/frame/band/window")) else { assert false; return }
         assert near(frame.w, 1000.0) && near(frame.h, 700.0)
-        assert near((hole.x - frame.x) * 1.25, 15.0) && near((frame.bottom() - hole.bottom()) * 1.25, 15.0)
+        // The window the frame belongs to starts where the stroke ends, up to the widest one.
+        assert near((hole.x - frame.x) * 1.25, px.to_f32()) && near((frame.bottom() - hole.bottom()) * 1.25, px.to_f32())
         assert scene.rect_of(view_id("root/backdrop")) is .None
-        assert scene.rect_of(view_id("root/frame/window/app")) is .None
+        assert scene.rect_of(view_id("root/frame/band/window/app")) is .None
+        // A thin frame has no room for its edge lines.
+        assert (scene.rect_of(view_id("root/frame/inner")) is .Some(_)) == (px >= 4)
         // An ornament: a screen reader goes straight to the window it frames.
         assert scene.a11y.speak(view_id("root/frame")) == ""
 
-        // Exactly one visible quad, and it has no fill.
+        // Strokes only: nothing is filled.
         let fb = ui.engine.FrameBuffers.empty()
         fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
         ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
@@ -287,23 +312,17 @@ test "the frame thickness is always a whole number of pixels" {
     assert aot_stroke(th, 0.0) == th.hair
     assert aot_stroke(th, -4.0) == th.hair
     assert aot_stroke(th, 0.0 / 0.0) == th.hair
-    assert near(aot_stroke(th, 500.0), AOT_FRAME_MAX_THICKNESS_PT)
+    assert near(aot_stroke(th, 500.0) * 1.25, AOT_MAX_THICKNESS.to_f32())
     for pt in [1.0f32, 3.0, 7.0, 11.0] { assert on_pixel(aot_stroke(th, pt)) }
 }
 
-test "the frame showcase pins a window and says so" {
+test "the frame showcase puts the live frame around a sample window" {
     let s = aot_frame_showcase()
     let scene = view_scene(s, AOT_SHOWCASE_SIZE, draw_aot_frame)
     assert view_lint(scene, true) == ""
-    let diff = view_speech(scene, [
-        ("root/corner/badge/label", "Pinned • Always on Top, text"),
-        ("root/desk/frame/window/app/bar/title", "snap.blood, text"),
-    ])
-    assert diff == ""
     let .Some(frame) = scene.rect_of(view_id("root/desk/frame")) else { assert false; return }
-    let .Some(app) = scene.rect_of(view_id("root/desk/frame/window/app")) else { assert false; return }
-    assert near((app.x - frame.x) * 1.25, 15.0) && near((frame.right() - app.right()) * 1.25, 15.0) && near((frame.bottom() - app.bottom()) * 1.25, 15.0)
-    assert scene.rect_of(view_id("root/corner/badge")) is .Some(badge) && badge.bottom() < frame.y && near(badge.right(), frame.right())
+    let .Some(app) = scene.rect_of(view_id("root/desk/frame/band/window/app")) else { assert false; return }
+    assert near((app.x - frame.x) * 1.25, 5.0) && near((frame.right() - app.right()) * 1.25, 5.0) && near((frame.bottom() - app.bottom()) * 1.25, 5.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -315,12 +334,13 @@ test "the loupe names the color and where it is" {
     assert view_lint(scene, true) == ""
     let diff = view_speech(scene, [
         ("loupe/lens", "Magnified pixels, centre #4CC9F0, image"),
-        ("loupe/readout/color/action", "#4CC9F0, button"),
-        ("loupe/readout/at", "(1842, 614), text"),
+        ("loupe/readout/line/color/action", "#4CC9F0, button"),
+        ("loupe/readout/line/at", "(1842, 614), text"),
+        ("loupe/readout/keys/hint", "Click to pick  •  Esc to cancel, text"),
     ])
     assert diff == ""
     assert scene.rect_of(view_id("loupe/lens")) is .Some(lens) && near(lens.w, 204.0) && near(lens.h, 204.0)
-    assert scene.rect_of(view_id("loupe/readout")) is .Some(card) && card.bottom() <= 280.0
+    assert scene.rect_of(view_id("loupe/readout")) is .Some(card) && card.bottom() <= COLOR_LOUPE_SIZE.h
 }
 
 test "the lens draws a full grid with the picked pixel in the middle" {
@@ -352,7 +372,7 @@ test "the loupe copes with missing pixels and far-off monitors" {
     let s = ColorLoupeState { color: bloodtoys.color_peek.PURE_WHITE, x: -3840, y: -1614, cells: [bloodtoys.color_peek.PURE_WHITE] }
     let scene = view_scene(s, COLOR_LOUPE_SIZE, draw_color_loupe)
     assert view_lint(scene, false) == ""
-    assert scene.a11y.speak(view_id("loupe/readout/at")) == "(-3840,-1614), text"
+    assert scene.a11y.speak(view_id("loupe/readout/line/at")) == "(-3840,-1614), text"
 }
 
 // ---------------------------------------------------------------------------
@@ -370,16 +390,15 @@ test "the inspector shows all seven notations and both contrast results" {
     let body = "inspector/body/body"
     let diff = view_speech(scene, [
         ("inspector/body/header/title", "Color Picker, heading"),
-        ("inspector/body/header/note/toast/txt", "Copied HEX, text"),
         ("inspector/body/header/again/action", "Pick again, button"),
         ("inspector/body/header/close/action", "Close inspector, button"),
         ("inspector/body/top/hero/hex", "#4CC9F0, heading"),
         ("$body/shades/strip/#2/action", "Shade #4CC9F0, button, selected"),
-        ("$body/history/#0/#0/chip/action", "4CC9F0, button, selected"),
-        ("$body/history/#0/#1/chip/action", "D42638, button"),
+        ("$body/history/#0/#0/chip/action", "#4CC9F0, button, selected"),
+        ("$body/history/#0/#1/chip/action", "#D42638, button"),
         ("$body/values/body/#0/row/value", "#4CC9F0, text"),
         ("$body/values/body/#1/row/value", "rgb(76, 201, 240), text"),
-        ("$body/values/body/#0/row/copy/action", "Copy HEX, button"),
+        ("$body/values/body/#0/row/copy/action", "Copied HEX, button"),
         ("$body/values/body/#1/row/copy/action", "Copy RGB, button"),
         ("$body/values/body/#2/row/copy/action", "Copy HSL, button"),
         ("$body/values/body/#3/row/copy/action", "Copy OKLCH, button"),
@@ -393,7 +412,7 @@ test "the inspector shows all seven notations and both contrast results" {
     ])
     assert diff == ""
     // Everything fits without scrolling.
-    assert scene.rect_of(view_id("$body/contrast")) is .Some(last) && last.bottom() <= 700.0
+    assert scene.rect_of(view_id("$body/contrast")) is .Some(last) && last.bottom() <= COLOR_INSPECTOR_SIZE.h
 }
 
 test "the inspector stays readable on any color" {
@@ -407,7 +426,7 @@ test "the inspector stays readable on any color" {
         let scene = view_scene(s, COLOR_INSPECTOR_SIZE, draw_color_inspector_view)
         assert view_lint(scene, true) == ""
         assert scene.rect_of(view_id("inspector/body/body/history")) is .None
-        assert scene.rect_of(view_id("inspector/body/header/note/toast")) is .None
+        assert scene.a11y.speak(view_id("inspector/body/body/values/body/#0/row/copy/action")) == "Copy HEX, button"
     }
 }
 

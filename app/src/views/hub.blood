@@ -16,7 +16,11 @@ pub const ZONE_SPACING_STEP: i32 = 4
 /// Pixels one press of the snap sensitivity stepper adds or removes.
 pub const ZONE_SENSITIVITY_STEP: i32 = 5
 
-/// Thickest Always on Top frame the configuration accepts.
+/// Version shown in the footer.
+pub const APP_VERSION: str = "0.1.0"
+
+/// Thickest Always on Top frame the configuration accepts. The overlay draws any thickness up to
+/// this one flush with the window, at every scale.
 pub const AOT_MAX_THICKNESS: i32 = 200
 
 /// Narrowest page that still fits three module cards with a four-key chord each.
@@ -235,10 +239,13 @@ pub struct HubViewState {
     pub awake_keep_screen: bool
     pub status_banner: Option<str>
     pub config_path_display: str
-    /// Resolution and scale, such as `3840 × 2160 125%`.
+    /// `monitor_label` of the active monitor, such as `3840 × 2160 • 125%`.
     pub monitor_summary: str
     /// Monitor refresh rate, or `0` when it has not been measured.
     pub refresh_hz: u32 = 0u32
+    /// Area the zones divide, in physical pixels. Empty until the monitor is known, which leaves the
+    /// zone sizes out.
+    pub work_area: bloodtoys.zones.Rect = bloodtoys.zones.Rect { x: 0, y: 0, w: 0, h: 0 }
 }
 
 /// A believable first run in safe test mode, for previews and tests.
@@ -263,8 +270,9 @@ pub fn HubViewState.sample_showcase() -> HubViewState {
         awake_keep_screen: true
         status_banner: .None
         config_path_display: "%LOCALAPPDATA%\\BloodToys\\config.toml"
-        monitor_summary: "3840 × 2160 125%"
+        monitor_summary: monitor_label(3840, 2160, 1250u32)
         refresh_hz: 120u32
+        work_area: bloodtoys.zones.Rect.new(0, 0, 3840, 2160)
     }
 }
 
@@ -304,8 +312,8 @@ fn HubFit.for_width(w: f32) -> HubFit {
         edge
         page_w
         columns: if wide { 3u64 } else { 2u64 }
-        preview_w: if wide { 288.0 } else { 224.0 }
-        preview_h: if wide { 162.0 } else { 126.0 }
+        preview_w: if wide { 256.0 } else { 224.0 }
+        preview_h: if wide { 144.0 } else { 126.0 }
         quick_layouts: if wide { 4u64 } else { 3u64 }
     }
 }
@@ -399,6 +407,12 @@ priv fn rule_label(rule: bloodtoys.taskbar.StateRule) -> str {
 // ---------------------------------------------------------------------------
 // Zone layouts
 // ---------------------------------------------------------------------------
+
+/// Zones of the active layout at their real size, or nothing until the monitor is known.
+priv fn active_zone_sizes(s: HubViewState) -> Vec<bloodtoys.zones.Rect> {
+    if s.active_layout_idx >= s.zone_presets.len() || s.work_area.is_empty() { return [] }
+    bloodtoys.zones.resolve_zones(s.zone_presets[s.active_layout_idx], s.work_area)
+}
 
 /// Zones of `layout` as fractions of a 16:9 work area. The bed is ten times a real monitor, so the
 /// fixed pixel spacing of a grid all but vanishes and the preview's own gap sets the rhythm.
@@ -554,6 +568,42 @@ priv fn segmented_row(mut v: ui.View<HubMsg>, key: str, th: bloodtoys.ui_kit.The
     }
 }
 
+/// Column widths of a `state_table` row: its rank, then the state; the look takes the rest.
+priv const TABLE_RANK_W: f32 = 28.0
+priv const TABLE_STATE_W: f32 = 184.0
+
+/// Column captions of a `state_table`.
+priv fn table_head(mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, state: str, look: str) {
+    let p = th.pal
+    let font = bloodtoys.ui_kit.font_caption()
+    let line = bloodtoys.ui_kit.LINE_CAPTION
+    let st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) })
+    v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, style: st }) { mut v =>
+        v.spacer("rank", .Fixed { pt: TABLE_RANK_W }, .Fixed { pt: 1.0 })
+        v.row("state", ui.Box { w: .Fixed { pt: TABLE_STATE_W }, h: .Hug }) { mut v => bloodtoys.ui_kit.text_line(mut v, "t", state, font, line, p.text_muted) }
+        bloodtoys.ui_kit.text_line(mut v, "look", look, font, line, p.text_muted)
+    }
+}
+
+/// One line of a `state_table`. It has no fill, edge or hover of its own, because there is nothing
+/// to press.
+priv fn table_row(mut v: ui.View<HubMsg>, key: str, th: bloodtoys.ui_kit.Theme, rank: u64, state: str, look: str) {
+    let p = th.pal
+    let line = bloodtoys.ui_kit.LINE_CAPTION
+    let set = look != "Not set"
+    let st = v.style(ui.Style { pad: ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0) })
+    bloodtoys.ui_kit.divider_h(mut v, th, "rule_$key")
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: st }) { mut v =>
+        v.row("rank", ui.Box { w: .Fixed { pt: TABLE_RANK_W }, h: .Hug }) { mut v =>
+            bloodtoys.ui_kit.text_line(mut v, "t", "$rank", bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), line, p.text_muted)
+        }
+        v.row("state", ui.Box { w: .Fixed { pt: TABLE_STATE_W }, h: .Hug }) { mut v =>
+            bloodtoys.ui_kit.text_line(mut v, "t", state, bloodtoys.ui_kit.font_caption(), line, p.text_secondary)
+        }
+        bloodtoys.ui_kit.text_line(mut v, "look", look, bloodtoys.ui_kit.font_caption(), line, if set { p.text_primary } else { p.text_muted })
+    }
+}
+
 /// The module's own switch and, when it has one, its shortcut. Opens every module page.
 priv fn module_group(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
     let section = s.active_section
@@ -648,7 +698,7 @@ priv fn draw_overview(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_
     bloodtoys.ui_kit.section_header(mut v, th, "header", bloodtoys.ui_kit.SectionHeader { title: "Overview", subtitle: modules_on_sentence(s.config.modules) })
     draw_overview_zones(s, mut v, th, fit)
     draw_overview_stats(s, mut v, th)
-    v.col("modules", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
+    v.col("modules", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
         bloodtoys.ui_kit.subsection_header(mut v, th, "head", "Modules", "")
         v.grid("grid", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }, equal_columns(fit.columns)) { mut v =>
             for i in 0u64..HUB_MODULES.len() {
@@ -675,36 +725,111 @@ priv fn draw_taskbar_rules(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoy
     let style = std.num.min<u64>(s.taskbar_style_idx, TASKBAR_STYLES.len() - 1u64)
     let rules = bloodtoys.taskbar.preset_by_name(TASKBAR_STYLES[style]) ?? bloodtoys.taskbar.TaskbarRules.default()
     let maximized = if s.config.taskbar.dynamic_maximized { rule_label(rules.maximized_window) } else { "Not set" }
-    titled_group(mut v, th, "rules", "Window states", "The first one that applies wins, from the top down.") { mut v =>
-        fact_row(mut v, "fullscreen", th, "Fullscreen", rule_label(rules.fullscreen))
-        bloodtoys.ui_kit.group_divider(mut v, th, "d1")
-        fact_row(mut v, "start", th, "Start / Search", rule_label(rules.start_opened))
-        bloodtoys.ui_kit.group_divider(mut v, th, "d2")
-        fact_row(mut v, "maximized", th, "Maximized", maximized)
-        bloodtoys.ui_kit.group_divider(mut v, th, "d3")
-        fact_row(mut v, "visible", th, "Visible window", rule_label(rules.visible_window))
-        bloodtoys.ui_kit.group_divider(mut v, th, "d4")
-        fact_row(mut v, "battery", th, "Battery saver", rule_label(rules.battery_saver))
-        bloodtoys.ui_kit.group_divider(mut v, th, "d5")
-        fact_row(mut v, "desktop", th, "Desktop", appearance_label(rules.desktop))
+    let well = v.style(ui.Style {
+        bg: .Some(th.pal.bg_well)
+        border_w: th.hair
+        border: .Some(th.pal.border_subtle)
+        radius: bloodtoys.ui_kit.RADIUS_MD
+    })
+    v.col("rules", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
+        bloodtoys.ui_kit.subsection_header(mut v, th, "head", "Window states", "The first one that applies wins.")
+        v.col("table", ui.Box { w: .Fill, h: .Hug, style: well }) { mut v =>
+            table_head(mut v, th, "State", "Look")
+            table_row(mut v, "fullscreen", th, 1u64, "Fullscreen", rule_label(rules.fullscreen))
+            table_row(mut v, "start", th, 2u64, "Start or Search open", rule_label(rules.start_opened))
+            table_row(mut v, "maximized", th, 3u64, "Maximized window", maximized)
+            table_row(mut v, "visible", th, 4u64, "Visible window", rule_label(rules.visible_window))
+            table_row(mut v, "battery", th, 5u64, "Battery saver", rule_label(rules.battery_saver))
+            table_row(mut v, "desktop", th, 6u64, "Desktop", appearance_label(rules.desktop))
+        }
     }
 }
 
-priv fn draw_taskbar(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
-    if !s.taskbar_live_mode {
-        bloodtoys.ui_kit.banner(mut v, th, "safe", bloodtoys.ui_kit.Banner {
-            title: "Safe test is on"
-            body: "Try any style here. The Windows taskbar stays as it is until you turn on Live taskbar."
-            tone: .Amber
-        }) { mut _v => }
+/// Height of the miniature desktop.
+priv const TASKBAR_PREVIEW_H: f32 = 128.0
+
+/// Miniature desktop `width` wide wearing the picked style, so a style can be judged in safe test
+/// too. Blur and Acrylic hide the sun behind the taskbar, which is what tells them from Clear.
+priv fn draw_taskbar_preview(look: bloodtoys.taskbar.TaskbarAppearance, width: f32, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
+    let p = th.pal
+    let (w, h, bar) = (th.snap(width), th.snap(TASKBAR_PREVIEW_H), th.snap(20.0))
+    let sky = bloodtoys.ui_kit.from_hex(0x1B2B47u32)
+    let dusk = bloodtoys.ui_kit.from_hex(0x92605Au32)
+    let low = bloodtoys.ui_kit.lerp_color(sky, dusk, (h - bar) / h)
+    let tint = bloodtoys.ui_kit.from_u32_rgba(look.color_rgba | 0xFFu32)
+    let alpha = (look.color_rgba & 0xFFu32).to_f32() / 255.0
+    let system = bloodtoys.ui_kit.from_hex(0x1E2432u32)
+    let (from, to) = match look.style {
+        .Normal => (system, system)
+        .Opaque => (tint, tint)
+        .Clear => (tint.with_alpha(alpha), tint.with_alpha(alpha))
+        .Blur | .Acrylic => (bloodtoys.ui_kit.over_surface(low, tint, alpha), bloodtoys.ui_kit.over_surface(dusk, tint, alpha))
     }
-    module_group(s, mut v, th)
-    titled_group(mut v, th, "look", "Appearance", "") { mut v =>
-        segmented_row(mut v, "style", th, "Style", "Used on the desktop. Other window states follow from it.", TASKBAR_STYLES, s.taskbar_style_idx, |i| HubMsg.TaskbarSelectStyle(i))
+    let screen = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: sky, to: dusk, vertical: true })
+        radius: bloodtoys.ui_kit.RADIUS_MD
+        clip_children: true
+    })
+    let disc = th.snap(56.0)
+    let sun = v.style(ui.Style { bg: .Some(bloodtoys.ui_kit.from_hex(0xE8B98Au32)), corners: .Circle })
+    // Low enough to dip behind the taskbar.
+    let sun_at = v.style(ui.Style { pad: ui.Insets { left: th.snap(w * 0.70), top: h - bar * 0.5 - disc, right: 0.0, bottom: 0.0 } })
+    let bar_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from, to, vertical: true }), corners: .Sharp })
+    let app = v.style(ui.Style { bg: .Some(p.text_primary.with_alpha(0.85)), radius: 2.0 })
+    let start = v.style(ui.Style { bg: .Some(p.accent_ice), radius: 2.0 })
+    let side = th.snap(8.0)
+    v.stack("preview", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: screen }) { mut v =>
+        v.describe_image("Taskbar preview, ${appearance_label(look)}")
+        v.col("sun", ui.Box { w: .Fill, h: .Fill, style: sun_at }) { mut v =>
+            v.decorative()
+            v.rect("disc", ui.Box { w: .Fixed { pt: disc }, h: .Fixed { pt: disc }, style: sun })
+        }
+        v.col("dock", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+            v.decorative()
+            v.stack("bar", ui.Box { w: .Fill, h: .Fixed { pt: bar } }) { mut v =>
+                v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: bar_st })
+                v.row("apps", ui.Box { w: .Fill, h: .Fill, gap: th.snap(6.0), align: .Center, justify: .Center }) { mut v =>
+                    for i in 0u64..5u64 {
+                        v.col_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                            v.rect("app", ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: if i == 0u64 { start } else { app } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The style picker under a picture of what it does. `width` is the card's.
+priv fn draw_taskbar_style(s: HubViewState, width: f32, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
+    let style = std.num.min<u64>(s.taskbar_style_idx, TASKBAR_STYLES.len() - 1u64)
+    let rules = bloodtoys.taskbar.preset_by_name(TASKBAR_STYLES[style]) ?? bloodtoys.taskbar.TaskbarRules.default()
+    v.col("look", ui.Box { w: .Fill, h: .Fill, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
+        bloodtoys.ui_kit.subsection_header(mut v, th, "head", "Style", "Used on the desktop. Other states follow from it.")
+        bloodtoys.ui_kit.card(mut v, th, "card", bloodtoys.ui_kit.CardSpec { h: .Fill }) { mut v =>
+            draw_taskbar_preview(rules.desktop, width - bloodtoys.ui_kit.SP_16 * 2.0, mut v, th)
+            bloodtoys.ui_kit.segmented_bar(mut v, th, "choice", TASKBAR_STYLES, s.taskbar_style_idx, |i| HubMsg.TaskbarSelectStyle(i))
+        }
+    }
+}
+
+/// The module switch and, under it, how far the module may go. This is the only place that explains
+/// safe test; the title bar just names it.
+priv fn draw_taskbar_switches(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
+    let reach = if s.taskbar_live_mode {
+        "Styles reach the real taskbar. BloodToys puts the original back when it exits."
+    } else {
+        "Off for a safe test: styles show in the preview and the real taskbar stays as it is."
+    }
+    bloodtoys.ui_kit.group_card(mut v, th, "module") { mut v =>
+        switch_row(mut v, "enable", th, "Enable Taskbar", "Let BloodToys style the taskbar", s.config.modules.taskbar, .ToggleModule(HubSection.Taskbar))
         bloodtoys.ui_kit.group_divider(mut v, th, "d1")
-        switch_row(mut v, "live", th, "Live taskbar", "Let BloodToys style the real taskbar. It puts the original back when it exits.", s.taskbar_live_mode, .TaskbarToggleLive)
+        switch_row(mut v, "live", th, "Live taskbar", reach, s.taskbar_live_mode, .TaskbarToggleLive)
     }
-    draw_taskbar_rules(s, mut v, th)
+}
+
+/// `Import TranslucentTB` and `Restore taskbar now`, each on its own card.
+priv fn draw_taskbar_tools(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
     let restore_desc = if s.taskbar_modified_count == 0u64 {
         "No taskbar has a BloodToys style right now."
     } else if s.taskbar_modified_count == 1u64 {
@@ -712,12 +837,39 @@ priv fn draw_taskbar(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_k
     } else {
         "${s.taskbar_modified_count} taskbars have a BloodToys style right now."
     }
-    titled_group(mut v, th, "tools", "Import and restore", "") { mut v =>
-        button_row(mut v, "import", th, "TranslucentTB settings", "Reads your existing rules and leaves TranslucentTB as it is.",
-            bloodtoys.ui_kit.Button { label: "Import TranslucentTB", variant: .Primary }, .TaskbarImportTtb)
-        bloodtoys.ui_kit.group_divider(mut v, th, "d1")
-        button_row(mut v, "restore", th, "Original taskbar", restore_desc,
-            bloodtoys.ui_kit.Button { label: "Restore taskbar now", icon: .Some(bloodtoys.ui_kit.UiIcon.Undo) }, .TaskbarRestoreNow)
+    let spec = bloodtoys.ui_kit.CardSpec { pad: 0.0, gap: 0.0, h: .Fill }
+    bloodtoys.ui_kit.card(mut v, th, "import", spec) { mut v =>
+        button_row(mut v, "row", th, "TranslucentTB settings", "Copies your rules and leaves TranslucentTB as it is.",
+            bloodtoys.ui_kit.Button { label: "Import", name: "Import TranslucentTB", variant: .Primary }, .TaskbarImportTtb)
+    }
+    bloodtoys.ui_kit.card(mut v, th, "restore", spec) { mut v =>
+        button_row(mut v, "row", th, "Original taskbar", restore_desc,
+            bloodtoys.ui_kit.Button { label: "Restore", name: "Restore taskbar now", icon: .Some(bloodtoys.ui_kit.UiIcon.Undo) }, .TaskbarRestoreNow)
+    }
+}
+
+priv fn draw_taskbar(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, fit: HubFit) {
+    let gap = bloodtoys.ui_kit.SP_16
+    let paired = fit.columns == 3u64
+    draw_taskbar_switches(s, mut v, th)
+    if paired {
+        v.row("styles", ui.Box { w: .Fill, h: .Hug, gap }) { mut v =>
+            draw_taskbar_style(s, (fit.page_w - gap) * 0.5, mut v, th)
+            draw_taskbar_rules(s, mut v, th)
+        }
+    } else {
+        v.col("styles", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_24 }) { mut v =>
+            draw_taskbar_style(s, fit.page_w, mut v, th)
+            draw_taskbar_rules(s, mut v, th)
+        }
+    }
+    v.col("tools", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8 }) { mut v =>
+        bloodtoys.ui_kit.subsection_header(mut v, th, "head", "Import and restore", "")
+        if paired {
+            v.row("cards", ui.Box { w: .Fill, h: .Hug, gap }) { mut v => draw_taskbar_tools(s, mut v, th) }
+        } else {
+            v.col("cards", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v => draw_taskbar_tools(s, mut v, th) }
+        }
     }
 }
 
@@ -749,6 +901,48 @@ priv fn layout_tile(mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, key: str
     }
 }
 
+/// Zones listed before the breakdown says how many are left.
+priv const BREAKDOWN_ROWS: u64 = 5u64
+
+/// Each zone of the active layout with its size on this monitor, numbered as in the preview.
+priv fn draw_zone_breakdown(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
+    let p = th.pal
+    let zones = active_zone_sizes(s)
+    if zones.is_empty() { return }
+    let area = s.work_area.w.to_f32() * s.work_area.h.to_f32()
+    let digits = bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION)
+    let line = bloodtoys.ui_kit.LINE_CAPTION
+    // One row short of the limit when the last line has to say what is missing.
+    let shown = if zones.len() > BREAKDOWN_ROWS { BREAKDOWN_ROWS - 1u64 } else { zones.len() }
+    let right = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.aligned(bloodtoys.ui_kit.TYPE_CAPTION, bloodtoys.ui_kit.FACE_TABULAR_MONO, .Right), text_trim: .Cap })
+    let rule_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, bloodtoys.ui_kit.SP_4) })
+    v.row("rule", ui.Box { w: .Hug, h: .Fill, style: rule_st }) { mut v => bloodtoys.ui_kit.divider_v(mut v, th, "line") }
+    v.col("breakdown", ui.Box { w: .Fixed { pt: 236.0 }, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
+        bloodtoys.ui_kit.text_line(mut v, "title", "Zone sizes in pixels", bloodtoys.ui_kit.font_caption(), line, p.text_muted)
+        for i in 0u64..shown {
+            let z = zones[i]
+            let lit = i == 0u64
+            let chip = v.style(ui.Style {
+                bg: .Some(if lit { bloodtoys.ui_kit.over_surface(p.bg_surface, p.accent_ice, 0.16) } else { p.bg_elevated })
+                border_w: th.hair
+                border: .Some(if lit { p.accent_ice } else { p.border_default })
+                radius: bloodtoys.ui_kit.RADIUS_XS
+            })
+            let share = std.f32.round(z.w.to_f32() * z.h.to_f32() / area * 100.0).to_u64()
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_24 }, gap: bloodtoys.ui_kit.SP_12, align: .Center }) { mut v =>
+                v.row("chip", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: chip }) { mut v =>
+                    bloodtoys.ui_kit.text_hug(mut v, "n", "${i + 1u64}", digits, line, if lit { p.accent_ice } else { p.text_secondary })
+                }
+                bloodtoys.ui_kit.text_line(mut v, "size", "${z.w} × ${z.h}", digits, line, p.text_primary)
+                v.text_box("share", "$share%", .Fixed { pt: 40.0 }, .Fixed { pt: line }, right)
+            }
+        }
+        if shown < zones.len() {
+            bloodtoys.ui_kit.text_line(mut v, "more", "and ${count_of(zones.len() - shown, "more zone")}", bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.CONTROL_24, p.text_muted)
+        }
+    }
+}
+
 priv fn draw_active_layout(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme, fit: HubFit) {
     let p = th.pal
     let rects = active_rects(s)
@@ -759,19 +953,17 @@ priv fn draw_active_layout(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoy
             }, rects)
             v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_16 }) { mut v =>
                 v.col("head", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                    bloodtoys.ui_kit.text_line(mut v, "eyebrow", "Active layout", bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
+                    bloodtoys.ui_kit.text_line(mut v, "eyebrow", "Active layout, ${count_of(rects.len(), "zone")}", bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
                     bloodtoys.ui_kit.text_line(mut v, "name", active_layout_name(s), bloodtoys.ui_kit.font_title(), bloodtoys.ui_kit.LINE_TITLE, p.text_primary)
                     v.describe_heading()
-                    v.row("facts", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, gap: bloodtoys.ui_kit.SP_12, align: .Center }) { mut v =>
-                        bloodtoys.ui_kit.text_hug(mut v, "zones", count_of(rects.len(), "zone"), bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
-                        bloodtoys.ui_kit.text_line(mut v, "monitor", s.monitor_summary, bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), bloodtoys.ui_kit.LINE_CAPTION, p.text_muted)
-                    }
+                    bloodtoys.ui_kit.text_line(mut v, "monitor", s.monitor_summary, bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), bloodtoys.ui_kit.LINE_BODY, p.text_secondary)
                 }
                 v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
                     bloodtoys.ui_kit.action_button(mut v, th, "edit", bloodtoys.ui_kit.Button { label: "Edit layout", icon: .Some(bloodtoys.ui_kit.UiIcon.Edit), variant: .Primary }, .ZonesOpenEditor)
-                    bloodtoys.ui_kit.action_button(mut v, th, "import", bloodtoys.ui_kit.Button { label: "Import PowerToys" }, .ZonesImportPowerToys)
+                    bloodtoys.ui_kit.action_button(mut v, th, "import", bloodtoys.ui_kit.Button { label: "Import", name: "Import PowerToys layouts" }, .ZonesImportPowerToys)
                 }
             }
+            if fit.columns == 3u64 { draw_zone_breakdown(s, mut v, th) }
         }
     }
 }
@@ -889,7 +1081,7 @@ priv fn draw_always_on_top(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoy
                 label: "frame thickness"
                 value: "${aot.frame_thickness_px}"
                 unit: "px"
-                can_decrease: aot.frame_thickness_px > 0
+                can_decrease: aot.frame_thickness_px > 1
                 can_increase: aot.frame_thickness_px < AOT_MAX_THICKNESS
             }, .AotStepThickness(-1), .AotStepThickness(1))
         }
@@ -1100,7 +1292,7 @@ priv fn draw_page(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.
     }
     match section {
         .Overview => draw_overview(s, mut v, th, fit)
-        .Taskbar => draw_taskbar(s, mut v, th)
+        .Taskbar => draw_taskbar(s, mut v, th, fit)
         .Zones => draw_zones(s, mut v, th, fit)
         .Launcher => draw_launcher(s, mut v, th)
         .AlwaysOnTop => draw_always_on_top(s, mut v, th)
@@ -1145,7 +1337,8 @@ priv fn footer_hints(s: HubViewState) -> Vec<bloodtoys.ui_kit.HotkeyHint> {
         out.push(bloodtoys.ui_kit.HotkeyHint { keys: chord, label: s.active_section.shortcut_label() })
     }
     out.push(bloodtoys.ui_kit.HotkeyHint { keys: "Tab", label: "Next" })
-    out.push(bloodtoys.ui_kit.HotkeyHint { keys: "Escape", label: "Close" })
+    // Closing the last window ends BloodToys unless it is set to start hidden and keep running.
+    out.push(bloodtoys.ui_kit.HotkeyHint { keys: "Escape", label: if s.config.general.start_hidden { "Hide" } else { "Quit" } })
     out
 }
 
@@ -1159,7 +1352,7 @@ pub fn draw_hub_view(s: HubViewState, mut v: ui.View<HubMsg>) {
         v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             draw_nav_rail(s, mut v, th, fit)
             bloodtoys.ui_kit.content_sheet(mut v, th, "main") { mut v =>
-                let pad = ui.Insets { left: fit.edge, top: bloodtoys.ui_kit.SP_24, right: fit.edge, bottom: bloodtoys.ui_kit.SP_32 }
+                let pad = ui.Insets { left: fit.edge, top: bloodtoys.ui_kit.SP_24, right: fit.edge, bottom: bloodtoys.ui_kit.FADE_H }
                 bloodtoys.ui_kit.scroll_view(mut v, s.active_section.key(), pad, 0.0) { mut v =>
                     v.col("center", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                         v.col("page", ui.Box { w: .Fill, h: .Hug, max_w: HUB_PAGE_MAX_W, gap: bloodtoys.ui_kit.SP_24 }) { mut v =>
@@ -1167,9 +1360,10 @@ pub fn draw_hub_view(s: HubViewState, mut v: ui.View<HubMsg>) {
                         }
                     }
                 }
+                bloodtoys.ui_kit.bottom_fade(mut v, "fold", th.pal.bg_base)
             }
         }
-        bloodtoys.ui_kit.bottom_hotkey_bar(mut v, th, "footer", footer_hints(s), "${group_digits(s.live_ram_mb.to_u64())} MB")
+        bloodtoys.ui_kit.bottom_hotkey_bar(mut v, th, "footer", footer_hints(s), "v$APP_VERSION")
     }
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
 }

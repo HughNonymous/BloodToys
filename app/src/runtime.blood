@@ -898,8 +898,9 @@ pub fn AppRuntime.new_offline(opts: LaunchOptions) -> AppRuntime {
         awake_keep_screen: config.awake.keep_screen_on
         status_banner: .None
         config_path_display: "%LOCALAPPDATA%\\BloodToys\\config.toml"
-        monitor_summary: "3840 × 2160 125%"
+        monitor_summary: monitor_label(default_monitor.w, default_monitor.h, scale_milli)
         refresh_hz: 0u32
+        work_area: default_work
     }
 
     let zones_overlay = new_zones_overlay(active_layout, default_work, scale_milli)
@@ -977,8 +978,7 @@ pub fn AppRuntime.new_offline(opts: LaunchOptions) -> AppRuntime {
 /// and actual per-window `set_glass` success.
 @budget(max_heap_allocs: 0)
 pub fn effective_palette_acrylic(s: AppRuntime) -> bool {
-    let pal_idx = WinId.Palette.index()
-    s.acrylic_enabled && (!s.glass_attempted[pal_idx] || s.glass_applied[pal_idx])
+    panel_acrylic(s, .Palette)
 }
 
 /// Propagates `s.scale_milli` into view states so DPI changes stay synchronized, while preserving
@@ -1001,8 +1001,8 @@ pub fn sync_scale_milli(mut s: AppRuntime, scale_milli: u32) {
     s.power_rename.scale_milli = clamped
     s.resizer.scale_milli = clamped
     s.awake.scale_milli = clamped
-    let pct = clamped / 10u32
-    s.hub.monitor_summary = "${s.active_monitor_bounds.w} × ${s.active_monitor_bounds.h} ${pct}%"
+    s.hub.monitor_summary = monitor_label(s.active_monitor_bounds.w, s.active_monitor_bounds.h, clamped)
+    s.hub.work_area = s.active_work_area
 }
 
 /// Synchronizes `HubViewState` mirrors from the authoritative `AppRuntime` fields without
@@ -1032,7 +1032,27 @@ priv fn sync_hub_mirrors(mut s: AppRuntime) {
     } else {
         s.config.aot.custom_color_rgba
     }
-    s.palette.acrylic = effective_palette_acrylic(s)
+    sync_panel_acrylic(mut s)
+}
+
+/// Whether the panel in window `id` may let its backdrop through. A window that has not asked for
+/// one yet counts as lit, so it opens in its final look.
+@budget(max_heap_allocs: 0)
+priv fn panel_acrylic(s: AppRuntime, id: WinId) -> bool {
+    let idx = id.index()
+    s.acrylic_enabled && (!s.glass_attempted[idx] || s.glass_applied[idx])
+}
+
+/// Mirrors `panel_acrylic` into every glass panel. Without a backdrop a panel fills itself in, so
+/// its text never sits on the bare desktop.
+priv fn sync_panel_acrylic(mut s: AppRuntime) {
+    s.palette.acrylic = panel_acrylic(s, .Palette)
+    s.zone_editor.acrylic = panel_acrylic(s, .ZoneEditor)
+    s.color_inspector.acrylic = panel_acrylic(s, .ColorInspector)
+    s.peek.acrylic = panel_acrylic(s, .Peek)
+    s.power_rename.acrylic = panel_acrylic(s, .PowerRename)
+    s.resizer.acrylic = panel_acrylic(s, .ImageResizer)
+    s.awake.acrylic = panel_acrylic(s, .Awake)
 }
 
 /// Refreshes `s.zones_overlay` for `mon` (mixed-DPI work area, logical origin, and scale).
@@ -1803,6 +1823,12 @@ pub fn apply_resizer_msg_pure(mut s: AppRuntime, msg: ResizerMsg) {
             }
             s.resizer.opts.format = resizer_format_at(ix, quality)
         }
+        .StepQuality(delta) => {
+            if running { return }
+            if s.resizer.opts.format is .Jpeg { quality } {
+                s.resizer.opts.format = .Jpeg { quality: resizer_quality_step(quality, delta) }
+            }
+        }
         .ToggleShrinkOnly => {
             if running { return }
             s.resizer.opts.shrink_only = !s.resizer.opts.shrink_only
@@ -1837,7 +1863,8 @@ pub fn apply_resizer_msg_pure(mut s: AppRuntime, msg: ResizerMsg) {
         .Close => {
             s.vis_resizer = false
         }
-        .StartResize => {}
+        // Starting a job and picking files are the host's work. No file picker is bound yet.
+        .StartResize | .ChooseFiles => {}
     }
 }
 
@@ -1883,7 +1910,8 @@ pub fn apply_power_rename_msg_pure(mut s: AppRuntime, msg: PowerRenameMsg) {
         .Close => {
             s.vis_power_rename = false
         }
-        .ApplyRenames | .UndoLastBatch => {}
+        // Renaming and picking a folder are the host's work. No folder picker is bound yet.
+        .ApplyRenames | .UndoLastBatch | .ChooseFolder => {}
     }
     if needs_replan {
         s.power_rename.status_note = .None
@@ -2233,6 +2261,7 @@ priv fn commit_color_pick_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32S
     let picked = s.color_loupe.color
     s.color_history.push(picked)
     s.color_inspector = new_color_inspector(picked, s.color_history, s.scale_milli)
+    s.color_inspector.acrylic = panel_acrylic(s, .ColorInspector)
     if s.config.color_picker.copy_on_pick {
         let field = default_color_field(s.config.color_picker.default_format)
         let text = color_field_value(field, s.color_inspector.readout).to_owned()
@@ -2334,6 +2363,7 @@ pub fn open_peek_file(mut s: AppRuntime, full_path: str) -> bool needs { std.sys
         preview: move preview
         image_slot: .None
         scale_milli: s.scale_milli
+        acrylic: panel_acrylic(s, .Peek)
     }
     s.peek_upload_dirty = has_pixels
     s.vis_peek = true
@@ -2375,6 +2405,7 @@ priv fn open_peek_sample_cycle(mut s: AppRuntime) {
         _ => PeekViewState.sample_code_showcase()
     }
     s.peek.scale_milli = s.scale_milli
+    s.peek.acrylic = panel_acrylic(s, .Peek)
     s.peek_upload_dirty = s.peek.preview is .ImagePreview { .. } || s.peek.preview is .SvgPreview { .. }
     s.vis_peek = true
 }
@@ -4476,6 +4507,8 @@ pub fn update_app(
                         let _ = open_peek_file(mut s, s.peek_siblings[next].clone())
                     }
                 }
+                // Nothing to open until a file picker is bound.
+                .ChooseFile => {}
                 .OpenDefault => {
                     let _ = bloodtoys.win32.launch_path(s.peek.full_path, "")
                 }
@@ -4494,6 +4527,8 @@ pub fn update_app(
             match prmsg {
                 .ApplyRenames => apply_power_rename_live(mut s)
                 .UndoLastBatch => undo_power_rename_live(mut s)
+                // Nothing to open until a folder picker is bound. The plan stays as it is.
+                .ChooseFolder => {}
                 .Close => handle_window_closed(mut s, .PowerRename, mut cmds)
                 other => {
                     apply_power_rename_msg_pure(mut s, other)
@@ -4591,11 +4626,9 @@ priv fn sync_runner_post_turn(
             })
             s.glass_attempted[idx] = true
             s.glass_applied[idx] = ok
-            if wid == .Palette {
-                s.palette.acrylic = s.acrylic_enabled && ok
-            }
         }
     }
+    sync_panel_acrylic(mut s)
     if s.hub_hwnd == 0u64 {
         s.titlebar_configured_hwnd = 0u64
     }

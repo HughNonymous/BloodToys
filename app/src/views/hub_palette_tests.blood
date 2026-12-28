@@ -44,7 +44,8 @@ priv fn open_view<S, Msg: std.Storable>(s: S, w: f32, h: f32, draw: |S, mut ui.V
 
 priv fn open_hub(s: HubViewState, w: f32, h: f32) -> ui.Scene<HubMsg> { open_view(s, w, h, draw_hub_view) }
 
-priv fn open_palette(s: PaletteViewState) -> ui.Scene<PaletteMsg> { open_view(s, 720.0, 480.0, draw_palette_view) }
+/// Lays a palette out at the height it asks for.
+priv fn open_palette(s: PaletteViewState) -> ui.Scene<PaletteMsg> { open_view(s, PALETTE_PANEL_W, palette_panel_h(s), draw_palette_view) }
 
 /// Every strict layout and contrast finding, one per line, with a 24 pt minimum hit target.
 priv fn view_findings<Msg>(scene: ui.Scene<Msg>, what: str) -> str {
@@ -255,7 +256,7 @@ test "the sample hub is honest about what is running" {
     let s = HubViewState.sample_showcase()
     assert !s.taskbar_live_mode && s.taskbar_modified_count == 0u64
     assert active_layout_name(s) == "1 Big + 2 Small"
-    assert s.monitor_summary == "3840 × 2160 125%"
+    assert s.monitor_summary == "3840 × 2160 • 125%"
     assert s.config.modules.awake == false && s.config.modules.image_resizer == false
     assert modules_on_sentence(s.config.modules) == "Seven of nine modules are on."
 }
@@ -371,11 +372,11 @@ test "module pages say their name, role and state" {
     let diff = spoken_diff(taskbar, [
         ("$page/header/title", "Taskbar, heading"),
         ("$page/module/body/enable/control/toggle/action", "Enable Taskbar, switch, checked"),
-        ("$page/look/card/body/style/choice/items/Clear", "Clear, button, selected"),
-        ("$page/look/card/body/style/choice/items/Acrylic", "Acrylic, button"),
-        ("$page/look/card/body/live/control/toggle/action", "Live taskbar, switch"),
-        ("$page/tools/card/body/import/control/button/action", "Import TranslucentTB, button"),
-        ("$page/tools/card/body/restore/control/button/action", "Restore taskbar now, button"),
+        ("$page/styles/look/card/body/choice/items/Clear", "Clear, button, selected"),
+        ("$page/styles/look/card/body/choice/items/Acrylic", "Acrylic, button"),
+        ("$page/module/body/live/control/toggle/action", "Live taskbar, switch"),
+        ("$page/tools/cards/import/body/row/control/button/action", "Import TranslucentTB, button"),
+        ("$page/tools/cards/restore/body/row/control/button/action", "Restore taskbar now, button"),
     ])
     let zones = open_hub(hub_on(.Zones), 1180.0, 760.0)
     page = page_path(.Zones)
@@ -411,10 +412,10 @@ test "every hub control sends its own message" {
         (HubSection.Overview, "modules/grid/#5/card/body/head/toggle/action", HubMsg.ToggleModule(HubSection.Peek)),
         (HubSection.Overview, "modules/grid/#5/card/body/foot/open/action", HubMsg.SelectSection(HubSection.Peek)),
         (HubSection.Taskbar, "module/body/enable/control/toggle/action", HubMsg.ToggleModule(HubSection.Taskbar)),
-        (HubSection.Taskbar, "look/card/body/style/choice/items/Blur", HubMsg.TaskbarSelectStyle(3u64)),
-        (HubSection.Taskbar, "look/card/body/live/control/toggle/action", HubMsg.TaskbarToggleLive),
-        (HubSection.Taskbar, "tools/card/body/import/control/button/action", HubMsg.TaskbarImportTtb),
-        (HubSection.Taskbar, "tools/card/body/restore/control/button/action", HubMsg.TaskbarRestoreNow),
+        (HubSection.Taskbar, "styles/look/card/body/choice/items/Blur", HubMsg.TaskbarSelectStyle(3u64)),
+        (HubSection.Taskbar, "module/body/live/control/toggle/action", HubMsg.TaskbarToggleLive),
+        (HubSection.Taskbar, "tools/cards/import/body/row/control/button/action", HubMsg.TaskbarImportTtb),
+        (HubSection.Taskbar, "tools/cards/restore/body/row/control/button/action", HubMsg.TaskbarRestoreNow),
         (HubSection.Zones, "active/body/feature/copy/actions/edit/action", HubMsg.ZonesOpenEditor),
         (HubSection.Zones, "active/body/feature/copy/actions/import/action", HubMsg.ZonesImportPowerToys),
         (HubSection.Zones, "layouts/grid/#4/tile/action", HubMsg.ZonesSelectLayout(4u64)),
@@ -468,10 +469,26 @@ test "steppers stop at the ends of their range" {
     app.view.config.zones.sensitivity_radius = bloodtoys.zones.MAX_SENSITIVITY_RADIUS
     let scene = open_view(app, 1180.0, 760.0, draw_hub_probe)
     let rows = "${page_path(.Zones)}/snapping/card/body"
+    assert spoken_diff(scene, [
+        ("$rows/spacing/control/step/dec/action", "Decrease spacing, button, dimmed"),
+        ("$rows/sensitivity/control/step/inc/action", "Increase sensitivity, button, dimmed"),
+    ]) == ""
     for path in ["$rows/spacing/control/step/dec/action", "$rows/sensitivity/control/step/inc/action"] {
         scene.input_with(mut app, .Activate { id: view_id(path) }, draw_hub_probe, on_hub_probe)
         assert app.sent is .None
     }
+    let step = "${page_path(.AlwaysOnTop)}/frame/card/body/thickness/control/step"
+    let pinned = hub_on(.AlwaysOnTop)
+    pinned.config.aot.frame_thickness_px = 1
+    assert spoken_diff(open_hub(pinned, 1180.0, 760.0), [
+        ("$step/dec/action", "Decrease frame thickness, button, dimmed"),
+        ("$step/inc/action", "Increase frame thickness, button"),
+    ]) == ""
+    pinned.config.aot.frame_thickness_px = AOT_MAX_THICKNESS
+    assert spoken_diff(open_hub(pinned, 1180.0, 760.0), [
+        ("$step/dec/action", "Decrease frame thickness, button"),
+        ("$step/inc/action", "Increase frame thickness, button, dimmed"),
+    ]) == ""
 }
 
 // ---------------------------------------------------------------------------
@@ -520,6 +537,17 @@ test "a long title gives way before the kind and the Enter key" {
     assert enter.x + enter.w <= kind.x && kind.x + kind.w <= row.x + row.w
 }
 
+test "a lone answer gets a short palette and anything else the full one" {
+    assert palette_panel_h(palette_for("3840 / 1.25")) == 220.0
+    assert palette_panel_h(palette_for("co")) == PALETTE_PANEL_H
+    assert palette_panel_h(palette_for("zzqqx")) == PALETTE_PANEL_H
+    let scene = open_palette(palette_for("3840 / 1.25"))
+    let .Some(card) = scene.rect_of(view_id("palette/body/answer")) else { assert false; return }
+    let .Some(foot) = scene.rect_of(view_id("palette/body/footer")) else { assert false; return }
+    // The card fills what the field and the footer leave.
+    assert foot.y - card.bottom() <= bloodtoys.ui_kit.SP_8 + 0.5
+}
+
 test "a full page of results fits without scrolling" {
     for q in ["", ">"] {
         let scene = open_palette(palette_for(q))
@@ -548,6 +576,32 @@ test "from_catalog routes prefixes and answers sums" {
     assert calc_hit_index(sum) == .Some(0u64)
     assert palette_for("zzqqx").hits.is_empty()
     assert palette_for("co").total_indexed == sample_catalog().len()
+}
+
+test "answers are grouped and only called exact when they are" {
+    assert group_answer("3072") == "3,072"
+    assert group_answer("999") == "999"
+    assert group_answer("-1234567.25") == "-1,234,567.25"
+    assert group_answer("1536 MiB") == "1,536 MiB"
+    assert group_answer("0xFF12") == "0xFF12"
+    assert group_answer("") == ""
+    assert palette_for("3840 / 1.25").calc_preview is .Some(even) && calc_caption(even) == "3840 / 1.25  •  Exact"
+    assert palette_for("= 10 / 3").calc_preview is .Some(thirds) && calc_caption(thirds) == "10 / 3  •  Rounded"
+}
+
+test "folders and files get their own icon" {
+    let hit = palette_for("f: conf").hits[0u64].clone()
+    let paths: [(str, str, bool); 6] = [
+        ("", "D:\\Notes\\config.toml", false), ("", "D:\\Notes", true), ("", "D:\\Site.old\\pages", true),
+        ("", "D:\\Notes\\.gitignore", false), ("File", "D:\\Notes\\LICENSE", false), ("Folder", "D:\\Release 1.2", true),
+    ]
+    for (subtitle, path, folder) in paths {
+        hit.subtitle = subtitle.clone()
+        hit.target = .OpenPath(path.clone())
+        assert hit_is_folder(hit) == folder
+    }
+    assert kind_icon(.FileFolder, false) == .File && kind_icon(.FileFolder, true) == .Folder
+    assert kind_icon(.App, false) == .App
 }
 
 test "the sample palette mixes apps, windows, games and commands" {
@@ -603,7 +657,7 @@ test "palette controls say their name, role and state" {
         ("palette/body/footer/commands", "> Commands, button, selected"),
     ])
     diff.push(spoken_diff(open_palette(palette_for("3840 / 1.25")), [
-        ("palette/body/answer/action", "3072, button, Copy, 3840 / 1.25 = 3072, selected"),
+        ("palette/body/answer/action", "3,072, button, Copy, 3840 / 1.25 = 3072, selected"),
     ]))
     diff.push(spoken_diff(open_palette(palette_for("zzqqx")), [
         ("palette/body/none/empty/actions/clear/action", "Clear search, button"),
@@ -617,7 +671,7 @@ test "palette controls say their name, role and state" {
 /// Sends one input to a palette showing `s` with `focus` focused, and returns what it sent.
 priv fn palette_sends(s: PaletteViewState, focus: ui.Id, input: ui.Input) -> Option<PaletteMsg> {
     let app = PaletteProbe { view: s.clone() }
-    let scene = open_view(app, 720.0, 480.0, draw_palette_probe)
+    let scene = open_view(app, PALETTE_PANEL_W, palette_panel_h(s), draw_palette_probe)
     scene.input_with(mut app, .Focus { id: focus }, draw_palette_probe, on_palette_probe)
     let sh = ui.FakeShell {}
     let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw_palette_probe)
@@ -646,9 +700,9 @@ test "Enter runs what has focus and nothing when there is nothing to run" {
 test "page keys and the pager reach every result" {
     let s = palette_for(">")
     let field = palette_input_id()
-    assert palette_sends(s, field, .Key { key: ui.KeyIn.PageDown }) == .Some(PaletteMsg.SelectIndex(7u64))
+    assert palette_sends(s, field, .Key { key: ui.KeyIn.PageDown }) == .Some(PaletteMsg.SelectIndex(PALETTE_PAGE_ROWS))
     assert palette_sends(s, field, .Key { key: ui.KeyIn.PageUp }) is .None
-    s.selected = 8u64
+    s.selected = PALETTE_PAGE_ROWS
     assert palette_sends(s, field, .Key { key: ui.KeyIn.PageUp }) == .Some(PaletteMsg.SelectIndex(0u64))
     let back = view_id("palette/body/footer/pager/back/action")
     assert palette_sends(s, field, .Activate { id: back }) == .Some(PaletteMsg.SelectIndex(0u64))

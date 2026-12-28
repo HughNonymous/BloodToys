@@ -161,6 +161,7 @@ test "Peek says what its bar, picture and footer are" {
     let diff = tools_speech(code, [
         ("peek/body/bar/kind/txt", "Blood"),
         ("peek/body/bar/file/name", "snap.blood, heading"),
+        ("peek/body/bar/actions/choose/action", "Open another file, button"),
         ("peek/body/bar/actions/open/action", "Open in default app, button"),
         ("peek/body/bar/actions/reveal/action", "Reveal in Explorer, button"),
         ("peek/body/bar/actions/copy/action", "Copy path, button"),
@@ -183,7 +184,7 @@ test "Peek says what its bar, picture and footer are" {
         ("peek/body/stage/audio/card/tags/title", "Tape Loop, heading"),
         ("peek/body/stage/audio/card/tags/byline", "Halden Quartet  •  Slow Tides"),
         ("peek/body/stage/audio/card/wave/bars", "Waveform, image"),
-        ("peek/body/stage/audio/card/wave/axis/to", "1:31"),
+        ("peek/body/stage/audio/card/wave/caption", "Peak level across the whole track"),
         ("peek/body/stage/audio/card/specs/rate/body/read/value", "44.1"),
         ("peek/body/stage/audio/card/specs/depth/body/read/value", "16"),
         ("peek/body/stage/audio/card/specs/channels/body/read/unit", "stereo"),
@@ -196,7 +197,7 @@ test "a track without a waveform explains why" {
     let s = PeekViewState { preview: tools_flac_without_waveform(), ..PeekViewState.sample_flac_showcase() }
     let scene = tools_open(s, PEEK_PANEL_W, PEEK_PANEL_H, draw_peek_view)
     let diff = tools_speech(scene, [
-        ("peek/body/stage/audio/card/skipped/copy/title", "Waveform skipped — track exceeds bounded preview cap"),
+        ("peek/body/stage/audio/card/skipped/copy/title", "No waveform for this track"),
         ("peek/body/stage/audio/card/tags/title", "04 Tape Loop.flac, heading"),
         ("peek/body/stage/audio/card/tags/byline", "Unknown artist"),
     ])
@@ -220,7 +221,8 @@ test "the waveform spans the card with pixel-aligned bars" {
 test "Peek sends one message per control and key" {
     let app = ToolsApp<PeekViewState, PeekMsg> { state: PeekViewState.sample_code_showcase(), sent: [] }
     let scene = tools_open(app, PEEK_PANEL_W, PEEK_PANEL_H, tools_peek)
-    let controls: [(str, PeekMsg); 6] = [
+    let controls: [(str, PeekMsg); 7] = [
+        ("peek/body/bar/actions/choose/action", .ChooseFile),
         ("peek/body/bar/actions/open/action", .OpenDefault),
         ("peek/body/bar/actions/reveal/action", .RevealExplorer),
         ("peek/body/bar/actions/copy/action", .CopyPath),
@@ -314,6 +316,17 @@ test "code rows keep their indent, join one ink and end long lines in an ellipsi
     assert blank.spans.is_empty()
 }
 
+test "each part of speech in code has its own colour" {
+    let th = bloodtoys.ui_kit.Theme.dark(1250u64)
+    let kinds: [bloodtoys.color_peek.TokenKind; 6] = [.Keyword, .Type, .StringLit, .Number, .Constant, .Comment]
+    let seen: Vec<ui.Color> = [th.pal.text_primary]
+    for kind in kinds {
+        let ink = bloodtoys.ui_kit.code_ink(th.pal, peek_token_ink(kind))
+        for other in seen { assert ink != other }
+        seen.push(ink)
+    }
+}
+
 test "the code showcase loses no text on its way to the stage" {
     let .CodePreview { lines, truncated, .. } = PeekViewState.sample_code_showcase().preview else { assert false; return }
     assert !truncated
@@ -403,7 +416,9 @@ test "PowerRename says its counts, fields, options and rows" {
         ("rename/body/top/head/title", "PowerRename, heading"),
         ("rename/body/top/head/where/folder/path", "D:\\Photos\\Lisbon"),
         ("rename/body/top/head/counts/ready/txt", "5 ready"),
-        ("rename/body/top/head/counts/conflicts/txt", "2 conflicts"),
+        ("rename/body/top/head/where/choose/action", "Choose folder, button"),
+        ("rename/body/top/head/counts/collisions/txt", "1 collision"),
+        ("rename/body/top/head/counts/invalid/txt", "1 invalid"),
         ("rename/body/top/head/counts/unchanged/txt", "2 unchanged"),
         ("rename/body/top/head/close/action", "Close PowerRename, button"),
         ("rename/body/work/rail/scroll/find/search/box/input", "Search for, text field, ^IMG_(\\d{4})(\\d{2})(\\d{2})_?"),
@@ -411,21 +426,49 @@ test "PowerRename says its counts, fields, options and rows" {
         ("rename/body/work/rail/scroll/options/enumerate/action", "Enumerate items, switch"),
         ("rename/body/work/rail/scroll/scope/bar/items/Both", "Both, button, selected"),
         ("rename/body/work/rail/scroll/casing/bar/items/UPPER", "UPPER, button"),
-        ("rename/body/work/rail/scroll/safety/copy/body/copy", "Atomic no-replace moves with NTFS identity-verified rollback"),
-        ("rename/body/work/table/rows/#0/row/was/from", "IMG_20260614_071203.jpg"),
+        ("rename/body/work/rail/scroll/safety/text/copy", "Safe rename: never overwrites existing files, with automatic rollback."),
+        ("rename/body/work/table/rows/#0/row/from", "IMG_20260614_071203.jpg"),
         ("rename/body/work/table/rows/#0/row/becomes/line/to/name", "Lisbon 2026-06-14 071203.jpg"),
-        ("rename/body/work/table/rows/#0/row/becomes/line/state/pill/txt", "Ready"),
-        ("rename/body/work/table/rows/#2/row/becomes/line/state/pill/txt", "Collision"),
-        ("rename/body/work/table/rows/#2/row/becomes/why/text/copy", "Collides with existing file"),
-        ("rename/body/work/table/rows/#5/row/becomes/line/state/pill/txt", "Invalid"),
-        ("rename/body/work/table/rows/#5/row/becomes/why/text/copy", "Filename cannot end with a space or dot"),
-        ("rename/body/work/table/rows/#8/row/becomes/line/state/pill/txt", "Unchanged"),
-        ("rename/body/foot/dry/switch/action", "Dry-run preview, switch"),
-        ("rename/body/foot/hint", "Fix 2 conflicts to apply"),
+        ("rename/body/work/table/rows/#0/row/becomes/state/pill/txt", "Ready"),
+        ("rename/body/work/table/rows/#2/row/becomes/state/pill/txt", "Collision"),
+        ("rename/body/work/table/rows/#2/row/becomes/line/why/text", "Collides with existing file"),
+        ("rename/body/work/table/rows/#5/row/becomes/state/pill/txt", "Invalid"),
+        ("rename/body/work/table/rows/#5/row/becomes/line/why/text", "Filename cannot end with a space or dot"),
+        ("rename/body/work/table/rows/#8/row/becomes/state/pill/txt", "Unchanged"),
+        ("rename/body/foot/dry/switch/action", "Simulate only, switch"),
+        ("rename/body/foot/hint", "Fix 1 collision and 1 invalid name to apply"),
         ("rename/body/foot/actions/undo/action", "Undo last batch, 12 files, button"),
         ("rename/body/foot/actions/apply/action", "Apply 5 renames, button, dimmed"),
     ])
     assert diff == ""
+    // A reason under a name doesn't make its row taller.
+    let .Some(plain) = scene.rect_of(tools_id("rename/body/work/table/rows/#0/row")) else { assert false; return }
+    let .Some(explained) = scene.rect_of(tools_id("rename/body/work/table/rows/#2/row")) else { assert false; return }
+    assert plain.h == explained.h
+}
+
+test "PowerRename asks for a folder and says when one is empty" {
+    let blank = empty_power_rename_state(1250u32)
+    let asks = tools_open(blank, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, draw_power_rename_view)
+    assert tools_findings(asks) == ""
+    let diff = tools_speech(asks, [
+        ("rename/body/work/table/none/empty/copy/title", "Choose a folder to rename files in, heading"),
+        ("rename/body/work/table/none/empty/actions/choose/action", "Choose folder, button"),
+        ("rename/body/foot/actions/apply/action", "Apply renames, button, dimmed"),
+    ])
+    assert diff == ""
+    assert asks.rect_of(tools_id("rename/body/top/head/where/folder")) is .None
+    assert asks.rect_of(tools_id("rename/body/top/head/counts/ready")) is .None
+    let bare = PowerRenameState { folder_display: "D:\\Photos\\New", ..blank }
+    let app = ToolsApp<PowerRenameState, PowerRenameMsg> { state: bare, sent: [] }
+    let empty = tools_open(app, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, tools_rename)
+    assert tools_findings(empty) == ""
+    assert tools_speech(empty, [("rename/body/work/table/none/empty/copy/title", "No files in this folder, heading")]) == ""
+    for path in ["rename/body/top/head/where/choose/action", "rename/body/work/table/none/empty/actions/choose/action"] {
+        app.sent = []
+        empty.input_with(mut app, .Activate { id: tools_id(path) }, tools_rename, tools_log)
+        assert app.sent == [PowerRenameMsg.ChooseFolder]
+    }
 }
 
 test "a broken pattern is explained once and blocks Apply" {
@@ -442,7 +485,7 @@ test "a broken pattern is explained once and blocks Apply" {
     assert diff == ""
     assert scene.rect_of(tools_id("rename/body/work/rail/scroll/find/search/error/txt")) is .Some(_)
     assert scene.rect_of(tools_id("rename/body/work/rail/scroll/find/replace/error/txt")) is .None
-    assert scene.rect_of(tools_id("rename/body/work/table/rows/#0/row/becomes/why")) is .None
+    assert scene.rect_of(tools_id("rename/body/work/table/rows/#0/row/becomes/line/why")) is .None
 }
 
 test "an unknown capture group is reported under the replacement" {
@@ -464,7 +507,7 @@ test "Apply needs a ready name, no conflict and the dry run off" {
     assert ready.plan.error_count == 0u64 && ready.can_apply()
     assert rename_hint(ready) == ""
     let dry = PowerRenameState { dry_run_only: true, ..tools_replanned(clean) }
-    assert !dry.can_apply() && rename_hint(dry) == "Turn off the dry run to apply"
+    assert !dry.can_apply() && rename_hint(dry) == "Turn off “Simulate only” to apply"
     let idle = tools_replanned(bloodtoys.utilities.RenameOptions { search: "nothing matches this" })
     assert !idle.can_apply() && rename_hint(idle) == "No names change yet"
     let noted = PowerRenameState { status_note: .Some("Renamed 7 files"), ..tools_replanned(clean) }
@@ -485,7 +528,7 @@ test "long names and numbered batches stay inside their columns" {
     assert tools_lint_rename(PowerRenameState { folder_display: dir, items, opts, plan, ..PowerRenameState.sample_showcase() }) == ""
 }
 
-test "a huge batch draws a bounded table with its conflicts on top" {
+test "a huge batch draws a bounded table with its problems on top" {
     let items: Vec<bloodtoys.utilities.RenameItemInput> = []
     for i in 0u64..450u64 { items.push(bloodtoys.utilities.RenameItemInput { dir: "D:\\Big", original_name: "a$i.txt" }) }
     let taken: Vec<bloodtoys.utilities.RenameItemInput> = [bloodtoys.utilities.RenameItemInput { dir: "D:\\Big", original_name: "b440.txt" }]
@@ -496,7 +539,7 @@ test "a huge batch draws a bounded table with its conflicts on top" {
     assert rows[0u64] == 440u64 && rows[1u64] == 0u64
     assert rename_visible_rows(plan, 450u64)[440u64] == 440u64
     let scene = tools_open(PowerRenameState { items, existing_entries: taken, opts, plan, ..PowerRenameState.sample_showcase() }, POWER_RENAME_PANEL_W, POWER_RENAME_PANEL_H, draw_power_rename_view)
-    let diff = tools_speech(scene, [("rename/body/work/table/rows/more/text", "Showing 200 of 450 files, conflicts first")])
+    let diff = tools_speech(scene, [("rename/body/work/table/rows/more/text", "Showing 200 of 450 files, problems first")])
     assert diff == ""
 }
 
@@ -516,6 +559,7 @@ test "PowerRename sends one message per control" {
         ("rename/body/foot/actions/undo/action", .UndoLastBatch),
         ("rename/body/foot/actions/cancel/action", .Close),
         ("rename/body/foot/actions/apply/action", .ApplyRenames),
+        ("rename/body/top/head/where/choose/action", .ChooseFolder),
         ("rename/body/top/head/close/action", .Close),
     ]
     for (path, want) in controls {
@@ -582,13 +626,62 @@ test "Image Resizer lints clean when idle, running, custom, wrong and empty" {
     assert tools_lint_resizer(tools_custom("1600", "1200")) == ""
     assert tools_lint_resizer(tools_custom("", "20000")) == ""
     assert tools_lint_resizer(ResizerViewState { items: [], ..ResizerViewState.sample_showcase() }) == ""
+    assert tools_lint_resizer(ResizerViewState { items: [], ..tools_custom("1600", "1200") }) == ""
+}
+
+test "Image Resizer asks for images until it has some" {
+    let app = ToolsApp<ResizerViewState, ResizerMsg> { state: ResizerViewState { items: [], ..ResizerViewState.sample_showcase() }, sent: [] }
+    let scene = tools_open(app, RESIZER_PANEL_W, RESIZER_PANEL_H, tools_resizer)
+    let diff = tools_speech(scene, [
+        ("resizer/body/table/none/empty/copy/title", "Add images to resize, heading"),
+        ("resizer/body/table/none/empty/actions/add/action", "Add images, button"),
+        ("resizer/body/foot/actions/resize/action", "Resize images, button, dimmed"),
+    ])
+    assert diff == ""
+    assert scene.rect_of(tools_id("resizer/body/head/add")) is .None
+    assert scene.rect_of(tools_id("resizer/body/head/facts/count")) is .None
+    scene.input_with(mut app, .Activate { id: tools_id("resizer/body/table/none/empty/actions/add/action") }, tools_resizer, tools_log)
+    assert app.sent == [ResizerMsg.ChooseFiles]
+}
+
+test "JPEG quality steps by five and stops at both ends" {
+    assert resizer_quality_step(90u8, RESIZER_QUALITY_STEP) == 95u8
+    assert resizer_quality_step(98u8, RESIZER_QUALITY_STEP) == RESIZER_MAX_QUALITY
+    assert resizer_quality_step(62u8, -RESIZER_QUALITY_STEP) == RESIZER_MIN_QUALITY
+    let step = "resizer/body/options/save/file/grade/quality/step"
+    let cases: [(u8, str, str); 3] = [
+        (RESIZER_MIN_QUALITY, "Decrease quality, button, dimmed", "Increase quality, button"),
+        (90u8, "Decrease quality, button", "Increase quality, button"),
+        (RESIZER_MAX_QUALITY, "Decrease quality, button", "Increase quality, button, dimmed"),
+    ]
+    for (quality, less, more) in cases {
+        let s = ResizerViewState.sample_showcase()
+        s.opts.format = .Jpeg { quality }
+        let scene = tools_open(s, RESIZER_PANEL_W, RESIZER_PANEL_H, draw_resizer_view)
+        assert tools_findings(scene) == ""
+        assert tools_speech(scene, [("$step/dec/action", less.clone()), ("$step/inc/action", more.clone())]) == ""
+    }
+    // WebP is written without loss, so there is nothing to step.
+    let webp = tools_open(tools_custom("1600", "1200"), RESIZER_PANEL_W, RESIZER_PANEL_H, draw_resizer_view)
+    assert tools_speech(webp, [("resizer/body/options/save/file/grade/quality/fixed/text", "Lossless")]) == ""
+    assert webp.rect_of(tools_id(step)) is .None
+}
+
+test "the main button only says Resize when every image changes size" {
+    let s = ResizerViewState.sample_showcase()
+    assert resizer_action_label(s) == "Export 4 images"
+    let _ = s.items.pop()?
+    assert resizer_action_label(s) == "Resize 3 images"
+    let _ = s.items.pop()?
+    let _ = s.items.pop()?
+    assert resizer_action_label(s) == "Resize 1 image"
 }
 
 test "Image Resizer previews exact sizes and filenames" {
     let scene = tools_open(ResizerViewState.sample_showcase(), RESIZER_PANEL_W, RESIZER_PANEL_H, draw_resizer_view)
     let diff = tools_speech(scene, [
         ("resizer/body/head/title", "Image Resizer, heading"),
-        ("resizer/body/head/facts/filter/txt", "Lanczos3"),
+        ("resizer/body/head/facts/filter/txt", "High-quality"),
         ("resizer/body/head/facts/count/txt", "4 images"),
         ("resizer/body/presets/#0/card/action", "Small, 854 × 480, button"),
         ("resizer/body/presets/#1/card/action", "Medium, 1366 × 768, button"),
@@ -597,16 +690,16 @@ test "Image Resizer previews exact sizes and filenames" {
         ("resizer/body/presets/#4/card/action", "Custom, Any size, button"),
         ("resizer/body/options/shape/mode/bar/items/Fit", "Fit, button, selected"),
         ("resizer/body/options/shape/shrink/switch/action", "Shrink only, switch, checked"),
-        ("resizer/body/options/save/format/bar/items/JPEG", "JPEG, button, selected"),
-        ("resizer/body/options/save/turn/switch/action", "Ignore orientation, switch, checked"),
+        ("resizer/body/options/save/file/format/bar/items/JPEG", "JPEG, button, selected"),
+        ("resizer/body/options/save/turn/switch/action", "Match portrait / landscape, switch, checked"),
         ("resizer/body/table/rows/#0/to/text", "1920 × 1080"),
         ("resizer/body/table/rows/#0/file/text", "harbor-dawn_Large_1920x1080.jpg"),
         ("resizer/body/table/rows/#1/to/text", "1080 × 1440"),
         ("resizer/body/table/rows/#2/to/text", "1920 × 480"),
         ("resizer/body/table/rows/#3/to/text", "1280 × 960"),
         ("resizer/body/table/rows/#3/file/text", "tile-detail_Large_1280x960.jpg"),
-        ("resizer/body/foot/hint", "3 of 4 images change size"),
-        ("resizer/body/foot/actions/resize/action", "Resize 4 images, button"),
+        ("resizer/body/foot/hint", "3 change size, 1 keeps its size"),
+        ("resizer/body/foot/actions/resize/action", "Export 4 images, button"),
     ])
     assert diff == ""
 }
@@ -617,7 +710,10 @@ test "Image Resizer sends one message per control and Escape follows Cancel" {
     let controls: Vec<(str, ResizerMsg)> = [
         ("resizer/body/presets/#4/card/action", .SelectPreset(4u64)),
         ("resizer/body/options/shape/mode/bar/items/Stretch", .SelectMode(2u64)),
-        ("resizer/body/options/save/format/bar/items/WebP", .SelectFormat(2u64)),
+        ("resizer/body/options/save/file/format/bar/items/WebP", .SelectFormat(2u64)),
+        ("resizer/body/options/save/file/grade/quality/step/dec/action", .StepQuality(-5)),
+        ("resizer/body/options/save/file/grade/quality/step/inc/action", .StepQuality(5)),
+        ("resizer/body/head/add/action", .ChooseFiles),
         ("resizer/body/options/shape/shrink/switch/action", .ToggleShrinkOnly),
         ("resizer/body/options/save/turn/switch/action", .ToggleIgnoreOrientation),
         ("resizer/body/foot/actions/cancel/action", .Close),
@@ -691,15 +787,15 @@ test "Awake reports what Windows confirmed, not what was asked for" {
         ("awake/body/timer/read/left", "1:24:18"),
         ("awake/body/timer/release/action", "Release now, button"),
         ("awake/body/screen/switch/action", "Keep screen on, switch, checked"),
-        ("awake/body/mask/head/raw", "0x80000003"),
-        ("awake/body/mask/flags/copy", "ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED"),
+        ("awake/body/status/copy/doing", "Keeping PC and display awake"),
+        ("awake/body/status/copy/until", "Until 11:42 PM"),
     ])
     assert diff == ""
     let waiting = tools_open(tools_awake_in(.Indefinite, 1u64, false), AWAKE_PANEL_W, AWAKE_PANEL_H, draw_awake_view)
     let diff2 = tools_speech(waiting, [
         ("awake/body/head/facts/state/txt", "Applying"),
         ("awake/body/timer/read/left", "No time limit"),
-        ("awake/body/mask/flags/copy", "ES_CONTINUOUS"),
+        ("awake/body/status/copy/doing", "Applying your change"),
     ])
     assert diff2 == ""
     let off = tools_open(tools_awake_in(.Off, 0u64, true), AWAKE_PANEL_W, AWAKE_PANEL_H, draw_awake_view)
@@ -707,6 +803,7 @@ test "Awake reports what Windows confirmed, not what was asked for" {
         ("awake/body/head/facts/state/txt", "Standby"),
         ("awake/body/timer/read/left", "Off"),
         ("awake/body/timer/release/action", "Release now, button, dimmed"),
+        ("awake/body/status/copy/doing", "Windows can sleep"),
     ])
     assert diff3 == ""
 }
