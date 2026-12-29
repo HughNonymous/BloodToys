@@ -4,6 +4,8 @@
 
 # BloodToys
 
+[![BloodPkg](https://bloodpkg.org/badge/hughnonymous/bloodtoys.svg)](https://bloodpkg.org/pkg/hughnonymous/bloodtoys/)
+
 PowerToys and TranslucentTB as one native Windows 11 app, written in Blood.
 
 </div>
