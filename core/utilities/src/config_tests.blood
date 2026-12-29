@@ -494,3 +494,107 @@ test "config persists taskbar overrides, priority_order, and zones.show_spacing 
     assert (try parse_config_toml("[[taskbar.rules.overrides]]\naccent = \"clear\"\n")) is .Err(ConfigError.InvalidValue { .. })
     assert (try parse_config_toml("[[taskbar.rules.overrides]]\nprocess_name = \"a.exe\"\nscope = \"invalid\"\n")) is .Err(ConfigError.InvalidValue { .. })
 }
+
+test "config persists extended FancyZones preferences and monitor_layouts with backward compatibility" {
+    // Verify exact default values for all new ZonesConfig fields.
+    let def = BloodToysConfig.default()
+    assert def.zones.mouse_switch
+    assert def.zones.middle_click_span
+    assert !def.zones.override_snap_hotkeys
+    assert def.zones.window_switching
+    assert !def.zones.restore_size
+    assert def.zones.show_zone_numbers
+    assert def.zones.highlight_opacity == 50u32
+    assert def.zones.highlight_color_hex == "#0078D7"
+    assert def.zones.monitor_layouts.is_empty()
+
+    // Full TOML round-trip with customized FancyZones flags, highlight settings, and monitor bindings.
+    let cfg = BloodToysConfig.default()
+    cfg.zones.mouse_switch = false
+    cfg.zones.middle_click_span = false
+    cfg.zones.override_snap_hotkeys = true
+    cfg.zones.window_switching = false
+    cfg.zones.restore_size = true
+    cfg.zones.show_zone_numbers = false
+    cfg.zones.highlight_opacity = 72u32
+    cfg.zones.highlight_color_hex = "#E11D48"
+    cfg.zones.monitor_layouts = [
+        MonitorLayoutBinding { monitor_key: "DISPLAY1:3840x2160", layout_id: "builtin-big-left-2-small" },
+        MonitorLayoutBinding { monitor_key: "DISPLAY2:1920x1080", layout_id: "builtin-big-left-2-small" },
+    ]
+    assert validate_config(cfg).is_empty()
+
+    let encoded = serialize_config_toml(cfg)
+    assert encoded.contains("mouse_switch = false")
+    assert encoded.contains("override_snap_hotkeys = true")
+    assert encoded.contains("restore_size = true")
+    assert encoded.contains("highlight_opacity = 72")
+    assert encoded.contains("highlight_color_hex = \"#E11D48\"")
+    assert encoded.contains("[[zones.monitor_layouts]]")
+
+    let decoded = parse_config_toml(encoded)?
+    assert decoded == cfg
+    assert diff_configs(def, decoded).zones_changed
+
+    // Backward compatibility: older TOML omitting all new [zones] keys retains exact defaults.
+    let legacy = parse_config_toml("[zones]\nactive_layout_name = \"4 Grid\"\nspacing = 12\nshift_drag = false\n")?
+    assert legacy.zones.active_layout_id == ""
+    assert legacy.zones.active_layout_name == "4 Grid"
+    let with_id = BloodToysConfig.default()
+    with_id.zones.active_layout_id = "custom-dup-2"
+    with_id.zones.active_layout_name = "Shared Name"
+    let parsed_id = parse_config_toml(serialize_config_toml(with_id))?
+    assert parsed_id.zones.active_layout_id == "custom-dup-2"
+    assert parsed_id.zones.active_layout_name == "Shared Name"
+    assert legacy.zones.spacing == 12
+    assert !legacy.zones.shift_drag
+    assert legacy.zones.mouse_switch
+    assert legacy.zones.middle_click_span
+    assert !legacy.zones.override_snap_hotkeys
+    assert legacy.zones.window_switching
+    assert !legacy.zones.restore_size
+    assert legacy.zones.show_zone_numbers
+    assert legacy.zones.highlight_opacity == 50u32
+    assert legacy.zones.highlight_color_hex == "#0078D7"
+    assert legacy.zones.monitor_layouts.is_empty()
+
+    // Validation bounds: opacity 0 and 100 pass; 101 fails; invalid hex or blank monitor binding fails.
+    let edge_ok = parse_config_toml("[zones]\nhighlight_opacity = 100\nhighlight_color_hex = \"#0078D7CC\"\n")?
+    assert edge_ok.zones.highlight_opacity == 100u32
+    assert validate_config(edge_ok).is_empty()
+
+    assert (try parse_config_toml("[zones]\nhighlight_opacity = 101\n"))
+        is .Err(ConfigError.InvalidValue { .. })
+    assert (try parse_config_toml("[zones]\nhighlight_color_hex = \"rainbow\"\n"))
+        is .Err(ConfigError.InvalidValue { .. })
+    assert (try parse_config_toml("[[zones.monitor_layouts]]\nmonitor_key = \"\"\nlayout_id = \"builtin-4-grid\"\n"))
+        is .Err(ConfigError.InvalidValue { .. })
+    assert (try parse_config_toml("[[zones.monitor_layouts]]\nmonitor_key = \"MON1\"\nlayout_id = \"   \"\n"))
+        is .Err(ConfigError.InvalidValue { .. })
+
+    // Duplicate normalized monitor_key (trim + ASCII case-insensitive) rejected by BOTH parse & validate!
+    let dup_mon_toml = """
+    [[zones.monitor_layouts]]
+    monitor_key = "DISPLAY1"
+    layout_id = "builtin-4-grid"
+    [[zones.monitor_layouts]]
+    monitor_key = "  display1  "
+    layout_id = "builtin-columns-3"
+    """
+    assert (try parse_config_toml(dup_mon_toml)) is .Err(ConfigError.InvalidValue { .. })
+
+    let dup_mon_cfg = BloodToysConfig.default()
+    dup_mon_cfg.zones.monitor_layouts = [
+        MonitorLayoutBinding { monitor_key: "DISPLAY1", layout_id: "builtin-4-grid" },
+        MonitorLayoutBinding { monitor_key: "  display1  ", layout_id: "builtin-columns-3" },
+    ]
+    let dup_mon_errs = validate_config(dup_mon_cfg)
+    assert dup_mon_errs.len() == 1u64
+    assert dup_mon_errs[0u64].contains("duplicates monitor_key")
+
+    let bad = BloodToysConfig.default()
+    bad.zones.highlight_opacity = 101u32
+    bad.zones.highlight_color_hex = "#123"
+    bad.zones.monitor_layouts = [MonitorLayoutBinding { monitor_key: " ", layout_id: "" }]
+    assert validate_config(bad).len() == 4u64
+}

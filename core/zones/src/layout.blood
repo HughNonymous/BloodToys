@@ -45,6 +45,24 @@ pub struct ZoneLayout {
     pub sensitivity_radius: i32 = DEFAULT_SENSITIVITY_RADIUS
 }
 
+/// Orientation of an internal draggable divider inside a Grid zone layout.
+@derive(Copy, Eq, Show)
+pub enum GridAxis {
+    Vertical
+    Horizontal
+}
+
+/// Geometry and cumulative position of one internal draggable Grid divider.
+@derive(Copy, Eq, Show)
+pub struct GridDivider {
+    pub axis: GridAxis
+    pub index: u64
+    pub pos_px: i32
+    pub span_start_px: i32
+    pub span_end_px: i32
+    pub ratio_bp: u32
+}
+
 /// Cell bounding box `(min_row..=max_row, min_col..=max_col)` and cell count of one grid zone ID.
 @derive(Copy, Eq, Show)
 priv struct GridZoneBounds {
@@ -511,6 +529,206 @@ pub fn resolve_zones(layout: ZoneLayout, work_area: Rect) -> Vec<Rect> {
     let out: Vec<Rect> = []
     resolve_zones_into(layout, work_area, mut out)
     out
+}
+
+/// Emits contiguous ownership-boundary segments for all internal vertical (`0..cols-1`) and
+/// horizontal (`0..rows-1`) grid dividers from resolved axis track coordinates and cell map.
+///
+/// Merged cells where both sides share the same zone ID are skipped, splitting fragmented
+/// dividers into separate maximal contiguous runs and omitting empty/zero-length spans.
+priv fn emit_grid_dividers(
+    r_count: u64,
+    c_count: u64,
+    row_pct: [u32],
+    col_pct: [u32],
+    cell_child_map: [Vec<u32>],
+    col_starts: [i64],
+    col_ends: [i64],
+    row_starts: [i64],
+    row_ends: [i64],
+) -> Vec<GridDivider> {
+    let v_count = if c_count > 1u64 { c_count - 1u64 } else { 0u64 }
+    let h_count = if r_count > 1u64 { r_count - 1u64 } else { 0u64 }
+    let out: Vec<GridDivider> = Vec.with_capacity(v_count + h_count)
+
+    let col_total: u64 = 0u64
+    let col_valid = col_pct.len() == c_count
+    if col_valid {
+        for i in 0u64..c_count {
+            col_total += col_pct[i].to_u64()
+        }
+    }
+    let use_col_pct = col_valid && col_total > 0u64
+    let eff_col_total = if use_col_pct { col_total } else { c_count }
+
+    let row_total: u64 = 0u64
+    let row_valid = row_pct.len() == r_count
+    if row_valid {
+        for i in 0u64..r_count {
+            row_total += row_pct[i].to_u64()
+        }
+    }
+    let use_row_pct = row_valid && row_total > 0u64
+    let eff_row_total = if use_row_pct { row_total } else { r_count }
+
+    if c_count > 1u64 {
+        let col_cum: u64 = 0u64
+        for c in 0u64..(c_count - 1u64) {
+            col_cum += if use_col_pct { col_pct[c].to_u64() } else { 1u64 }
+            let ratio_bp = mul_div_round_u64(
+                col_cum,
+                BASIS_POINTS_TOTAL.to_u64(),
+                eff_col_total,
+            ).to_u32()
+            let pos_px = sat_i32((col_ends[c] + col_starts[c + 1u64]) / 2i64)
+            let r: u64 = 0u64
+            while r < r_count {
+                if cell_child_map[r][c] == cell_child_map[r][c + 1u64] {
+                    r += 1u64
+                    continue
+                }
+                let run_start = r
+                while r + 1u64 < r_count
+                    && cell_child_map[r + 1u64][c] != cell_child_map[r + 1u64][c + 1u64]
+                {
+                    r += 1u64
+                }
+                let span_start_px = sat_i32(row_starts[run_start])
+                let span_end_px = sat_i32(row_ends[r])
+                if span_end_px > span_start_px {
+                    out.push(GridDivider {
+                        axis: GridAxis.Vertical
+                        index: c
+                        pos_px
+                        span_start_px
+                        span_end_px
+                        ratio_bp
+                    })
+                }
+                r += 1u64
+            }
+        }
+    }
+
+    if r_count > 1u64 {
+        let row_cum: u64 = 0u64
+        for r in 0u64..(r_count - 1u64) {
+            row_cum += if use_row_pct { row_pct[r].to_u64() } else { 1u64 }
+            let ratio_bp = mul_div_round_u64(
+                row_cum,
+                BASIS_POINTS_TOTAL.to_u64(),
+                eff_row_total,
+            ).to_u32()
+            let pos_px = sat_i32((row_ends[r] + row_starts[r + 1u64]) / 2i64)
+            let c: u64 = 0u64
+            while c < c_count {
+                if cell_child_map[r][c] == cell_child_map[r + 1u64][c] {
+                    c += 1u64
+                    continue
+                }
+                let run_start = c
+                while c + 1u64 < c_count
+                    && cell_child_map[r][c + 1u64] != cell_child_map[r + 1u64][c + 1u64]
+                {
+                    c += 1u64
+                }
+                let span_start_px = sat_i32(col_starts[run_start])
+                let span_end_px = sat_i32(col_ends[c])
+                if span_end_px > span_start_px {
+                    out.push(GridDivider {
+                        axis: GridAxis.Horizontal
+                        index: r
+                        pos_px
+                        span_start_px
+                        span_end_px
+                        ratio_bp
+                    })
+                }
+                c += 1u64
+            }
+        }
+    }
+
+    out
+}
+
+/// Computes every internal draggable divider between adjacent columns (`0..cols-1`) and rows
+/// (`0..rows-1`) of a valid Grid `ZoneLayout`, with exact pixel position and cumulative basis-point ratio.
+///
+/// Returns an empty vector for Canvas layouts, empty work areas, single-cell grids, or invalid grids.
+pub fn grid_dividers(layout: ZoneLayout, work_area: Rect) -> Vec<GridDivider> {
+    if work_area.is_empty() {
+        return []
+    }
+    match layout.kind {
+        LayoutKind.Canvas { .. } => []
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
+            let r_count = rows.to_u64()
+            let c_count = cols.to_u64()
+            if r_count == 0u64 || c_count == 0u64 {
+                return []
+            }
+            if !grid_zone_bounds_valid(r_count, c_count, cell_child_map.view_of()) {
+                return []
+            }
+            if r_count <= 64u64 && c_count <= 64u64 {
+                let (col_starts, col_ends) = compute_grid_axis_tracks_stack(
+                    work_area.x.to_i64(),
+                    work_area.w.to_i64(),
+                    c_count,
+                    col_pct.view_of(),
+                    show_spacing,
+                    spacing,
+                )
+                let (row_starts, row_ends) = compute_grid_axis_tracks_stack(
+                    work_area.y.to_i64(),
+                    work_area.h.to_i64(),
+                    r_count,
+                    row_pct.view_of(),
+                    show_spacing,
+                    spacing,
+                )
+                return emit_grid_dividers(
+                    r_count,
+                    c_count,
+                    row_pct.view_of(),
+                    col_pct.view_of(),
+                    cell_child_map.view_of(),
+                    col_starts,
+                    col_ends,
+                    row_starts,
+                    row_ends,
+                )
+            }
+            let (col_starts, col_ends) = compute_grid_axis_tracks_heap(
+                work_area.x.to_i64(),
+                work_area.w.to_i64(),
+                c_count,
+                col_pct.view_of(),
+                show_spacing,
+                spacing,
+            )
+            let (row_starts, row_ends) = compute_grid_axis_tracks_heap(
+                work_area.y.to_i64(),
+                work_area.h.to_i64(),
+                r_count,
+                row_pct.view_of(),
+                show_spacing,
+                spacing,
+            )
+            emit_grid_dividers(
+                r_count,
+                c_count,
+                row_pct.view_of(),
+                col_pct.view_of(),
+                cell_child_map.view_of(),
+                col_starts.view_of(),
+                col_ends.view_of(),
+                row_starts.view_of(),
+                row_ends.view_of(),
+            )
+        }
+    }
 }
 
 /// Returns the number of distinct valid zones defined by `layout` (`0` for invalid grid maps).

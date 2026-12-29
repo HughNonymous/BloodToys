@@ -274,3 +274,418 @@ test "verify: hit_test_mask matches hit_test identically on <= 64 zones" {
         }
     }
 }
+
+test "DragSnapState implements Shift-drag, right-click XOR toggle, Escape dismiss, edge hover, Ctrl and middle-click span" {
+    let wa = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let zones = resolve_zones(preset_four_grid(), wa)
+    let p_z0 = Point { x: 300, y: 200 }
+    let p_z1 = Point { x: 1400, y: 200 }
+    let p_z3 = Point { x: 1400, y: 800 }
+    let p_edge_01 = Point { x: 960, y: 250 }
+
+    let cfg = DragBehaviorConfig {
+        shift_drag: true
+        mouse_switch: true
+        middle_click_span: true
+    }
+
+    // Pre-held right-click / middle-click / Escape at begin() must NOT false-trigger rising edges!
+    let init_in = DragInputSnapshot {
+        cursor: p_z0
+        shift_down: false
+        ctrl_down: false
+        rbutton_down: true
+        mbutton_down: true
+        escape_down: true
+    }
+    let st = DragSnapState.begin(init_in)
+    let s0 = step_drag_snap(mut st, cfg, init_in, zones.view_of(), 20)
+    assert s0.is_none()
+    assert !st.overlay_visible
+    assert !st.mouse_toggled
+    assert !st.dismissed_by_escape
+    assert !st.span_mode_middle
+
+    // Release buttons, then hold Shift -> overlay shows and selects zone 0.
+    let idle = DragInputSnapshot {
+        cursor: p_z0
+        shift_down: false
+        ctrl_down: false
+        rbutton_down: false
+        mbutton_down: false
+        escape_down: false
+    }
+    assert step_drag_snap(mut st, cfg, idle, zones.view_of(), 20).is_none()
+
+    let with_shift = DragInputSnapshot { shift_down: true, ..idle }
+    let s_z0 = step_drag_snap(mut st, cfg, with_shift, zones.view_of(), 20)
+    assert st.overlay_visible
+    assert s_z0 == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+    assert st.last_mask.count == 1u8 && st.last_mask.contains(0u64)
+
+    // Hovering shared vertical boundary while overlay is visible automatically spans zones [0, 1].
+    let edge_in = DragInputSnapshot { cursor: p_edge_01, ..with_shift }
+    let s_edge = step_drag_snap(mut st, cfg, edge_in, zones.view_of(), 20)
+    assert s_edge == SnapSelection.Multi {
+        indices: [0u64, 1u64]
+        rect: rect_union(zones[0u64], zones[1u64])
+    }
+    assert st.last_mask.count == 2u8 && st.last_mask.contains(0u64) && st.last_mask.contains(1u64)
+
+    // Release Shift -> overlay hides. Right-click without Shift toggles mouse_toggled ON!
+    assert step_drag_snap(mut st, cfg, idle, zones.view_of(), 20).is_none()
+    assert !st.overlay_visible
+    let rclick_down = DragInputSnapshot { rbutton_down: true, ..idle }
+    let s_rtog = step_drag_snap(mut st, cfg, rclick_down, zones.view_of(), 20)
+    assert st.mouse_toggled && st.overlay_visible
+    assert s_rtog == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+
+    // Releasing right-click keeps overlay toggled ON!
+    assert step_drag_snap(mut st, cfg, idle, zones.view_of(), 20)
+        == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+
+    // Holding Shift while mouse_toggled is ON XORs to OFF (exact PowerToys behavior).
+    assert step_drag_snap(mut st, cfg, with_shift, zones.view_of(), 20).is_none()
+    assert !st.overlay_visible
+
+    // Back to idle (overlay ON via mouse_toggled): middle-click anchors zone 0 and enters span_mode_middle!
+    let _ = step_drag_snap(mut st, cfg, idle, zones.view_of(), 20)
+    let mclick_z0 = DragInputSnapshot { mbutton_down: true, ..idle }
+    let _ = step_drag_snap(mut st, cfg, mclick_z0, zones.view_of(), 20)
+    assert st.span_mode_middle && st.span_anchor == .Some(0u64)
+
+    // Release middle button and drag to zone 3 -> spans all 4 zones [0, 1, 2, 3]!
+    let drag_z3 = DragInputSnapshot { cursor: p_z3, ..idle }
+    let s_mspan = step_drag_snap(mut st, cfg, drag_z3, zones.view_of(), 20)
+    assert s_mspan == SnapSelection.Multi {
+        indices: [0u64, 1u64, 2u64, 3u64]
+        rect: rect_union(zones[0u64], zones[3u64])
+    }
+    assert st.last_mask.count == 4u8
+
+    // Second middle-click exits span mode and clears anchor.
+    let mclick_off = DragInputSnapshot { cursor: p_z3, mbutton_down: true, ..idle }
+    let s_moff = step_drag_snap(mut st, cfg, mclick_off, zones.view_of(), 20)
+    assert !st.span_mode_middle && st.span_anchor.is_none()
+    assert s_moff == SnapSelection.Single { index: 3u64, rect: zones[3u64] }
+
+    // Ctrl-hold spanning from zone 0 to zone 1 -> spans [0, 1], then release Ctrl clears anchor.
+    let ctrl_z0 = DragInputSnapshot { cursor: p_z0, ctrl_down: true, ..idle }
+    let _ = step_drag_snap(mut st, cfg, ctrl_z0, zones.view_of(), 20)
+    assert st.span_anchor == .Some(0u64)
+    let ctrl_z1 = DragInputSnapshot { cursor: p_z1, ctrl_down: true, ..idle }
+    let s_cspan = step_drag_snap(mut st, cfg, ctrl_z1, zones.view_of(), 20)
+    assert s_cspan == SnapSelection.Multi {
+        indices: [0u64, 1u64]
+        rect: rect_union(zones[0u64], zones[1u64])
+    }
+    let _ = step_drag_snap(mut st, cfg, DragInputSnapshot { cursor: p_z1, ..idle }, zones.view_of(), 20)
+    assert st.span_anchor.is_none()
+
+    // Escape rising edge dismisses overlay cleanly.
+    let esc = DragInputSnapshot { cursor: p_z0, escape_down: true, ..idle }
+    assert step_drag_snap(mut st, cfg, esc, zones.view_of(), 20).is_none()
+    assert st.dismissed_by_escape && !st.overlay_visible && st.last_mask.is_empty()
+
+    // shift_drag == false starts overlay ON automatically, right-click toggles OFF and back ON.
+    let auto_cfg = DragBehaviorConfig {
+        shift_drag: false
+        mouse_switch: true
+        middle_click_span: false
+    }
+    let st2 = DragSnapState.begin(idle)
+    assert step_drag_snap(mut st2, auto_cfg, idle, zones.view_of(), 20)
+        == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+    assert st2.overlay_visible
+    assert step_drag_snap(mut st2, auto_cfg, rclick_down, zones.view_of(), 20).is_none()
+    assert !st2.overlay_visible
+}
+
+test "ZoneWindowStack tracks verified identity, cycles wrap-around, preserves first original rect, and evicts atomically" {
+    let stack = ZoneWindowStack.new()
+    let r1 = Rect { x: 100, y: 100, w: 800, h: 600 }
+    let r2 = Rect { x: 150, y: 120, w: 900, h: 700 }
+    let r3 = Rect { x: 200, y: 140, w: 1000, h: 750 }
+    let z_rect = Rect { x: 16, y: 16, w: 936, h: 516 }
+
+    // Zero hwnd, pid, or generation is ignored safely.
+    record_snap(mut stack, "MON1", 0u64, 0u64, 10u32, 1u64, .Some(r1))
+    record_snap(mut stack, "MON1", 0u64, 101u64, 0u32, 1u64, .Some(r1))
+    record_snap(mut stack, "MON1", 0u64, 101u64, 10u32, 0u64, .Some(r1))
+    assert zone_of_window(stack, 0u64, 10u32, 1u64).is_none()
+    assert zone_of_window(stack, 101u64, 0u32, 1u64).is_none()
+
+    // Stack 3 windows into (MON1, zone 0) and 1 window into (MON2, zone 0).
+    record_snap(mut stack, "MON1", 0u64, 101u64, 1001u32, 11u64, .Some(r1))
+    record_snap(mut stack, "MON1", 0u64, 102u64, 1002u32, 12u64, .Some(r2))
+    record_snap(mut stack, "MON1", 0u64, 103u64, 1003u32, 13u64, .Some(r3))
+    record_snap(mut stack, "MON2", 0u64, 201u64, 2001u32, 21u64, .Some(r1))
+
+    assert zone_of_window(stack, 102u64, 1002u32, 12u64) == .Some(("MON1", 0u64))
+    assert zone_of_window(stack, 102u64, 9999u32, 12u64).is_none()
+    assert zone_of_window(stack, 201u64, 2001u32, 21u64) == .Some(("MON2", 0u64))
+
+    // Single-window zone on MON2 or mismatched identity returns .None when cycling.
+    assert cycle_window_in_zone(stack, 201u64, 2001u32, 21u64, true).is_none()
+    assert cycle_window_in_zone(stack, 101u64, 1001u32, 999u64, true).is_none()
+    assert cycle_window_in_zone(stack, 999u64, 1001u32, 11u64, true).is_none()
+
+    // Forward and backward wrap-around cycling returns verified (hwnd, pid, generation) tuples.
+    assert cycle_window_in_zone(stack, 101u64, 1001u32, 11u64, true) == .Some((102u64, 1002u32, 12u64))
+    assert cycle_window_in_zone(stack, 102u64, 1002u32, 12u64, true) == .Some((103u64, 1003u32, 13u64))
+    assert cycle_window_in_zone(stack, 103u64, 1003u32, 13u64, true) == .Some((101u64, 1001u32, 11u64))
+    assert cycle_window_in_zone(stack, 101u64, 1001u32, 11u64, false) == .Some((103u64, 1003u32, 13u64))
+    assert cycle_window_in_zone(stack, 103u64, 1003u32, 13u64, false) == .Some((102u64, 1002u32, 12u64))
+
+    // Re-snapping hwnd 101 with matching (pid, gen) preserves original pre-snap rect `r1`.
+    record_snap(mut stack, "MON1", 1u64, 101u64, 1001u32, 11u64, .Some(z_rect))
+    assert zone_of_window(stack, 101u64, 1001u32, 11u64) == .Some(("MON1", 1u64))
+    // peek_original_rect does NOT consume; mismatched identity returns .None.
+    assert peek_original_rect(stack, 101u64, 9999u32, 11u64).is_none()
+    assert peek_original_rect(stack, 101u64, 1001u32, 11u64) == .Some(r1)
+    assert peek_original_rect(stack, 101u64, 1001u32, 11u64) == .Some(r1)
+    assert !consume_original_rect(mut stack, 101u64, 1001u32, 99u64)
+    assert consume_original_rect(mut stack, 101u64, 1001u32, 11u64)
+    assert peek_original_rect(stack, 101u64, 1001u32, 11u64).is_none()
+    assert !consume_original_rect(mut stack, 101u64, 1001u32, 11u64)
+
+    // Recycled HWND (same hwnd 102, different pid/generation) purges stale entry & never leaks r2!
+    let r_new = Rect { x: 50, y: 60, w: 640, h: 480 }
+    record_snap(mut stack, "MON1", 2u64, 102u64, 5555u32, 77u64, .Some(r_new))
+    assert zone_of_window(stack, 102u64, 1002u32, 12u64).is_none()
+    assert peek_original_rect(stack, 102u64, 1002u32, 12u64).is_none()
+    assert zone_of_window(stack, 102u64, 5555u32, 77u64) == .Some(("MON1", 2u64))
+    assert peek_original_rect(stack, 102u64, 5555u32, 77u64) == .Some(r_new)
+
+    // Removing window clears both stack and saved rect atomically.
+    remove_window(mut stack, 102u64)
+    assert zone_of_window(stack, 102u64, 5555u32, 77u64).is_none()
+    assert peek_original_rect(stack, 102u64, 5555u32, 77u64).is_none()
+    assert cycle_window_in_zone(stack, 103u64, 1003u32, 13u64, true).is_none()
+
+    // Bounded max 128 tracked windows: inserting 150 evicts oldest stack entry + original_rect atomically.
+    let bounded = ZoneWindowStack.new()
+    for i in 1u64..=150u64 {
+        record_snap(
+            mut bounded,
+            "MON1",
+            0u64,
+            i,
+            i.to_u32(),
+            i + 1000u64,
+            .Some(Rect { x: i.to_i32(), y: 0, w: 400, h: 300 }),
+        )
+    }
+    assert zone_of_window(bounded, 1u64, 1u32, 1001u64).is_none()
+    assert peek_original_rect(bounded, 1u64, 1u32, 1001u64).is_none()
+    assert zone_of_window(bounded, 22u64, 22u32, 1022u64).is_none()
+    assert zone_of_window(bounded, 23u64, 23u32, 1023u64) == .Some(("MON1", 0u64))
+    assert zone_of_window(bounded, 150u64, 150u32, 1150u64) == .Some(("MON1", 0u64))
+    assert peek_original_rect(bounded, 150u64, 150u32, 1150u64) == .Some(Rect { x: 150, y: 0, w: 400, h: 300 })
+}
+
+test "DragSnapState PowerToys DraggingState parity: auto-mode Shift hide, Escape recovery, middle-click fallback" {
+    let wa = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let zones = resolve_zones(preset_four_grid(), wa)
+    let p_z0 = Point { x: 300, y: 200 }
+    let idle = DragInputSnapshot {
+        cursor: p_z0
+        shift_down: false
+        ctrl_down: false
+        rbutton_down: false
+        mbutton_down: false
+        escape_down: false
+    }
+
+    // 1. Auto mode (shift_drag == false): holding Shift temporarily hides overlay, releasing re-shows.
+    let auto_cfg = DragBehaviorConfig {
+        shift_drag: false
+        mouse_switch: true
+        middle_click_span: false
+    }
+    let st_auto = DragSnapState.begin(idle)
+    assert step_drag_snap(mut st_auto, auto_cfg, idle, zones.view_of(), 20)
+        == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+    assert st_auto.overlay_visible
+
+    let shift_hold = DragInputSnapshot { shift_down: true, ..idle }
+    assert step_drag_snap(mut st_auto, auto_cfg, shift_hold, zones.view_of(), 20).is_none()
+    assert !st_auto.overlay_visible
+
+    assert step_drag_snap(mut st_auto, auto_cfg, idle, zones.view_of(), 20)
+        == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+    assert st_auto.overlay_visible
+
+    // 2. Escape dismissal in auto mode re-arms on Shift release (falling edge).
+    let esc_down = DragInputSnapshot { escape_down: true, ..idle }
+    assert step_drag_snap(mut st_auto, auto_cfg, esc_down, zones.view_of(), 20).is_none()
+    assert st_auto.dismissed_by_escape && !st_auto.overlay_visible
+    assert step_drag_snap(mut st_auto, auto_cfg, shift_hold, zones.view_of(), 20).is_none()
+    assert st_auto.dismissed_by_escape && !st_auto.overlay_visible
+    assert step_drag_snap(mut st_auto, auto_cfg, idle, zones.view_of(), 20)
+        == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+    assert !st_auto.dismissed_by_escape && st_auto.overlay_visible
+
+    // 3. Middle-click acts as secondary toggle when mouse_switch && !middle_click_span.
+    let m_down = DragInputSnapshot { mbutton_down: true, ..idle }
+    assert step_drag_snap(mut st_auto, auto_cfg, m_down, zones.view_of(), 20).is_none()
+    assert !st_auto.overlay_visible && !st_auto.span_mode_middle
+    let _ = step_drag_snap(mut st_auto, auto_cfg, idle, zones.view_of(), 20)
+    assert step_drag_snap(mut st_auto, auto_cfg, m_down, zones.view_of(), 20)
+        == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+    assert st_auto.overlay_visible && !st_auto.span_mode_middle
+
+    // 4. Escape dismissal while mouse_toggled == true, then right-click turns ON immediately!
+    let shift_cfg = DragBehaviorConfig {
+        shift_drag: true
+        mouse_switch: true
+        middle_click_span: true
+    }
+    let st_rec = DragSnapState.begin(idle)
+    let r_down = DragInputSnapshot { rbutton_down: true, ..idle }
+    assert step_drag_snap(mut st_rec, shift_cfg, r_down, zones.view_of(), 20)
+        == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+    assert st_rec.mouse_toggled && st_rec.overlay_visible
+    let _ = step_drag_snap(mut st_rec, shift_cfg, idle, zones.view_of(), 20)
+
+    assert step_drag_snap(mut st_rec, shift_cfg, esc_down, zones.view_of(), 20).is_none()
+    assert st_rec.dismissed_by_escape && !st_rec.overlay_visible
+    let _ = step_drag_snap(mut st_rec, shift_cfg, idle, zones.view_of(), 20)
+
+    // Right-click after Escape MUST turn overlay ON immediately (not toggle OFF while clearing dismissal).
+    assert step_drag_snap(mut st_rec, shift_cfg, r_down, zones.view_of(), 20)
+        == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+    assert !st_rec.dismissed_by_escape && st_rec.overlay_visible
+
+    // Escape followed by Shift rising edge re-arms overlay immediately even when mouse_toggled was true.
+    let _ = step_drag_snap(mut st_rec, shift_cfg, esc_down, zones.view_of(), 20)
+    assert st_rec.dismissed_by_escape
+    assert step_drag_snap(mut st_rec, shift_cfg, shift_hold, zones.view_of(), 20)
+        == SnapSelection.Single { index: 0u64, rect: zones[0u64] }
+    assert !st_rec.dismissed_by_escape && st_rec.overlay_visible
+}
+
+test "DragSnapState preserves Ctrl/middle-click span handoff, invalidates on layout change, and handles >64 zones" {
+    let wa = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let zones = resolve_zones(preset_four_grid(), wa)
+    let p_z0 = Point { x: 300, y: 200 }
+    let p_z1 = Point { x: 1400, y: 200 }
+    let p_z3 = Point { x: 1400, y: 800 }
+    let cfg = DragBehaviorConfig {
+        shift_drag: false
+        mouse_switch: true
+        middle_click_span: true
+    }
+    let idle = DragInputSnapshot {
+        cursor: p_z0
+        shift_down: false
+        ctrl_down: false
+        rbutton_down: false
+        mbutton_down: false
+        escape_down: false
+    }
+    let st = DragSnapState.begin(idle)
+
+    // Start anchored span via Ctrl at z0, then move to z1 and press middle-click: anchor MUST stay z0!
+    let ctrl_z0 = DragInputSnapshot { ctrl_down: true, ..idle }
+    let _ = step_drag_snap(mut st, cfg, ctrl_z0, zones.view_of(), 20)
+    assert st.span_anchor == .Some(0u64)
+
+    let ctrl_mid_z1 = DragInputSnapshot { cursor: p_z1, ctrl_down: true, mbutton_down: true, ..idle }
+    let s1 = step_drag_snap(mut st, cfg, ctrl_mid_z1, zones.view_of(), 20)
+    assert st.span_mode_middle && st.span_anchor == .Some(0u64)
+    assert s1 == SnapSelection.Multi { indices: [0u64, 1u64], rect: rect_union(zones[0u64], zones[1u64]) }
+
+    // Release Ctrl and middle button -> span_mode_middle keeps anchor z0 alive as cursor moves to z3.
+    let mid_only_z3 = DragInputSnapshot { cursor: p_z3, ..idle }
+    let s2 = step_drag_snap(mut st, cfg, mid_only_z3, zones.view_of(), 20)
+    assert st.span_mode_middle && st.span_anchor == .Some(0u64)
+    assert s2 == SnapSelection.Multi { indices: [0u64, 1u64, 2u64, 3u64], rect: rect_union(zones[0u64], zones[3u64]) }
+
+    // Re-hold Ctrl and press middle-click OFF -> Ctrl STILL keeps anchor z0 alive!
+    let ctrl_mid_off = DragInputSnapshot { cursor: p_z3, ctrl_down: true, mbutton_down: true, ..idle }
+    let s3 = step_drag_snap(mut st, cfg, ctrl_mid_off, zones.view_of(), 20)
+    assert !st.span_mode_middle && st.span_anchor == .Some(0u64)
+    assert s3 == SnapSelection.Multi { indices: [0u64, 1u64, 2u64, 3u64], rect: rect_union(zones[0u64], zones[3u64]) }
+
+    // Layout / monitor change mid-drag invalidates anchor, span_mode_middle, and cached mask cleanly.
+    st.on_layout_or_monitor_changed()
+    assert st.span_anchor.is_none() && !st.span_mode_middle && st.last_mask.is_empty() && st.overlay_visible
+
+    // >64 zones: zone 67 hit returns full SnapSelection and sets HitMask.overflow_64 == true (never empty!).
+    let many: Vec<Rect> = Vec.with_capacity(70u64)
+    for i in 0u64..70u64 {
+        many.push(Rect { x: (i * 100u64).to_i32(), y: 0, w: 80, h: 100 })
+    }
+    let p_67 = Point { x: 6740, y: 50 }
+    let s67 = step_drag_snap(mut st, cfg, DragInputSnapshot { cursor: p_67, ..idle }, many.view_of(), 10)
+    assert s67 == SnapSelection.Single { index: 67u64, rect: many[67u64] }
+    assert st.last_mask.overflow_64 && st.last_mask.count == 1u8 && !st.last_mask.is_empty()
+    assert st.last_mask.rect == many[67u64]
+
+    let hm67 = hit_test_mask(many.view_of(), p_67, 10, false)
+    assert hm67.overflow_64 && hm67.count == 1u8 && hm67.rect == many[67u64]
+    let hm67_multi = hit_test_mask(many.view_of(), p_67, 10, true)
+    assert hm67_multi.overflow_64 && hm67_multi.count == 1u8 && hm67_multi.rect == many[67u64]
+}
+
+test "hit_test_fancyzones_hover and resolve_span distinguish overlapping Canvas zones from shared edges and near-misses" {
+    // Overlapping Canvas zones: large outer + nested inner.
+    let overlap_zones = [
+        Rect { x: 0, y: 0, w: 1000, h: 1000 },
+        Rect { x: 200, y: 200, w: 300, h: 300 },
+    ]
+    // Hovering inside both selects ONLY the smallest-area containing zone (never unions them!).
+    assert hit_test_fancyzones_hover(overlap_zones, Point { x: 350, y: 350 }, 20)
+        == SnapSelection.Single { index: 1u64, rect: overlap_zones[1u64] }
+    assert hit_test_fancyzones_hover(overlap_zones, Point { x: 205, y: 350 }, 20)
+        == SnapSelection.Single { index: 1u64, rect: overlap_zones[1u64] }
+    assert hit_test_fancyzones_hover(overlap_zones, Point { x: 100, y: 100 }, 20)
+        == SnapSelection.Single { index: 0u64, rect: overlap_zones[0u64] }
+
+    // Near-border overlap: (0,0,400,400) and (10,10,300,300) at (15,15) with rad 20 MUST NOT union.
+    let close_overlap = [
+        Rect { x: 0, y: 0, w: 400, h: 400 },
+        Rect { x: 10, y: 10, w: 300, h: 300 },
+    ]
+    assert hit_test_fancyzones_hover(close_overlap, Point { x: 15, y: 15 }, 20)
+        == SnapSelection.Single { index: 1u64, rect: close_overlap[1u64] }
+    assert hit_test_fancyzones_hover(close_overlap, Point { x: 5, y: 5 }, 20)
+        == SnapSelection.Single { index: 0u64, rect: close_overlap[0u64] }
+    assert hit_test_fancyzones_hover(close_overlap, Point { x: -5, y: -5 }, 20).is_none()
+
+    // Three zones where a floating Canvas box overlaps an adjacent seam selects the smallest containing box.
+    let mixed_overlap = [
+        Rect { x: 0, y: 0, w: 400, h: 400 },
+        Rect { x: 400, y: 0, w: 400, h: 400 },
+        Rect { x: 100, y: 100, w: 600, h: 200 },
+    ]
+    assert hit_test_fancyzones_hover(mixed_overlap, Point { x: 400, y: 150 }, 20)
+        == SnapSelection.Single { index: 2u64, rect: mixed_overlap[2u64] }
+
+    // Isolated outside near-miss (10px outside single zone with rad = 20) returns .None!
+    let spaced_pair = [
+        Rect { x: 40, y: 40, w: 400, h: 400 },
+        Rect { x: 456, y: 40, w: 400, h: 400 },
+    ]
+    assert hit_test_fancyzones_hover(spaced_pair, Point { x: 30, y: 200 }, 20).is_none()
+    // Gap between two adjacent zones returns .Multi([0, 1])!
+    assert hit_test_fancyzones_hover(spaced_pair, Point { x: 448, y: 200 }, 20)
+        == SnapSelection.Multi {
+            indices: [0u64, 1u64]
+            rect: rect_union(spaced_pair[0u64], spaced_pair[1u64])
+        }
+
+    // resolve_span includes only zones fully contained in bbox, NEVER grazing overlapping Canvas zones!
+    let span_canvas = [
+        Rect { x: 0, y: 0, w: 200, h: 200 },     // 0: anchor
+        Rect { x: 300, y: 0, w: 200, h: 200 },   // 1: current (bbox = 0..500 x 0..200)
+        Rect { x: 210, y: 10, w: 80, h: 180 },   // 2: fully contained in bbox -> INCLUDED
+        Rect { x: 150, y: 100, w: 800, h: 800 }, // 3: grazes bbox but extends outside -> EXCLUDED
+    ]
+    let span_sel = resolve_span(span_canvas, SpanRange.start(0u64).extend(1u64))
+    assert span_sel == SnapSelection.Multi {
+        indices: [0u64, 1u64, 2u64]
+        rect: Rect { x: 0, y: 0, w: 500, h: 200 }
+    }
+}

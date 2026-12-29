@@ -34,6 +34,21 @@ pub struct AppliedBinding {
     pub sensitivity_radius: i32
 }
 
+/// Parsed PowerToys FancyZones `settings.json` behavior and zone-highlight preferences.
+/// Default values match Microsoft PowerToys FancyZones `Settings.h`.
+@derive(Eq, Show)
+pub struct FancyZonesSettingsImport {
+    pub shift_drag: bool = true
+    pub mouse_switch: bool = false
+    pub middle_click_span: bool = false
+    pub override_snap_hotkeys: bool = false
+    pub window_switching: bool = true
+    pub restore_size: bool = false
+    pub show_zone_numbers: bool = true
+    pub highlight_color_hex: str = "#008CFF"
+    pub highlight_opacity: u32 = 50u32
+}
+
 priv fn map_json_err(err: std.json.Bad) -> ImportError {
     ImportError.InvalidJson { message: err.format(), offset: err.offset() }
 }
@@ -279,6 +294,12 @@ priv fn parse_canvas_info(info: std.json.Cursor, path: str) -> (LayoutKind, i32)
         zones.push(Rect { x, y, w, h })
         idx = idx + 1u64
     }
+    if zones.is_empty() {
+        fail ImportError.InvalidValue {
+            path: "$path.zones"
+            message: "canvas layout must contain at least one zone"
+        }
+    }
 
     let sensitivity = opt_i32_field(info, path, "sensitivity-radius", DEFAULT_SENSITIVITY_RADIUS)?
     if sensitivity < 0 || sensitivity > MAX_SENSITIVITY_RADIUS {
@@ -433,7 +454,13 @@ pub fn import_custom_layouts_json(json: str) -> Vec<ZoneLayout> fails { ImportEr
             fail ImportError.InvalidType { path: item_path, expected: "object" }
         }
 
-        let uuid = require_str(require_field(item, item_path, "uuid")?, "$item_path.uuid")?
+        let uuid = require_str(require_field(item, item_path, "uuid")?, "$item_path.uuid")?.trim()
+        if uuid.is_empty() {
+            fail ImportError.InvalidValue {
+                path: "$item_path.uuid"
+                message: "layout uuid must not be empty"
+            }
+        }
         let name = require_str(require_field(item, item_path, "name")?, "$item_path.name")?
         let kind_str = require_str(require_field(item, item_path, "type")?, "$item_path.type")?
         let info = require_field(item, item_path, "info")?
@@ -449,12 +476,19 @@ pub fn import_custom_layouts_json(json: str) -> Vec<ZoneLayout> fails { ImportEr
             }
         }
 
-        layouts.push(ZoneLayout {
+        let built = ZoneLayout {
             id: uuid
             name
             kind
             sensitivity_radius
-        })
+        }
+        if (try validate_layout(built)) is .Err(_) {
+            fail ImportError.InvalidValue {
+                path: item_path
+                message: "layout failed structural validation"
+            }
+        }
+        layouts.push(move built)
         idx = idx + 1u64
     }
     layouts
@@ -541,4 +575,718 @@ pub fn import_applied_layouts_json(json: str) -> Vec<AppliedBinding> fails { Imp
         idx = idx + 1u64
     }
     out
+}
+
+/// Unwraps PowerToys FancyZones `{"value": <val>}` property wrappers (or accepts a direct value),
+/// returning `.None` when the key or its `"value"` is absent or `null`.
+priv fn unwrap_fz_property_value(
+    props: std.json.Cursor,
+    key: str,
+) -> Option<std.json.Cursor> fails { ImportError } {
+    let found = get_opt_field(props, key)?
+    let .Some(entry) = found else { return .None }
+    let ek = try { entry.kind()? } catch { e => fail map_json_err(e) }
+    if ek is .Null {
+        return .None
+    }
+    if ek is .Object {
+        let val = get_opt_field(entry, "value")?
+        let .Some(vc) = val else { return .None }
+        let vk = try { vc.kind()? } catch { e => fail map_json_err(e) }
+        if vk is .Null {
+            return .None
+        }
+        return .Some(vc)
+    }
+    .Some(entry)
+}
+
+priv fn fz_setting_bool(
+    props: std.json.Cursor,
+    key: str,
+    fallback: bool,
+) -> bool fails { ImportError } {
+    let .Some(vc) = unwrap_fz_property_value(props, key)? else { return fallback }
+    let k = try { vc.kind()? } catch { e => fail map_json_err(e) }
+    if !(k is .Bool) {
+        fail ImportError.InvalidType {
+            path: "$.properties.$key.value"
+            expected: "boolean"
+        }
+    }
+    try { vc.as_bool()? } catch { e => fail map_json_err(e) }
+}
+
+priv fn fz_setting_str(
+    props: std.json.Cursor,
+    key: str,
+    fallback: str,
+) -> str fails { ImportError } {
+    let .Some(vc) = unwrap_fz_property_value(props, key)? else { return fallback.clone() }
+    let k = try { vc.kind()? } catch { e => fail map_json_err(e) }
+    if !(k is .Str) {
+        fail ImportError.InvalidType {
+            path: "$.properties.$key.value"
+            expected: "string"
+        }
+    }
+    try { vc.as_str()? } catch { e => fail map_json_err(e) }
+}
+
+priv fn fz_setting_opacity(
+    props: std.json.Cursor,
+    key: str,
+    fallback: u32,
+) -> u32 fails { ImportError } {
+    let .Some(vc) = unwrap_fz_property_value(props, key)? else { return fallback }
+    let k = try { vc.kind()? } catch { e => fail map_json_err(e) }
+    if !(k is .Number) {
+        fail ImportError.InvalidType {
+            path: "$.properties.$key.value"
+            expected: "integer"
+        }
+    }
+    let v = try {
+        vc.as_i64()?
+    } catch {
+        std.json.Bad { .. } => fail ImportError.InvalidValue {
+            path: "$.properties.$key.value"
+            message: "expected integer opacity value"
+        }
+    }
+    std.num.clamp(v, 0i64, 100i64).to_u32()
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
+}
+
+priv fn sanitize_fz_hex_color(raw: str, fallback: str) -> str {
+    let t = raw.trim()
+    let n = t.len()
+    let start: u64 = if n > 0u64 && t.byte(0u64) == '#' { 1u64 } else { 0u64 }
+    let hex_len = n - start
+    if hex_len != 6u64 && hex_len != 8u64 {
+        return fallback.clone()
+    }
+    for i in start..n {
+        if !is_ascii_hex_byte(t.byte(i)) {
+            return fallback.clone()
+        }
+    }
+    if start == 1u64 { t } else { "#${t}" }
+}
+
+/// Parses PowerToys FancyZones `settings.json` text (`{"properties": {"fancyzones_*": {"value": ...}}}`).
+///
+/// Missing properties or omitted `"properties"` fall back gracefully to PowerToys defaults.
+/// Strictly read-only (`str -> FancyZonesSettingsImport`).
+pub fn parse_fancyzones_settings_json(json: str) -> FancyZonesSettingsImport fails { ImportError } {
+    let root = validate_root_object(json)?
+    let out = FancyZonesSettingsImport {}
+
+    let props_opt = get_opt_field(root, "properties")?
+    let .Some(props) = props_opt else { return out }
+    let pk = try { props.kind()? } catch { e => fail map_json_err(e) }
+    if pk is .Null {
+        return out
+    }
+    if !(pk is .Object) {
+        fail ImportError.InvalidType { path: "$.properties", expected: "object" }
+    }
+
+    out.shift_drag = fz_setting_bool(props, "fancyzones_shiftDrag", out.shift_drag)?
+    out.mouse_switch = fz_setting_bool(props, "fancyzones_mouseSwitch", out.mouse_switch)?
+    out.middle_click_span = fz_setting_bool(
+        props,
+        "fancyzones_mouseMiddleClickSpanningMultipleZones",
+        out.middle_click_span,
+    )?
+    out.override_snap_hotkeys = fz_setting_bool(
+        props,
+        "fancyzones_overrideSnapHotkeys",
+        out.override_snap_hotkeys,
+    )?
+    out.window_switching = fz_setting_bool(
+        props,
+        "fancyzones_windowSwitching",
+        out.window_switching,
+    )?
+    out.restore_size = fz_setting_bool(props, "fancyzones_restoreSize", out.restore_size)?
+    out.show_zone_numbers = fz_setting_bool(
+        props,
+        "fancyzones_showZoneNumber",
+        out.show_zone_numbers,
+    )?
+    let raw_color = fz_setting_str(
+        props,
+        "fancyzones_zoneHighlightColor",
+        out.highlight_color_hex,
+    )?
+    out.highlight_color_hex = sanitize_fz_hex_color(raw_color, "#008CFF")
+    out.highlight_opacity = fz_setting_opacity(
+        props,
+        "fancyzones_highlight_opacity",
+        out.highlight_opacity,
+    )?
+    out
+}
+
+priv fn strip_uuid_braces(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == '{' && t.byte(t.len() - 1u64) == '}' {
+        let inner: view str = t[1u64..(t.len() - 1u64)]
+        inner.to_owned()
+    } else {
+        t
+    }
+}
+
+priv fn is_zero_uuid(norm: str) -> bool {
+    norm.is_empty() || norm == "00000000-0000-0000-0000-000000000000"
+}
+
+priv fn match_custom_uuid(uuid: str, layouts: [ZoneLayout]) -> Option<str> {
+    let norm = strip_uuid_braces(uuid)
+    if is_zero_uuid(norm) {
+        return .None
+    }
+    for l in layouts {
+        if std.text.eq_ignore_ascii_case(strip_uuid_braces(l.id), norm) {
+            return .Some(l.id.clone())
+        }
+    }
+    .None
+}
+
+/// Spacing suffix encoded into materialized Grid/Columns/Rows/PriorityGrid template IDs so two
+/// displays with different template spacing or sensitivity settings never collide onto one ID.
+priv fn template_grid_id(kind_slug: str, count: u32, show_spacing: bool, spacing: i32, sensitivity_radius: i32) -> str {
+    let sp = if show_spacing { "s${spacing}" } else { "soff" }
+    "fz-template-${kind_slug}-${count}-${sp}-r${sensitivity_radius}"
+}
+
+/// Canonical ID used by `materialize_applied_template` for a recognized built-in template type.
+priv fn canonical_template_id(binding: AppliedBinding) -> Option<str> {
+    let lt = binding.layout_type.trim()
+    let count = std.num.clamp(binding.zone_count, 1u32, MAX_GRID_TRACKS)
+    let spacing = std.num.clamp(binding.spacing, 0, MAX_ZONE_SPACING)
+    let sens = std.num.clamp(binding.sensitivity_radius, 0, MAX_SENSITIVITY_RADIUS)
+    if std.text.eq_ignore_ascii_case(lt, "columns") {
+        .Some(template_grid_id("columns", count, binding.show_spacing, spacing, sens))
+    } else if std.text.eq_ignore_ascii_case(lt, "rows") {
+        .Some(template_grid_id("rows", count, binding.show_spacing, spacing, sens))
+    } else if std.text.eq_ignore_ascii_case(lt, "grid") {
+        .Some(template_grid_id("grid", count, binding.show_spacing, spacing, sens))
+    } else if std.text.eq_ignore_ascii_case(lt, "priority-grid") {
+        .Some(template_grid_id("priority-grid", count, binding.show_spacing, spacing, sens))
+    } else {
+        .None
+    }
+}
+
+/// Matches an `AppliedBinding` built-in template type against `layouts` ONLY when both the
+/// template type AND its `zone_count` match the existing layout (so arbitrary column/row/grid
+/// counts are never silently squashed into a 3-column or 2x2 preset).
+priv fn match_builtin_template_binding(binding: AppliedBinding, layouts: [ZoneLayout]) -> Option<str> {
+    let lt = binding.layout_type.trim()
+    if std.text.eq_ignore_ascii_case(lt, "blank") {
+        return .None
+    }
+    if canonical_template_id(binding) is .Some(tid) {
+        for l in layouts {
+            if std.text.eq_ignore_ascii_case(l.id, tid) {
+                return .Some(l.id.clone())
+            }
+        }
+    }
+    let zc = binding.zone_count
+    if std.text.eq_ignore_ascii_case(lt, "priority-grid") && (zc == 0u32 || zc == 3u32) {
+        for l in layouts {
+            if l.id == "builtin-priority-grid" { return .Some(l.id.clone()) }
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lt, "columns") && (zc == 0u32 || zc == 3u32) {
+        for l in layouts {
+            if l.id == "builtin-columns-3" { return .Some(l.id.clone()) }
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lt, "grid") && (zc == 0u32 || zc == 4u32) {
+        for l in layouts {
+            if l.id == "builtin-4-grid" { return .Some(l.id.clone()) }
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lt, "focus") && (zc == 0u32 || zc == 1u32) {
+        for l in layouts {
+            if l.id == "builtin-focus" { return .Some(l.id.clone()) }
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lt, "rows") {
+        for l in layouts {
+            if l.kind is LayoutKind.Grid { rows, cols, .. }
+                && cols == 1u32
+                && (zc == 0u32 || rows == zc)
+            {
+                return .Some(l.id.clone())
+            }
+        }
+    }
+    for l in layouts {
+        if std.text.eq_ignore_ascii_case(l.id, lt)
+            && (zc == 0u32 || zone_count(l) == zc.to_u64())
+        {
+            return .Some(l.id.clone())
+        }
+    }
+    .None
+}
+
+priv fn strip_dev_prefix(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 4u64
+        && (t.byte(0u64) == 'd' || t.byte(0u64) == 'D')
+        && (t.byte(1u64) == 'e' || t.byte(1u64) == 'E')
+        && (t.byte(2u64) == 'v' || t.byte(2u64) == 'V')
+        && t.byte(3u64) == ':'
+    {
+        let inner: view str = t[4u64..t.len()]
+        inner.to_owned().trim()
+    } else {
+        t
+    }
+}
+
+/// Exact case-insensitive monitor identity match (zero substring matching so `MON10` can never
+/// match `MON1`). Accepts optional `"dev:"` prefix from `monitor_stable_key_for_device`.
+/// Unique per-display identifiers (`monitor_instance` / `serial_number`) rank above shared model
+/// codes (`monitor`) so identical-model displays can be distinguished cleanly.
+priv fn device_monitor_match_rank(dev: DeviceId, monitor_hint: str) -> u32 {
+    let h = strip_dev_prefix(monitor_hint)
+    if h.is_empty() {
+        return 0u32
+    }
+    if (!dev.monitor_instance.is_empty() && std.text.eq_ignore_ascii_case(dev.monitor_instance.trim(), h))
+        || (!dev.serial_number.is_empty() && std.text.eq_ignore_ascii_case(dev.serial_number.trim(), h))
+    {
+        return 3u32
+    }
+    if !dev.monitor.is_empty() && std.text.eq_ignore_ascii_case(dev.monitor.trim(), h) {
+        return 2u32
+    }
+    0u32
+}
+
+priv fn same_binding_layout(a: AppliedBinding, b: AppliedBinding) -> bool {
+    std.text.eq_ignore_ascii_case(a.layout_type.trim(), b.layout_type.trim())
+        && std.text.eq_ignore_ascii_case(strip_uuid_braces(a.layout_uuid), strip_uuid_braces(b.layout_uuid))
+        && a.zone_count == b.zone_count
+        && a.show_spacing == b.show_spacing
+        && a.spacing == b.spacing
+        && a.sensitivity_radius == b.sensitivity_radius
+}
+
+priv fn isqrt_u32(n: u32) -> u32 {
+    let r: u32 = 1u32
+    while (r + 1u32) * (r + 1u32) <= n {
+        r += 1u32
+    }
+    r
+}
+
+/// Exact PowerToys `LayoutConfigurator::Grid` track percentages:
+/// `10000 * (i + 1) / count - 10000 * i / count` (exact sum = 10,000).
+priv fn powertoys_grid_track_percents(count: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(count.to_u64())
+    let c64 = count.to_u64()
+    for i in 0u64..c64 {
+        let p = (BASIS_POINTS_TOTAL.to_u64() * (i + 1u64)) / c64
+            - (BASIS_POINTS_TOTAL.to_u64() * i) / c64
+        out.push(p.to_u32())
+    }
+    out
+}
+
+/// Exact PowerToys `LayoutConfigurator::Grid` builder (bottom-right zone absorbs remainder cells:
+/// e.g. `count = 5` -> 2x3 with `[[0, 1, 2], [3, 4, 4]]`).
+priv fn build_powertoys_grid_layout(
+    id: str,
+    name: str,
+    count: u32,
+    show_spacing: bool,
+    spacing: i32,
+    sensitivity_radius: i32,
+) -> ZoneLayout {
+    let rows = isqrt_u32(count)
+    let cols = (count + rows - 1u32) / rows
+    let cell_child_map: Vec<Vec<u32>> = Vec.with_capacity(rows.to_u64())
+    let idx: u32 = 0u32
+    for _r in 0u32..rows {
+        let row_cells: Vec<u32> = Vec.with_capacity(cols.to_u64())
+        for _c in 0u32..cols {
+            row_cells.push(idx)
+            if idx + 1u32 < count {
+                idx += 1u32
+            }
+        }
+        cell_child_map.push(move row_cells)
+    }
+    ZoneLayout {
+        id: id.clone()
+        name: name.clone()
+        kind: LayoutKind.Grid {
+            rows
+            cols
+            row_pct: powertoys_grid_track_percents(rows)
+            col_pct: powertoys_grid_track_percents(cols)
+            cell_child_map
+            show_spacing
+            spacing
+        }
+        sensitivity_radius
+    }
+}
+
+/// Exact PowerToys `predefinedPriorityGridLayouts[0..11]` from `LayoutConfigurator.cpp`;
+/// falls back to `build_powertoys_grid_layout` for `count > 11`.
+priv fn build_powertoys_priority_grid_layout(
+    count: u32,
+    show_spacing: bool,
+    spacing: i32,
+    sensitivity_radius: i32,
+) -> ZoneLayout {
+    let id = template_grid_id("priority-grid", count, show_spacing, spacing, sensitivity_radius)
+    let name = "Priority Grid (${count})"
+    if count > 11u32 {
+        return build_powertoys_grid_layout(id, name, count, show_spacing, spacing, sensitivity_radius)
+    }
+    let (rows, cols, row_pct, col_pct, map): (u32, u32, Vec<u32>, Vec<u32>, Vec<Vec<u32>>) = match count {
+        1u32 => (1u32, 1u32, [10_000u32], [10_000u32], [[0u32]])
+        2u32 => (1u32, 2u32, [10_000u32], [6667u32, 3333u32], [[0u32, 1u32]])
+        3u32 => (1u32, 3u32, [10_000u32], [2500u32, 5000u32, 2500u32], [[0u32, 1u32, 2u32]])
+        4u32 => (
+            2u32,
+            3u32,
+            [5000u32, 5000u32],
+            [2500u32, 5000u32, 2500u32],
+            [[0u32, 1u32, 2u32], [0u32, 1u32, 3u32]],
+        )
+        5u32 => (
+            2u32,
+            3u32,
+            [5000u32, 5000u32],
+            [2500u32, 5000u32, 2500u32],
+            [[0u32, 1u32, 2u32], [3u32, 1u32, 4u32]],
+        )
+        6u32 => (
+            3u32,
+            3u32,
+            [3333u32, 3334u32, 3333u32],
+            [2500u32, 5000u32, 2500u32],
+            [[0u32, 1u32, 2u32], [0u32, 1u32, 3u32], [4u32, 1u32, 5u32]],
+        )
+        7u32 => (
+            3u32,
+            3u32,
+            [3333u32, 3334u32, 3333u32],
+            [2500u32, 5000u32, 2500u32],
+            [[0u32, 1u32, 2u32], [3u32, 1u32, 4u32], [5u32, 1u32, 6u32]],
+        )
+        8u32 => (
+            3u32,
+            4u32,
+            [3333u32, 3334u32, 3333u32],
+            [2500u32, 2500u32, 2500u32, 2500u32],
+            [[0u32, 1u32, 2u32, 3u32], [4u32, 1u32, 2u32, 5u32], [6u32, 1u32, 2u32, 7u32]],
+        )
+        9u32 => (
+            3u32,
+            4u32,
+            [3333u32, 3334u32, 3333u32],
+            [2500u32, 2500u32, 2500u32, 2500u32],
+            [[0u32, 1u32, 2u32, 3u32], [4u32, 1u32, 2u32, 5u32], [6u32, 1u32, 7u32, 8u32]],
+        )
+        10u32 => (
+            3u32,
+            4u32,
+            [3333u32, 3334u32, 3333u32],
+            [2500u32, 2500u32, 2500u32, 2500u32],
+            [[0u32, 1u32, 2u32, 3u32], [4u32, 1u32, 5u32, 6u32], [7u32, 1u32, 8u32, 9u32]],
+        )
+        _ => (
+            3u32,
+            4u32,
+            [3333u32, 3334u32, 3333u32],
+            [2500u32, 2500u32, 2500u32, 2500u32],
+            [[0u32, 1u32, 2u32, 3u32], [4u32, 1u32, 5u32, 6u32], [7u32, 8u32, 9u32, 10u32]],
+        )
+    }
+    ZoneLayout {
+        id: id.clone()
+        name: name.clone()
+        kind: LayoutKind.Grid {
+            rows
+            cols
+            row_pct
+            col_pct
+            cell_child_map: map
+            show_spacing
+            spacing
+        }
+        sensitivity_radius
+    }
+}
+
+/// Materializes an exact PowerToys built-in template layout (`"columns"`, `"rows"`, `"grid"`,
+/// `"priority-grid"`, or `"focus"`) from an `AppliedBinding` for the given `work_area`, matching
+/// Microsoft's `LayoutConfigurator.cpp` (`zone_count` clamped `1..=64`, `show_spacing`, `spacing`,
+/// `sensitivity_radius`).
+///
+/// For `"focus"`, uses `work_area.w` and `work_area.h` directly as the Canvas reference frame with
+/// `40% x 40%` zone sizes and exact unscaled `(100, 100)` + `(+50, +50)` pixel offsets per zone.
+/// Returns `.None` for `"blank"`, `"custom"`, unrecognized types, or an empty `work_area` on Focus.
+pub fn materialize_applied_template(
+    binding: AppliedBinding,
+    work_area: Rect,
+) -> Option<ZoneLayout> {
+    let lt = binding.layout_type.trim()
+    if std.text.eq_ignore_ascii_case(lt, "blank")
+        || std.text.eq_ignore_ascii_case(lt, "custom")
+    {
+        return .None
+    }
+
+    let count = std.num.clamp(binding.zone_count, 1u32, MAX_GRID_TRACKS)
+    let spacing = std.num.clamp(binding.spacing, 0, MAX_ZONE_SPACING)
+    let show_spacing = binding.show_spacing
+    let sensitivity_radius = std.num.clamp(binding.sensitivity_radius, 0, MAX_SENSITIVITY_RADIUS)
+
+    if std.text.eq_ignore_ascii_case(lt, "columns") {
+        let row_cells: Vec<u32> = Vec.with_capacity(count.to_u64())
+        for c in 0u32..count {
+            row_cells.push(c)
+        }
+        return .Some(ZoneLayout {
+            id: template_grid_id("columns", count, show_spacing, spacing, sensitivity_radius)
+            name: "Columns (${count})"
+            kind: LayoutKind.Grid {
+                rows: 1u32
+                cols: count
+                row_pct: [BASIS_POINTS_TOTAL]
+                col_pct: powertoys_grid_track_percents(count)
+                cell_child_map: [move row_cells]
+                show_spacing
+                spacing
+            }
+            sensitivity_radius
+        })
+    }
+
+    if std.text.eq_ignore_ascii_case(lt, "rows") {
+        let cell_child_map: Vec<Vec<u32>> = Vec.with_capacity(count.to_u64())
+        for r in 0u32..count {
+            cell_child_map.push([r])
+        }
+        return .Some(ZoneLayout {
+            id: template_grid_id("rows", count, show_spacing, spacing, sensitivity_radius)
+            name: "Rows (${count})"
+            kind: LayoutKind.Grid {
+                rows: count
+                cols: 1u32
+                row_pct: powertoys_grid_track_percents(count)
+                col_pct: [BASIS_POINTS_TOTAL]
+                cell_child_map
+                show_spacing
+                spacing
+            }
+            sensitivity_radius
+        })
+    }
+
+    if std.text.eq_ignore_ascii_case(lt, "grid") {
+        return .Some(build_powertoys_grid_layout(
+            template_grid_id("grid", count, show_spacing, spacing, sensitivity_radius),
+            "Grid (${count})",
+            count,
+            show_spacing,
+            spacing,
+            sensitivity_radius,
+        ))
+    }
+
+    if std.text.eq_ignore_ascii_case(lt, "priority-grid") {
+        return .Some(build_powertoys_priority_grid_layout(
+            count,
+            show_spacing,
+            spacing,
+            sensitivity_radius,
+        ))
+    }
+
+    if std.text.eq_ignore_ascii_case(lt, "focus") {
+        // Exact PowerToys `LayoutConfigurator::Focus`: 40% x 40% of actual work-area dimensions,
+        // fixed (100, 100) starting pixel offset, stepping (+50, +50) per zone without clamping.
+        if work_area.is_empty() {
+            return .None
+        }
+        let ref_w = work_area.w
+        let ref_h = work_area.h
+        let w = std.num.max<i32>((ref_w.to_i64() * 4i64 / 10i64).to_i32(), 1)
+        let h = std.num.max<i32>((ref_h.to_i64() * 4i64 / 10i64).to_i32(), 1)
+        let step: i64 = if count <= 1u32 { 0i64 } else { 50i64 }
+        let zones: Vec<Rect> = Vec.with_capacity(count.to_u64())
+        for i in 0u32..count {
+            let ii = i.to_i64()
+            let x = 100i64 + ii * step
+            let y = 100i64 + ii * step
+            zones.push(Rect { x: sat_i32(x), y: sat_i32(y), w, h })
+        }
+        return .Some(ZoneLayout {
+            id: "fz-template-focus-${count}-${ref_w}x${ref_h}-r${sensitivity_radius}"
+            name: "Focus (${count})"
+            kind: LayoutKind.Canvas {
+                ref_width: ref_w
+                ref_height: ref_h
+                zones
+            }
+            sensitivity_radius
+        })
+    }
+
+    .None
+}
+
+/// Evaluates whether `dev_vd` is compatible with `vd_hint`:
+/// - When `vd_hint` is empty/zero: compatible with rank `0` (no arbitrary bias).
+/// - When `vd_hint` is explicit: exact match -> `.Some(2)`, wildcard/empty `dev_vd` -> `.Some(1)`,
+///   explicit mismatching desktop -> `.None` (strictly rejected!).
+priv fn virtual_desktop_match_opt(dev_vd: str, vd_hint: str) -> Option<u32> {
+    let norm_hint = strip_uuid_braces(vd_hint)
+    if is_zero_uuid(norm_hint) {
+        return .Some(0u32)
+    }
+    let norm_dev = strip_uuid_braces(dev_vd)
+    if std.text.eq_ignore_ascii_case(norm_dev, norm_hint) {
+        .Some(2u32)
+    } else if is_zero_uuid(norm_dev) {
+        .Some(1u32)
+    } else {
+        .None
+    }
+}
+
+/// Resolves the best matching `AppliedBinding` for a display and optional virtual desktop.
+///
+/// - When `monitor_hint` is non-empty, ONLY matches bindings with an exact case-insensitive match
+///   on `device.monitor`, `device.serial_number`, or `device.monitor_instance`, rejects explicit
+///   virtual-desktop mismatches when `virtual_desktop_hint` is non-empty, and preserves `"blank"`
+///   bindings without falling back to other displays.
+/// - When `monitor_hint` is empty, performs global fallback preferring non-blank bindings and
+///   compatible `virtual_desktop_hint`.
+pub fn resolve_applied_binding_for_monitor(
+    bindings: [AppliedBinding],
+    monitor_hint: str,
+    virtual_desktop_hint: str,
+) -> Option<AppliedBinding> {
+    let mon_hint_trimmed = monitor_hint.trim()
+    let has_mon_hint = !mon_hint_trimmed.is_empty()
+    let best_idx: Option<u64> = .None
+    let best_score: u32 = 0u32
+    let ambiguous_tie = false
+
+    for i in 0u64..bindings.len() {
+        let b = bindings[i]
+        let .Some(vd_rank) = virtual_desktop_match_opt(b.device.virtual_desktop, virtual_desktop_hint) else {
+            continue
+        }
+        if has_mon_hint {
+            let mon_rank = device_monitor_match_rank(b.device, mon_hint_trimmed)
+            if mon_rank == 0u32 {
+                continue
+            }
+            let score = mon_rank * 10u32 + vd_rank + 1u32
+            if score > best_score {
+                best_score = score
+                best_idx = .Some(i)
+                ambiguous_tie = false
+            } else if score == best_score {
+                if best_idx is .Some(prev_idx) && !same_binding_layout(bindings[prev_idx], b) {
+                    ambiguous_tie = true
+                }
+            }
+        } else {
+            let non_blank = if std.text.eq_ignore_ascii_case(b.layout_type, "blank") { 0u32 } else { 10u32 }
+            let score = non_blank + vd_rank + 1u32
+            if score > best_score {
+                best_score = score
+                best_idx = .Some(i)
+            }
+        }
+    }
+
+    if ambiguous_tie {
+        return .None
+    }
+    match best_idx {
+        .Some(idx) => .Some(bindings[idx].clone())
+        .None => .None
+    }
+}
+
+/// Resolves the best matching BloodToys layout ID from PowerToys `applied-layouts.json` bindings.
+///
+/// - When `monitor_hint` is non-empty: ONLY matches bindings belonging to that display (exact
+///   identity match, rejecting explicit `virtual_desktop_hint` mismatches). Preserves `"blank"`
+///   as `.None` and only matches built-in presets when `zone_count` agrees.
+/// - When `monitor_hint` is empty: uses global fallback across non-blank bindings compatible with
+///   `virtual_desktop_hint`, preferring custom UUIDs present in `layouts`.
+pub fn resolve_applied_layout_id(
+    bindings: [AppliedBinding],
+    layouts: [ZoneLayout],
+    monitor_hint: str,
+    virtual_desktop_hint: str,
+) -> Option<str> {
+    let mon_hint_trimmed = monitor_hint.trim()
+    if !mon_hint_trimmed.is_empty() {
+        let .Some(matched) = resolve_applied_binding_for_monitor(
+            bindings,
+            mon_hint_trimmed,
+            virtual_desktop_hint,
+        ) else {
+            return .None
+        }
+        if std.text.eq_ignore_ascii_case(matched.layout_type, "blank") {
+            return .None
+        }
+        if match_custom_uuid(matched.layout_uuid, layouts) is .Some(cid) {
+            return .Some(move cid)
+        }
+        return match_builtin_template_binding(matched, layouts)
+    }
+
+    let best_id: str = ""
+    let best_score: u32 = 0u32
+
+    for b in bindings {
+        if std.text.eq_ignore_ascii_case(b.layout_type, "blank") {
+            continue
+        }
+        let .Some(vd_rank) = virtual_desktop_match_opt(b.device.virtual_desktop, virtual_desktop_hint) else {
+            continue
+        }
+        if match_custom_uuid(b.layout_uuid, layouts) is .Some(cid) {
+            let score = vd_rank * 10u32 + 2u32
+            if score > best_score {
+                best_score = score
+                best_id = move cid
+            }
+        } else if match_builtin_template_binding(b, layouts) is .Some(bid) {
+            let score = vd_rank * 10u32 + 1u32
+            if score > best_score {
+                best_score = score
+                best_id = move bid
+            }
+        }
+    }
+
+    if best_score > 0u32 { .Some(move best_id) } else { .None }
 }

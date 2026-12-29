@@ -429,3 +429,342 @@ test "resolve_zones_into and zone_count achieve 0 heap allocs on standard grids 
         Rect { x: 0, y: 0, w: 600, h: 500 },
     ]
 }
+
+test "grid_dividers computes exact pixel coordinates, spans, and cumulative ratios" {
+    let wa_fhd = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let d4 = grid_dividers(preset_four_grid(), wa_fhd)
+    assert d4 == [
+        GridDivider {
+            axis: GridAxis.Vertical
+            index: 0u64
+            pos_px: 960
+            span_start_px: 16
+            span_end_px: 1064
+            ratio_bp: 5000u32
+        },
+        GridDivider {
+            axis: GridAxis.Horizontal
+            index: 0u64
+            pos_px: 540
+            span_start_px: 16
+            span_end_px: 1904
+            ratio_bp: 5000u32
+        },
+    ]
+
+    // Priority Grid: 1x3 [2500, 5000, 2500] on 3840x2160 with 16px spacing -> 2 vertical dividers only.
+    let wa_4k = Rect { x: 0, y: 0, w: 3840, h: 2160 }
+    let dpg = grid_dividers(preset_priority_grid(), wa_4k)
+    assert dpg == [
+        GridDivider {
+            axis: GridAxis.Vertical
+            index: 0u64
+            pos_px: 968
+            span_start_px: 16
+            span_end_px: 2144
+            ratio_bp: 2500u32
+        },
+        GridDivider {
+            axis: GridAxis.Vertical
+            index: 1u64
+            pos_px: 2872
+            span_start_px: 16
+            span_end_px: 2144
+            ratio_bp: 7500u32
+        },
+    ]
+
+    // Merged bottom row: vertical divider between col 0 and col 1 spans only row 0!
+    let merged_bottom = ZoneLayout {
+        id: "merged-bottom"
+        name: "Top 2 + Bottom 1"
+        kind: LayoutKind.Grid {
+            rows: 2u32
+            cols: 2u32
+            row_pct: [4000u32, 6000u32]
+            col_pct: [3000u32, 7000u32]
+            cell_child_map: [
+                [0u32, 1u32],
+                [2u32, 2u32],
+            ]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    let dm = grid_dividers(merged_bottom, Rect { x: -1000, y: 0, w: 1000, h: 1000 })
+    assert dm == [
+        GridDivider {
+            axis: GridAxis.Vertical
+            index: 0u64
+            pos_px: -700
+            span_start_px: 0
+            span_end_px: 400
+            ratio_bp: 3000u32
+        },
+        GridDivider {
+            axis: GridAxis.Horizontal
+            index: 0u64
+            pos_px: 400
+            span_start_px: -1000
+            span_end_px: 0
+            ratio_bp: 4000u32
+        },
+    ]
+
+    // Canvas layouts, empty work areas, and invalid checkerboards return empty divider lists.
+    assert grid_dividers(preset_big_left_two_small(), wa_fhd).is_empty()
+    assert grid_dividers(preset_four_grid(), Rect { x: 0, y: 0, w: 0, h: 1080 }).is_empty()
+    let bad = ZoneLayout {
+        id: "bad-div"
+        name: "Bad"
+        kind: LayoutKind.Grid {
+            rows: 2u32
+            cols: 2u32
+            row_pct: [5000u32, 5000u32]
+            col_pct: [5000u32, 5000u32]
+            cell_child_map: [[0u32, 1u32], [1u32, 0u32]]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    assert grid_dividers(bad, wa_fhd).is_empty()
+}
+
+test "grid_dividers emits contiguous ownership-boundary segments and skips merged interiors" {
+    let wa = Rect { x: 0, y: 0, w: 1000, h: 900 }
+
+    // 2x2 with top row merged -> vertical divider spans ONLY bottom row, never top row.
+    let top_merged = ZoneLayout {
+        id: "top-merged"
+        name: "Top Merged"
+        kind: LayoutKind.Grid {
+            rows: 2u32
+            cols: 2u32
+            row_pct: [3000u32, 7000u32]
+            col_pct: [4000u32, 6000u32]
+            cell_child_map: [
+                [0u32, 0u32],
+                [1u32, 2u32],
+            ]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    assert grid_dividers(top_merged, wa) == [
+        GridDivider {
+            axis: GridAxis.Vertical
+            index: 0u64
+            pos_px: 400
+            span_start_px: 270
+            span_end_px: 900
+            ratio_bp: 4000u32
+        },
+        GridDivider {
+            axis: GridAxis.Horizontal
+            index: 0u64
+            pos_px: 270
+            span_start_px: 0
+            span_end_px: 1000
+            ratio_bp: 3000u32
+        },
+    ]
+
+    // Fully merged 2x2 -> zero dividers emitted.
+    let all_merged = ZoneLayout {
+        id: "all-merged"
+        name: "All Merged"
+        kind: LayoutKind.Grid {
+            rows: 2u32
+            cols: 2u32
+            row_pct: [5000u32, 5000u32]
+            col_pct: [5000u32, 5000u32]
+            cell_child_map: [
+                [0u32, 0u32],
+                [0u32, 0u32],
+            ]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    assert grid_dividers(all_merged, wa).is_empty()
+
+    // 3x2 with middle row merged -> vertical divider splits into 2 disjoint segments (row 0 and row 2).
+    let mid_row_merged = ZoneLayout {
+        id: "mid-row-merged"
+        name: "Mid Row Merged"
+        kind: LayoutKind.Grid {
+            rows: 3u32
+            cols: 2u32
+            row_pct: [3333u32, 3334u32, 3333u32]
+            col_pct: [5000u32, 5000u32]
+            cell_child_map: [
+                [0u32, 1u32],
+                [2u32, 2u32],
+                [3u32, 4u32],
+            ]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    assert grid_dividers(mid_row_merged, wa) == [
+        GridDivider {
+            axis: GridAxis.Vertical
+            index: 0u64
+            pos_px: 500
+            span_start_px: 0
+            span_end_px: 300
+            ratio_bp: 5000u32
+        },
+        GridDivider {
+            axis: GridAxis.Vertical
+            index: 0u64
+            pos_px: 500
+            span_start_px: 600
+            span_end_px: 900
+            ratio_bp: 5000u32
+        },
+        GridDivider {
+            axis: GridAxis.Horizontal
+            index: 0u64
+            pos_px: 300
+            span_start_px: 0
+            span_end_px: 1000
+            ratio_bp: 3333u32
+        },
+        GridDivider {
+            axis: GridAxis.Horizontal
+            index: 1u64
+            pos_px: 600
+            span_start_px: 0
+            span_end_px: 1000
+            ratio_bp: 6667u32
+        },
+    ]
+
+    // 2x3 with middle col merged -> horizontal divider splits into 2 disjoint segments (col 0 and col 2).
+    let mid_col_merged = ZoneLayout {
+        id: "mid-col-merged"
+        name: "Mid Col Merged"
+        kind: LayoutKind.Grid {
+            rows: 2u32
+            cols: 3u32
+            row_pct: [5000u32, 5000u32]
+            col_pct: [2500u32, 5000u32, 2500u32]
+            cell_child_map: [
+                [0u32, 1u32, 2u32],
+                [3u32, 1u32, 4u32],
+            ]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    assert grid_dividers(mid_col_merged, wa) == [
+        GridDivider {
+            axis: GridAxis.Vertical
+            index: 0u64
+            pos_px: 250
+            span_start_px: 0
+            span_end_px: 900
+            ratio_bp: 2500u32
+        },
+        GridDivider {
+            axis: GridAxis.Vertical
+            index: 1u64
+            pos_px: 750
+            span_start_px: 0
+            span_end_px: 900
+            ratio_bp: 7500u32
+        },
+        GridDivider {
+            axis: GridAxis.Horizontal
+            index: 0u64
+            pos_px: 450
+            span_start_px: 0
+            span_end_px: 250
+            ratio_bp: 5000u32
+        },
+        GridDivider {
+            axis: GridAxis.Horizontal
+            index: 0u64
+            pos_px: 450
+            span_start_px: 750
+            span_end_px: 1000
+            ratio_bp: 5000u32
+        },
+    ]
+}
+
+test "verify: grid_dividers never slices through any merged zone interior" {
+    verify.property(seed: 1111, trials: 200) { mut t =>
+        let rows = t.uint_span(2u64, 4u64).to_u32()
+        let cols = t.uint_span(2u64, 4u64).to_u32()
+        let cell_map: Vec<Vec<u32>> = []
+        let next_id: u32 = 0u32
+        for _r in 0u64..rows.to_u64() {
+            let row_cells: Vec<u32> = []
+            for _c in 0u64..cols.to_u64() {
+                row_cells.push(next_id)
+                next_id += 1u32
+            }
+            cell_map.push(move row_cells)
+        }
+        if t.bool() {
+            let mr = t.pick(rows.to_u64())
+            let keep = cell_map[mr][0u64]
+            for c in 1u64..cols.to_u64() {
+                cell_map[mr][c] = keep
+            }
+        } else {
+            let mc = t.pick(cols.to_u64())
+            let keep = cell_map[0u64][mc]
+            for r in 1u64..rows.to_u64() {
+                cell_map[r][mc] = keep
+            }
+        }
+        let layout = ZoneLayout {
+            id: "prop-div"
+            name: "Prop Div"
+            kind: LayoutKind.Grid {
+                rows
+                cols
+                row_pct: equal_track_percentages(rows)
+                col_pct: equal_track_percentages(cols)
+                cell_child_map: cell_map
+                show_spacing: false
+                spacing: 0
+            }
+            sensitivity_radius: 20
+        }
+        let wa = Rect { x: 0, y: 0, w: 1200, h: 1200 }
+        let zones = resolve_zones(layout, wa)
+        let divs = grid_dividers(layout, wa)
+        let ok = true
+        for d in divs {
+            if d.span_end_px <= d.span_start_px {
+                ok = false
+            }
+            let mid = d.span_start_px + (d.span_end_px - d.span_start_px) / 2
+            for z in zones {
+                match d.axis {
+                    .Vertical => {
+                        if d.pos_px > z.x && d.pos_px < z.right() && mid > z.y && mid < z.bottom() {
+                            ok = false
+                        }
+                    }
+                    .Horizontal => {
+                        if d.pos_px > z.y && d.pos_px < z.bottom() && mid > z.x && mid < z.right() {
+                            ok = false
+                        }
+                    }
+                }
+            }
+        }
+        ok
+    }
+}

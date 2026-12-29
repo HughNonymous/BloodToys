@@ -194,3 +194,589 @@ test "verify: arbitrary editor edit sequences preserve layout validity, containm
         ok
     }
 }
+
+test "grid divider resizing conserves weights, clamps min track, and supports both axes" {
+    let g = preset_four_grid()
+    let wa = Rect { x: 0, y: 0, w: 1000, h: 1000 }
+
+    // Vertical divider delta +1200 bp -> [6200, 3800].
+    resize_grid_divider(mut g, GridAxis.Vertical, 0u64, 1200)?
+    // Horizontal divider delta -1500 bp -> [3500, 6500].
+    resize_grid_divider(mut g, GridAxis.Horizontal, 0u64, -1500)?
+    match g.kind {
+        LayoutKind.Grid { row_pct, col_pct, .. } => {
+            assert col_pct == [6200u32, 3800u32]
+            assert row_pct == [3500u32, 6500u32]
+            assert col_pct[0u64] + col_pct[1u64] == BASIS_POINTS_TOTAL
+            assert row_pct[0u64] + row_pct[1u64] == BASIS_POINTS_TOTAL
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+    let divs = grid_dividers(g, wa)
+    assert divs.len() == 2u64
+    assert divs[0u64].ratio_bp == 6200u32
+    assert divs[1u64].ratio_bp == 3500u32
+
+    // Extreme deltas clamp safely at MIN_GRID_TRACK_BP (500) without ever drifting from 10_000!
+    resize_grid_divider(mut g, GridAxis.Vertical, 0u64, 999_999)?
+    resize_grid_divider(mut g, GridAxis.Horizontal, 0u64, -999_999)?
+    match g.kind {
+        LayoutKind.Grid { row_pct, col_pct, .. } => {
+            assert col_pct == [9500u32, 500u32]
+            assert row_pct == [500u32, 9500u32]
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    // set_grid_divider_ratio on 3-column Priority Grid [2500, 5000, 2500]:
+    // dragging divider 1 to cumulative 6000 -> [2500, 3500, 4000].
+    let pg = preset_priority_grid()
+    set_grid_divider_ratio(mut pg, GridAxis.Vertical, 1u64, 6000u32)?
+    match pg.kind {
+        LayoutKind.Grid { col_pct, .. } => {
+            assert col_pct == [2500u32, 3500u32, 4000u32]
+            assert col_pct[0u64] + col_pct[1u64] + col_pct[2u64] == BASIS_POINTS_TOTAL
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+    // Dragging divider 1 past divider 0 (target_bp = 1000 < prefix 2500) clamps to [2500, 500, 7000].
+    set_grid_divider_ratio(mut pg, GridAxis.Vertical, 1u64, 1000u32)?
+    match pg.kind {
+        LayoutKind.Grid { col_pct, .. } => {
+            assert col_pct == [2500u32, 500u32, 7000u32]
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    // Small pair sum (25 equal columns = 400 bp each) clamps min safely to pair_sum / 2 without failing.
+    let dense = create_custom_grid_layout("dense-25", "Dense 25", 1u32, 25u32, 0, 20)?
+    resize_grid_divider(mut dense, GridAxis.Vertical, 0u64, 500)?
+    validate_layout(dense)?
+    match dense.kind {
+        LayoutKind.Grid { col_pct, .. } => {
+            let sum: u64 = 0u64
+            for p in col_pct { sum += p.to_u64() }
+            assert sum == BASIS_POINTS_TOTAL.to_u64()
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    // Error paths: Canvas rejected with WrongLayoutKind, OOB divider rejected with ZoneOutOfRange.
+    let canvas = preset_big_left_two_small()
+    assert (try resize_grid_divider(mut canvas, GridAxis.Vertical, 0u64, 100))
+        is .Err(EditorError.WrongLayoutKind { expected: "grid" })
+    assert (try set_grid_divider_ratio(mut canvas, GridAxis.Horizontal, 0u64, 5000u32))
+        is .Err(EditorError.WrongLayoutKind { expected: "grid" })
+    assert (try resize_grid_divider(mut pg, GridAxis.Horizontal, 0u64, 100))
+        is .Err(EditorError.ZoneOutOfRange { index: 0u64, count: 0u64 })
+    assert (try set_grid_divider_ratio(mut pg, GridAxis.Vertical, 2u64, 5000u32))
+        is .Err(EditorError.ZoneOutOfRange { index: 2u64, count: 2u64 })
+}
+
+test "split_zone_at_ratio splits canvas and grid zones at exact clamped ratios" {
+    // Canvas split at 3000 bp (30%/70%) and clamping out-of-range ratios (< 1000 and > 9000).
+    let canvas = create_custom_canvas_layout("c-split", "Canvas Split", 1000, 1000, 20)?
+    resize_canvas_zone(mut canvas, 0u64, Rect { x: 0, y: 0, w: 1000, h: 1000 })?
+    split_zone_at_ratio(mut canvas, 0u64, false, 3000u32)?
+    let cz = resolve_zones(canvas, Rect { x: 0, y: 0, w: 1000, h: 1000 })
+    assert cz == [
+        Rect { x: 0, y: 0, w: 300, h: 1000 },
+        Rect { x: 300, y: 0, w: 700, h: 1000 },
+    ]
+    // Ratio 0 clamps to 1000 bp (10% of 1000 = 100).
+    split_zone_at_ratio(mut canvas, 0u64, true, 0u32)?
+    let cz2 = resolve_zones(canvas, Rect { x: 0, y: 0, w: 1000, h: 1000 })
+    assert cz2[0u64] == Rect { x: 0, y: 0, w: 300, h: 100 }
+    assert cz2[1u64] == Rect { x: 0, y: 100, w: 300, h: 900 }
+
+    // Grid single-cell split at 9999 bp clamps to 9000 bp -> [9000, 1000].
+    let g1 = create_custom_grid_layout("g-split", "Grid Split", 1u32, 1u32, 0, 20)?
+    split_zone_at_ratio(mut g1, 0u64, false, 9999u32)?
+    match g1.kind {
+        LayoutKind.Grid { rows, cols, col_pct, .. } => {
+            assert rows == 1u32 && cols == 2u32
+            assert col_pct == [9000u32, 1000u32]
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    // Multi-row merged grid zone: split at 2500 bp splits row 0 cleanly while preserving all rectangles!
+    let merged = preset_four_grid()
+    merge_zones(mut merged, 0u64, 2u64)?
+    assert zone_count(merged) == 3u64
+    split_zone_at_ratio(mut merged, 0u64, true, 2500u32)?
+    validate_layout(merged)?
+    assert zone_count(merged) == 4u64
+    match merged.kind {
+        LayoutKind.Grid { rows, row_pct, .. } => {
+            assert rows == 3u32
+            assert row_pct == [2500u32, 2500u32, 5000u32]
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    // Multi-col merged grid zone: split at 7500 bp splits col 1 cleanly into [5000, 2500, 2500]!
+    let merged_h = preset_four_grid()
+    merge_zones(mut merged_h, 0u64, 1u64)?
+    split_zone_at_ratio(mut merged_h, 0u64, false, 7500u32)?
+    validate_layout(merged_h)?
+    assert zone_count(merged_h) == 4u64
+    match merged_h.kind {
+        LayoutKind.Grid { cols, col_pct, .. } => {
+            assert cols == 3u32
+            assert col_pct == [5000u32, 2500u32, 2500u32]
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+}
+
+test "canvas layout creator add, duplicate, delete, z-order, 8-handle resize, snap, and no-inversion" {
+    let layout = create_custom_canvas_layout("canvas-1", "My Canvas", 2000, 1000, 20)?
+    assert zone_count(layout) == 1u64
+    let wa = Rect { x: 0, y: 0, w: 2000, h: 1000 }
+    let z0 = resolve_zones(layout, wa)[0u64]
+    assert z0 == Rect { x: 450, y: 225, w: 1100, h: 550 }
+
+    // Cannot delete the last remaining zone.
+    assert (try delete_canvas_zone(mut layout, 0u64)) is .Err(EditorError.InvalidLayout { .. })
+
+    // Add a new staggered zone (~35% x 45% = 700 x 450).
+    let added_idx = add_canvas_zone(mut layout)?
+    assert added_idx == 1u64
+    assert zone_count(layout) == 2u64
+    let z1 = resolve_zones(layout, wa)[1u64]
+    assert z1.w == 700 && z1.h == 450
+    assert rect_contains_rect(wa, z1)
+
+    // Duplicate zone 1 with (+32, +32) offset and bring zone 0 to front.
+    let dup_idx = duplicate_canvas_zone(mut layout, 1u64)?
+    assert dup_idx == 2u64
+    let z2 = resolve_zones(layout, wa)[2u64]
+    assert z2 == Rect { x: z1.x + 32, y: z1.y + 32, w: z1.w, h: z1.h }
+
+    let front_idx = bring_canvas_zone_to_front(mut layout, 0u64)?
+    assert front_idx == 2u64
+    assert resolve_zones(layout, wa)[2u64] == z0
+
+    // Delete middle zone cleanly.
+    delete_canvas_zone(mut layout, 1u64)?
+    assert zone_count(layout) == 2u64
+
+    // Set up two known zones to test magnetic edge snap, grid snap, and all 8 handles!
+    // Zone 0: (500, 200, 400, 300) [right=900, bottom=500]
+    // Zone 1: (1000, 200, 300, 300) [left=1000, right=1300, bottom=500]
+    resize_canvas_zone(mut layout, 0u64, Rect { x: 500, y: 200, w: 400, h: 300 })?
+    resize_canvas_zone(mut layout, 1u64, Rect { x: 1000, y: 200, w: 300, h: 300 })?
+
+    // Move with snap_grid_px = 16 and snap_edges = false: (500 + 22, 200 + 10) -> (528, 208).
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.Move, 22, 10, 16, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 528, y: 208, w: 400, h: 300 }
+
+    // Move with snap_edges = true: trailing right edge 528 + 400 + 66 = 994 (6px from sibling left 1000)
+    // snaps magnetically so right edge lands on 1000 (x = 600), and top 208 - 8 = 200 snaps to sibling top 200!
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.Move, 66, -8, 16, true)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 600, y: 200, w: 400, h: 300 }
+
+    // Move near canvas top-left (x = 8, y = 10) snaps magnetically to (0, 0).
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.Move, -592, -190, 0, true)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 0, y: 0, w: 400, h: 300 }
+
+    // Move way offscreen clamps strictly inside (0, 0, 2000, 1000) preserving size.
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.Move, 9999, 9999, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 1600, y: 700, w: 400, h: 300 }
+
+    // All 8 resize handles + no-inversion guarantee at MIN_CANVAS_ZONE_PX (96).
+    resize_canvas_zone(mut layout, 0u64, Rect { x: 400, y: 300, w: 300, h: 200 })?
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.West, 50, 0, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 450, y: 300, w: 250, h: 200 }
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.East, 50, 0, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 450, y: 300, w: 300, h: 200 }
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.North, 0, -40, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 450, y: 260, w: 300, h: 240 }
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.South, 0, 60, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 450, y: 260, w: 300, h: 300 }
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.NorthWest, -50, -60, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 400, y: 200, w: 350, h: 360 }
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.NorthEast, 50, 20, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 400, y: 220, w: 400, h: 340 }
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.SouthWest, 20, -40, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 420, y: 220, w: 380, h: 300 }
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.SouthEast, -80, -100, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 420, y: 220, w: 300, h: 200 }
+
+    // Extreme opposite pulls never invert edges and stop cleanly at MIN_CANVAS_ZONE_PX (96).
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.West, 5000, 0, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 624, y: 220, w: MIN_CANVAS_ZONE_PX, h: 200 }
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.East, -5000, 0, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 624, y: 220, w: MIN_CANVAS_ZONE_PX, h: 200 }
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.North, 0, 5000, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 624, y: 324, w: MIN_CANVAS_ZONE_PX, h: MIN_CANVAS_ZONE_PX }
+    transform_canvas_zone(mut layout, 0u64, ResizeHandle.South, 0, -5000, 0, false)?
+    assert resolve_zones(layout, wa)[0u64] == Rect { x: 624, y: 324, w: MIN_CANVAS_ZONE_PX, h: MIN_CANVAS_ZONE_PX }
+
+    // Tiny canvas smaller than MIN_CANVAS_ZONE_PX clamps safely.
+    let tiny = create_custom_canvas_layout("tiny-c", "Tiny", 60, 50, 10)?
+    transform_canvas_zone(mut tiny, 0u64, ResizeHandle.SouthEast, -500, -500, 0, false)?
+    let tz = resolve_zones(tiny, Rect { x: 0, y: 0, w: 60, h: 50 })[0u64]
+    assert tz == Rect { x: 0, y: 0, w: 60, h: 50 }
+}
+
+test "layout CRUD creation, duplication, renaming, and bounded EditorHistory undo/redo" {
+    // Grid creation sums to EXACTLY 10_000 for odd/prime track counts (3x7).
+    let g = create_custom_grid_layout("custom-3x7", "  Studio 3x7  ", 3u32, 7u32, 12, 24)?
+    assert g.id == "custom-3x7"
+    assert g.name == "Studio 3x7"
+    assert zone_count(g) == 21u64
+    validate_layout(g)?
+    match g.kind {
+        LayoutKind.Grid { row_pct, col_pct, show_spacing, spacing, .. } => {
+            let rs: u64 = 0u64
+            for p in row_pct { rs += p.to_u64() }
+            let cs: u64 = 0u64
+            for p in col_pct { cs += p.to_u64() }
+            assert rs == BASIS_POINTS_TOTAL.to_u64()
+            assert cs == BASIS_POINTS_TOTAL.to_u64()
+            assert show_spacing && spacing == 12
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    // Duplicate & rename (including blank rejection and length cap).
+    let dup = duplicate_layout(g, "custom-copy", "Studio Copy")?
+    assert dup.id == "custom-copy"
+    assert dup.name == "Studio Copy"
+    assert dup.kind == g.kind
+
+    rename_layout(mut dup, "   Renamed Studio   ")?
+    assert dup.name == "Renamed Studio"
+    assert (try rename_layout(mut dup, "   \t\n  ")) is .Err(EditorError.InvalidLayout { .. })
+
+    let long_name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789EXTRA"
+    rename_layout(mut dup, long_name)?
+    assert dup.name.len() == MAX_LAYOUT_NAME_LEN
+
+    // EditorHistory undo/redo, branching truncation, deduplication, clear, and 64-entry cap.
+    let cur = preset_four_grid()
+    let s0 = cur.clone()
+    let hist = EditorHistory.new(s0)
+    assert !hist.can_undo() && !hist.can_redo()
+
+    // Pushing identical snapshot is a no-op.
+    hist.push(cur)
+    assert !hist.can_undo()
+
+    set_spacing(mut cur, 8)?
+    let s1 = cur.clone()
+    hist.push(s1)
+    assert hist.can_undo() && !hist.can_redo()
+
+    set_spacing(mut cur, 24)?
+    let s2 = cur.clone()
+    hist.push(s2)
+
+    assert hist.undo(mut cur)
+    assert cur == s1
+    assert hist.can_undo() && hist.can_redo()
+
+    assert hist.undo(mut cur)
+    assert cur == s0
+    assert !hist.can_undo() && hist.can_redo()
+    assert !hist.undo(mut cur)
+
+    assert hist.redo(mut cur)
+    assert cur == s1
+
+    // New edit after undo discards redo branch (s2).
+    set_spacing(mut cur, 32)?
+    let s3 = cur.clone()
+    hist.push(s3)
+    assert !hist.can_redo()
+    assert hist.undo(mut cur) && cur == s1
+    assert hist.redo(mut cur) && cur == s3
+
+    // Clear resets timeline cleanly.
+    hist.clear(s3)
+    assert !hist.can_undo() && !hist.can_redo()
+
+    // Bounded capacity: pushing 80 distinct snapshots retains exactly MAX_EDITOR_HISTORY (64) entries (63 undos).
+    let bounded = preset_four_grid()
+    let bhist = EditorHistory.new(bounded)
+    for step in 1i32..81i32 {
+        set_spacing(mut bounded, step)?
+        bhist.push(bounded)
+    }
+    let undo_count: u64 = 0u64
+    while bhist.undo(mut bounded) {
+        undo_count += 1u64
+    }
+    assert undo_count == MAX_EDITOR_HISTORY - 1u64
+    assert bounded.kind is LayoutKind.Grid { spacing: 17, .. }
+}
+
+test "verify: interactive divider resizes and canvas transforms always preserve invariants" {
+    verify.property(seed: 909, trials: 150) { mut t =>
+        let g = create_custom_grid_layout("v-grid", "Verify Grid", 3u32, 3u32, 8, 20)
+            ?? preset_four_grid()
+        let c = create_custom_canvas_layout("v-canvas", "Verify Canvas", 1920, 1080, 20)
+            ?? preset_big_left_two_small()
+        let _ = try add_canvas_zone(mut c)
+        let ok = true
+
+        for _step in 0u64..8u64 {
+            let axis = if t.bool() { GridAxis.Vertical } else { GridAxis.Horizontal }
+            let div_idx = t.pick(2u64)
+            if t.bool() {
+                let delta = t.int_span(-8000, 8000).to_i32()
+                let _ = try resize_grid_divider(mut g, axis, div_idx, delta)
+            } else {
+                let target = t.uint_span(0u64, 12_000u64).to_u32()
+                let _ = try set_grid_divider_ratio(mut g, axis, div_idx, target)
+            }
+            if (try validate_layout(g)).is_err() { ok = false }
+            match g.kind {
+                LayoutKind.Grid { row_pct, col_pct, .. } => {
+                    let rs: u64 = 0u64
+                    for p in row_pct { rs += p.to_u64() }
+                    let cs: u64 = 0u64
+                    for p in col_pct { cs += p.to_u64() }
+                    if rs != BASIS_POINTS_TOTAL.to_u64() || cs != BASIS_POINTS_TOTAL.to_u64() {
+                        ok = false
+                    }
+                }
+                LayoutKind.Canvas { .. } => { ok = false }
+            }
+
+            let h_pick = t.pick(9u64)
+            let handle = match h_pick {
+                0u64 => ResizeHandle.Move
+                1u64 => ResizeHandle.North
+                2u64 => ResizeHandle.South
+                3u64 => ResizeHandle.East
+                4u64 => ResizeHandle.West
+                5u64 => ResizeHandle.NorthWest
+                6u64 => ResizeHandle.NorthEast
+                7u64 => ResizeHandle.SouthWest
+                _ => ResizeHandle.SouthEast
+            }
+            let zidx = t.pick(zone_count(c))
+            let dx = t.int_span(-2500, 2500).to_i32()
+            let dy = t.int_span(-1500, 1500).to_i32()
+            let grid_step = if t.bool() { 16 } else { 0 }
+            let _ = try transform_canvas_zone(mut c, zidx, handle, dx, dy, grid_step, t.bool())
+            if (try validate_layout(c)).is_err() { ok = false }
+            let wa = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+            for z in resolve_zones(c, wa) {
+                if z.w < MIN_CANVAS_ZONE_PX || z.h < MIN_CANVAS_ZONE_PX || !rect_contains_rect(wa, z) {
+                    ok = false
+                }
+            }
+        }
+        ok
+    }
+}
+
+test "mul_div_round_u64 operand order splits 20000-weight tracks at 2500 bp and scales large canvases accurately" {
+    // Single-cell 20,000-weight grid track split at 2500 bp -> exact [5000, 15000].
+    let g20k = ZoneLayout {
+        id: "grid-20k"
+        name: "20k Track"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 1u32
+            row_pct: [20_000u32]
+            col_pct: [20_000u32]
+            cell_child_map: [[0u32]]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    split_zone_at_ratio(mut g20k, 0u64, false, 2500u32)?
+    match g20k.kind {
+        LayoutKind.Grid { col_pct, .. } => assert col_pct == [5000u32, 15_000u32]
+        LayoutKind.Canvas { .. } => assert false
+    }
+    split_zone_at_ratio(mut g20k, 0u64, true, 2500u32)?
+    match g20k.kind {
+        LayoutKind.Grid { row_pct, .. } => assert row_pct == [5000u32, 15_000u32]
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    // Multi-cell merged 20,000-weight span [10_000, 10_000] split at 2500 bp -> [5000, 5000, 10_000].
+    let merged_20k = ZoneLayout {
+        id: "merged-20k"
+        name: "Merged 20k"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 2u32
+            row_pct: [20_000u32]
+            col_pct: [10_000u32, 10_000u32]
+            cell_child_map: [[0u32, 0u32]]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    split_zone_at_ratio(mut merged_20k, 0u64, false, 2500u32)?
+    match merged_20k.kind {
+        LayoutKind.Grid { col_pct, .. } => assert col_pct == [5000u32, 5000u32, 10_000u32]
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    // Large Canvas (> BASIS_POINTS_TOTAL) creation, add_canvas_zone, and split_zone_at_ratio.
+    let big = create_custom_canvas_layout("big-canvas", "Big Canvas", 12_000, 12_000, 20)?
+    let wa_big = Rect { x: 0, y: 0, w: 12_000, h: 12_000 }
+    let z0 = resolve_zones(big, wa_big)[0u64]
+    assert z0 == Rect { x: 2700, y: 2700, w: 6600, h: 6600 }
+    let added = add_canvas_zone(mut big)?
+    let z1 = resolve_zones(big, wa_big)[added]
+    assert z1.w == 4200 && z1.h == 5400
+
+    resize_canvas_zone(mut big, 0u64, Rect { x: 0, y: 0, w: 12_000, h: 12_000 })?
+    split_zone_at_ratio(mut big, 0u64, false, 2500u32)?
+    let split_big = resolve_zones(big, wa_big)
+    assert split_big[0u64] == Rect { x: 0, y: 0, w: 3000, h: 12_000 }
+    assert split_big[1u64] == Rect { x: 3000, y: 0, w: 9000, h: 12_000 }
+}
+
+test "divider bounds guard u64.MAX and ceiling min weight keeps 21-weight tracks at >= 5%" {
+    let g = preset_four_grid()
+    assert (try resize_grid_divider(mut g, GridAxis.Vertical, std.u64.MAX, 100))
+        is .Err(EditorError.ZoneOutOfRange { .. })
+    assert (try set_grid_divider_ratio(mut g, GridAxis.Horizontal, std.u64.MAX, 5000u32))
+        is .Err(EditorError.ZoneOutOfRange { .. })
+
+    // 21-weight grid: ceil(500 * 21 / 10_000) == 2 (9.52% >= 5%), NOT 1 (4.76% < 5%).
+    let g21 = ZoneLayout {
+        id: "grid-21"
+        name: "Weight 21"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 2u32
+            row_pct: [21u32]
+            col_pct: [10u32, 11u32]
+            cell_child_map: [[0u32, 1u32]]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    resize_grid_divider(mut g21, GridAxis.Vertical, 0u64, -10_000)?
+    match g21.kind {
+        LayoutKind.Grid { col_pct, .. } => assert col_pct == [2u32, 19u32]
+        LayoutKind.Canvas { .. } => assert false
+    }
+    set_grid_divider_ratio(mut g21, GridAxis.Vertical, 0u64, 10_000u32)?
+    match g21.kind {
+        LayoutKind.Grid { col_pct, .. } => assert col_pct == [19u32, 2u32]
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    // Small pair_sum (2) clamps scaled_min safely to pair_sum / 2 (1) without drift or error.
+    let g21_pair2 = ZoneLayout {
+        id: "grid-21-pair2"
+        name: "Pair 2"
+        kind: LayoutKind.Grid {
+            rows: 1u32
+            cols: 3u32
+            row_pct: [21u32]
+            col_pct: [1u32, 1u32, 19u32]
+            cell_child_map: [[0u32, 1u32, 2u32]]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    resize_grid_divider(mut g21_pair2, GridAxis.Vertical, 0u64, -5000)?
+    match g21_pair2.kind {
+        LayoutKind.Grid { col_pct, .. } => assert col_pct == [1u32, 1u32, 19u32]
+        LayoutKind.Canvas { .. } => assert false
+    }
+}
+
+test "canvas split enforces 64-zone cap, MIN_CANVAS_ZONE_PX children, and Move clamps undersized rects" {
+    let full = create_custom_canvas_layout("cap-64", "Cap 64", 3840, 2160, 20)?
+    for _i in 1u64..MAX_CANVAS_ZONES {
+        let _ = add_canvas_zone(mut full)?
+    }
+    assert zone_count(full) == MAX_CANVAS_ZONES
+    assert (try split_zone(mut full, 0u64, false)) is .Err(EditorError.InvalidLayout { .. })
+    assert (try split_zone_at_ratio(mut full, 0u64, true, 5000u32))
+        is .Err(EditorError.InvalidLayout { .. })
+
+    // Zone narrower than 2 * MIN_CANVAS_ZONE_PX (191 < 192) refuses vertical split.
+    let c = create_custom_canvas_layout("min-split", "Min Split", 1920, 1080, 20)?
+    resize_canvas_zone(mut c, 0u64, Rect { x: 100, y: 100, w: 191, h: 300 })?
+    assert (try split_zone(mut c, 0u64, false)) is .Err(EditorError.ZoneTooSmall { index: 0u64 })
+    assert (try split_zone_at_ratio(mut c, 0u64, false, 5000u32))
+        is .Err(EditorError.ZoneTooSmall { index: 0u64 })
+
+    // Perpendicular axis check: 40x300 refuses horizontal split and 300x40 refuses vertical split.
+    resize_canvas_zone(mut c, 0u64, Rect { x: 100, y: 100, w: 40, h: 300 })?
+    assert (try split_zone(mut c, 0u64, true)) is .Err(EditorError.ZoneTooSmall { index: 0u64 })
+    assert (try split_zone_at_ratio(mut c, 0u64, true, 5000u32))
+        is .Err(EditorError.ZoneTooSmall { index: 0u64 })
+    resize_canvas_zone(mut c, 0u64, Rect { x: 100, y: 100, w: 300, h: 40 })?
+    assert (try split_zone(mut c, 0u64, false)) is .Err(EditorError.ZoneTooSmall { index: 0u64 })
+    assert (try split_zone_at_ratio(mut c, 0u64, false, 5000u32))
+        is .Err(EditorError.ZoneTooSmall { index: 0u64 })
+
+    // Zone of width 200 split at 1000 bp (10% = 20) clamps children to 96 and 104 (>= MIN_CANVAS_ZONE_PX).
+    resize_canvas_zone(mut c, 0u64, Rect { x: 100, y: 100, w: 200, h: 300 })?
+    split_zone_at_ratio(mut c, 0u64, false, 1000u32)?
+    let wa = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let sz = resolve_zones(c, wa)
+    assert sz == [
+        Rect { x: 100, y: 100, w: 96, h: 300 },
+        Rect { x: 196, y: 100, w: 104, h: 300 },
+    ]
+
+    // ResizeHandle.Move enforces MIN_CANVAS_ZONE_PX so undersized imported zones cannot stay undersized.
+    let under = create_custom_canvas_layout("under-move", "Under Move", 1920, 1080, 20)?
+    resize_canvas_zone(mut under, 0u64, Rect { x: 200, y: 200, w: 40, h: 30 })?
+    transform_canvas_zone(mut under, 0u64, ResizeHandle.Move, 10, 15, 0, false)?
+    assert resolve_zones(under, wa)[0u64] == Rect { x: 210, y: 215, w: MIN_CANVAS_ZONE_PX, h: MIN_CANVAS_ZONE_PX }
+}
+
+test "duplicate_layout validates invariants and allocate_unique_layout_id avoids collisions" {
+    let src = preset_four_grid()
+    let dup = duplicate_layout(src, "  dup-grid-1  ", "  My Copy  ")?
+    assert dup.id == "dup-grid-1"
+    assert dup.name == "My Copy"
+    assert dup.kind == src.kind
+
+    // Rejects blank ID, same ID as source, blank name, and invalid source layout.
+    assert (try duplicate_layout(src, "   ", "Valid")) is .Err(EditorError.InvalidLayout { .. })
+    assert (try duplicate_layout(src, src.id, "Valid")) is .Err(EditorError.InvalidLayout { .. })
+    assert (try duplicate_layout(src, "  builtin-4-grid  ", "Valid"))
+        is .Err(EditorError.InvalidLayout { .. })
+    assert (try duplicate_layout(src, "distinct-id", "   "))
+        is .Err(EditorError.InvalidLayout { .. })
+
+    let invalid_src = ZoneLayout {
+        id: "bad-src"
+        name: "Bad"
+        kind: LayoutKind.Grid {
+            rows: 2u32
+            cols: 2u32
+            row_pct: [5000u32, 5000u32]
+            col_pct: [5000u32, 5000u32]
+            cell_child_map: [[0u32, 1u32], [1u32, 0u32]]
+            show_spacing: false
+            spacing: 0
+        }
+        sensitivity_radius: 20
+    }
+    assert (try duplicate_layout(invalid_src, "new-id", "Valid"))
+        is .Err(EditorError.InvalidLayout { .. })
+
+    // allocate_unique_layout_id skips existing IDs (case-insensitively) and handles blank prefix.
+    let empty_list: Vec<ZoneLayout> = []
+    assert allocate_unique_layout_id(empty_list.view_of(), "custom") == "custom-1"
+    assert allocate_unique_layout_id(empty_list.view_of(), "   ") == "custom-layout-1"
+
+    let c1 = duplicate_layout(src, "custom-1", "One")?
+    let c2 = duplicate_layout(src, "CUSTOM-2", "Two")?
+    let existing: Vec<ZoneLayout> = [move c1, move c2]
+    assert allocate_unique_layout_id(existing.view_of(), "  custom  ") == "custom-3"
+}

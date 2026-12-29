@@ -16,11 +16,14 @@ pub enum SnapSelection {
 }
 
 /// Zero-allocation bitmask hit-test result for up to 64 zones (120 Hz drag hot path).
+/// When any matching zone index is `>= 64`, `overflow_64` is `true` while `count` and `rect`
+/// still reflect the full selection so callers never misread `> 64`-zone hits as empty.
 @derive(Copy, Eq, Show)
 pub struct HitMask {
     pub mask: u64
     pub count: u8
     pub rect: Rect
+    pub overflow_64: bool = false
 }
 
 /// Returns `true` when no zone matched in `m`.
@@ -49,6 +52,62 @@ pub enum Direction {
     Right
     Up
     Down
+}
+
+/// Drag-to-snap activation and multi-zone spanning behavior configuration (FancyZones parity).
+@derive(Copy, Eq, Show)
+pub struct DragBehaviorConfig {
+    pub shift_drag: bool = true
+    pub mouse_switch: bool = true
+    pub middle_click_span: bool = true
+}
+
+/// Single-frame pointer and modifier snapshot sampled during a window move-size drag.
+@derive(Copy, Eq, Show)
+pub struct DragInputSnapshot {
+    pub cursor: Point
+    pub shift_down: bool
+    pub ctrl_down: bool
+    pub rbutton_down: bool
+    pub mbutton_down: bool
+    pub escape_down: bool
+}
+
+/// Pure per-drag FancyZones state machine tracking overlay visibility, toggles, and span anchor.
+@derive(Copy, Eq, Show)
+pub struct DragSnapState {
+    pub active: bool
+    pub mouse_toggled: bool
+    pub overlay_visible: bool
+    pub dismissed_by_escape: bool
+    pub span_mode_middle: bool
+    pub span_anchor: Option<u64>
+    pub prev_shift: bool = false
+    pub prev_rbutton: bool
+    pub prev_mbutton: bool
+    pub prev_escape: bool
+    pub last_mask: HitMask
+}
+
+/// Maximum number of tracked snapped windows and saved pre-snap rectangles.
+pub const MAX_TRACKED_ZONE_WINDOWS: u64 = 128u64
+
+/// One snapped window record stored inside `ZoneWindowStack`, unifying verified identity
+/// `(hwnd, pid, generation)`, zone assignment, and pre-snap `original_rect` for atomic eviction.
+@derive(Eq, Show)
+pub struct SnappedWindowEntry {
+    pub hwnd: u64
+    pub pid: u32
+    pub generation: u64
+    pub monitor_key: str
+    pub zone_idx: u64
+    pub original_rect: Option<Rect>
+}
+
+/// Pure bounded tracker (max 128 tracked windows) of stacked zone windows and pre-snap rects.
+@derive(Eq, Show)
+pub struct ZoneWindowStack {
+    priv windows: Vec<SnappedWindowEntry>
 }
 
 /// Returns `true` if no zone is selected.
@@ -163,7 +222,8 @@ priv fn hit_test_single(zones: [Rect], cursor: Point, rad: i64) -> SnapSelection
 }
 
 /// Zero-allocation 120 Hz hit-test returning a 64-bit zone bitmask and bounding union `Rect`.
-/// Inspects up to the first 64 zones; callers with `> 64` zones should fall back to `hit_test`.
+/// Inspects all zones with zero heap allocations; when any matched zone index is `>= 64`,
+/// sets `overflow_64 = true` while preserving accurate `count` and union `rect`.
 @budget(max_heap_allocs: 0)
 pub fn hit_test_mask(
     zones: [Rect],
@@ -172,27 +232,34 @@ pub fn hit_test_mask(
     allow_multi: bool,
 ) -> HitMask {
     let empty_rect = Rect { x: 0, y: 0, w: 0, h: 0 }
-    let limit = std.num.min<u64>(zones.len(), 64u64)
-    if limit == 0u64 {
-        return HitMask { mask: 0u64, count: 0u8, rect: empty_rect }
+    let n = zones.len()
+    if n == 0u64 {
+        return HitMask { mask: 0u64, count: 0u8, rect: empty_rect, overflow_64: false }
     }
     let rad = std.num.max(sensitivity_radius, 0).to_i64()
 
     if allow_multi {
         let mask: u64 = 0u64
         let count: u8 = 0u8
+        let overflow_64 = false
         let combined = empty_rect
-        for i in 0u64..limit {
+        for i in 0u64..n {
             let z = zones[i]
             if z.is_empty() { continue }
             let (dx, dy) = rect_axis_distance(z, cursor)
             if dx <= rad && dy <= rad {
-                mask = mask | (1u64 << i)
+                if i < 64u64 {
+                    mask = mask | (1u64 << i)
+                } else {
+                    overflow_64 = true
+                }
                 combined = if count == 0u8 { z } else { rect_union(combined, z) }
-                count = count + 1u8
+                if count < 255u8 {
+                    count = count + 1u8
+                }
             }
         }
-        return HitMask { mask, count, rect: combined }
+        return HitMask { mask, count, rect: combined, overflow_64 }
     }
 
     let best_idx: Option<u64> = .None
@@ -200,7 +267,7 @@ pub fn hit_test_mask(
     let best_l1 = 0i64
     let best_area = 0u64
 
-    for i in 0u64..limit {
+    for i in 0u64..n {
         let z = zones[i]
         if z.is_empty() { continue }
         let (dx, dy) = rect_axis_distance(z, cursor)
@@ -228,8 +295,100 @@ pub fn hit_test_mask(
         }
     }
     match best_idx {
-        .None => HitMask { mask: 0u64, count: 0u8, rect: empty_rect }
-        .Some(idx) => HitMask { mask: 1u64 << idx, count: 1u8, rect: zones[idx] }
+        .None => HitMask { mask: 0u64, count: 0u8, rect: empty_rect, overflow_64: false }
+        .Some(idx) => {
+            let overflow_64 = idx >= 64u64
+            HitMask {
+                mask: if overflow_64 { 0u64 } else { 1u64 << idx }
+                count: 1u8
+                rect: zones[idx]
+                overflow_64
+            }
+        }
+    }
+}
+
+/// PowerToys FancyZones hover hit-testing (`Layout::ZonesFromPoint`):
+///
+/// - Collects all non-empty zones within `sensitivity_radius` of `cursor` (`captured`).
+/// - Rejects isolated outside near-misses (`captured == 1` with no strict containment -> `.None`).
+/// - When `>= 2` zones are captured AND no pair overlaps in interior area (adjacent edges or
+///   spacing gap), returns their multi-zone union `.Multi`.
+/// - When any pair of captured zones overlaps (overlapping Canvas boxes), falls back to the
+///   single smallest-area zone strictly containing `cursor` (`overlappingZonesAlgorithm = 0`),
+///   never unioning overlapping zones.
+pub fn hit_test_fancyzones_hover(
+    zones: [Rect],
+    cursor: Point,
+    sensitivity_radius: i32,
+) -> SnapSelection {
+    let n = zones.len()
+    if n == 0u64 {
+        return .None
+    }
+    let rad = std.num.max(sensitivity_radius, 0).to_i64()
+
+    let captured_count: u64 = 0u64
+    let first_captured_idx: u64 = 0u64
+    let captured_combined = Rect { x: 0, y: 0, w: 0, h: 0 }
+    let captured_indices: Vec<u64> = []
+
+    let best_contain_idx: Option<u64> = .None
+    let best_contain_area: u64 = 0u64
+
+    for i in 0u64..n {
+        let z = zones[i]
+        if z.is_empty() { continue }
+        let (dx, dy) = rect_axis_distance(z, cursor)
+        if dx > rad || dy > rad { continue }
+
+        if dx == 0i64 && dy == 0i64 {
+            let area = z.area()
+            let take = match best_contain_idx {
+                .None => true
+                .Some(_) => area < best_contain_area
+            }
+            if take {
+                best_contain_idx = .Some(i)
+                best_contain_area = area
+            }
+        }
+
+        if captured_count == 0u64 {
+            first_captured_idx = i
+            captured_combined = z
+            captured_count = 1u64
+        } else {
+            if captured_count == 1u64 {
+                captured_indices.push(first_captured_idx)
+            }
+            captured_indices.push(i)
+            captured_combined = rect_union(captured_combined, z)
+            captured_count = captured_count + 1u64
+        }
+    }
+
+    if captured_count >= 2u64 {
+        let any_overlap = for a in 0u64..captured_indices.len() {
+            let za = zones[captured_indices[a]]
+            let hit = for b in (a + 1u64)..captured_indices.len() {
+                if rect_intersection(za, zones[captured_indices[b]]).is_some() {
+                    break true
+                }
+            } else {
+                false
+            }
+            if hit { break true }
+        } else {
+            false
+        }
+        if !any_overlap {
+            return .Multi { indices: captured_indices, rect: captured_combined }
+        }
+    }
+    match best_contain_idx {
+        .Some(idx) => .Single { index: idx, rect: zones[idx] }
+        .None => .None
     }
 }
 
@@ -292,7 +451,7 @@ pub fn hit_test(
 }
 
 /// Resolves a `SpanRange` (anchor zone to current zone) into a `SnapSelection`, automatically
-/// including any intermediate zones intersecting the anchor-to-current bounding box.
+/// including any intermediate zones fully contained within the anchor-to-current bounding box.
 pub fn resolve_span(zones: [Rect], span: SpanRange) -> SnapSelection {
     let n = zones.len()
     if n == 0u64 { return .None }
@@ -316,7 +475,7 @@ pub fn resolve_span(zones: [Rect], span: SpanRange) -> SnapSelection {
     for i in 0u64..n {
         let z = zones[i]
         if z.is_empty() { continue }
-        if i == span.anchor_index || i == span.current_index || rect_intersection(bbox, z).is_some() {
+        if i == span.anchor_index || i == span.current_index || rect_contains_rect(bbox, z) {
             indices.push(i)
             combined = rect_union(combined, z)
         }
@@ -471,4 +630,396 @@ pub fn move_direction(zones: [Rect], current_idx: u64, dir: Direction) -> Option
         .Some(idx) => .Some(idx)
         .None => best_cone_idx
     }
+}
+
+@inline
+priv fn empty_hit_mask() -> HitMask {
+    HitMask { mask: 0u64, count: 0u8, rect: Rect { x: 0, y: 0, w: 0, h: 0 }, overflow_64: false }
+}
+
+priv fn hit_mask_from_selection(sel: SnapSelection) -> HitMask {
+    match sel {
+        .None => empty_hit_mask()
+        .Single { index, rect } => {
+            let overflow_64 = index >= 64u64
+            HitMask {
+                mask: if overflow_64 { 0u64 } else { 1u64 << index }
+                count: 1u8
+                rect
+                overflow_64
+            }
+        }
+        .Multi { indices, rect } => {
+            let mask: u64 = 0u64
+            let overflow_64 = false
+            for idx in indices {
+                if idx < 64u64 {
+                    mask |= 1u64 << idx
+                } else {
+                    overflow_64 = true
+                }
+            }
+            let cnt = std.num.min(indices.len(), 255u64).to_u8()
+            HitMask { mask, count: cnt, rect, overflow_64 }
+        }
+    }
+}
+
+/// Initializes a new active drag-snap state machine, seeding previous key/button states from
+/// `initial_input` so already-held mouse buttons, Shift, or Escape do not false-trigger edges.
+pub fn DragSnapState.begin(initial_input: DragInputSnapshot) -> DragSnapState {
+    DragSnapState {
+        active: true
+        mouse_toggled: false
+        overlay_visible: false
+        dismissed_by_escape: false
+        span_mode_middle: false
+        span_anchor: .None
+        prev_shift: initial_input.shift_down
+        prev_rbutton: initial_input.rbutton_down
+        prev_mbutton: initial_input.mbutton_down
+        prev_escape: initial_input.escape_down
+        last_mask: empty_hit_mask()
+    }
+}
+
+/// Clears zone-index-dependent spanning and cached hit-mask state when the active layout or
+/// monitor changes mid-drag, without losing overlay activation or button edge tracking.
+pub fn DragSnapState.on_layout_or_monitor_changed(mut state: DragSnapState) {
+    state.span_anchor = .None
+    state.span_mode_middle = false
+    state.last_mask = empty_hit_mask()
+}
+
+/// Advances the pure FancyZones drag-to-snap state machine for one input snapshot.
+///
+/// Implements exact PowerToys `DraggingState.cpp` semantics:
+/// - `cfg.shift_drag == true`: `base_on = input.shift_down`.
+/// - `cfg.shift_drag == false` (auto mode): `base_on = !input.shift_down` (holding Shift hides zones).
+/// - Escape rising edge dismisses the overlay and clears any active span anchor.
+/// - Re-arming after Escape: Shift rising (shift_drag) or Shift release (auto mode) clears dismissal;
+///   right-click (or middle-click when `mouse_switch && !middle_click_span`) clears dismissal and
+///   immediately turns the overlay ON (`mouse_toggled = !base_on`).
+/// - Anchored spanning preserves `span_anchor` while either `ctrl_down` or `span_mode_middle` stays true.
+/// - Normal hover uses `hit_test_fancyzones_hover` (shared-edge/gap multi-zone union without unioning
+///   unrelated overlapping Canvas zones or isolated outside near-misses).
+pub fn step_drag_snap(
+    mut state: DragSnapState,
+    cfg: DragBehaviorConfig,
+    input: DragInputSnapshot,
+    zones: [Rect],
+    sensitivity_radius: i32,
+) -> SnapSelection {
+    if !state.active {
+        state.overlay_visible = false
+        state.span_mode_middle = false
+        state.span_anchor = .None
+        state.last_mask = empty_hit_mask()
+        return SnapSelection.None
+    }
+
+    let esc_rising = input.escape_down && !state.prev_escape
+    let r_rising = input.rbutton_down && !state.prev_rbutton
+    let m_rising = input.mbutton_down && !state.prev_mbutton
+    let shift_rising = input.shift_down && !state.prev_shift
+    let shift_falling = !input.shift_down && state.prev_shift
+
+    state.prev_escape = input.escape_down
+    state.prev_rbutton = input.rbutton_down
+    state.prev_mbutton = input.mbutton_down
+    state.prev_shift = input.shift_down
+
+    let base_on = if cfg.shift_drag { input.shift_down } else { !input.shift_down }
+    let mouse_toggle_rising = cfg.mouse_switch && (r_rising || (m_rising && !cfg.middle_click_span))
+
+    if esc_rising {
+        state.dismissed_by_escape = true
+        state.span_mode_middle = false
+        state.span_anchor = .None
+        state.overlay_visible = false
+        state.last_mask = empty_hit_mask()
+        return SnapSelection.None
+    }
+
+    let shift_rearm = if cfg.shift_drag { shift_rising } else { shift_falling }
+    if mouse_toggle_rising {
+        if state.dismissed_by_escape {
+            state.dismissed_by_escape = false
+            state.mouse_toggled = !base_on
+        } else {
+            state.mouse_toggled = !state.mouse_toggled
+        }
+    } else if state.dismissed_by_escape && shift_rearm {
+        state.dismissed_by_escape = false
+        state.mouse_toggled = false
+    }
+
+    let want_vis = !state.dismissed_by_escape
+        && (if cfg.mouse_switch { base_on != state.mouse_toggled } else { base_on })
+    state.overlay_visible = want_vis
+
+    if !state.overlay_visible {
+        state.span_mode_middle = false
+        state.span_anchor = .None
+        state.last_mask = empty_hit_mask()
+        return SnapSelection.None
+    }
+
+    if state.span_anchor is .Some(a) {
+        if a >= zones.len() || zones[a].is_empty() {
+            state.span_anchor = .None
+        }
+    }
+
+    let rad = std.num.max(sensitivity_radius, 0).to_i64()
+    let cur_single_idx: Option<u64> = match hit_test_single(zones, input.cursor, rad) {
+        .Single { index, .. } => .Some(index)
+        _ => .None
+    }
+
+    if !cfg.middle_click_span {
+        state.span_mode_middle = false
+    } else if m_rising {
+        if state.span_mode_middle {
+            state.span_mode_middle = false
+            if !input.ctrl_down {
+                state.span_anchor = .None
+            }
+        } else {
+            state.span_mode_middle = true
+            if state.span_anchor is .None {
+                state.span_anchor = cur_single_idx
+            }
+        }
+    }
+
+    let sel = if input.ctrl_down || state.span_mode_middle {
+        if state.span_anchor is .None {
+            state.span_anchor = cur_single_idx
+        }
+        match state.span_anchor {
+            .Some(anchor) => match cur_single_idx {
+                .Some(cur) => resolve_span(zones, SpanRange { anchor_index: anchor, current_index: cur })
+                .None => if anchor < zones.len() && !zones[anchor].is_empty() {
+                    SnapSelection.Single { index: anchor, rect: zones[anchor] }
+                } else {
+                    SnapSelection.None
+                }
+            }
+            .None => SnapSelection.None
+        }
+    } else {
+        state.span_anchor = .None
+        hit_test_fancyzones_hover(zones, input.cursor, sensitivity_radius)
+    }
+
+    state.last_mask = hit_mask_from_selection(sel)
+    sel
+}
+
+/// Creates an empty bounded `ZoneWindowStack`.
+pub fn ZoneWindowStack.new() -> ZoneWindowStack {
+    ZoneWindowStack { windows: [] }
+}
+
+/// Records that verified window `(hwnd, pid, generation)` was snapped to `(monitor_key, zone_idx)`,
+/// preserving an existing pre-snap `original_rect` for the same identity while purging stale
+/// entries on recycled HWNDs (mismatched `pid` or `generation`). Moves the entry to MRU end.
+pub fn record_snap(
+    mut stack: ZoneWindowStack,
+    monitor_key: str,
+    zone_idx: u64,
+    hwnd: u64,
+    pid: u32,
+    generation: u64,
+    original_rect: Option<Rect>,
+) {
+    if hwnd == 0u64 || pid == 0u32 || generation == 0u64 {
+        return
+    }
+    let clean_rect: Option<Rect> = match original_rect {
+        .Some(r) => if r.is_empty() { .None } else { .Some(r) }
+        .None => .None
+    }
+
+    let existing_idx: Option<u64> = .None
+    for i in 0u64..stack.windows.len() {
+        if stack.windows[i].hwnd == hwnd {
+            existing_idx = .Some(i)
+            break
+        }
+    }
+    match existing_idx {
+        .Some(i) => {
+            let same_identity = stack.windows[i].pid == pid
+                && stack.windows[i].generation == generation
+            let kept_rect: Option<Rect> = if same_identity {
+                match stack.windows[i].original_rect {
+                    .Some(prev) => .Some(prev)
+                    .None => clean_rect
+                }
+            } else {
+                clean_rect
+            }
+            let _ = stack.windows.try_remove(i)
+            stack.windows.push(SnappedWindowEntry {
+                hwnd
+                pid
+                generation
+                monitor_key: monitor_key.clone()
+                zone_idx
+                original_rect: kept_rect
+            })
+        }
+        .None => {
+            if stack.windows.len() >= MAX_TRACKED_ZONE_WINDOWS {
+                let _ = stack.windows.try_remove(0u64)
+            }
+            stack.windows.push(SnappedWindowEntry {
+                hwnd
+                pid
+                generation
+                monitor_key: monitor_key.clone()
+                zone_idx
+                original_rect: clean_rect
+            })
+        }
+    }
+}
+
+/// Removes `hwnd` (both zone membership and saved pre-snap rect atomically) on destroy or unsnap.
+pub fn remove_window(mut stack: ZoneWindowStack, hwnd: u64) {
+    for i in 0u64..stack.windows.len() {
+        if stack.windows[i].hwnd == hwnd {
+            let _ = stack.windows.try_remove(i)
+            break
+        }
+    }
+}
+
+/// Inspects the saved pre-snap `Rect` for verified `(hwnd, pid, generation)` without consuming it,
+/// so callers can attempt live restoration before committing consumption.
+pub fn peek_original_rect(
+    stack: ZoneWindowStack,
+    hwnd: u64,
+    pid: u32,
+    generation: u64,
+) -> Option<Rect> {
+    if hwnd == 0u64 || pid == 0u32 || generation == 0u64 {
+        return .None
+    }
+    for i in 0u64..stack.windows.len() {
+        let w = stack.windows[i]
+        if w.hwnd == hwnd && w.pid == pid && w.generation == generation {
+            return w.original_rect
+        }
+    }
+    .None
+}
+
+/// Clears the saved pre-snap `Rect` for verified `(hwnd, pid, generation)` after live restoration
+/// succeeds, returning `true` iff a saved rectangle was present and cleared.
+pub fn consume_original_rect(
+    mut stack: ZoneWindowStack,
+    hwnd: u64,
+    pid: u32,
+    generation: u64,
+) -> bool {
+    if hwnd == 0u64 || pid == 0u32 || generation == 0u64 {
+        return false
+    }
+    for i in 0u64..stack.windows.len() {
+        if stack.windows[i].hwnd == hwnd
+            && stack.windows[i].pid == pid
+            && stack.windows[i].generation == generation
+        {
+            if stack.windows[i].original_rect.is_some() {
+                stack.windows[i].original_rect = .None
+                return true
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Finds the zone containing verified `(active_hwnd, active_pid, active_gen)` and returns the
+/// next (`forward == true`) or previous stacked `(hwnd, pid, generation)` tuple in that same
+/// `(monitor_key, zone_idx)` with wrap-around, or `.None` if fewer than 2 windows share that zone.
+pub fn cycle_window_in_zone(
+    stack: ZoneWindowStack,
+    active_hwnd: u64,
+    active_pid: u32,
+    active_gen: u64,
+    forward: bool,
+) -> Option<(u64, u32, u64)> {
+    if active_hwnd == 0u64 || active_pid == 0u32 || active_gen == 0u64 {
+        return .None
+    }
+    let active_entry_idx: Option<u64> = .None
+    for i in 0u64..stack.windows.len() {
+        let w = stack.windows[i]
+        if w.hwnd == active_hwnd && w.pid == active_pid && w.generation == active_gen {
+            active_entry_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ai) = active_entry_idx else { return .None }
+    let zidx = stack.windows[ai].zone_idx
+
+    let count: u64 = 0u64
+    let active_pos: u64 = 0u64
+    for i in 0u64..stack.windows.len() {
+        if stack.windows[i].zone_idx == zidx
+            && stack.windows[i].monitor_key == stack.windows[ai].monitor_key
+        {
+            if i == ai {
+                active_pos = count
+            }
+            count += 1u64
+        }
+    }
+    if count < 2u64 {
+        return .None
+    }
+    let target_pos = if forward {
+        (active_pos + 1u64) % count
+    } else if active_pos == 0u64 {
+        count - 1u64
+    } else {
+        active_pos - 1u64
+    }
+    let seen: u64 = 0u64
+    for i in 0u64..stack.windows.len() {
+        if stack.windows[i].zone_idx == zidx
+            && stack.windows[i].monitor_key == stack.windows[ai].monitor_key
+        {
+            if seen == target_pos {
+                let target = stack.windows[i]
+                return .Some((target.hwnd, target.pid, target.generation))
+            }
+            seen += 1u64
+        }
+    }
+    .None
+}
+
+/// Returns the `(monitor_key, zone_idx)` currently occupied by verified `(hwnd, pid, generation)`,
+/// or `.None` if unsnapped or mismatched.
+pub fn zone_of_window(
+    stack: ZoneWindowStack,
+    hwnd: u64,
+    pid: u32,
+    generation: u64,
+) -> Option<(str, u64)> {
+    if hwnd == 0u64 || pid == 0u32 || generation == 0u64 {
+        return .None
+    }
+    for i in 0u64..stack.windows.len() {
+        let w = stack.windows[i]
+        if w.hwnd == hwnd && w.pid == pid && w.generation == generation {
+            return .Some((w.monitor_key.clone(), w.zone_idx))
+        }
+    }
+    .None
 }

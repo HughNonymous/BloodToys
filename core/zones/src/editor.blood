@@ -7,6 +7,45 @@ pub const MAX_ZONE_SPACING: i32 = 512
 /// Maximum snap sensitivity radius allowed by editor validation (pixels).
 pub const MAX_SENSITIVITY_RADIUS: i32 = 256
 
+/// Minimum weight (in basis points out of 10,000) enforced per track during grid divider resizing.
+pub const MIN_GRID_TRACK_BP: u32 = 500u32
+
+/// Minimum canvas zone width/height in canvas reference pixels during interactive resizing.
+pub const MIN_CANVAS_ZONE_PX: i32 = 96
+
+/// Maximum number of zones allowed in an interactive Canvas layout.
+pub const MAX_CANVAS_ZONES: u64 = 64u64
+
+/// Magnetic snap threshold (canvas reference pixels) for Canvas sibling and edge snapping.
+pub const CANVAS_EDGE_SNAP_PX: i32 = 12
+
+/// Maximum byte length of a sanitized layout display name.
+pub const MAX_LAYOUT_NAME_LEN: u64 = 64u64
+
+/// Maximum number of layout snapshots retained in `EditorHistory`.
+pub const MAX_EDITOR_HISTORY: u64 = 64u64
+
+/// Interactive drag/resize handle on a Canvas zone.
+@derive(Copy, Eq, Show)
+pub enum ResizeHandle {
+    Move
+    North
+    South
+    East
+    West
+    NorthWest
+    NorthEast
+    SouthWest
+    SouthEast
+}
+
+/// Bounded undo/redo timeline for interactive layout editing.
+@derive(Eq, Show)
+pub struct EditorHistory {
+    priv entries: Vec<ZoneLayout>
+    priv cursor: u64
+}
+
 /// Validation and editing failure reasons for layout mutations.
 @derive(Eq, Show)
 pub enum EditorError {
@@ -197,9 +236,14 @@ pub fn split_zone(mut layout: ZoneLayout, idx: u64, horizontal: bool) fails { Ed
             if idx >= zones.len() {
                 fail EditorError.ZoneOutOfRange { index: idx, count: zones.len() }
             }
+            if zones.len() >= MAX_CANVAS_ZONES {
+                fail EditorError.InvalidLayout { message: "canvas layout cannot exceed 64 zones" }
+            }
             let z = zones[idx]
+            let min_w = std.num.min(MIN_CANVAS_ZONE_PX.to_i64(), ref_width.to_i64())
+            let min_h = std.num.min(MIN_CANVAS_ZONE_PX.to_i64(), ref_height.to_i64())
             let (first, second) = if horizontal {
-                if z.h < 2 {
+                if z.w.to_i64() < min_w || z.h.to_i64() < min_h * 2i64 {
                     fail EditorError.ZoneTooSmall { index: idx }
                 }
                 let top_h = z.h / 2
@@ -209,7 +253,7 @@ pub fn split_zone(mut layout: ZoneLayout, idx: u64, horizontal: bool) fails { Ed
                     Rect { x: z.x, y: sat_i32(z.y.to_i64() + top_h.to_i64()), w: z.w, h: bot_h },
                 )
             } else {
-                if z.w < 2 {
+                if z.h.to_i64() < min_h || z.w.to_i64() < min_w * 2i64 {
                     fail EditorError.ZoneTooSmall { index: idx }
                 }
                 let left_w = z.w / 2
@@ -519,4 +563,1134 @@ pub fn set_sensitivity(mut layout: ZoneLayout, radius: i32) fails { EditorError 
         fail EditorError.InvalidSensitivity { radius }
     }
     layout.sensitivity_radius = radius
+}
+
+/// Computes overflow-safe `ceil(MIN_GRID_TRACK_BP * total_w / BASIS_POINTS_TOTAL)` so
+/// low-weight tracks (e.g. total weight 21) never drop below 5% when feasible.
+priv fn scaled_min_track_weight(total_w: u64) -> i64 {
+    if total_w == 0u64 {
+        return 0i64
+    }
+    let den = BASIS_POINTS_TOTAL.to_u64()
+    let num_bp = MIN_GRID_TRACK_BP.to_u64()
+    let q = total_w / den
+    let r = total_w % den
+    let rem_prod = r * num_bp
+    let rem_ceil = if rem_prod == 0u64 { 0u64 } else { (rem_prod + den - 1u64) / den }
+    (q * num_bp + rem_ceil).to_i64()
+}
+
+/// Adjusts an adjacent grid track weight pair `(divider_idx, divider_idx + 1)` by `delta_bp`
+/// (in basis points out of 10,000), conserving their exact combined sum and enforcing `MIN_GRID_TRACK_BP`.
+priv fn adjust_track_pair_by_delta(
+    mut pct: Vec<u32>,
+    divider_idx: u64,
+    delta_bp: i32,
+) fails { EditorError } {
+    let n = pct.len()
+    if n < 2u64 || divider_idx >= n - 1u64 {
+        let div_cnt = if n > 0u64 { n - 1u64 } else { 0u64 }
+        fail EditorError.ZoneOutOfRange { index: divider_idx, count: div_cnt }
+    }
+    if delta_bp == 0 {
+        return
+    }
+    let total_w: u64 = 0u64
+    for p in pct {
+        total_w += p.to_u64()
+    }
+    let a = pct[divider_idx].to_i64()
+    let b = pct[divider_idx + 1u64].to_i64()
+    let pair_sum = a + b
+    let scaled_min = scaled_min_track_weight(total_w)
+    let eff_min = if pair_sum < 2i64 {
+        0i64
+    } else {
+        std.num.min(std.num.max(scaled_min, 1i64), pair_sum / 2i64)
+    }
+    let clamped_delta_bp = std.num.clamp(delta_bp.to_i64(), -10_000i64, 10_000i64)
+    let delta_w = round_div_i64(clamped_delta_bp * total_w.to_i64(), BASIS_POINTS_TOTAL.to_i64())
+    let new_a = std.num.clamp(a + delta_w, eff_min, pair_sum - eff_min)
+    let new_b = pair_sum - new_a
+    pct[divider_idx] = new_a.to_u32()
+    pct[divider_idx + 1u64] = new_b.to_u32()
+}
+
+/// Repositions an adjacent grid track divider `(divider_idx, divider_idx + 1)` to cumulative
+/// basis-point position `target_bp` (`0..=10_000`), conserving pair sum and enforcing `MIN_GRID_TRACK_BP`.
+priv fn adjust_track_pair_to_ratio(
+    mut pct: Vec<u32>,
+    divider_idx: u64,
+    target_bp: u32,
+) fails { EditorError } {
+    let n = pct.len()
+    if n < 2u64 || divider_idx >= n - 1u64 {
+        let div_cnt = if n > 0u64 { n - 1u64 } else { 0u64 }
+        fail EditorError.ZoneOutOfRange { index: divider_idx, count: div_cnt }
+    }
+    let total_w: u64 = 0u64
+    let prefix_w: i64 = 0i64
+    for i in 0u64..n {
+        let w = pct[i].to_u64()
+        total_w += w
+        if i < divider_idx {
+            prefix_w += w.to_i64()
+        }
+    }
+    let a = pct[divider_idx].to_i64()
+    let b = pct[divider_idx + 1u64].to_i64()
+    let pair_sum = a + b
+    let scaled_min = scaled_min_track_weight(total_w)
+    let eff_min = if pair_sum < 2i64 {
+        0i64
+    } else {
+        std.num.min(std.num.max(scaled_min, 1i64), pair_sum / 2i64)
+    }
+    let clamped_target = std.num.min(target_bp, BASIS_POINTS_TOTAL).to_u64()
+    let target_cum = mul_div_round_u64(
+        clamped_target,
+        total_w,
+        BASIS_POINTS_TOTAL.to_u64(),
+    ).to_i64()
+    let desired_a = target_cum - prefix_w
+    let new_a = std.num.clamp(desired_a, eff_min, pair_sum - eff_min)
+    let new_b = pair_sum - new_a
+    pct[divider_idx] = new_a.to_u32()
+    pct[divider_idx + 1u64] = new_b.to_u32()
+}
+
+/// Resizes an internal Grid divider by `delta_bp` basis points (`-10_000..=10_000`).
+///
+/// Adjusts `col_pct[divider_idx]` & `col_pct[divider_idx + 1]` for `.Vertical` or
+/// `row_pct[divider_idx]` & `row_pct[divider_idx + 1]` for `.Horizontal`, preserving the exact
+/// combined track weight sum and enforcing a safe minimum track weight (`MIN_GRID_TRACK_BP`).
+pub fn resize_grid_divider(
+    mut layout: ZoneLayout,
+    axis: GridAxis,
+    divider_idx: u64,
+    delta_bp: i32,
+) fails { EditorError } {
+    validate_layout(layout)?
+    let next_kind = match layout.kind {
+        LayoutKind.Canvas { .. } => {
+            fail EditorError.WrongLayoutKind { expected: "grid" }
+        }
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
+            let next_row_pct = row_pct.clone()
+            let next_col_pct = col_pct.clone()
+            match axis {
+                GridAxis.Vertical => adjust_track_pair_by_delta(mut next_col_pct, divider_idx, delta_bp)?
+                GridAxis.Horizontal => adjust_track_pair_by_delta(mut next_row_pct, divider_idx, delta_bp)?
+            }
+            LayoutKind.Grid {
+                rows
+                cols
+                row_pct: next_row_pct
+                col_pct: next_col_pct
+                cell_child_map: cell_child_map.clone()
+                show_spacing
+                spacing
+            }
+        }
+    }
+    layout.kind = next_kind
+}
+
+/// Sets an internal Grid divider directly to cumulative basis-point position `target_bp` (`0..=10_000`).
+///
+/// Preserves the exact combined track weight sum and clamps both adjacent tracks to at least
+/// `MIN_GRID_TRACK_BP` (scaled safely when the pair sum is smaller).
+pub fn set_grid_divider_ratio(
+    mut layout: ZoneLayout,
+    axis: GridAxis,
+    divider_idx: u64,
+    target_bp: u32,
+) fails { EditorError } {
+    validate_layout(layout)?
+    let next_kind = match layout.kind {
+        LayoutKind.Canvas { .. } => {
+            fail EditorError.WrongLayoutKind { expected: "grid" }
+        }
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
+            let next_row_pct = row_pct.clone()
+            let next_col_pct = col_pct.clone()
+            match axis {
+                GridAxis.Vertical => adjust_track_pair_to_ratio(mut next_col_pct, divider_idx, target_bp)?
+                GridAxis.Horizontal => adjust_track_pair_to_ratio(mut next_row_pct, divider_idx, target_bp)?
+            }
+            LayoutKind.Grid {
+                rows
+                cols
+                row_pct: next_row_pct
+                col_pct: next_col_pct
+                cell_child_map: cell_child_map.clone()
+                show_spacing
+                spacing
+            }
+        }
+    }
+    layout.kind = next_kind
+}
+
+/// Splits zone `idx` at a pointer click ratio `ratio_bp` (clamped to `1000..=9000` bp).
+///
+/// Works on both Canvas and Grid layouts (including multi-cell grid zones), conserving grid
+/// percentage sums and keeping every grid zone a complete filled rectangle.
+pub fn split_zone_at_ratio(
+    mut layout: ZoneLayout,
+    idx: u64,
+    horizontal: bool,
+    ratio_bp: u32,
+) fails { EditorError } {
+    validate_layout(layout)?
+    let r_bp = std.num.clamp(ratio_bp, 1000u32, 9000u32)
+    let next_kind = match layout.kind {
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            if idx >= zones.len() {
+                fail EditorError.ZoneOutOfRange { index: idx, count: zones.len() }
+            }
+            if zones.len() >= MAX_CANVAS_ZONES {
+                fail EditorError.InvalidLayout { message: "canvas layout cannot exceed 64 zones" }
+            }
+            let z = zones[idx]
+            let min_w = std.num.min(MIN_CANVAS_ZONE_PX.to_i64(), ref_width.to_i64())
+            let min_h = std.num.min(MIN_CANVAS_ZONE_PX.to_i64(), ref_height.to_i64())
+            let (first, second) = if horizontal {
+                let zh = z.h.to_i64()
+                if z.w.to_i64() < min_w || zh < min_h * 2i64 {
+                    fail EditorError.ZoneTooSmall { index: idx }
+                }
+                let raw_top = mul_div_round_u64(r_bp.to_u64(), z.h.to_u64(), BASIS_POINTS_TOTAL.to_u64()).to_i64()
+                let top_h = std.num.clamp(raw_top, min_h, zh - min_h).to_i32()
+                let bot_h = z.h - top_h
+                (
+                    Rect { x: z.x, y: z.y, w: z.w, h: top_h },
+                    Rect { x: z.x, y: sat_i32(z.y.to_i64() + top_h.to_i64()), w: z.w, h: bot_h },
+                )
+            } else {
+                let zw = z.w.to_i64()
+                if z.h.to_i64() < min_h || zw < min_w * 2i64 {
+                    fail EditorError.ZoneTooSmall { index: idx }
+                }
+                let raw_left = mul_div_round_u64(r_bp.to_u64(), z.w.to_u64(), BASIS_POINTS_TOTAL.to_u64()).to_i64()
+                let left_w = std.num.clamp(raw_left, min_w, zw - min_w).to_i32()
+                let right_w = z.w - left_w
+                (
+                    Rect { x: z.x, y: z.y, w: left_w, h: z.h },
+                    Rect { x: sat_i32(z.x.to_i64() + left_w.to_i64()), y: z.y, w: right_w, h: z.h },
+                )
+            }
+            let updated: Vec<Rect> = Vec.with_capacity(zones.len() + 1u64)
+            for i in 0u64..zones.len() {
+                if i == idx {
+                    updated.push(first)
+                    updated.push(second)
+                } else {
+                    updated.push(zones[i])
+                }
+            }
+            LayoutKind.Canvas { ref_width, ref_height, zones: updated }
+        }
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, show_spacing, spacing } => {
+            let .Some(bounds) = collect_grid_zone_bounds_checked(
+                rows.to_u64(),
+                cols.to_u64(),
+                cell_child_map.view_of(),
+            ) else {
+                fail EditorError.InvalidLayout {
+                    message: "every grid zone ID must occupy a complete filled rectangle"
+                }
+            }
+            if idx >= bounds.len() {
+                fail EditorError.ZoneOutOfRange { index: idx, count: bounds.len() }
+            }
+            let target = bounds[idx]
+            let new_id = pick_fresh_zone_id(bounds.view_of())
+
+            let next_rows = rows
+            let next_cols = cols
+            let next_row_pct = row_pct.clone()
+            let next_col_pct = col_pct.clone()
+            let next_map = cell_child_map.clone()
+
+            if horizontal {
+                if target.max_row == target.min_row {
+                    if next_rows >= MAX_GRID_TRACKS {
+                        fail EditorError.InvalidLayout { message: "grid row count exceeds maximum (64)" }
+                    }
+                    let r0 = target.min_row
+                    let p = next_row_pct[r0]
+                    if p < 2u32 {
+                        fail EditorError.ZoneTooSmall { index: idx }
+                    }
+                    let raw_top = mul_div_round_u64(r_bp.to_u64(), p.to_u64(), BASIS_POINTS_TOTAL.to_u64())
+                    let top_p = std.num.clamp(raw_top, 1u64, p.to_u64() - 1u64).to_u32()
+                    let bot_p = p - top_p
+                    next_row_pct[r0] = top_p
+                    try {
+                        next_row_pct.insert(r0 + 1u64, bot_p)?
+                    } catch {
+                        std.NotFound => fail EditorError.InvalidLayout { message: "grid row insert index out of range" }
+                    }
+                    let dup_row = next_map[r0].clone()
+                    for c in target.min_col..=target.max_col {
+                        dup_row[c] = new_id
+                    }
+                    try {
+                        next_map.insert(r0 + 1u64, move dup_row)?
+                    } catch {
+                        std.NotFound => fail EditorError.InvalidLayout { message: "grid map row insert out of range" }
+                    }
+                    next_rows += 1u32
+                } else {
+                    let span_w: u64 = 0u64
+                    for r in target.min_row..=target.max_row {
+                        span_w += next_row_pct[r].to_u64()
+                    }
+                    if span_w < 2u64 {
+                        let mid = target.min_row + (target.max_row - target.min_row) / 2u64
+                        for r in (mid + 1u64)..=target.max_row {
+                            for c in target.min_col..=target.max_col {
+                                next_map[r][c] = new_id
+                            }
+                        }
+                    } else {
+                        let cut_w = std.num.clamp(
+                            mul_div_round_u64(r_bp.to_u64(), span_w, BASIS_POINTS_TOTAL.to_u64()),
+                            1u64,
+                            span_w - 1u64,
+                        )
+                        let cum: u64 = 0u64
+                        for r in target.min_row..=target.max_row {
+                            let row_w = next_row_pct[r].to_u64()
+                            let next_cum = cum + row_w
+                            if cut_w == next_cum && r < target.max_row {
+                                for rr in (r + 1u64)..=target.max_row {
+                                    for c in target.min_col..=target.max_col {
+                                        next_map[rr][c] = new_id
+                                    }
+                                }
+                                break
+                            }
+                            if cut_w < next_cum {
+                                if next_rows < MAX_GRID_TRACKS && row_w >= 2u64 {
+                                    let top_p = std.num.clamp(cut_w - cum, 1u64, row_w - 1u64).to_u32()
+                                    let bot_p = row_w.to_u32() - top_p
+                                    next_row_pct[r] = top_p
+                                    try {
+                                        next_row_pct.insert(r + 1u64, bot_p)?
+                                    } catch {
+                                        std.NotFound => fail EditorError.InvalidLayout { message: "grid row insert index out of range" }
+                                    }
+                                    let dup_row = next_map[r].clone()
+                                    for c in target.min_col..=target.max_col {
+                                        dup_row[c] = new_id
+                                    }
+                                    try {
+                                        next_map.insert(r + 1u64, move dup_row)?
+                                    } catch {
+                                        std.NotFound => fail EditorError.InvalidLayout { message: "grid map row insert out of range" }
+                                    }
+                                    if r < target.max_row {
+                                        for rr in (r + 2u64)..=(target.max_row + 1u64) {
+                                            for c in target.min_col..=target.max_col {
+                                                next_map[rr][c] = new_id
+                                            }
+                                        }
+                                    }
+                                    next_rows += 1u32
+                                } else {
+                                    let split_after = if r == target.max_row {
+                                        r - 1u64
+                                    } else if r == target.min_row {
+                                        r
+                                    } else if cut_w - cum < next_cum - cut_w {
+                                        r - 1u64
+                                    } else {
+                                        r
+                                    }
+                                    for rr in (split_after + 1u64)..=target.max_row {
+                                        for c in target.min_col..=target.max_col {
+                                            next_map[rr][c] = new_id
+                                        }
+                                    }
+                                }
+                                break
+                            }
+                            cum = next_cum
+                        }
+                    }
+                }
+            } else {
+                if target.max_col == target.min_col {
+                    if next_cols >= MAX_GRID_TRACKS {
+                        fail EditorError.InvalidLayout { message: "grid column count exceeds maximum (64)" }
+                    }
+                    let c0 = target.min_col
+                    let p = next_col_pct[c0]
+                    if p < 2u32 {
+                        fail EditorError.ZoneTooSmall { index: idx }
+                    }
+                    let raw_left = mul_div_round_u64(r_bp.to_u64(), p.to_u64(), BASIS_POINTS_TOTAL.to_u64())
+                    let left_p = std.num.clamp(raw_left, 1u64, p.to_u64() - 1u64).to_u32()
+                    let right_p = p - left_p
+                    next_col_pct[c0] = left_p
+                    try {
+                        next_col_pct.insert(c0 + 1u64, right_p)?
+                    } catch {
+                        std.NotFound => fail EditorError.InvalidLayout { message: "grid col insert index out of range" }
+                    }
+                    for r in 0u64..next_map.len() {
+                        let fill = if r >= target.min_row && r <= target.max_row {
+                            new_id
+                        } else {
+                            next_map[r][c0]
+                        }
+                        try {
+                            next_map[r].insert(c0 + 1u64, fill)?
+                        } catch {
+                            std.NotFound => fail EditorError.InvalidLayout { message: "grid map col insert out of range" }
+                        }
+                    }
+                    next_cols += 1u32
+                } else {
+                    let span_w: u64 = 0u64
+                    for c in target.min_col..=target.max_col {
+                        span_w += next_col_pct[c].to_u64()
+                    }
+                    if span_w < 2u64 {
+                        let mid = target.min_col + (target.max_col - target.min_col) / 2u64
+                        for r in target.min_row..=target.max_row {
+                            for c in (mid + 1u64)..=target.max_col {
+                                next_map[r][c] = new_id
+                            }
+                        }
+                    } else {
+                        let cut_w = std.num.clamp(
+                            mul_div_round_u64(r_bp.to_u64(), span_w, BASIS_POINTS_TOTAL.to_u64()),
+                            1u64,
+                            span_w - 1u64,
+                        )
+                        let cum: u64 = 0u64
+                        for c in target.min_col..=target.max_col {
+                            let col_w = next_col_pct[c].to_u64()
+                            let next_cum = cum + col_w
+                            if cut_w == next_cum && c < target.max_col {
+                                for r in target.min_row..=target.max_row {
+                                    for cc in (c + 1u64)..=target.max_col {
+                                        next_map[r][cc] = new_id
+                                    }
+                                }
+                                break
+                            }
+                            if cut_w < next_cum {
+                                if next_cols < MAX_GRID_TRACKS && col_w >= 2u64 {
+                                    let left_p = std.num.clamp(cut_w - cum, 1u64, col_w - 1u64).to_u32()
+                                    let right_p = col_w.to_u32() - left_p
+                                    next_col_pct[c] = left_p
+                                    try {
+                                        next_col_pct.insert(c + 1u64, right_p)?
+                                    } catch {
+                                        std.NotFound => fail EditorError.InvalidLayout { message: "grid col insert index out of range" }
+                                    }
+                                    for r in 0u64..next_map.len() {
+                                        let fill = if r >= target.min_row && r <= target.max_row {
+                                            new_id
+                                        } else {
+                                            next_map[r][c]
+                                        }
+                                        try {
+                                            next_map[r].insert(c + 1u64, fill)?
+                                        } catch {
+                                            std.NotFound => fail EditorError.InvalidLayout { message: "grid map col insert out of range" }
+                                        }
+                                    }
+                                    if c < target.max_col {
+                                        for r in target.min_row..=target.max_row {
+                                            for cc in (c + 2u64)..=(target.max_col + 1u64) {
+                                                next_map[r][cc] = new_id
+                                            }
+                                        }
+                                    }
+                                    next_cols += 1u32
+                                } else {
+                                    let split_after = if c == target.max_col {
+                                        c - 1u64
+                                    } else if c == target.min_col {
+                                        c
+                                    } else if cut_w - cum < next_cum - cut_w {
+                                        c - 1u64
+                                    } else {
+                                        c
+                                    }
+                                    for r in target.min_row..=target.max_row {
+                                        for cc in (split_after + 1u64)..=target.max_col {
+                                            next_map[r][cc] = new_id
+                                        }
+                                    }
+                                }
+                                break
+                            }
+                            cum = next_cum
+                        }
+                    }
+                }
+            }
+
+            renumber_grid_map(mut next_map)
+            LayoutKind.Grid {
+                rows: next_rows
+                cols: next_cols
+                row_pct: next_row_pct
+                col_pct: next_col_pct
+                cell_child_map: next_map
+                show_spacing
+                spacing
+            }
+        }
+    }
+    layout.kind = next_kind
+}
+
+/// Adds a new default-sized (~35% × 45%) zone neatly staggered inside a Canvas layout,
+/// returning the new zone's index (up to `MAX_CANVAS_ZONES = 64`).
+pub fn add_canvas_zone(mut layout: ZoneLayout) -> u64 fails { EditorError } {
+    validate_layout(layout)?
+    let (next_kind, new_idx) = match layout.kind {
+        LayoutKind.Grid { .. } => {
+            fail EditorError.WrongLayoutKind { expected: "canvas" }
+        }
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            if zones.len() >= MAX_CANVAS_ZONES {
+                fail EditorError.InvalidLayout { message: "canvas layout cannot exceed 64 zones" }
+            }
+            let raw_w = mul_div_round_u64(35u64, ref_width.to_u64(), 100u64).to_i64()
+            let raw_h = mul_div_round_u64(45u64, ref_height.to_u64(), 100u64).to_i64()
+            let rw = ref_width.to_i64()
+            let rh = ref_height.to_i64()
+            let min_w = std.num.min(MIN_CANVAS_ZONE_PX.to_i64(), rw)
+            let min_h = std.num.min(MIN_CANVAS_ZONE_PX.to_i64(), rh)
+            let w = std.num.clamp(raw_w, min_w, rw)
+            let h = std.num.clamp(raw_h, min_h, rh)
+
+            let avail_x = std.num.max(rw - w, 0i64)
+            let avail_y = std.num.max(rh - h, 0i64)
+            let step = 48i64
+            let n = zones.len().to_i64()
+            let x = if avail_x == 0i64 { 0i64 } else { (48i64 + n * step) % (avail_x + 1i64) }
+            let y = if avail_y == 0i64 { 0i64 } else { (48i64 + n * step) % (avail_y + 1i64) }
+
+            let updated = zones.clone()
+            let idx = updated.len()
+            updated.push(Rect {
+                x: sat_i32(x)
+                y: sat_i32(y)
+                w: sat_i32(w)
+                h: sat_i32(h)
+            })
+            (LayoutKind.Canvas { ref_width, ref_height, zones: updated }, idx)
+        }
+    }
+    layout.kind = next_kind
+    new_idx
+}
+
+/// Duplicates Canvas zone `idx` offset by `(+32, +32)` clamped to canvas bounds, returning the new index.
+pub fn duplicate_canvas_zone(mut layout: ZoneLayout, idx: u64) -> u64 fails { EditorError } {
+    validate_layout(layout)?
+    let (next_kind, new_idx) = match layout.kind {
+        LayoutKind.Grid { .. } => {
+            fail EditorError.WrongLayoutKind { expected: "canvas" }
+        }
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            if idx >= zones.len() {
+                fail EditorError.ZoneOutOfRange { index: idx, count: zones.len() }
+            }
+            if zones.len() >= MAX_CANVAS_ZONES {
+                fail EditorError.InvalidLayout { message: "canvas layout cannot exceed 64 zones" }
+            }
+            let src = zones[idx]
+            let rw = ref_width.to_i64()
+            let rh = ref_height.to_i64()
+            let w = std.num.clamp(src.w.to_i64(), 1i64, rw)
+            let h = std.num.clamp(src.h.to_i64(), 1i64, rh)
+            let max_x = std.num.max(rw - w, 0i64)
+            let max_y = std.num.max(rh - h, 0i64)
+            let nx = std.num.clamp(src.x.to_i64() + 32i64, 0i64, max_x)
+            let ny = std.num.clamp(src.y.to_i64() + 32i64, 0i64, max_y)
+
+            let updated = zones.clone()
+            let added_idx = updated.len()
+            updated.push(Rect {
+                x: sat_i32(nx)
+                y: sat_i32(ny)
+                w: sat_i32(w)
+                h: sat_i32(h)
+            })
+            (LayoutKind.Canvas { ref_width, ref_height, zones: updated }, added_idx)
+        }
+    }
+    layout.kind = next_kind
+    new_idx
+}
+
+/// Deletes Canvas zone `idx`. Refuses with `EditorError.InvalidLayout` if only 1 zone remains.
+pub fn delete_canvas_zone(mut layout: ZoneLayout, idx: u64) fails { EditorError } {
+    validate_layout(layout)?
+    let next_kind = match layout.kind {
+        LayoutKind.Grid { .. } => {
+            fail EditorError.WrongLayoutKind { expected: "canvas" }
+        }
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            if idx >= zones.len() {
+                fail EditorError.ZoneOutOfRange { index: idx, count: zones.len() }
+            }
+            if zones.len() <= 1u64 {
+                fail EditorError.InvalidLayout { message: "cannot delete the last remaining canvas zone" }
+            }
+            let updated: Vec<Rect> = Vec.with_capacity(zones.len() - 1u64)
+            for i in 0u64..zones.len() {
+                if i != idx {
+                    updated.push(zones[i])
+                }
+            }
+            LayoutKind.Canvas { ref_width, ref_height, zones: updated }
+        }
+    }
+    layout.kind = next_kind
+}
+
+/// Moves Canvas zone `idx` to the top of the Z-order (end of `zones`, where higher indices render
+/// on top and win click hit-testing), returning its new index.
+pub fn bring_canvas_zone_to_front(mut layout: ZoneLayout, idx: u64) -> u64 fails { EditorError } {
+    validate_layout(layout)?
+    let (next_kind, top_idx) = match layout.kind {
+        LayoutKind.Grid { .. } => {
+            fail EditorError.WrongLayoutKind { expected: "canvas" }
+        }
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            let n = zones.len()
+            if idx >= n {
+                fail EditorError.ZoneOutOfRange { index: idx, count: n }
+            }
+            let updated: Vec<Rect> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                if i != idx {
+                    updated.push(zones[i])
+                }
+            }
+            updated.push(zones[idx])
+            (LayoutKind.Canvas { ref_width, ref_height, zones: updated }, n - 1u64)
+        }
+    }
+    layout.kind = next_kind
+    top_idx
+}
+
+/// Snaps a 1D coordinate to the nearest multiple of `step` when `step > 1`.
+priv fn snap_coord_to_grid(val: i64, step: i64) -> i64 {
+    if step <= 1i64 {
+        val
+    } else {
+        round_div_i64(val, step) * step
+    }
+}
+
+/// Finds the closest magnetic snap target along X (canvas edges `0` / `limit` or sibling left/right
+/// edges) within `thresh` pixels, returning `(snapped_coord, distance)`.
+priv fn find_magnetic_snap_x(
+    val: i64,
+    zones: [Rect],
+    skip_idx: u64,
+    limit: i64,
+    thresh: i64,
+) -> Option<(i64, i64)> {
+    let best_val: i64 = 0i64
+    let best_dist: i64 = thresh + 1i64
+    let found = false
+
+    let d0 = abs_i64(val)
+    if d0 <= thresh && d0 < best_dist {
+        best_val = 0i64
+        best_dist = d0
+        found = true
+    }
+    let dl = abs_i64(limit - val)
+    if dl <= thresh && dl < best_dist {
+        best_val = limit
+        best_dist = dl
+        found = true
+    }
+
+    for i in 0u64..zones.len() {
+        if i == skip_idx { continue }
+        let s_left = zones[i].x.to_i64()
+        let s_right = s_left + zones[i].w.to_i64()
+        let d_left = abs_i64(s_left - val)
+        if d_left <= thresh && d_left < best_dist {
+            best_val = s_left
+            best_dist = d_left
+            found = true
+        }
+        let d_right = abs_i64(s_right - val)
+        if d_right <= thresh && d_right < best_dist {
+            best_val = s_right
+            best_dist = d_right
+            found = true
+        }
+    }
+    if found { .Some((best_val, best_dist)) } else { .None }
+}
+
+/// Finds the closest magnetic snap target along Y (canvas edges `0` / `limit` or sibling top/bottom
+/// edges) within `thresh` pixels, returning `(snapped_coord, distance)`.
+priv fn find_magnetic_snap_y(
+    val: i64,
+    zones: [Rect],
+    skip_idx: u64,
+    limit: i64,
+    thresh: i64,
+) -> Option<(i64, i64)> {
+    let best_val: i64 = 0i64
+    let best_dist: i64 = thresh + 1i64
+    let found = false
+
+    let d0 = abs_i64(val)
+    if d0 <= thresh && d0 < best_dist {
+        best_val = 0i64
+        best_dist = d0
+        found = true
+    }
+    let dl = abs_i64(limit - val)
+    if dl <= thresh && dl < best_dist {
+        best_val = limit
+        best_dist = dl
+        found = true
+    }
+
+    for i in 0u64..zones.len() {
+        if i == skip_idx { continue }
+        let s_top = zones[i].y.to_i64()
+        let s_bottom = s_top + zones[i].h.to_i64()
+        let d_top = abs_i64(s_top - val)
+        if d_top <= thresh && d_top < best_dist {
+            best_val = s_top
+            best_dist = d_top
+            found = true
+        }
+        let d_bottom = abs_i64(s_bottom - val)
+        if d_bottom <= thresh && d_bottom < best_dist {
+            best_val = s_bottom
+            best_dist = d_bottom
+            found = true
+        }
+    }
+    if found { .Some((best_val, best_dist)) } else { .None }
+}
+
+/// Selects the snapped start coordinate for a moved zone given leading and trailing magnetic hits.
+priv fn pick_move_snap_coord(
+    raw_start: i64,
+    size: i64,
+    lead: Option<(i64, i64)>,
+    trail: Option<(i64, i64)>,
+    step: i64,
+) -> i64 {
+    match lead {
+        .Some((lv, ld)) => match trail {
+            .Some((tv, td)) => if ld <= td { lv } else { tv - size }
+            .None => lv
+        }
+        .None => match trail {
+            .Some((tv, _)) => tv - size
+            .None => snap_coord_to_grid(raw_start, step)
+        }
+    }
+}
+
+/// Applies an interactive move or 8-handle resize `(dx, dy)` in canvas reference coordinates to
+/// Canvas zone `idx`, enforcing `MIN_CANVAS_ZONE_PX`, strict canvas bounds clamping, optional
+/// grid snapping (`snap_grid_px > 1`), and optional magnetic sibling/canvas edge snapping (`12px`).
+pub fn transform_canvas_zone(
+    mut layout: ZoneLayout,
+    idx: u64,
+    handle: ResizeHandle,
+    dx: i32,
+    dy: i32,
+    snap_grid_px: i32,
+    snap_edges: bool,
+) fails { EditorError } {
+    validate_layout(layout)?
+    let next_kind = match layout.kind {
+        LayoutKind.Grid { .. } => {
+            fail EditorError.WrongLayoutKind { expected: "canvas" }
+        }
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            if idx >= zones.len() {
+                fail EditorError.ZoneOutOfRange { index: idx, count: zones.len() }
+            }
+            let rw = ref_width.to_i64()
+            let rh = ref_height.to_i64()
+            let min_w = std.num.min(MIN_CANVAS_ZONE_PX.to_i64(), rw)
+            let min_h = std.num.min(MIN_CANVAS_ZONE_PX.to_i64(), rh)
+            let step = snap_grid_px.to_i64()
+            let thresh = CANVAS_EDGE_SNAP_PX.to_i64()
+
+            let z = zones[idx]
+            let cur_l = z.x.to_i64()
+            let cur_t = z.y.to_i64()
+            let cur_r = cur_l + z.w.to_i64()
+            let cur_b = cur_t + z.h.to_i64()
+            let dx64 = dx.to_i64()
+            let dy64 = dy.to_i64()
+
+            let next_rect = if handle is ResizeHandle.Move {
+                let w = std.num.clamp(cur_r - cur_l, min_w, rw)
+                let h = std.num.clamp(cur_b - cur_t, min_h, rh)
+                let raw_l = cur_l + dx64
+                let raw_t = cur_t + dy64
+
+                let snapped_x = if snap_edges {
+                    let lead = find_magnetic_snap_x(raw_l, zones.view_of(), idx, rw, thresh)
+                    let trail = find_magnetic_snap_x(raw_l + w, zones.view_of(), idx, rw, thresh)
+                    pick_move_snap_coord(raw_l, w, lead, trail, step)
+                } else {
+                    snap_coord_to_grid(raw_l, step)
+                }
+
+                let snapped_y = if snap_edges {
+                    let lead = find_magnetic_snap_y(raw_t, zones.view_of(), idx, rh, thresh)
+                    let trail = find_magnetic_snap_y(raw_t + h, zones.view_of(), idx, rh, thresh)
+                    pick_move_snap_coord(raw_t, h, lead, trail, step)
+                } else {
+                    snap_coord_to_grid(raw_t, step)
+                }
+
+                let fx = std.num.clamp(snapped_x, 0i64, rw - w)
+                let fy = std.num.clamp(snapped_y, 0i64, rh - h)
+                Rect {
+                    x: sat_i32(fx)
+                    y: sat_i32(fy)
+                    w: sat_i32(w)
+                    h: sat_i32(h)
+                }
+            } else {
+                let move_w = handle is .West | .NorthWest | .SouthWest
+                let move_e = handle is .East | .NorthEast | .SouthEast
+                let move_n = handle is .North | .NorthWest | .NorthEast
+                let move_s = handle is .South | .SouthWest | .SouthEast
+
+                let l = cur_l
+                let r = cur_r
+                if move_w {
+                    r = std.num.clamp(cur_r, min_w, rw)
+                    let raw_l = cur_l + dx64
+                    let snapped_l = if snap_edges {
+                        match find_magnetic_snap_x(raw_l, zones.view_of(), idx, rw, thresh) {
+                            .Some((sv, _)) => sv
+                            .None => snap_coord_to_grid(raw_l, step)
+                        }
+                    } else {
+                        snap_coord_to_grid(raw_l, step)
+                    }
+                    l = std.num.clamp(snapped_l, 0i64, r - min_w)
+                } else if move_e {
+                    l = std.num.clamp(cur_l, 0i64, rw - min_w)
+                    let raw_r = cur_r + dx64
+                    let snapped_r = if snap_edges {
+                        match find_magnetic_snap_x(raw_r, zones.view_of(), idx, rw, thresh) {
+                            .Some((sv, _)) => sv
+                            .None => snap_coord_to_grid(raw_r, step)
+                        }
+                    } else {
+                        snap_coord_to_grid(raw_r, step)
+                    }
+                    r = std.num.clamp(snapped_r, l + min_w, rw)
+                } else {
+                    let (cl, cw) = clamp_axis_interval(cur_l, cur_r - cur_l, 0i64, rw)
+                    l = cl
+                    r = cl + cw
+                }
+
+                let t = cur_t
+                let b = cur_b
+                if move_n {
+                    b = std.num.clamp(cur_b, min_h, rh)
+                    let raw_t = cur_t + dy64
+                    let snapped_t = if snap_edges {
+                        match find_magnetic_snap_y(raw_t, zones.view_of(), idx, rh, thresh) {
+                            .Some((sv, _)) => sv
+                            .None => snap_coord_to_grid(raw_t, step)
+                        }
+                    } else {
+                        snap_coord_to_grid(raw_t, step)
+                    }
+                    t = std.num.clamp(snapped_t, 0i64, b - min_h)
+                } else if move_s {
+                    t = std.num.clamp(cur_t, 0i64, rh - min_h)
+                    let raw_b = cur_b + dy64
+                    let snapped_b = if snap_edges {
+                        match find_magnetic_snap_y(raw_b, zones.view_of(), idx, rh, thresh) {
+                            .Some((sv, _)) => sv
+                            .None => snap_coord_to_grid(raw_b, step)
+                        }
+                    } else {
+                        snap_coord_to_grid(raw_b, step)
+                    }
+                    b = std.num.clamp(snapped_b, t + min_h, rh)
+                } else {
+                    let (ct, ch) = clamp_axis_interval(cur_t, cur_b - cur_t, 0i64, rh)
+                    t = ct
+                    b = ct + ch
+                }
+
+                Rect {
+                    x: sat_i32(l)
+                    y: sat_i32(t)
+                    w: sat_i32(r - l)
+                    h: sat_i32(b - t)
+                }
+            }
+
+            let updated = zones.clone()
+            updated[idx] = next_rect
+            LayoutKind.Canvas { ref_width, ref_height, zones: updated }
+        }
+    }
+    layout.kind = next_kind
+}
+
+/// Trims whitespace, rejects blank layout names, and caps length on a UTF-8 char boundary.
+priv fn sanitize_layout_name(raw: str) -> str fails { EditorError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail EditorError.InvalidLayout { message: "layout name cannot be blank" }
+    }
+    if trimmed.len() <= MAX_LAYOUT_NAME_LEN {
+        return trimmed
+    }
+    let end = trimmed.floor_char_boundary(MAX_LAYOUT_NAME_LEN)
+    let seg: view str = trimmed[0u64..end]
+    let capped = seg.to_owned().trim()
+    if capped.is_empty() {
+        fail EditorError.InvalidLayout { message: "layout name cannot be blank" }
+    }
+    capped
+}
+
+/// Distributes `BASIS_POINTS_TOTAL` (10,000) across `count` grid tracks with exact sum `10_000`.
+priv fn equal_track_percentages(count: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(count.to_u64())
+    let base = BASIS_POINTS_TOTAL / count
+    let rem = BASIS_POINTS_TOTAL % count
+    for i in 0u32..count {
+        out.push(if i < rem { base + 1u32 } else { base })
+    }
+    out
+}
+
+/// Creates a validated custom Grid `ZoneLayout` with equal percentage tracks summing exactly to
+/// `10_000` bp and dense row-major cell IDs `0..rows*cols`.
+pub fn create_custom_grid_layout(
+    id: str,
+    name: str,
+    rows: u32,
+    cols: u32,
+    spacing: i32,
+    sensitivity_radius: i32,
+) -> ZoneLayout fails { EditorError } {
+    let clean_id = id.trim()
+    if clean_id.is_empty() {
+        fail EditorError.InvalidLayout { message: "layout id cannot be blank" }
+    }
+    let clean_name = sanitize_layout_name(name)?
+    if rows == 0u32 || cols == 0u32 || rows > MAX_GRID_TRACKS || cols > MAX_GRID_TRACKS {
+        fail EditorError.InvalidLayout { message: "grid rows and columns must be within 1..=64" }
+    }
+    if spacing < 0 || spacing > MAX_ZONE_SPACING {
+        fail EditorError.InvalidSpacing { spacing }
+    }
+    if sensitivity_radius < 0 || sensitivity_radius > MAX_SENSITIVITY_RADIUS {
+        fail EditorError.InvalidSensitivity { radius: sensitivity_radius }
+    }
+
+    let row_pct = equal_track_percentages(rows)
+    let col_pct = equal_track_percentages(cols)
+    let cell_child_map: Vec<Vec<u32>> = Vec.with_capacity(rows.to_u64())
+    let next_id: u32 = 0u32
+    for _r in 0u32..rows {
+        let row_cells: Vec<u32> = Vec.with_capacity(cols.to_u64())
+        for _c in 0u32..cols {
+            row_cells.push(next_id)
+            next_id += 1u32
+        }
+        cell_child_map.push(move row_cells)
+    }
+
+    ZoneLayout {
+        id: clean_id
+        name: clean_name
+        kind: LayoutKind.Grid {
+            rows
+            cols
+            row_pct
+            col_pct
+            cell_child_map
+            show_spacing: spacing > 0
+            spacing
+        }
+        sensitivity_radius
+    }
+}
+
+/// Creates a validated custom Canvas `ZoneLayout` seeded with one centered zone covering ~55% of
+/// `(ref_width, ref_height)` so users can drag, resize, or add more zones immediately.
+pub fn create_custom_canvas_layout(
+    id: str,
+    name: str,
+    ref_width: i32,
+    ref_height: i32,
+    sensitivity_radius: i32,
+) -> ZoneLayout fails { EditorError } {
+    let clean_id = id.trim()
+    if clean_id.is_empty() {
+        fail EditorError.InvalidLayout { message: "layout id cannot be blank" }
+    }
+    let clean_name = sanitize_layout_name(name)?
+    if ref_width <= 0 || ref_height <= 0 {
+        fail EditorError.InvalidLayout { message: "canvas reference dimensions must be positive" }
+    }
+    if sensitivity_radius < 0 || sensitivity_radius > MAX_SENSITIVITY_RADIUS {
+        fail EditorError.InvalidSensitivity { radius: sensitivity_radius }
+    }
+
+    let raw_w = mul_div_round_u64(55u64, ref_width.to_u64(), 100u64).to_i64()
+    let raw_h = mul_div_round_u64(55u64, ref_height.to_u64(), 100u64).to_i64()
+    let w = std.num.clamp(raw_w, 1i64, ref_width.to_i64()).to_i32()
+    let h = std.num.clamp(raw_h, 1i64, ref_height.to_i64()).to_i32()
+    let x = (ref_width - w) / 2
+    let y = (ref_height - h) / 2
+
+    ZoneLayout {
+        id: clean_id
+        name: clean_name
+        kind: LayoutKind.Canvas {
+            ref_width
+            ref_height
+            zones: [Rect { x, y, w, h }]
+        }
+        sensitivity_radius
+    }
+}
+
+/// Validates and duplicates `source` under a distinct non-blank identifier and sanitized display name.
+pub fn duplicate_layout(
+    source: ZoneLayout,
+    new_id: str,
+    new_name: str,
+) -> ZoneLayout fails { EditorError } {
+    validate_layout(source)?
+    let clean_id = new_id.trim()
+    if clean_id.is_empty() {
+        fail EditorError.InvalidLayout { message: "duplicate layout id cannot be blank" }
+    }
+    if clean_id == source.id.trim() || clean_id == source.id {
+        fail EditorError.InvalidLayout { message: "duplicate layout id must differ from source id" }
+    }
+    let clean_name = sanitize_layout_name(new_name)?
+    ZoneLayout {
+        id: clean_id
+        name: clean_name
+        kind: source.kind.clone()
+        sensitivity_radius: source.sensitivity_radius
+    }
+}
+
+/// Deterministically allocates a layout identifier `"<prefix>-1"`, `"<prefix>-2"`, ... guaranteed
+/// not to match any existing `layout.id` in `existing` (ASCII case-insensitively on trimmed IDs).
+pub fn allocate_unique_layout_id(existing: [ZoneLayout], prefix: str) -> str {
+    let trimmed = prefix.trim()
+    let clean_prefix = if trimmed.is_empty() { "custom-layout" } else { trimmed }
+    let limit = existing.len() + 1u64
+    for n in 1u64..=limit {
+        let cand = "${clean_prefix}-${n}"
+        let collision = for l in existing {
+            if std.text.eq_ignore_ascii_case(l.id.trim(), cand) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !collision {
+            return cand
+        }
+    }
+    "${clean_prefix}-${limit + 1u64}"
+}
+
+/// Renames `layout`, trimming whitespace, rejecting blank names, and capping length cleanly.
+pub fn rename_layout(mut layout: ZoneLayout, new_name: str) fails { EditorError } {
+    layout.name = sanitize_layout_name(new_name)?
+}
+
+/// Creates a new bounded `EditorHistory` seeded with `initial` as entry 0.
+pub fn EditorHistory.new(initial: ZoneLayout) -> EditorHistory {
+    EditorHistory {
+        entries: [initial.clone()]
+        cursor: 0u64
+    }
+}
+
+/// Records a new layout snapshot after the current cursor, truncating any redo branch and
+/// bounding total stored snapshots to `MAX_EDITOR_HISTORY` (64).
+pub fn EditorHistory.push(mut h: EditorHistory, snapshot: ZoneLayout) {
+    if !h.entries.is_empty() && h.cursor < h.entries.len() && h.entries[h.cursor] == snapshot {
+        return
+    }
+    let keep_len = if h.entries.is_empty() { 0u64 } else { h.cursor + 1u64 }
+    if keep_len < h.entries.len() {
+        h.entries.truncate(keep_len)
+    }
+    h.entries.push(snapshot.clone())
+    if h.entries.len() > MAX_EDITOR_HISTORY {
+        let _ = h.entries.try_remove(0u64)
+    }
+    h.cursor = h.entries.len() - 1u64
+}
+
+/// Returns `true` when at least one earlier snapshot is available to undo.
+pub fn EditorHistory.can_undo(h: EditorHistory) -> bool {
+    h.cursor > 0u64 && !h.entries.is_empty()
+}
+
+/// Returns `true` when at least one later snapshot is available to redo.
+pub fn EditorHistory.can_redo(h: EditorHistory) -> bool {
+    h.cursor + 1u64 < h.entries.len()
+}
+
+/// Steps backward one snapshot, writing the restored layout into `current`. Returns `false` at start.
+pub fn EditorHistory.undo(mut h: EditorHistory, mut current: ZoneLayout) -> bool {
+    if !h.can_undo() {
+        return false
+    }
+    h.cursor -= 1u64
+    current = h.entries[h.cursor].clone()
+    true
+}
+
+/// Steps forward one snapshot, writing the restored layout into `current`. Returns `false` at head.
+pub fn EditorHistory.redo(mut h: EditorHistory, mut current: ZoneLayout) -> bool {
+    if !h.can_redo() {
+        return false
+    }
+    h.cursor += 1u64
+    current = h.entries[h.cursor].clone()
+    true
+}
+
+/// Resets `EditorHistory` to a single `initial` snapshot with no undo or redo entries.
+pub fn EditorHistory.clear(mut h: EditorHistory, initial: ZoneLayout) {
+    h.entries.clear()
+    h.entries.push(initial.clone())
+    h.cursor = 0u64
 }

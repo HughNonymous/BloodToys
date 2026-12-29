@@ -384,14 +384,31 @@ pub fn TaskbarConfig.apply_taskbar_rules(
     cfg.rules = TaskbarRulesConfig.from_taskbar_rules(rules)
 }
 
-/// Window zones layout, drag behavior, and persisted custom/edited/imported layouts.
+/// Per-monitor active zone layout assignment persisted in `[[zones.monitor_layouts]]`.
+@derive(Eq, Show)
+pub struct MonitorLayoutBinding {
+    pub monitor_key: str,
+    pub layout_id: str,
+}
+
+/// Window zones layout, drag behavior, highlight style, per-monitor bindings, and custom layouts.
 @derive(Eq, Show)
 pub struct ZonesConfig {
+    pub active_layout_id: str = "",
     pub active_layout_name: str = "1 Big + 2 Small",
     pub spacing: i32 = 16,
     pub show_spacing: bool = true,
     pub sensitivity_radius: i32 = 20,
     pub shift_drag: bool = true,
+    pub mouse_switch: bool = true,
+    pub middle_click_span: bool = true,
+    pub override_snap_hotkeys: bool = false,
+    pub window_switching: bool = true,
+    pub restore_size: bool = false,
+    pub show_zone_numbers: bool = true,
+    pub highlight_opacity: u32 = 50u32,
+    pub highlight_color_hex: str = "#0078D7",
+    pub monitor_layouts: Vec<MonitorLayoutBinding> = [],
     pub custom_layouts: Vec<bloodtoys.zones.ZoneLayout> = [],
 }
 
@@ -560,6 +577,11 @@ priv fn canonical_color_format(s: str) -> Option<str> {
     }
 }
 
+/// Compares two monitor keys after trimming whitespace and folding ASCII case.
+priv fn monitor_keys_equal(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a.trim(), b.trim())
+}
+
 /// Appends a validation error if `rule.accent` is not a supported taskbar accent name.
 priv fn validate_taskbar_rule_accent(
     mut errors: Vec<str>,
@@ -614,6 +636,30 @@ pub fn validate_config(cfg: BloodToysConfig) -> Vec<str> {
     }
     if cfg.zones.sensitivity_radius < 0 || cfg.zones.sensitivity_radius > MAX_ZONES_SENSITIVITY_RADIUS {
         errors.push("zones.sensitivity_radius must be within 0..=256")
+    }
+    if cfg.zones.highlight_opacity > 100u32 {
+        errors.push("zones.highlight_opacity must be within 0..=100")
+    }
+    if parse_hex_rgba(cfg.zones.highlight_color_hex, 255u8) is .None {
+        errors.push("zones.highlight_color_hex must be a valid #RRGGBB or #RRGGBBAA hex color")
+    }
+    for i in 0u64..cfg.zones.monitor_layouts.len() {
+        let ml = cfg.zones.monitor_layouts[i]
+        let key_trimmed = ml.monitor_key.trim()
+        if key_trimmed.is_empty() {
+            errors.push("zones.monitor_layouts[${i}].monitor_key must be non-empty")
+        }
+        if ml.layout_id.trim().is_empty() {
+            errors.push("zones.monitor_layouts[${i}].layout_id must be non-empty")
+        }
+        if !key_trimmed.is_empty() {
+            for prev in 0u64..i {
+                if monitor_keys_equal(cfg.zones.monitor_layouts[prev].monitor_key, ml.monitor_key) {
+                    errors.push("zones.monitor_layouts[${i}].monitor_key duplicates monitor_key '${key_trimmed}'")
+                    break
+                }
+            }
+        }
     }
     for i in 0u64..cfg.zones.custom_layouts.len() {
         let layout = cfg.zones.custom_layouts[i]
@@ -1212,6 +1258,42 @@ priv fn parse_toml_zone_rect(raw: toml.Value, layout_idx: u64, zone_idx: u64) ->
             detail: "expected [x, y, w, h] array or { x, y, w, h } table",
         },
     }
+}
+
+/// Parses one `[[zones.monitor_layouts]]` TOML table in a single borrowed pass.
+priv fn parse_monitor_layout_binding_entries(
+    entries: [toml.Entry],
+    idx: u64,
+) -> MonitorLayoutBinding fails { ConfigError } {
+    let pfx = "zones.monitor_layouts"
+    let mon_idx: Option<u64> = .None
+    let lay_idx: Option<u64> = .None
+
+    for i in 0u64..entries.len() {
+        match entries[i].key {
+            "monitor_key" => mon_idx = .Some(i),
+            "layout_id" => lay_idx = .Some(i),
+            _ => (),
+        }
+    }
+
+    let .Some(mi) = mon_idx else {
+        fail fail_indexed_field(pfx, idx, "monitor_key", "missing monitor_key")
+    }
+    let monitor_key = expect_indexed_str(entries[mi].value, pfx, idx, "monitor_key")?
+    if monitor_key.trim().is_empty() {
+        fail fail_indexed_field(pfx, idx, "monitor_key", "monitor_key must be non-empty")
+    }
+
+    let .Some(li) = lay_idx else {
+        fail fail_indexed_field(pfx, idx, "layout_id", "missing layout_id")
+    }
+    let layout_id = expect_indexed_str(entries[li].value, pfx, idx, "layout_id")?
+    if layout_id.trim().is_empty() {
+        fail fail_indexed_field(pfx, idx, "layout_id", "layout_id must be non-empty")
+    }
+
+    MonitorLayoutBinding { monitor_key, layout_id }
 }
 
 /// Parses one `[[zones.custom_layouts]]` TOML table in a single borrowed pass into a validated
@@ -1827,10 +1909,12 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
 
     if zones_idx is .Some(zi) {
         if root_entries[zi].value is toml.Value.Table { entries } {
+            let monitor_layouts_idx: Option<u64> = .None
             let custom_layouts_idx: Option<u64> = .None
             for i in 0u64..entries.len() {
                 let e = entries[i]
                 match e.key {
+                    "active_layout_id" => cfg.zones.active_layout_id = expect_str(e.value, "zones", "active_layout_id")?,
                     "active_layout_name" => cfg.zones.active_layout_name = expect_str(e.value, "zones", "active_layout_name")?,
                     "spacing" => cfg.zones.spacing = expect_i32(e.value, "zones", "spacing", 0i64, MAX_ZONES_SPACING.to_i64())?,
                     "show_spacing" => cfg.zones.show_spacing = expect_bool(e.value, "zones", "show_spacing")?,
@@ -1842,9 +1926,61 @@ pub fn parse_config_toml(src: str) -> BloodToysConfig fails { ConfigError } {
                         MAX_ZONES_SENSITIVITY_RADIUS.to_i64(),
                     )?,
                     "shift_drag" => cfg.zones.shift_drag = expect_bool(e.value, "zones", "shift_drag")?,
+                    "mouse_switch" => cfg.zones.mouse_switch = expect_bool(e.value, "zones", "mouse_switch")?,
+                    "middle_click_span" => cfg.zones.middle_click_span = expect_bool(e.value, "zones", "middle_click_span")?,
+                    "override_snap_hotkeys" => cfg.zones.override_snap_hotkeys = expect_bool(e.value, "zones", "override_snap_hotkeys")?,
+                    "window_switching" => cfg.zones.window_switching = expect_bool(e.value, "zones", "window_switching")?,
+                    "restore_size" => cfg.zones.restore_size = expect_bool(e.value, "zones", "restore_size")?,
+                    "show_zone_numbers" => cfg.zones.show_zone_numbers = expect_bool(e.value, "zones", "show_zone_numbers")?,
+                    "highlight_opacity" => cfg.zones.highlight_opacity = expect_u32(
+                        e.value,
+                        "zones",
+                        "highlight_opacity",
+                        0i64,
+                        100i64,
+                    )?,
+                    "highlight_color_hex" => {
+                        let v = expect_str(e.value, "zones", "highlight_color_hex")?
+                        if parse_hex_rgba(v, 255u8) is .None {
+                            fail ConfigError.InvalidValue {
+                                key: "zones.highlight_color_hex",
+                                detail: "expected #RRGGBB or #RRGGBBAA hex color",
+                            }
+                        }
+                        cfg.zones.highlight_color_hex = move v
+                    }
+                    "monitor_layouts" => monitor_layouts_idx = .Some(i),
                     "custom_layouts" => custom_layouts_idx = .Some(i),
                     _ => (),
                 }
+            }
+            if monitor_layouts_idx is .Some(mli) {
+                let toml.Value.Array { items } = entries[mli].value else {
+                    fail ConfigError.InvalidValue {
+                        key: "zones.monitor_layouts",
+                        detail: "expected array of monitor layout tables ([[zones.monitor_layouts]])",
+                    }
+                }
+                let parsed_bindings: Vec<MonitorLayoutBinding> = Vec.with_capacity(items.len())
+                for i in 0u64..items.len() {
+                    let toml.Value.Table { entries: ml_entries } = items[i] else {
+                        fail ConfigError.InvalidValue {
+                            key: "zones.monitor_layouts[${i}]",
+                            detail: "expected monitor layout binding table",
+                        }
+                    }
+                    let binding = parse_monitor_layout_binding_entries(ml_entries.view_of(), i)?
+                    for prev in parsed_bindings {
+                        if monitor_keys_equal(prev.monitor_key, binding.monitor_key) {
+                            fail ConfigError.InvalidValue {
+                                key: "zones.monitor_layouts[${i}].monitor_key",
+                                detail: "duplicate monitor_key '${binding.monitor_key.trim()}'",
+                            }
+                        }
+                    }
+                    parsed_bindings.push(move binding)
+                }
+                cfg.zones.monitor_layouts = move parsed_bindings
             }
             if custom_layouts_idx is .Some(cli) {
                 let toml.Value.Array { items } = entries[cli].value else {
@@ -2219,6 +2355,13 @@ priv fn push_taskbar_override_toml(mut out: std.bytes.Bytes, ov: bloodtoys.taskb
     push_toml_bool_kv(mut out, "use_system_accent", ov.appearance.use_system_accent)
 }
 
+/// Appends one `[[zones.monitor_layouts]]` table block into `out`.
+priv fn push_monitor_layout_binding_toml(mut out: std.bytes.Bytes, binding: MonitorLayoutBinding) {
+    out.push_str("\n[[zones.monitor_layouts]]\n")
+    push_toml_str_kv(mut out, "monitor_key", binding.monitor_key)
+    push_toml_str_kv(mut out, "layout_id", binding.layout_id)
+}
+
 /// Appends one `[[zones.custom_layouts]]` table block into `out`.
 priv fn push_custom_zone_layout_toml(mut out: std.bytes.Bytes, layout: bloodtoys.zones.ZoneLayout) {
     out.push_str("\n[[zones.custom_layouts]]\n")
@@ -2282,6 +2425,7 @@ priv fn push_hotkey_table(mut out: std.bytes.Bytes, name: str, b: HotkeyBinding)
 pub fn serialize_config_toml(cfg: BloodToysConfig) -> str {
     let init_cap = 4096u64
         + cfg.taskbar.rules.overrides.len() * 256u64
+        + cfg.zones.monitor_layouts.len() * 96u64
         + cfg.zones.custom_layouts.len() * 512u64
     let out = std.bytes.Bytes.with_capacity(init_cap)
 
@@ -2325,11 +2469,23 @@ pub fn serialize_config_toml(cfg: BloodToysConfig) -> str {
     }
 
     out.push_str("\n[zones]\n")
+    push_toml_str_kv(mut out, "active_layout_id", cfg.zones.active_layout_id)
     push_toml_str_kv(mut out, "active_layout_name", cfg.zones.active_layout_name)
     push_toml_i64_kv(mut out, "spacing", cfg.zones.spacing.to_i64())
     push_toml_bool_kv(mut out, "show_spacing", cfg.zones.show_spacing)
     push_toml_i64_kv(mut out, "sensitivity_radius", cfg.zones.sensitivity_radius.to_i64())
     push_toml_bool_kv(mut out, "shift_drag", cfg.zones.shift_drag)
+    push_toml_bool_kv(mut out, "mouse_switch", cfg.zones.mouse_switch)
+    push_toml_bool_kv(mut out, "middle_click_span", cfg.zones.middle_click_span)
+    push_toml_bool_kv(mut out, "override_snap_hotkeys", cfg.zones.override_snap_hotkeys)
+    push_toml_bool_kv(mut out, "window_switching", cfg.zones.window_switching)
+    push_toml_bool_kv(mut out, "restore_size", cfg.zones.restore_size)
+    push_toml_bool_kv(mut out, "show_zone_numbers", cfg.zones.show_zone_numbers)
+    push_toml_u64_kv(mut out, "highlight_opacity", cfg.zones.highlight_opacity.to_u64())
+    push_toml_str_kv(mut out, "highlight_color_hex", cfg.zones.highlight_color_hex)
+    for binding in cfg.zones.monitor_layouts {
+        push_monitor_layout_binding_toml(mut out, binding)
+    }
     for layout in cfg.zones.custom_layouts {
         push_custom_zone_layout_toml(mut out, layout)
     }

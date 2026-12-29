@@ -229,3 +229,535 @@ test "import handles windows utf-8 bom and trailing crlf whitespace" {
     let layouts = import_custom_layouts_json(bom_json)?
     assert layouts.is_empty()
 }
+
+test "parse_fancyzones_settings_json parses real PowerToys settings and falls back cleanly" {
+    let real_settings = r##"{
+        "name": "FancyZones",
+        "version": "1.0",
+        "properties": {
+            "fancyzones_shiftDrag": { "value": false },
+            "fancyzones_mouseSwitch": { "value": true },
+            "fancyzones_mouseMiddleClickSpanningMultipleZones": { "value": false },
+            "fancyzones_overrideSnapHotkeys": { "value": true },
+            "fancyzones_windowSwitching": { "value": false },
+            "fancyzones_restoreSize": { "value": true },
+            "fancyzones_showZoneNumber": { "value": true },
+            "fancyzones_zoneHighlightColor": { "value": "#E11D48" },
+            "fancyzones_highlight_opacity": { "value": 65 }
+        }
+    }"##
+    let parsed = parse_fancyzones_settings_json(real_settings)?
+    assert parsed == FancyZonesSettingsImport {
+        shift_drag: false
+        mouse_switch: true
+        middle_click_span: false
+        override_snap_hotkeys: true
+        window_switching: false
+        restore_size: true
+        show_zone_numbers: true
+        highlight_color_hex: "#E11D48"
+        highlight_opacity: 65u32
+    }
+
+    // Missing properties or omitted keys gracefully use Microsoft PowerToys Settings.h defaults.
+    let empty_obj = parse_fancyzones_settings_json(r#"{}"#)?
+    assert empty_obj == FancyZonesSettingsImport {
+        shift_drag: true
+        mouse_switch: false
+        middle_click_span: false
+        override_snap_hotkeys: false
+        window_switching: true
+        restore_size: false
+        show_zone_numbers: true
+        highlight_color_hex: "#008CFF"
+        highlight_opacity: 50u32
+    }
+    let partial = parse_fancyzones_settings_json(r#"{
+        "properties": {
+            "fancyzones_restoreSize": { "value": true },
+            "fancyzones_highlight_opacity": { "value": 150 },
+            "fancyzones_zoneHighlightColor": { "value": "not-hex" }
+        }
+    }"#)?
+    assert partial.restore_size
+    assert partial.shift_drag
+    assert !partial.mouse_switch
+    assert !partial.middle_click_span
+    assert partial.show_zone_numbers
+    assert partial.highlight_opacity == 100u32
+    assert partial.highlight_color_hex == "#008CFF"
+
+    let neg_opacity = parse_fancyzones_settings_json(r#"{
+        "properties": {
+            "fancyzones_highlight_opacity": { "value": -20 },
+            "fancyzones_zoneHighlightColor": { "value": "38BDF8" }
+        }
+    }"#)?
+    assert neg_opacity.highlight_opacity == 0u32
+    assert neg_opacity.highlight_color_hex == "#38BDF8"
+
+    // Malformed JSON and wrong value types fail cleanly with ImportError.
+    assert (try parse_fancyzones_settings_json("{bad")) is .Err(ImportError.InvalidJson { .. })
+    assert (try parse_fancyzones_settings_json(r#"{"properties": 42}"#))
+        is .Err(ImportError.InvalidType { .. })
+    assert (try parse_fancyzones_settings_json(r#"{"properties": {"fancyzones_shiftDrag": {"value": "yes"}}}"#))
+        is .Err(ImportError.InvalidType { .. })
+}
+
+test "resolve_applied_layout_id preserves per-monitor blank assignments, prefers virtual desktop, and reserves global fallback for empty hint" {
+    let custom_a = create_custom_grid_layout(
+        "{11111111-2222-3333-4444-555555555555}",
+        "OLED Custom",
+        2u32,
+        2u32,
+        16,
+        20,
+    )?
+    let layouts: Vec<ZoneLayout> = [custom_a.clone(), preset_priority_grid(), preset_columns_three()]
+
+    let applied_json = r#"{
+        "applied-layouts": [
+            {
+                "device": {
+                    "monitor": "MON0001",
+                    "serial-number": "SN-OLED",
+                    "virtual-desktop": "{AAAA0000-0000-0000-0000-000000000001}"
+                },
+                "applied-layout": {
+                    "uuid": "{11111111-2222-3333-4444-555555555555}",
+                    "type": "custom"
+                }
+            },
+            {
+                "device": {
+                    "monitor": "MON0001",
+                    "serial-number": "SN-OLED",
+                    "virtual-desktop": "{BBBB0000-0000-0000-0000-000000000002}"
+                },
+                "applied-layout": {
+                    "uuid": "{00000000-0000-0000-0000-000000000000}",
+                    "type": "blank"
+                }
+            },
+            {
+                "device": { "monitor": "MON0002", "serial-number": "SN-SIDE" },
+                "applied-layout": {
+                    "uuid": "{00000000-0000-0000-0000-000000000000}",
+                    "type": "priority-grid"
+                }
+            },
+            {
+                "device": { "monitor": "MON0003" },
+                "applied-layout": {
+                    "uuid": "{00000000-0000-0000-0000-000000000000}",
+                    "type": "blank"
+                }
+            },
+            {
+                "device": { "monitor": "MON0004" },
+                "applied-layout": {
+                    "uuid": "{00000000-0000-0000-0000-000000000000}",
+                    "type": "columns"
+                }
+            }
+        ]
+    }"#
+    let bindings = import_applied_layouts_json(applied_json)?
+
+    // Exact monitor + virtual desktop matches win.
+    assert resolve_applied_layout_id(
+        bindings.view_of(),
+        layouts.view_of(),
+        "MON0001",
+        "{AAAA0000-0000-0000-0000-000000000001}",
+    ) == .Some("{11111111-2222-3333-4444-555555555555}")
+    assert resolve_applied_layout_id(
+        bindings.view_of(),
+        layouts.view_of(),
+        "MON0001",
+        "{BBBB0000-0000-0000-0000-000000000002}",
+    ).is_none()
+    assert resolve_applied_layout_id(bindings.view_of(), layouts.view_of(), "SN-SIDE", "")
+        == .Some("builtin-priority-grid")
+    assert resolve_applied_layout_id(bindings.view_of(), layouts.view_of(), "MON0004", "")
+        == .Some("builtin-columns-3")
+
+    // MON0003 is explicitly "blank": MUST return .None, NEVER steal another monitor's layout!
+    assert resolve_applied_layout_id(bindings.view_of(), layouts.view_of(), "MON0003", "").is_none()
+    let mon3_binding = resolve_applied_binding_for_monitor(bindings.view_of(), "MON0003", "")
+    assert mon3_binding is .Some(AppliedBinding { layout_type: "blank", .. })
+
+    // Unmatched non-empty monitor hint MUST return .None, NEVER steal another monitor's layout!
+    assert resolve_applied_layout_id(bindings.view_of(), layouts.view_of(), "UNKNOWN-MON", "").is_none()
+    assert resolve_applied_binding_for_monitor(bindings.view_of(), "UNKNOWN-MON", "").is_none()
+
+    // Empty monitor hint uses global fallback preferring custom UUID present in `layouts`.
+    assert resolve_applied_layout_id(bindings.view_of(), layouts.view_of(), "", "")
+        == .Some("{11111111-2222-3333-4444-555555555555}")
+
+    // Only "blank" bindings returns .None even on global fallback.
+    let blank_only = import_applied_layouts_json(r#"{
+        "applied-layouts": [{
+            "device": { "monitor": "MON1" },
+            "applied-layout": { "uuid": "{00000000-0000-0000-0000-000000000000}", "type": "blank" }
+        }]
+    }"#)?
+    assert resolve_applied_layout_id(blank_only.view_of(), layouts.view_of(), "MON1", "").is_none()
+    assert resolve_applied_layout_id(blank_only.view_of(), layouts.view_of(), "", "").is_none()
+}
+
+priv fn make_test_applied_binding(
+    layout_type: str,
+    zone_count: u32,
+    spacing: i32,
+    show_spacing: bool,
+    sensitivity_radius: i32,
+) -> AppliedBinding {
+    AppliedBinding {
+        device: DeviceId {
+            monitor: "MON1"
+            monitor_instance: ""
+            monitor_number: 1u32
+            serial_number: ""
+            virtual_desktop: ""
+        }
+        layout_uuid: "{00000000-0000-0000-0000-000000000000}"
+        layout_type: layout_type.clone()
+        show_spacing
+        spacing
+        zone_count
+        sensitivity_radius
+    }
+}
+
+test "materialize_applied_template builds valid layouts for all 5 PowerToys templates and ignores blank/custom" {
+    let wa_hd = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    assert materialize_applied_template(make_test_applied_binding("blank", 3u32, 16, true, 20), wa_hd).is_none()
+    assert materialize_applied_template(make_test_applied_binding("custom", 3u32, 16, true, 20), wa_hd).is_none()
+    assert materialize_applied_template(make_test_applied_binding("spiral", 3u32, 16, true, 20), wa_hd).is_none()
+    assert materialize_applied_template(make_test_applied_binding("focus", 3u32, 0, false, 20), Rect { x: 0, y: 0, w: 0, h: 0 }).is_none()
+
+    // Columns (5) with spacing 12 and sensitivity 28.
+    let .Some(cols5) = materialize_applied_template(make_test_applied_binding("columns", 5u32, 12, true, 28), wa_hd) else {
+        assert false
+        return
+    }
+    validate_layout(cols5)?
+    assert zone_count(cols5) == 5u64
+    assert cols5.sensitivity_radius == 28
+    assert cols5.kind is LayoutKind.Grid { rows: 1u32, cols: 5u32, show_spacing: true, spacing: 12, .. }
+
+    // Rows (4) with show_spacing false.
+    let .Some(rows4) = materialize_applied_template(make_test_applied_binding("rows", 4u32, 16, false, 20), wa_hd) else {
+        assert false
+        return
+    }
+    validate_layout(rows4)?
+    assert zone_count(rows4) == 4u64
+    assert rows4.kind is LayoutKind.Grid { rows: 4u32, cols: 1u32, show_spacing: false, spacing: 16, .. }
+
+    // Grid across non-square, clamped-low (0 -> 1), and clamped-high (99 -> 64) counts.
+    let grid_counts: [u32; 6] = [0u32, 1u32, 4u32, 5u32, 10u32, 99u32]
+    let grid_expected: [u64; 6] = [1u64, 1u64, 4u64, 5u64, 10u64, 64u64]
+    for i in 0u64..6u64 {
+        let .Some(g) = materialize_applied_template(make_test_applied_binding("grid", grid_counts[i], 8, true, 18), wa_hd) else {
+            assert false
+            return
+        }
+        validate_layout(g)?
+        assert zone_count(g) == grid_expected[i]
+    }
+
+    // Priority Grid across 1, 2, 3, 4, 5, 6, 7 zones.
+    for zc in 1u32..=7u32 {
+        let .Some(pg) = materialize_applied_template(make_test_applied_binding("priority-grid", zc, 16, true, 20), wa_hd) else {
+            assert false
+            return
+        }
+        validate_layout(pg)?
+        assert zone_count(pg) == zc.to_u64()
+    }
+
+    // Focus across 1 and 5 cascaded Canvas zones.
+    let .Some(f1) = materialize_applied_template(make_test_applied_binding("focus", 1u32, 0, false, 24), wa_hd) else {
+        assert false
+        return
+    }
+    validate_layout(f1)?
+    assert zone_count(f1) == 1u64
+
+    let .Some(f5) = materialize_applied_template(make_test_applied_binding("focus", 5u32, 0, false, 24), wa_hd) else {
+        assert false
+        return
+    }
+    validate_layout(f5)?
+    assert zone_count(f5) == 5u64
+    assert f5.sensitivity_radius == 24
+}
+
+test "exact PowerToys template geometry, strict monitor matching, and virtual desktop rejection" {
+    // 1. Strict monitor matching: MON10 must NEVER substring-match MON1; dev: prefix accepted.
+    let custom_m1 = create_custom_grid_layout(
+        "{AAAAAAAA-1111-2222-3333-444444444444}",
+        "Mon1 Layout",
+        2u32,
+        2u32,
+        16,
+        20,
+    )?
+    let layouts: Vec<ZoneLayout> = [
+        custom_m1.clone(),
+        preset_four_grid(),
+        preset_columns_three(),
+        preset_priority_grid(),
+        preset_focus(),
+    ]
+    let strict_json = r#"{
+        "applied-layouts": [
+            {
+                "device": {
+                    "monitor": "MON1",
+                    "virtual-desktop": "{11111111-1111-1111-1111-111111111111}"
+                },
+                "applied-layout": {
+                    "uuid": "{AAAAAAAA-1111-2222-3333-444444444444}",
+                    "type": "custom"
+                }
+            },
+            {
+                "device": { "monitor": "MON5COLS" },
+                "applied-layout": {
+                    "uuid": "{00000000-0000-0000-0000-000000000000}",
+                    "type": "columns",
+                    "zone-count": 5
+                }
+            },
+            {
+                "device": { "monitor": "MON3FOCUS" },
+                "applied-layout": {
+                    "uuid": "{00000000-0000-0000-0000-000000000000}",
+                    "type": "focus",
+                    "zone-count": 3
+                }
+            },
+            {
+                "device": { "monitor": "MON1FOCUS" },
+                "applied-layout": {
+                    "uuid": "{00000000-0000-0000-0000-000000000000}",
+                    "type": "focus",
+                    "zone-count": 1
+                }
+            }
+        ]
+    }"#
+    let strict_bindings = import_applied_layouts_json(strict_json)?
+
+    assert resolve_applied_binding_for_monitor(strict_bindings.view_of(), "MON10", "").is_none()
+    assert resolve_applied_layout_id(strict_bindings.view_of(), layouts.view_of(), "MON10", "").is_none()
+    assert resolve_applied_layout_id(strict_bindings.view_of(), layouts.view_of(), "dev:MON1", "")
+        == .Some("{AAAAAAAA-1111-2222-3333-444444444444}")
+
+    // Explicit virtual desktop mismatch MUST return .None (never fall back to another desktop's layout).
+    assert resolve_applied_binding_for_monitor(
+        strict_bindings.view_of(),
+        "MON1",
+        "{22222222-2222-2222-2222-222222222222}",
+    ).is_none()
+    assert resolve_applied_layout_id(
+        strict_bindings.view_of(),
+        layouts.view_of(),
+        "MON1",
+        "{22222222-2222-2222-2222-222222222222}",
+    ).is_none()
+
+    // Non-matching zone counts must NOT squash onto mismatched built-in presets.
+    assert resolve_applied_layout_id(strict_bindings.view_of(), layouts.view_of(), "MON5COLS", "").is_none()
+    assert resolve_applied_layout_id(strict_bindings.view_of(), layouts.view_of(), "MON3FOCUS", "").is_none()
+    assert resolve_applied_layout_id(strict_bindings.view_of(), layouts.view_of(), "MON1FOCUS", "")
+        == .Some("builtin-focus")
+
+    // 2. Exact PowerToys LayoutConfigurator::Grid(5): 2x3 with [[0,1,2], [3,4,4]].
+    let wa_hd = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let wa_4k = Rect { x: 0, y: 0, w: 3840, h: 2160 }
+    let .Some(grid5) = materialize_applied_template(make_test_applied_binding("grid", 5u32, 16, true, 20), wa_hd) else {
+        assert false
+        return
+    }
+    match grid5.kind {
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, .. } => {
+            assert rows == 2u32 && cols == 3u32
+            assert row_pct == [5000u32, 5000u32]
+            assert col_pct == [3333u32, 3333u32, 3334u32]
+            assert cell_child_map == [[0u32, 1u32, 2u32], [3u32, 4u32, 4u32]]
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    // 3. Exact PowerToys predefinedPriorityGridLayouts[0..11] and Grid fallback for 12.
+    for zc in 1u32..=12u32 {
+        let .Some(pg) = materialize_applied_template(make_test_applied_binding("priority-grid", zc, 16, true, 20), wa_hd) else {
+            assert false
+            return
+        }
+        validate_layout(pg)?
+        assert zone_count(pg) == zc.to_u64()
+    }
+    let .Some(pg2) = materialize_applied_template(make_test_applied_binding("priority-grid", 2u32, 16, true, 20), wa_hd) else {
+        assert false
+        return
+    }
+    match pg2.kind {
+        LayoutKind.Grid { rows, cols, col_pct, .. } => {
+            assert rows == 1u32 && cols == 2u32 && col_pct == [6667u32, 3333u32]
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    let .Some(pg8) = materialize_applied_template(make_test_applied_binding("priority-grid", 8u32, 16, true, 20), wa_hd) else {
+        assert false
+        return
+    }
+    match pg8.kind {
+        LayoutKind.Grid { rows, cols, row_pct, col_pct, cell_child_map, .. } => {
+            assert rows == 3u32 && cols == 4u32
+            assert row_pct == [3333u32, 3334u32, 3333u32]
+            assert col_pct == [2500u32, 2500u32, 2500u32, 2500u32]
+            assert cell_child_map == [
+                [0u32, 1u32, 2u32, 3u32],
+                [4u32, 1u32, 2u32, 5u32],
+                [6u32, 1u32, 2u32, 7u32],
+            ]
+        }
+        LayoutKind.Canvas { .. } => assert false
+    }
+
+    let .Some(pg12) = materialize_applied_template(make_test_applied_binding("priority-grid", 12u32, 16, true, 20), wa_hd) else {
+        assert false
+        return
+    }
+    let .Some(g12) = materialize_applied_template(make_test_applied_binding("grid", 12u32, 16, true, 20), wa_hd) else {
+        assert false
+        return
+    }
+    assert pg12.kind == g12.kind
+
+    // 4. Exact PowerToys LayoutConfigurator::Focus on both 1920x1080 and 3840x2160:
+    // fixed (100, 100) starting pixel offset, (+50, +50) steps without clamping, 40% x 40% size.
+    let .Some(foc3) = materialize_applied_template(make_test_applied_binding("focus", 3u32, 0, false, 20), wa_hd) else {
+        assert false
+        return
+    }
+    match foc3.kind {
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            assert ref_width == 1920 && ref_height == 1080
+            assert zones == [
+                Rect { x: 100, y: 100, w: 768, h: 432 },
+                Rect { x: 150, y: 150, w: 768, h: 432 },
+                Rect { x: 200, y: 200, w: 768, h: 432 },
+            ]
+        }
+        LayoutKind.Grid { .. } => assert false
+    }
+
+    let .Some(foc25_4k) = materialize_applied_template(make_test_applied_binding("focus", 25u32, 0, false, 20), wa_4k) else {
+        assert false
+        return
+    }
+    validate_layout(foc25_4k)?
+    match foc25_4k.kind {
+        LayoutKind.Canvas { ref_width, ref_height, zones } => {
+            assert ref_width == 3840 && ref_height == 2160 && zones.len() == 25u64
+            assert zones[0u64] == Rect { x: 100, y: 100, w: 1536, h: 864 }
+            assert zones[22u64] == Rect { x: 1200, y: 1200, w: 1536, h: 864 }
+            assert zones[23u64] == Rect { x: 1250, y: 1250, w: 1536, h: 864 }
+            assert zones[24u64] == Rect { x: 1300, y: 1300, w: 1536, h: 864 }
+        }
+        LayoutKind.Grid { .. } => assert false
+    }
+    let resolved_4k = resolve_zones(foc25_4k, wa_4k)
+    assert resolved_4k.len() == 25u64
+    // First zone stays at exact (100, 100) on 4K (NOT scaled to 200, 200!).
+    assert resolved_4k[0u64] == Rect { x: 100, y: 100, w: 1536, h: 864 }
+    assert resolved_4k[1u64] == Rect { x: 150, y: 150, w: 1536, h: 864 }
+    // Zones 22, 23 remain exact; zone 24 (1300+864=2164) clamps safely to wa_4k bottom (h=860).
+    assert resolved_4k[22u64] == Rect { x: 1200, y: 1200, w: 1536, h: 864 }
+    assert resolved_4k[23u64] == Rect { x: 1250, y: 1250, w: 1536, h: 864 }
+    assert resolved_4k[24u64] == Rect { x: 1300, y: 1300, w: 1536, h: 860 }
+
+    // Even on 1920x1080 with 25 zones, raw Focus zones 23 and 24 remain distinct (no offset clamping).
+    let .Some(foc25_hd) = materialize_applied_template(make_test_applied_binding("focus", 25u32, 0, false, 20), wa_hd) else {
+        assert false
+        return
+    }
+    validate_layout(foc25_hd)?
+    match foc25_hd.kind {
+        LayoutKind.Canvas { zones, .. } => {
+            assert zones[23u64] == Rect { x: 1250, y: 1250, w: 768, h: 432 }
+            assert zones[24u64] == Rect { x: 1300, y: 1300, w: 768, h: 432 }
+        }
+        LayoutKind.Grid { .. } => assert false
+    }
+}
+
+test "import rejects empty uuid and empty canvas zones, rejects identical-model ties, and scopes template IDs" {
+    // Empty uuid and empty canvas zones fail import cleanly so invalid layouts never enter config.toml.
+    assert (try import_custom_layouts_json(r#"{
+        "custom-layouts": [{
+            "uuid": "   ",
+            "name": "No ID",
+            "type": "canvas",
+            "info": { "ref-width": 1920, "ref-height": 1080, "zones": [{ "X": 0, "Y": 0, "width": 400, "height": 400 }] }
+        }]
+    }"#)) is .Err(ImportError.InvalidValue { .. })
+    assert (try import_custom_layouts_json(r#"{
+        "custom-layouts": [{
+            "uuid": "{11111111-1111-1111-1111-111111111111}",
+            "name": "Empty Canvas",
+            "type": "canvas",
+            "info": { "ref-width": 1920, "ref-height": 1080, "zones": [] }
+        }]
+    }"#)) is .Err(ImportError.InvalidValue { .. })
+
+    // Two identical-model displays with distinct instances and different layouts:
+    // querying by model alone rejects the ambiguous tie, while querying by instance resolves cleanly!
+    let dup_model = import_applied_layouts_json(r#"{
+        "applied-layouts": [
+            {
+                "device": { "monitor": "MON4800", "monitor-instance": "5&AAA&0&UID1" },
+                "applied-layout": { "uuid": "{00000000-0000-0000-0000-000000000000}", "type": "columns", "zone-count": 3 }
+            },
+            {
+                "device": { "monitor": "MON4800", "monitor-instance": "5&BBB&0&UID2" },
+                "applied-layout": { "uuid": "{00000000-0000-0000-0000-000000000000}", "type": "rows", "zone-count": 2 }
+            }
+        ]
+    }"#)?
+    assert resolve_applied_binding_for_monitor(dup_model.view_of(), "MON4800", "").is_none()
+    let b1 = resolve_applied_binding_for_monitor(dup_model.view_of(), "5&AAA&0&UID1", "")
+    let b2 = resolve_applied_binding_for_monitor(dup_model.view_of(), "5&BBB&0&UID2", "")
+    assert b1 is .Some(AppliedBinding { layout_type: "columns", zone_count: 3u32, .. })
+    assert b2 is .Some(AppliedBinding { layout_type: "rows", zone_count: 2u32, .. })
+
+    // Parameter-scoped template IDs distinguish different monitor sizes and template settings.
+    let wa_hd = Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let wa_4k = Rect { x: 0, y: 0, w: 3840, h: 2160 }
+    let .Some(f_hd) = materialize_applied_template(make_test_applied_binding("focus", 1u32, 0, false, 20), wa_hd) else {
+        assert false
+        return
+    }
+    let .Some(f_4k) = materialize_applied_template(make_test_applied_binding("focus", 1u32, 0, false, 20), wa_4k) else {
+        assert false
+        return
+    }
+    assert f_hd.id != f_4k.id
+
+    let .Some(c_sp8) = materialize_applied_template(make_test_applied_binding("columns", 3u32, 8, true, 20), wa_hd) else {
+        assert false
+        return
+    }
+    let .Some(c_sp24) = materialize_applied_template(make_test_applied_binding("columns", 3u32, 24, true, 30), wa_hd) else {
+        assert false
+        return
+    }
+    assert c_sp8.id != c_sp24.id
+}
