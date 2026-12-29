@@ -667,26 +667,26 @@ priv fn is_ascii_hex_byte(b: u8) -> bool {
     (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
 }
 
-priv fn sanitize_fz_hex_color(raw: str, fallback: str) -> str {
+priv fn sanitize_fz_hex_color_opt(raw: str) -> Option<str> {
     let t = raw.trim()
     let n = t.len()
     let start: u64 = if n > 0u64 && t.byte(0u64) == '#' { 1u64 } else { 0u64 }
     let hex_len = n - start
     if hex_len != 6u64 && hex_len != 8u64 {
-        return fallback.clone()
+        return .None
     }
     for i in start..n {
         if !is_ascii_hex_byte(t.byte(i)) {
-            return fallback.clone()
+            return .None
         }
     }
-    if start == 1u64 { t } else { "#${t}" }
+    .Some(if start == 1u64 { t } else { "#${t}" })
 }
 
 /// Parses PowerToys FancyZones `settings.json` text (`{"properties": {"fancyzones_*": {"value": ...}}}`),
 /// returning `.Some(settings)` ONLY when `"properties"` is an object containing at least one
-/// recognized `fancyzones_*` key, and `.None` when the file is empty (`{}`) or contains no
-/// recognized FancyZones properties (so empty/foreign JSON never overwrites existing preferences).
+/// usable recognized `fancyzones_*` value (rejecting empty `{}` objects, missing/null `"value"`
+/// wrappers, or invalid hex colors when no other usable setting is present).
 pub fn parse_fancyzones_settings_checked(json: str) -> Option<FancyZonesSettingsImport> fails { ImportError } {
     let root = validate_root_object(json)?
     let out = FancyZonesSettingsImport {}
@@ -701,61 +701,73 @@ pub fn parse_fancyzones_settings_checked(json: str) -> Option<FancyZonesSettings
         fail ImportError.InvalidType { path: "$.properties", expected: "object" }
     }
 
-    let recognized: u32 = 0u32
-    let keys: [str; 9] = [
-        "fancyzones_shiftDrag",
-        "fancyzones_mouseSwitch",
-        "fancyzones_mouseMiddleClickSpanningMultipleZones",
-        "fancyzones_overrideSnapHotkeys",
-        "fancyzones_windowSwitching",
-        "fancyzones_restoreSize",
-        "fancyzones_showZoneNumber",
-        "fancyzones_zoneHighlightColor",
-        "fancyzones_highlight_opacity",
-    ]
-    for k in keys {
-        if get_opt_field(props, k)?.is_some() {
-            recognized += 1u32
+    let usable: u32 = 0u32
+    if unwrap_fz_property_value(props, "fancyzones_shiftDrag")?.is_some() {
+        out.shift_drag = fz_setting_bool(props, "fancyzones_shiftDrag", out.shift_drag)?
+        usable += 1u32
+    }
+    if unwrap_fz_property_value(props, "fancyzones_mouseSwitch")?.is_some() {
+        out.mouse_switch = fz_setting_bool(props, "fancyzones_mouseSwitch", out.mouse_switch)?
+        usable += 1u32
+    }
+    if unwrap_fz_property_value(props, "fancyzones_mouseMiddleClickSpanningMultipleZones")?.is_some() {
+        out.middle_click_span = fz_setting_bool(
+            props,
+            "fancyzones_mouseMiddleClickSpanningMultipleZones",
+            out.middle_click_span,
+        )?
+        usable += 1u32
+    }
+    if unwrap_fz_property_value(props, "fancyzones_overrideSnapHotkeys")?.is_some() {
+        out.override_snap_hotkeys = fz_setting_bool(
+            props,
+            "fancyzones_overrideSnapHotkeys",
+            out.override_snap_hotkeys,
+        )?
+        usable += 1u32
+    }
+    if unwrap_fz_property_value(props, "fancyzones_windowSwitching")?.is_some() {
+        out.window_switching = fz_setting_bool(
+            props,
+            "fancyzones_windowSwitching",
+            out.window_switching,
+        )?
+        usable += 1u32
+    }
+    if unwrap_fz_property_value(props, "fancyzones_restoreSize")?.is_some() {
+        out.restore_size = fz_setting_bool(props, "fancyzones_restoreSize", out.restore_size)?
+        usable += 1u32
+    }
+    if unwrap_fz_property_value(props, "fancyzones_showZoneNumber")?.is_some() {
+        out.show_zone_numbers = fz_setting_bool(
+            props,
+            "fancyzones_showZoneNumber",
+            out.show_zone_numbers,
+        )?
+        usable += 1u32
+    }
+    if unwrap_fz_property_value(props, "fancyzones_zoneHighlightColor")?.is_some() {
+        let raw_color = fz_setting_str(
+            props,
+            "fancyzones_zoneHighlightColor",
+            out.highlight_color_hex,
+        )?
+        if sanitize_fz_hex_color_opt(raw_color) is .Some(clean_hex) {
+            out.highlight_color_hex = move clean_hex
+            usable += 1u32
         }
     }
-    if recognized == 0u32 {
+    if unwrap_fz_property_value(props, "fancyzones_highlight_opacity")?.is_some() {
+        out.highlight_opacity = fz_setting_opacity(
+            props,
+            "fancyzones_highlight_opacity",
+            out.highlight_opacity,
+        )?
+        usable += 1u32
+    }
+    if usable == 0u32 {
         return .None
     }
-
-    out.shift_drag = fz_setting_bool(props, "fancyzones_shiftDrag", out.shift_drag)?
-    out.mouse_switch = fz_setting_bool(props, "fancyzones_mouseSwitch", out.mouse_switch)?
-    out.middle_click_span = fz_setting_bool(
-        props,
-        "fancyzones_mouseMiddleClickSpanningMultipleZones",
-        out.middle_click_span,
-    )?
-    out.override_snap_hotkeys = fz_setting_bool(
-        props,
-        "fancyzones_overrideSnapHotkeys",
-        out.override_snap_hotkeys,
-    )?
-    out.window_switching = fz_setting_bool(
-        props,
-        "fancyzones_windowSwitching",
-        out.window_switching,
-    )?
-    out.restore_size = fz_setting_bool(props, "fancyzones_restoreSize", out.restore_size)?
-    out.show_zone_numbers = fz_setting_bool(
-        props,
-        "fancyzones_showZoneNumber",
-        out.show_zone_numbers,
-    )?
-    let raw_color = fz_setting_str(
-        props,
-        "fancyzones_zoneHighlightColor",
-        out.highlight_color_hex,
-    )?
-    out.highlight_color_hex = sanitize_fz_hex_color(raw_color, "#008CFF")
-    out.highlight_opacity = fz_setting_opacity(
-        props,
-        "fancyzones_highlight_opacity",
-        out.highlight_opacity,
-    )?
     .Some(out)
 }
 

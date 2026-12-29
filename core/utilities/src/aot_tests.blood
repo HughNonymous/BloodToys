@@ -239,6 +239,8 @@ test "aot imports PowerToys settings json read-only" {
     assert try_import_powertoys_aot_json("{not valid json").is_none()
     assert try_import_powertoys_aot_json("{}").is_none()
     assert try_import_powertoys_aot_json(r#"{"properties": {"unrelated": {"value": 1}}}"#).is_none()
+    assert try_import_powertoys_aot_json(r#"{"properties": {"frame-thickness": {"value": 8}}} trailing_junk"#).is_none()
+    assert try_import_powertoys_aot_json(r#"{"properties": {"frame-thickness": {"value": 8}}, "broken": [}"#).is_none()
     assert try_import_powertoys_aot_json(sample).is_some()
 }
 

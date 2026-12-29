@@ -302,9 +302,13 @@ test "parse_fancyzones_settings_json parses real PowerToys settings and falls ba
         is .Err(ImportError.InvalidType { .. })
     assert (try parse_fancyzones_settings_json(r#"{"properties": {"fancyzones_shiftDrag": {"value": "yes"}}}"#))
         is .Err(ImportError.InvalidType { .. })
-    // Checked settings parser returns .None on empty `{}` or unrecognized properties.
+    // Checked settings parser returns .None on empty `{}`, unrecognized keys, missing/null values,
+    // or invalid color strings when no other usable setting is present.
     assert parse_fancyzones_settings_checked(r#"{}"#)?.is_none()
     assert parse_fancyzones_settings_checked(r#"{"properties": {"unrelated_key": {"value": true}}}"#)?.is_none()
+    assert parse_fancyzones_settings_checked(r#"{"properties": {"fancyzones_shiftDrag": {}}}"#)?.is_none()
+    assert parse_fancyzones_settings_checked(r#"{"properties": {"fancyzones_shiftDrag": {"value": null}}}"#)?.is_none()
+    assert parse_fancyzones_settings_checked(r#"{"properties": {"fancyzones_zoneHighlightColor": {"value": "not-hex"}}}"#)?.is_none()
     assert parse_fancyzones_settings_checked(real_settings)?.is_some()
 }
 

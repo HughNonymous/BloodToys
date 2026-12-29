@@ -397,19 +397,34 @@ priv fn read_pt_excluded_apps(c: std.json.Cursor) -> Option<Vec<str>> {
     }
 }
 
-/// Strictly parses a PowerToys AlwaysOnTop `settings.json` (read-only), returning `.Some(cfg)`
-/// ONLY when valid JSON contains at least one recognized AlwaysOnTop setting field. Returns
-/// `.None` for malformed JSON, empty `{}` objects, or unrelated documents so failed/empty files
-/// never overwrite existing user preferences.
+/// Strictly parses a PowerToys AlwaysOnTop `settings.json` (read-only), validating the ENTIRE
+/// JSON document (rejecting malformed syntax or trailing non-whitespace content) and returning
+/// `.Some(cfg)` ONLY when at least one recognized AlwaysOnTop setting field parsed cleanly.
 pub fn try_import_powertoys_aot_json(json: str) -> Option<AotConfig> {
     let cfg = AotConfig.default()
-    let raw: [u8] = json
-    let root = std.json.Cursor.new(raw)
+    let trimmed: view str = if json.len() >= 3u64
+        && json.byte(0u64) == 0xEFu8
+        && json.byte(1u64) == 0xBBu8
+        && json.byte(2u64) == 0xBFu8
+    {
+        json[3u64..json.len()]
+    } else {
+        json[0u64..json.len()]
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let check = root
+    let root_kind = try {
+        let k = check.kind()?
+        check.skip_value()?
+        k
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !check.at_end() || !(root_kind is std.json.Kind.Object) {
+        return .None
+    }
 
     let props = try {
-        if !(root.kind()? is std.json.Kind.Object) {
-            return .None
-        }
         match root.get_field("properties")? {
             .Some(p) => if p.kind()? is std.json.Kind.Object { p } else { return .None },
             .None => root,
