@@ -397,26 +397,28 @@ priv fn read_pt_excluded_apps(c: std.json.Cursor) -> Option<Vec<str>> {
     }
 }
 
-/// Imports an existing PowerToys AlwaysOnTop `settings.json` (read-only) into `AotConfig`.
-///
-/// Missing fields or malformed JSON fall back safely to `AotConfig.default()`.
-pub fn import_powertoys_aot_json(json: str) -> AotConfig {
+/// Strictly parses a PowerToys AlwaysOnTop `settings.json` (read-only), returning `.Some(cfg)`
+/// ONLY when valid JSON contains at least one recognized AlwaysOnTop setting field. Returns
+/// `.None` for malformed JSON, empty `{}` objects, or unrelated documents so failed/empty files
+/// never overwrite existing user preferences.
+pub fn try_import_powertoys_aot_json(json: str) -> Option<AotConfig> {
     let cfg = AotConfig.default()
     let raw: [u8] = json
     let root = std.json.Cursor.new(raw)
 
     let props = try {
         if !(root.kind()? is std.json.Kind.Object) {
-            return cfg
+            return .None
         }
         match root.get_field("properties")? {
-            .Some(p) => if p.kind()? is std.json.Kind.Object { p } else { root },
+            .Some(p) => if p.kind()? is std.json.Kind.Object { p } else { return .None },
             .None => root,
         }
     } catch {
-        std.json.Bad { .. } => return cfg,
+        std.json.Bad { .. } => return .None,
     }
 
+    let matched: u32 = 0u32
     let opacity_alpha: u8 = 255u8
     let parsed_opacity: Option<i64> = try {
         match props.get_field("frame-opacity")? {
@@ -424,58 +426,74 @@ pub fn import_powertoys_aot_json(json: str) -> AotConfig {
             .None => .None,
         }
     } catch {
-        std.json.Bad { .. } => .None,
+        std.json.Bad { .. } => return .None,
     }
     if parsed_opacity is .Some(pct) {
         let clamped = std.num.clamp(pct, 0i64, 100i64)
         opacity_alpha = ((clamped * 255i64 + 50i64) / 100i64).to_u8()
+        matched += 1u32
     }
 
     try {
         if props.get_field("frame-enabled")? is .Some(c) {
             if read_pt_bool(c) is .Some(v) {
                 cfg.frame_enabled = v
+                matched += 1u32
             }
         }
         if props.get_field("frame-thickness")? is .Some(c) {
             if read_pt_i64(c) is .Some(v) {
                 cfg.frame_thickness_px = std.num.clamp(v, 0i64, 200i64).to_i32()
+                matched += 1u32
             }
         }
         if props.get_field("round-corners-enabled")? is .Some(c) {
             if read_pt_bool(c) is .Some(v) {
                 cfg.round_corners = v
+                matched += 1u32
             }
         }
         if props.get_field("frame-accent-color")? is .Some(c) {
             if read_pt_bool(c) is .Some(v) {
                 cfg.use_accent_color = v
+                matched += 1u32
             }
         }
         if props.get_field("frame-color")? is .Some(c) {
             if read_pt_str(c) is .Some(hex_str) {
                 if parse_hex_rgba(hex_str, opacity_alpha) is .Some(rgba) {
                     cfg.custom_color_rgba = rgba
+                    matched += 1u32
                 }
             }
         }
         if props.get_field("sound-enabled")? is .Some(c) {
             if read_pt_bool(c) is .Some(v) {
                 cfg.sound_enabled = v
+                matched += 1u32
             }
         }
         if props.get_field("do-not-activate-on-game-mode")? is .Some(c) {
             if read_pt_bool(c) is .Some(v) {
                 cfg.suppress_in_game_mode = v
+                matched += 1u32
             }
         }
         if props.get_field("excluded-apps")? is .Some(c) {
             if read_pt_excluded_apps(c) is .Some(apps) {
                 cfg.excluded_processes = move apps
+                matched += 1u32
             }
         }
-        cfg
+        if matched > 0u32 { .Some(move cfg) } else { .None }
     } catch {
-        std.json.Bad { .. } => cfg,
+        std.json.Bad { .. } => .None,
     }
+}
+
+/// Imports an existing PowerToys AlwaysOnTop `settings.json` (read-only) into `AotConfig`.
+///
+/// Missing fields or malformed JSON fall back safely to `AotConfig.default()`.
+pub fn import_powertoys_aot_json(json: str) -> AotConfig {
+    try_import_powertoys_aot_json(json) ?? AotConfig.default()
 }

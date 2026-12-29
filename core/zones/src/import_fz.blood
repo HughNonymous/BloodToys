@@ -683,22 +683,43 @@ priv fn sanitize_fz_hex_color(raw: str, fallback: str) -> str {
     if start == 1u64 { t } else { "#${t}" }
 }
 
-/// Parses PowerToys FancyZones `settings.json` text (`{"properties": {"fancyzones_*": {"value": ...}}}`).
-///
-/// Missing properties or omitted `"properties"` fall back gracefully to PowerToys defaults.
-/// Strictly read-only (`str -> FancyZonesSettingsImport`).
-pub fn parse_fancyzones_settings_json(json: str) -> FancyZonesSettingsImport fails { ImportError } {
+/// Parses PowerToys FancyZones `settings.json` text (`{"properties": {"fancyzones_*": {"value": ...}}}`),
+/// returning `.Some(settings)` ONLY when `"properties"` is an object containing at least one
+/// recognized `fancyzones_*` key, and `.None` when the file is empty (`{}`) or contains no
+/// recognized FancyZones properties (so empty/foreign JSON never overwrites existing preferences).
+pub fn parse_fancyzones_settings_checked(json: str) -> Option<FancyZonesSettingsImport> fails { ImportError } {
     let root = validate_root_object(json)?
     let out = FancyZonesSettingsImport {}
 
     let props_opt = get_opt_field(root, "properties")?
-    let .Some(props) = props_opt else { return out }
+    let .Some(props) = props_opt else { return .None }
     let pk = try { props.kind()? } catch { e => fail map_json_err(e) }
     if pk is .Null {
-        return out
+        return .None
     }
     if !(pk is .Object) {
         fail ImportError.InvalidType { path: "$.properties", expected: "object" }
+    }
+
+    let recognized: u32 = 0u32
+    let keys: [str; 9] = [
+        "fancyzones_shiftDrag",
+        "fancyzones_mouseSwitch",
+        "fancyzones_mouseMiddleClickSpanningMultipleZones",
+        "fancyzones_overrideSnapHotkeys",
+        "fancyzones_windowSwitching",
+        "fancyzones_restoreSize",
+        "fancyzones_showZoneNumber",
+        "fancyzones_zoneHighlightColor",
+        "fancyzones_highlight_opacity",
+    ]
+    for k in keys {
+        if get_opt_field(props, k)?.is_some() {
+            recognized += 1u32
+        }
+    }
+    if recognized == 0u32 {
+        return .None
     }
 
     out.shift_drag = fz_setting_bool(props, "fancyzones_shiftDrag", out.shift_drag)?
@@ -735,7 +756,15 @@ pub fn parse_fancyzones_settings_json(json: str) -> FancyZonesSettingsImport fai
         "fancyzones_highlight_opacity",
         out.highlight_opacity,
     )?
-    out
+    .Some(out)
+}
+
+/// Parses PowerToys FancyZones `settings.json` text (`{"properties": {"fancyzones_*": {"value": ...}}}`).
+///
+/// Missing properties or omitted `"properties"` fall back gracefully to PowerToys defaults.
+/// Strictly read-only (`str -> FancyZonesSettingsImport`).
+pub fn parse_fancyzones_settings_json(json: str) -> FancyZonesSettingsImport fails { ImportError } {
+    parse_fancyzones_settings_checked(json)? ?? FancyZonesSettingsImport {}
 }
 
 priv fn strip_uuid_braces(s: str) -> str {

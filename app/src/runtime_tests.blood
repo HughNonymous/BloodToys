@@ -3331,17 +3331,16 @@ test "Gate FZ-B hardening: resize/maximize guards, fail-closed drop, simultaneou
         escape_down: false
     }
 
-    // 1. Auto-show mode (`shift_drag == false`): manual border resize hides overlay immediately and NEVER snaps.
+    // 1. Auto-show mode (`shift_drag == false`): border resize cursor (`IDC_SIZE*`) hides overlay
+    //    immediately and NEVER snaps at drop.
     s.config.zones.shift_drag = false
     s.drag_start_bounds = .Some(start_r)
     s.drag_is_resizing = false
-    s.drag_started_zoomed = false
-    s.drag_start_scale_milli = m1.scale_milli
     s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(inp_z0))
     let _ = step_live_drag_pure(mut s, inp_z0, m1)
     assert s.drag_overlay_active && s.vis_zones_overlay
     let resized_r = bloodtoys.zones.Rect.new(100, 100, 920, 600)
-    assert check_drag_resize_pure(mut s, .Some(resized_r), m1.scale_milli, false)
+    assert check_drag_resize_pure(mut s, true)
     assert s.drag_is_resizing && !s.drag_overlay_active && !s.vis_zones_overlay
     let snapped_on_resize = false
     let _ = finalize_drag_drop_with(
@@ -3356,33 +3355,64 @@ test "Gate FZ-B hardening: resize/maximize guards, fail-closed drop, simultaneou
     )
     assert !snapped_on_resize
 
-    // 1b. Resize cursor (`IDC_SIZE*`) immediately latches resize and hides overlay even before size changes.
+    // 1b. Windows-snapped window (`Win+Left` / Aero Snap) dragged by title bar restores its size
+    //     mid-drag without a resize cursor -> MUST STILL SNAP cleanly!
+    s.config.zones.shift_drag = true
+    let shift_snap = bloodtoys.zones.DragInputSnapshot { shift_down: true, ..inp_z0 }
+    let aero_left_bounds = bloodtoys.zones.Rect.new(0, 0, 960, 1040)
+    let aero_restored = bloodtoys.zones.Rect.new(180, 90, 820, 620)
+    s.drag_start_bounds = .Some(aero_left_bounds)
+    s.drag_is_resizing = false
+    s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(shift_snap))
+    let _ = step_live_drag_pure(mut s, shift_snap, m1)
+    assert !check_drag_resize_pure(mut s, false)
+    assert !s.drag_is_resizing && s.drag_overlay_active
+    let snapped_from_aero = false
+    assert finalize_drag_drop_with(
+        mut s,
+        win_w,
+        .Some(shift_snap),
+        m1,
+        .Some(aero_restored),
+        false,
+        |_h, _p, _g, _r| { snapped_from_aero = true; true },
+        |_h, _p, _g, _ow, _oh, _ax, _ay| false,
+    )
+    assert snapped_from_aero
+
+    // 1c. Edge drop where Windows edge-snaps the window at drop (size changes at drop without
+    //     resize cursor) -> MUST STILL SNAP to the highlighted BloodToys zone!
+    let edge_snapped_at_drop = bloodtoys.zones.Rect.new(0, 0, 960, 1040)
     s.drag_start_bounds = .Some(start_r)
     s.drag_is_resizing = false
-    s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(inp_z0))
-    let _ = step_live_drag_pure(mut s, inp_z0, m1)
-    assert s.drag_overlay_active
-    assert check_drag_resize_pure(mut s, .Some(start_r), m1.scale_milli, true)
-    assert s.drag_is_resizing && !s.drag_overlay_active
+    s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(shift_snap))
+    let _ = step_live_drag_pure(mut s, shift_snap, m1)
+    let snapped_on_edge_drop = false
+    assert finalize_drag_drop_with(
+        mut s,
+        win_w,
+        .Some(shift_snap),
+        m1,
+        .Some(edge_snapped_at_drop),
+        false,
+        |_h, _p, _g, _r| { snapped_on_edge_drop = true; true },
+        |_h, _p, _g, _ow, _oh, _ax, _ay| false,
+    )
+    assert snapped_on_edge_drop
 
-    // 1c. Dragging a maximized window (starts zoomed, Windows restores mid-drag) STILL SNAPS cleanly!
-    s.config.zones.shift_drag = true
-    let shift_max = bloodtoys.zones.DragInputSnapshot { shift_down: true, ..inp_z0 }
+    // 1d. Dragging a maximized window (Windows restores mid-drag, is_zoomed == false at drop) -> SNAPS!
     let max_bounds = bloodtoys.zones.Rect.new(0, 0, 1920, 1040)
     let restored_mid = bloodtoys.zones.Rect.new(200, 80, 900, 620)
     s.drag_start_bounds = .Some(max_bounds)
     s.drag_is_resizing = false
-    s.drag_started_zoomed = true
-    s.drag_start_scale_milli = m1.scale_milli
-    s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(shift_max))
-    let _ = step_live_drag_pure(mut s, shift_max, m1)
-    assert !check_drag_resize_pure(mut s, .Some(restored_mid), m1.scale_milli, false)
-    assert !s.drag_is_resizing && s.drag_overlay_active
+    s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(shift_snap))
+    let _ = step_live_drag_pure(mut s, shift_snap, m1)
+    assert !check_drag_resize_pure(mut s, false)
     let snapped_from_max = false
     assert finalize_drag_drop_with(
         mut s,
         win_w,
-        .Some(shift_max),
+        .Some(shift_snap),
         m1,
         .Some(restored_mid),
         false,
@@ -3391,7 +3421,8 @@ test "Gate FZ-B hardening: resize/maximize guards, fail-closed drop, simultaneou
     )
     assert snapped_from_max
 
-    // 1d. Mixed-DPI cross-monitor drag (125% -> 100%, WM_DPICHANGED changes size) STILL SNAPS cleanly!
+    // 1e. Mixed-DPI drag near a shared edge: window rescaled onto Monitor B (100%) while cursor
+    //     stays on Monitor A (125%) -> MUST STILL SNAP cleanly on Monitor A!
     let m2_100 = bloodtoys.win32.MonitorWorkArea {
         monitor_id: 21u64
         full_bounds: bloodtoys.zones.Rect.new(1920, 0, 2560, 1440)
@@ -3401,33 +3432,28 @@ test "Gate FZ-B hardening: resize/maximize guards, fail-closed drop, simultaneou
     }
     let m1_125 = bloodtoys.win32.MonitorWorkArea { scale_milli: 1250u32, ..m1 }
     set_monitors_pure(mut s, [m1_125, m2_100], ["dev:\\\\.\\DISPLAY1", "dev:\\\\.\\DISPLAY2"], ["MON1", "MON2"])
-    let dpi_resized = bloodtoys.zones.Rect.new(2020, 120, 640, 480)
-    let shift_m2 = bloodtoys.zones.DragInputSnapshot { cursor: bloodtoys.zones.Point { x: 2200, y: 200 }, shift_down: true, ..inp_z0 }
+    let dpi_rescaled_on_b = bloodtoys.zones.Rect.new(1860, 120, 640, 480)
+    let shift_edge_a = bloodtoys.zones.DragInputSnapshot { cursor: bloodtoys.zones.Point { x: 1890, y: 200 }, shift_down: true, ..inp_z0 }
     s.drag_start_bounds = .Some(start_r)
     s.drag_is_resizing = false
-    s.drag_started_zoomed = false
-    s.drag_start_scale_milli = 1250u32
-    s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(shift_m2))
-    let _ = step_live_drag_pure(mut s, shift_m2, m2_100)
-    assert !check_drag_resize_pure(mut s, .Some(dpi_resized), m2_100.scale_milli, false)
-    assert !s.drag_is_resizing && s.drag_overlay_active
-    let snapped_mixed_dpi = false
+    s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(shift_edge_a))
+    let _ = step_live_drag_pure(mut s, shift_edge_a, m1_125)
+    assert !check_drag_resize_pure(mut s, false)
+    let snapped_mixed_dpi_edge = false
     assert finalize_drag_drop_with(
         mut s,
         win_w,
-        .Some(shift_m2),
-        m2_100,
-        .Some(dpi_resized),
+        .Some(shift_edge_a),
+        m1_125,
+        .Some(dpi_rescaled_on_b),
         false,
-        |_h, _p, _g, _r| { snapped_mixed_dpi = true; true },
+        |_h, _p, _g, _r| { snapped_mixed_dpi_edge = true; true },
         |_h, _p, _g, _ow, _oh, _ax, _ay| false,
     )
-    assert snapped_mixed_dpi
+    assert snapped_mixed_dpi_edge
 
     // Restore single-monitor state for remaining assertions.
     set_monitors_pure(mut s, [m1], ["dev:\\\\.\\DISPLAY1"], ["MON4800"])
-    s.drag_started_zoomed = false
-    s.drag_start_scale_milli = m1.scale_milli
     s.config.zones.shift_drag = false
 
     // 2. Maximized window drop MUST NOT snap or undo maximization even if overlay was active.
@@ -3498,8 +3524,6 @@ test "Gate FZ-B hardening: resize/maximize guards, fail-closed drop, simultaneou
     let release_ctrl_boundary = bloodtoys.zones.DragInputSnapshot { cursor: bloodtoys.zones.Point { x: 960, y: 800 }, shift_down: true, ctrl_down: false, ..inp_z0 }
     s.drag_start_bounds = .Some(start_r)
     s.drag_is_resizing = false
-    s.drag_started_zoomed = false
-    s.drag_start_scale_milli = m1.scale_milli
     s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(shift_ctrl_z0))
     let _ = step_live_drag_pure(mut s, shift_ctrl_z0, m1)
     let span_all4 = step_live_drag_pure(mut s, shift_ctrl_z3, m1)
@@ -3668,8 +3692,33 @@ test "Gate FZ-B hardening: blank/unmatched monitor preservation, identical-model
     assert resolve_layout_for_monitor(s_amb, m1).id == before_m1
     assert resolve_layout_for_monitor(s_amb, m2).id == before_m1
 
-    // Empty / failed import returns false (never triggers auto-save), and untrusted config.toml pauses auto-save.
+    // Empty `{}` FancyZones settings and malformed AoT JSON MUST NOT overwrite preferences or return true!
+    s_amb.config.aot.frame_thickness_px = 14
+    s_amb.config.zones.shift_drag = false
+    let empty_settings_snap = bloodtoys.win32.PowerToysImportSnapshot {
+        fancyzones_settings_json: .Some("{}")
+        aot_settings_json: .Some("{not valid json")
+    }
+    assert !import_powertoys_zones_pure(mut s_amb, empty_settings_snap)
+    assert s_amb.config.aot.frame_thickness_px == 14 && !s_amb.config.zones.shift_drag
+
+    // Partial import (valid AoT + malformed FancyZones layouts) warns explicitly in status_note.
+    let partial_snap = bloodtoys.win32.PowerToysImportSnapshot {
+        fancyzones_custom_layouts_json: .Some("{bad json")
+        aot_settings_json: .Some(r#"{"properties": {"frame-thickness": {"value": 9}}}"#)
+    }
+    assert import_powertoys_zones_pure(mut s_amb, partial_snap)
+    assert s_amb.config.aot.frame_thickness_px == 9
+    if s_amb.zone_editor.status_note is .Some(note) {
+        assert note.contains("could not be parsed")
+    } else {
+        assert false
+    }
+
+    // Empty import returns false, and auto-save requires both non-empty config_path and !config_file_untrusted.
     assert !import_powertoys_zones_pure(mut s_amb, bloodtoys.win32.PowerToysImportSnapshot {})
+    assert !can_auto_save_config_pure(s_amb)
+    s_amb.config_path = "C:\\BloodToys\\config.toml"
     assert can_auto_save_config_pure(s_amb)
     s_amb.config_file_untrusted = true
     assert !can_auto_save_config_pure(s_amb)
@@ -3754,7 +3803,8 @@ test "Gate FZ-B hardening: reload draft ID reconciliation, active_layout_id coll
     handle_zone_editor_msg_pure(mut s_tpl, .Undo)
     assert s_tpl.zone_editor.draft.id == s_tpl.zone_editor.layouts[s_tpl.zone_editor.picked].id
 
-    // Failed "Apply & close" MUST keep Zone Editor open and NEVER quit or lose edits!
+    // Failed "Apply & close" MUST keep Zone Editor open, preserve `edited = true` so a SECOND
+    // close STILL prompts instead of losing unpersisted edits, and NEVER quit!
     s_tpl.vis_hub = false
     s_tpl.vis_zone_editor = true
     handle_zone_editor_msg_pure(mut s_tpl, .SetSensitivity { px: 45 })
@@ -3768,7 +3818,19 @@ test "Gate FZ-B hardening: reload draft ID reconciliation, active_layout_id coll
         |_rt| false,
         |_rt| true,
     )
-    assert !saved_fail && s_tpl.vis_zone_editor && !s_tpl.quit_requested && !s_tpl.zone_editor.error.is_empty()
+    assert !saved_fail
+    assert s_tpl.vis_zone_editor && !s_tpl.quit_requested
+    assert s_tpl.zone_editor.edited && s_tpl.zone_editor.pending_discard.is_none()
+    assert !s_tpl.zone_editor.error.is_empty()
+    // Second close attempt STILL prompts because `edited` stayed true!
+    assert !handle_window_closed_with(mut s_tpl, .ZoneEditor, mut cmds_fail, |_rt| true)
+    assert s_tpl.vis_zone_editor && s_tpl.zone_editor.pending_discard == .Some(.Close)
+    // EscapeCancelDiscard ignores held-Esc repeat, then cancels once Esc is released!
+    s_tpl.zone_editor_esc_must_release = true
+    assert !handle_zone_editor_escape_cancel_discard_pure(mut s_tpl, true)
+    assert s_tpl.zone_editor.pending_discard == .Some(.Close)
+    assert handle_zone_editor_escape_cancel_discard_pure(mut s_tpl, false)
+    assert s_tpl.zone_editor.pending_discard.is_none() && s_tpl.zone_editor_esc_must_release
 
     // OpenCreate while edited prompts first; "Apply & create" saves then opens Create dialog!
     s_tpl.zone_editor.error = ""

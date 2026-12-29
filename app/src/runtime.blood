@@ -1288,8 +1288,6 @@ pub struct AppRuntime {
     pub dragging_target: Option<bloodtoys.win32.WindowIdentity> = .None
     pub drag_start_bounds: Option<bloodtoys.zones.Rect> = .None
     pub drag_is_resizing: bool = false
-    pub drag_started_zoomed: bool = false
-    pub drag_start_scale_milli: u32 = 1000u32
     pub drag_snap_state: Option<bloodtoys.zones.DragSnapState> = .None
     pub zone_window_stack: bloodtoys.zones.ZoneWindowStack = bloodtoys.zones.ZoneWindowStack.new()
     pub drag_overlay_active: bool = false
@@ -2382,8 +2380,6 @@ pub fn cancel_active_drag(mut s: AppRuntime) {
     s.dragging_target = .None
     s.drag_start_bounds = .None
     s.drag_is_resizing = false
-    s.drag_started_zoomed = false
-    s.drag_start_scale_milli = 1000u32
     s.drag_snap_state = .None
     s.drag_overlay_active = false
     s.vis_zones_overlay = false
@@ -4157,23 +4153,27 @@ priv fn write_config_toml_checked_live(mut s: AppRuntime) -> Result<(), str> nee
 }
 
 /// Pure testable gate for automatic config persistence after Zone Editor / PowerToys import
-/// changes: refuses to overwrite an unreadable or invalid `config.toml` on disk (`config_file_untrusted`).
+/// changes: requires both a resolved `config_path` and a trusted on-disk config (`!config_file_untrusted`).
 pub fn can_auto_save_config_pure(s: AppRuntime) -> bool {
-    !s.config_file_untrusted
+    !s.config_path.is_empty() && !s.config_file_untrusted
 }
 
 /// Auto-saves layout changes from the Zone Editor / PowerToys import silently to `config.toml`,
-/// refusing to overwrite an untrusted/invalid file on disk and returning `false` on any failure
-/// so callers (such as Apply & close) never close or discard unsaved work after a failed write.
+/// refusing empty config paths or untrusted/invalid files on disk and returning `false` on any
+/// failure so callers (such as Apply & close) keep unsaved state protected instead of closing.
 priv fn save_config_toml_after_zone_edit_live(mut s: AppRuntime) -> bool needs { std.sys.Fs } {
-    if s.config_path.is_empty() {
-        return true
-    }
     if !can_auto_save_config_pure(s) {
-        set_zone_editor_status(
-            mut s,
-            "Updated in memory. Auto-save is paused because config.toml on disk could not be loaded; reload or click Save TOML in Hub Settings.",
-        )
+        if s.config_path.is_empty() {
+            set_zone_editor_status(
+                mut s,
+                "Updated in memory, but could not resolve %LOCALAPPDATA%\\BloodToys\\config.toml.",
+            )
+        } else {
+            set_zone_editor_status(
+                mut s,
+                "Updated in memory. Auto-save is paused because config.toml on disk could not be loaded; reload or click Save TOML in Hub Settings.",
+            )
+        }
         return false
     }
     match write_config_toml_checked_live(mut s) {
@@ -4233,6 +4233,7 @@ priv fn reload_config_toml_internal(mut s: AppRuntime, from_watch: bool)
         }
         .Ok(src) => {
             if from_watch && should_ignore_watch_self_write(s, src) {
+                s.config_file_untrusted = false
                 return
             }
             s.last_saved_toml = .None
@@ -4356,10 +4357,10 @@ pub fn import_powertoys_zones_pure(
     let settings_imported = false
     let settings_failed = false
     if snap.fancyzones_settings_json is .Some(sjson) {
-        let parsed_s: Result<bloodtoys.zones.FancyZonesSettingsImport, bloodtoys.zones.ImportError> =
-            try bloodtoys.zones.parse_fancyzones_settings_json(sjson)
+        let parsed_s: Result<Option<bloodtoys.zones.FancyZonesSettingsImport>, bloodtoys.zones.ImportError> =
+            try bloodtoys.zones.parse_fancyzones_settings_checked(sjson)
         match parsed_s {
-            .Ok(fz) => {
+            .Ok(.Some(fz)) => {
                 s.config.zones.shift_drag = fz.shift_drag
                 s.config.zones.mouse_switch = fz.mouse_switch
                 s.config.zones.middle_click_span = fz.middle_click_span
@@ -4372,6 +4373,7 @@ pub fn import_powertoys_zones_pure(
                 s.needs_hotkeys_rebind = true
                 settings_imported = true
             }
+            .Ok(.None) => {}
             .Err(_) => {
                 settings_failed = true
             }
@@ -4486,9 +4488,17 @@ pub fn import_powertoys_zones_pure(
     }
 
     let aot_imported = false
+    let aot_failed = false
     if snap.aot_settings_json is .Some(aot_json) {
-        s.config.aot = bloodtoys.utilities.import_powertoys_aot_json(aot_json)
-        aot_imported = true
+        match bloodtoys.utilities.try_import_powertoys_aot_json(aot_json) {
+            .Some(aot_cfg) => {
+                s.config.aot = move aot_cfg
+                aot_imported = true
+            }
+            .None => {
+                aot_failed = true
+            }
+        }
     }
     let cp_imported = false
     if snap.color_picker_settings_json is .Some(cp_json) {
@@ -4512,7 +4522,7 @@ pub fn import_powertoys_zones_pure(
         || aot_imported
         || cp_imported
     if !any_imported {
-        if custom_failed || applied_failed || settings_failed {
+        if custom_failed || applied_failed || settings_failed || aot_failed {
             set_zone_editor_status(mut s, "Could not parse PowerToys FancyZones files.")
         } else {
             set_zone_editor_status(mut s, "No PowerToys FancyZones layouts or settings to import.")
@@ -4523,8 +4533,8 @@ pub fn import_powertoys_zones_pure(
     if settings_imported { extras.push(", settings") }
     if aot_imported { extras.push(", Always on Top") }
     if cp_imported { extras.push(", Color Picker") }
-    let warn = if custom_failed || applied_failed || settings_failed {
-        " (some FancyZones files could not be parsed)"
+    let warn = if custom_failed || applied_failed || settings_failed || aot_failed {
+        " (some PowerToys files could not be parsed)"
     } else {
         ""
     }
@@ -7640,24 +7650,16 @@ pub fn step_live_drag_pure(
     sel
 }
 
-/// Pure testable mid-drag resize guard: detects genuine border resizing (either an active
-/// Windows border-resize cursor `IDC_SIZE*` OR a same-DPI size change on a window that did NOT
-/// start maximized), latches `s.drag_is_resizing = true`, and hides `ZonesOverlay` immediately.
-/// Deliberately permits maximized-window drags (where Windows restores the window mid-drag) and
-/// mixed-DPI cross-monitor drags (where `WM_DPICHANGED` adjusts window size).
+/// Pure testable mid-drag resize guard matching PowerToys FancyZones (`WindowMouseSnap.cpp`):
+/// detects border resizing strictly from the active Windows border-resize cursor (`IDC_SIZE*`),
+/// latching `s.drag_is_resizing = true` and hiding `ZonesOverlay` immediately without comparing
+/// window sizes (so Windows-snapped `Win+Left` restores, maximized-window restores, edge drops,
+/// and mixed-DPI `WM_DPICHANGED` rescales near shared edges all snap reliably).
 pub fn check_drag_resize_pure(
     mut s: AppRuntime,
-    cur_bounds: Option<bloodtoys.zones.Rect>,
-    cur_scale_milli: u32,
     cursor_is_resize: bool,
 ) -> bool {
-    let same_dpi_resize = !s.drag_started_zoomed
-        && cur_scale_milli == s.drag_start_scale_milli
-        && match (s.drag_start_bounds, cur_bounds) {
-            (.Some(start_r), .Some(cur_r)) => cur_r.w != start_r.w || cur_r.h != start_r.h
-            _ => false
-        }
-    if !cursor_is_resize && !same_dpi_resize {
+    if !cursor_is_resize {
         return false
     }
     s.drag_is_resizing = true
@@ -7673,16 +7675,16 @@ pub fn check_drag_resize_pure(
 }
 
 /// Pure testable `MoveSizeEnd` finalizer:
-/// 1. Checks `is_zoomed` strictly AT DROP (so dragging a maximized window works cleanly while
-///    maximizing a window never snaps or un-maximizes) and rejects manual border resizes
-///    (while allowing maximized-restore and mixed-DPI `WM_DPICHANGED` size changes).
+/// 1. Rejects snapping ONLY when `is_zoomed` AT DROP or `s.drag_is_resizing` (latched from an
+///    active Windows border-resize cursor, matching PowerToys FancyZones with zero false-positive
+///    rejections on `Win+Left`/Snap-Layout restores, maximized restores, edge drops, or mixed-DPI
+///    rescales near shared edges).
 /// 2. Fails closed on snap when `final_input` is `.None` (never committing stale cached rects).
 /// 3. Preserves the verified active same-monitor selection if Shift or Ctrl was released at the
-///    exact moment the mouse button was dropped (including multi-zone Ctrl spans even when a
-///    boundary hover would pick a different multi-zone set), while honoring Escape dismissal.
-/// 4. Restores pre-snap outer dimensions on unsnap when `restore_size` is enabled and removes
-///    the window from `ZoneWindowStack` ONLY when `restore_fn` succeeds (preserving `orig_rect`
-///    on restore failure).
+///    exact moment the mouse button was dropped, while honoring Escape dismissal.
+/// 4. Restores pre-snap outer dimensions on unsnap when `restore_size` is enabled and the window
+///    moved without manual border resize, removing from `ZoneWindowStack` ONLY when `restore_fn`
+///    succeeds (preserving `orig_rect` on restore failure).
 pub fn finalize_drag_drop_with(
     mut s: AppRuntime,
     drag: bloodtoys.win32.WindowIdentity,
@@ -7700,17 +7702,13 @@ pub fn finalize_drag_drop_with(
         (.Some(start_r), .Some(end_r)) => start_r.w != end_r.w || start_r.h != end_r.h
         _ => false
     }
-    let same_dpi_resized = !s.drag_started_zoomed
-        && mon.scale_milli == s.drag_start_scale_milli
-        && size_changed
-    let resized = s.drag_is_resizing || same_dpi_resized
     let moved = match (s.drag_start_bounds, cur_bounds) {
         (.Some(start_r), .Some(end_r)) => start_r.x != end_r.x || start_r.y != end_r.y
         _ => false
     }
 
-    // Manual border resize or maximized-at-drop MUST NEVER commit a snap or override the new size.
-    if is_zoomed || resized {
+    // Manual border resize (cursor-latched) or maximized-at-drop MUST NEVER commit a snap.
+    if is_zoomed || s.drag_is_resizing {
         bloodtoys.zones.remove_window(mut s.zone_window_stack, drag.hwnd)
         return false
     }
@@ -7811,11 +7809,11 @@ pub fn finalize_drag_drop_with(
     }
 
     // Dropped without snapping: if the window was previously snapped and actually moved without
-    // manual border resize, honor `restore_size` and remove from stack ONLY when restore succeeds
-    // (preserving `orig_rect` if `restore_fn` fails).
-    if moved {
+    // resizing, honor `restore_size` and remove from stack ONLY when restore succeeds (preserving
+    // `orig_rect` if `restore_fn` fails).
+    if moved || size_changed {
         let keep_saved_bounds = false
-        if s.config.zones.restore_size {
+        if s.config.zones.restore_size && moved && !size_changed {
             if bloodtoys.zones.peek_original_rect(
                 s.zone_window_stack,
                 drag.hwnd,
@@ -8309,12 +8307,6 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
                             let start_bounds = bloodtoys.win32.get_window_rect(drag_id.hwnd)
                             rt.drag_start_bounds = start_bounds
                             rt.drag_is_resizing = bloodtoys.win32.is_resize_cursor_active()
-                            rt.drag_started_zoomed = bloodtoys.win32.Win32Sys.is_zoomed(drag_id.hwnd) != 0i32
-                            let start_mon = match start_bounds {
-                                .Some(r) => find_monitor_for_rect(rt.monitors.view_of(), r) ?? fallback_monitor(rt)
-                                .None => fallback_monitor(rt)
-                            }
-                            rt.drag_start_scale_milli = start_mon.scale_milli
                             rt.last_drag_valid = false
                             if !rt.drag_is_resizing {
                                 if sample_live_drag_input() is .Some(init_inp) {
@@ -8410,17 +8402,11 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
     //    auto-show, Right-click toggle, Middle-click multi-zone span, Ctrl-span, Escape dismiss,
     //    per-monitor layouts). Skips sampling when resizing or during untoggled inactive hidden
     //    drags with all modifiers released, and invalidates `.ZonesOverlay` ONLY on state change!
-    if s.dragging_target is .Some(drag) {
+    if s.dragging_target.is_some() {
         if !s.config.modules.zones {
             cancel_active_drag_live(mut s)
         } else if !s.drag_is_resizing {
-            let cur_r = bloodtoys.win32.get_window_rect(drag.hwnd)
-            let cur_scale = match cur_r {
-                .Some(r) => (find_monitor_for_rect(s.monitors.view_of(), r) ?? fallback_monitor(s)).scale_milli
-                .None => s.drag_start_scale_milli
-            }
-            let cursor_resize = bloodtoys.win32.is_resize_cursor_active()
-            if !check_drag_resize_pure(mut s, cur_r, cur_scale, cursor_resize) {
+            if !check_drag_resize_pure(mut s, bloodtoys.win32.is_resize_cursor_active()) {
                 let mouse_toggled = match s.drag_snap_state {
                     .Some(dst) => dst.mouse_toggled
                     .None => false
@@ -9934,10 +9920,22 @@ pub fn apply_zone_editor_draft_to_runtime(mut s: AppRuntime) {
     }
 }
 
+/// Pure testable handler for `ZoneEditorMsg.EscapeCancelDiscard`: suppresses held-Esc repeats
+/// when `Esc` just opened the unsaved-changes prompt, and cancels discard + re-arms the latch
+/// once a distinct `Esc` press arrives.
+pub fn handle_zone_editor_escape_cancel_discard_pure(mut s: AppRuntime, esc_still_held: bool) -> bool {
+    if !handle_zone_editor_escape_close_pure(mut s, esc_still_held) {
+        return false
+    }
+    let _ = handle_zone_editor_msg_returning_saved_flag(mut s, .EscapeCancelDiscard)
+    true
+}
+
 /// Pure testable handler for `ZoneEditorMsg.SaveAndContinue` ("Apply & close", "Apply & switch",
 /// "Apply & create"): applies the draft, verifies disk save via `save_fn`, and ONLY completes
 /// the pending transition when BOTH validation and persistence succeed. On save failure, keeps
-/// the Zone Editor open with an explicit error so edits are never lost by closing or quitting.
+/// `edited = true` and clears the modal scrim so the error banner is visible and subsequent
+/// close attempts still prompt instead of losing unpersisted work.
 pub fn save_and_continue_zone_editor_with(
     mut s: AppRuntime,
     mut cmds: ui.Cmds<AppMsg>,
@@ -9958,7 +9956,10 @@ pub fn save_and_continue_zone_editor_with(
         return false
     }
     if !save_fn(mut s) {
-        // Keep the editor open and surface the error clearly instead of closing/quitting.
+        // Preserve `edited = true` so subsequent close/switch attempts still prompt until saved,
+        // and dismiss the modal scrim so the red error banner is immediately visible.
+        s.zone_editor.edited = true
+        s.zone_editor.pending_discard = .None
         s.zone_editor.error = "Applied in memory, but could not save config.toml. Fix config.toml or save manually before closing."
         mark_window_dirty(mut s, .ZoneEditor)
         return false
@@ -10458,7 +10459,10 @@ pub fn update_app(
                 .Apply => {
                     apply_zone_editor_draft_to_runtime(mut s)
                     if s.zone_editor.error.is_empty() {
-                        let _ = save_config_toml_after_zone_edit_live(mut s)
+                        if !save_config_toml_after_zone_edit_live(mut s) {
+                            s.zone_editor.edited = true
+                            s.zone_editor.error = "Applied in memory, but could not save config.toml. Fix config.toml or save manually before closing."
+                        }
                     }
                 }
                 .SaveAndContinue => {
@@ -10482,8 +10486,7 @@ pub fn update_app(
                     } else {
                         monotonic_ms() < s.zone_editor_esc_block_until_ms
                     }
-                    if handle_zone_editor_escape_close_pure(mut s, esc_held) {
-                        let _ = handle_zone_editor_msg_returning_saved_flag(mut s, .EscapeCancelDiscard)
+                    if handle_zone_editor_escape_cancel_discard_pure(mut s, esc_held) {
                         s.zone_editor_esc_block_until_ms = monotonic_ms() + 400u64
                     }
                 }

@@ -236,6 +236,10 @@ test "aot imports PowerToys settings json read-only" {
     // Malformed JSON falls back cleanly to defaults.
     let fallback = import_powertoys_aot_json("{not valid json")
     assert fallback == AotConfig.default()
+    assert try_import_powertoys_aot_json("{not valid json").is_none()
+    assert try_import_powertoys_aot_json("{}").is_none()
+    assert try_import_powertoys_aot_json(r#"{"properties": {"unrelated": {"value": 1}}}"#).is_none()
+    assert try_import_powertoys_aot_json(sample).is_some()
 }
 
 test "verify property: aot handles null hwnds, recycled PIDs/generations, and never unpins already-topmost windows" {

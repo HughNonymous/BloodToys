@@ -2288,7 +2288,7 @@ priv fn dialog_buttons(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme
 priv fn draw_delete_dialog(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
     if !picked_matches_draft_custom(s) { return }
     editor_dialog(mut v, th, "confirm", DELETE_DIALOG_W, "Delete this layout?", .CancelDelete) { mut v =>
-        bloodtoys.ui_kit.text_block(mut v, "about", "This removes “${s.layouts[s.picked].name}” from BloodToys. You can't undo it.", bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, th.pal.text_secondary)
+        bloodtoys.ui_kit.text_block(mut v, "about", "This removes “${s.layouts[s.picked].name}” from BloodToys. You can’t undo it.", bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, th.pal.text_secondary)
         dialog_buttons(mut v, th, .CancelDelete, "delete", bloodtoys.ui_kit.Button { label: "Delete", variant: .Danger, name: "Delete layout" }, .DeleteLayout { id: s.layouts[s.picked].id.clone() })
     }
 }

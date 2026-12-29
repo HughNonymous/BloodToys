@@ -302,6 +302,10 @@ test "parse_fancyzones_settings_json parses real PowerToys settings and falls ba
         is .Err(ImportError.InvalidType { .. })
     assert (try parse_fancyzones_settings_json(r#"{"properties": {"fancyzones_shiftDrag": {"value": "yes"}}}"#))
         is .Err(ImportError.InvalidType { .. })
+    // Checked settings parser returns .None on empty `{}` or unrecognized properties.
+    assert parse_fancyzones_settings_checked(r#"{}"#)?.is_none()
+    assert parse_fancyzones_settings_checked(r#"{"properties": {"unrelated_key": {"value": true}}}"#)?.is_none()
+    assert parse_fancyzones_settings_checked(real_settings)?.is_some()
 }
 
 test "resolve_applied_layout_id preserves per-monitor blank assignments, prefers virtual desktop, and reserves global fallback for empty hint" {
