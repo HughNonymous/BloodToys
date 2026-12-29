@@ -570,8 +570,10 @@ pub enum ZoneEditorMsg {
     ConfirmDiscard
     /// Apply unsaved edits first, then proceed with `pending_discard`.
     SaveAndContinue
-    /// Keep editing and dismiss the unsaved-changes prompt.
+    /// Keep editing and dismiss the unsaved-changes prompt (button click).
     CancelDiscard
+    /// `Esc` pressed inside the unsaved-changes prompt (repeat-guarded by host).
+    EscapeCancelDiscard
 
     Import
     Apply
@@ -585,6 +587,7 @@ pub enum ZoneEditorMsg {
 pub enum DiscardTarget {
     Close
     PickLayout { ix: u64 }
+    OpenCreate
 }
 
 /// A monitor the editor can edit for.
@@ -730,6 +733,20 @@ priv fn zone_editor_create_showcase() -> ZoneEditorState {
     s
 }
 
+/// The delete-layout confirmation dialog over the custom grid editor.
+priv fn zone_editor_delete_showcase() -> ZoneEditorState {
+    let s = zone_editor_grid_showcase()
+    apply_zone_editor(mut s, .AskDelete)
+    s
+}
+
+/// The unsaved-changes prompt over an edited custom grid layout.
+priv fn zone_editor_discard_showcase() -> ZoneEditorState {
+    let s = zone_editor_grid_showcase()
+    apply_zone_editor(mut s, .PickLayout { ix: 0u64 })
+    s
+}
+
 /// What to tell the user when `core` refuses an edit.
 priv fn edit_refusal(e: bloodtoys.zones.EditorError) -> str {
     match e {
@@ -758,6 +775,12 @@ priv fn is_canvas(layout: bloodtoys.zones.ZoneLayout) -> bool {
 @budget(max_heap_allocs: 0)
 priv fn picked_is_custom(s: ZoneEditorState) -> bool {
     s.picked >= s.first_imported && s.picked < s.layouts.len()
+}
+
+/// True only when `picked` is a custom layout AND its ID still matches `s.draft.id`, preventing
+/// stale index / Undo mismatches from renaming or deleting an unrelated custom layout.
+priv fn picked_matches_draft_custom(s: ZoneEditorState) -> bool {
+    picked_is_custom(s) && std.text.eq_ignore_ascii_case(s.layouts[s.picked].id, s.draft.id)
 }
 
 /// Scale of the monitor being edited for, which need not be the one the editor window is on.
@@ -1078,6 +1101,11 @@ priv fn apply_zone_editor(mut s: ZoneEditorState, move msg: ZoneEditorMsg) {
         ZoneEditorMsg.OpenCreate => {
             s.merging = false
             s.renaming = .None
+            if s.edited {
+                s.error = ""
+                s.pending_discard = .Some(.OpenCreate)
+                return
+            }
             s.creating = .Some(CreateLayoutDraft { name: free_layout_name(s.layouts, "Custom layout", true) })
         }
         ZoneEditorMsg.CreateName { text } => {
@@ -1108,7 +1136,7 @@ priv fn apply_zone_editor(mut s: ZoneEditorState, move msg: ZoneEditorMsg) {
             adopt_layout(mut s, try bloodtoys.zones.duplicate_layout(s.draft, id, name))
         }
         ZoneEditorMsg.StartRename => {
-            if picked_is_custom(s) {
+            if picked_matches_draft_custom(s) {
                 s.merging = false
                 s.renaming = .Some(s.draft.name.clone())
             } else {
@@ -1122,14 +1150,14 @@ priv fn apply_zone_editor(mut s: ZoneEditorState, move msg: ZoneEditorMsg) {
             let .Some(text) = s.renaming.clone() else { return }
             s.renaming = .None
             // An empty name keeps the old one, as in File Explorer.
-            if text.trim().is_empty() || !picked_is_custom(s) { return }
+            if text.trim().is_empty() || !picked_matches_draft_custom(s) { return }
             let before = s.draft.clone()
             let outcome = try bloodtoys.zones.rename_layout(mut s.draft, text)
             keep_custom_name(mut s)
             note_edit(mut s, before, outcome)
         }
         ZoneEditorMsg.CancelRename => { s.renaming = .None }
-        ZoneEditorMsg.AskDelete => { s.confirm_delete = picked_is_custom(s) }
+        ZoneEditorMsg.AskDelete => { s.confirm_delete = picked_matches_draft_custom(s) }
         ZoneEditorMsg.CancelDelete => { s.confirm_delete = false }
         ZoneEditorMsg.DeleteLayout { id } => {
             s.confirm_delete = false
@@ -1152,10 +1180,18 @@ priv fn apply_zone_editor(mut s: ZoneEditorState, move msg: ZoneEditorMsg) {
             match target {
                 .Some(.PickLayout { ix }) => if ix < s.layouts.len() { open_layout(mut s, ix) }
                 .Some(.Close) => { s.edited = false }
+                .Some(.OpenCreate) => {
+                    if s.picked < s.layouts.len() {
+                        open_layout(mut s, s.picked)
+                    } else {
+                        s.edited = false
+                    }
+                    s.creating = .Some(CreateLayoutDraft { name: free_layout_name(s.layouts, "Custom layout", true) })
+                }
                 .None => {}
             }
         }
-        ZoneEditorMsg.CancelDiscard => { s.pending_discard = .None }
+        ZoneEditorMsg.CancelDiscard | ZoneEditorMsg.EscapeCancelDiscard => { s.pending_discard = .None }
         ZoneEditorMsg.SaveAndContinue | ZoneEditorMsg.EscapeClose | ZoneEditorMsg.Import | ZoneEditorMsg.Apply | ZoneEditorMsg.Close => {}
     }
 }
@@ -1220,8 +1256,14 @@ priv fn zone_editor_focus(s: ZoneEditorState, msg: ZoneEditorMsg, root: ui.Id) -
     let window = root.child("editor")
     let main = window.child("body").child("main")
     let modal_closed = s.creating is .None && !s.confirm_delete && s.pending_discard is .None
+    let create_input = window.child("create").child("dialog").child("card").child("body").child("name").child("field").child("box").child("input")
+    let discard_cancel = window.child("discard").child("dialog").child("card").child("body").child("buttons").child("cancel").child("action")
     match msg {
-        ZoneEditorMsg.OpenCreate => .Some(window.child("create").child("dialog").child("card").child("body").child("name").child("field").child("box").child("input"))
+        ZoneEditorMsg.OpenCreate => if s.pending_discard is .Some(_) {
+            .Some(discard_cancel)
+        } else if s.creating is .Some(_) {
+            .Some(create_input)
+        } else { .None }
         ZoneEditorMsg.StartRename => if s.renaming is .Some(_) {
             .Some(main.child("work").child("sheet").child("workspace").child("strip").child("heading").child("line").child("rename").child("box").child("input"))
         } else { .None }
@@ -1229,7 +1271,12 @@ priv fn zone_editor_focus(s: ZoneEditorState, msg: ZoneEditorMsg, root: ui.Id) -
             .Some(window.child("confirm").child("dialog").child("card").child("body").child("buttons").child("cancel").child("action"))
         } else { .None }
         ZoneEditorMsg.PickLayout { .. } | ZoneEditorMsg.EscapeClose | ZoneEditorMsg.Close => if s.pending_discard is .Some(_) {
-            .Some(window.child("discard").child("dialog").child("card").child("body").child("buttons").child("cancel").child("action"))
+            .Some(discard_cancel)
+        } else { .None }
+        ZoneEditorMsg.ConfirmDiscard => if s.creating is .Some(_) {
+            .Some(create_input)
+        } else if modal_closed && s.picked < s.layouts.len() {
+            .Some(main.child("gallery").child("list").index(s.picked).child("action"))
         } else { .None }
         ZoneEditorMsg.ConfirmCreate
         | ZoneEditorMsg.DuplicateLayout
@@ -1238,7 +1285,7 @@ priv fn zone_editor_focus(s: ZoneEditorState, msg: ZoneEditorMsg, root: ui.Id) -
         | ZoneEditorMsg.CancelCreate
         | ZoneEditorMsg.CancelDelete
         | ZoneEditorMsg.CancelDiscard
-        | ZoneEditorMsg.ConfirmDiscard
+        | ZoneEditorMsg.EscapeCancelDiscard
         | ZoneEditorMsg.DeleteLayout { .. } => if modal_closed && s.picked < s.layouts.len() {
             .Some(main.child("gallery").child("list").index(s.picked).child("action"))
         } else { .None }
@@ -1272,7 +1319,7 @@ priv fn draw_zone_editor_view(s: ZoneEditorState, mut v: ui.View<ZoneEditorMsg>)
     }, |mut v| {
         if s.creating is .Some(c) {
             draw_create_dialog(s, c, th, mut v)
-        } else if s.confirm_delete && picked_is_custom(s) {
+        } else if s.confirm_delete && picked_matches_draft_custom(s) {
             draw_delete_dialog(s, th, mut v)
         } else if s.pending_discard is .Some(target) {
             draw_discard_dialog(s, target, th, mut v)
@@ -1503,7 +1550,7 @@ priv fn draw_draft_heading(s: ZoneEditorState, count: u64, room: f32, th: bloodt
 
 /// Undo and redo, then what can be done with the whole layout.
 priv fn draw_layout_tools(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
-    let custom = picked_is_custom(s)
+    let custom = picked_matches_draft_custom(s)
     v.row("tools", ui.Box { w: .Hug, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_32 }, gap: bloodtoys.ui_kit.SP_4, align: .Center }) { mut v =>
         bloodtoys.ui_kit.icon_button(mut v, th, "undo", bloodtoys.ui_kit.IconButton { name: "Undo", icon: .Undo, disabled: !s.history.can_undo() }, .Undo)
         bloodtoys.ui_kit.icon_button(mut v, th, "redo", bloodtoys.ui_kit.IconButton { name: "Redo", icon: .Redo, disabled: !s.history.can_redo() }, .Redo)
@@ -2239,7 +2286,7 @@ priv fn dialog_buttons(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme
 
 /// Deleting a layout can't be undone, so the editor asks first.
 priv fn draw_delete_dialog(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
-    if !picked_is_custom(s) { return }
+    if !picked_matches_draft_custom(s) { return }
     editor_dialog(mut v, th, "confirm", DELETE_DIALOG_W, "Delete this layout?", .CancelDelete) { mut v =>
         bloodtoys.ui_kit.text_block(mut v, "about", "This removes “${s.layouts[s.picked].name}” from BloodToys. You can't undo it.", bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, th.pal.text_secondary)
         dialog_buttons(mut v, th, .CancelDelete, "delete", bloodtoys.ui_kit.Button { label: "Delete", variant: .Danger, name: "Delete layout" }, .DeleteLayout { id: s.layouts[s.picked].id.clone() })
@@ -2248,8 +2295,12 @@ priv fn draw_delete_dialog(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v
 
 /// Leaving an edited draft asks whether to apply or discard changes first.
 priv fn draw_discard_dialog(s: ZoneEditorState, target: DiscardTarget, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
-    let save_label = if target is .Close { "Apply & close" } else { "Apply & switch" }
-    editor_dialog(mut v, th, "discard", DISCARD_DIALOG_W, "Unsaved changes", .CancelDiscard) { mut v =>
+    let save_label = match target {
+        .Close => "Apply & close"
+        .PickLayout { .. } => "Apply & switch"
+        .OpenCreate => "Apply & create"
+    }
+    editor_dialog(mut v, th, "discard", DISCARD_DIALOG_W, "Unsaved changes", .EscapeCancelDiscard) { mut v =>
         bloodtoys.ui_kit.text_block(mut v, "about", "You have unsaved edits to “${s.draft.name}”. Apply them before leaving, or discard them?", bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, th.pal.text_secondary)
         v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, justify: .End, pad: ui.Insets { left: 0.0, top: bloodtoys.ui_kit.SP_8, right: 0.0, bottom: 0.0 } }) { mut v =>
             bloodtoys.ui_kit.action_button_on_enter(mut v, th, "cancel", bloodtoys.ui_kit.Button { label: "Keep editing" }, .CancelDiscard, .CancelDiscard)

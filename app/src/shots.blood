@@ -1,4 +1,4 @@
-/// Offscreen D3D12 + DirectWrite screenshot exporter for all 19 BloodToys showcase views.
+/// Offscreen D3D12 + DirectWrite screenshot exporter for all 21 BloodToys showcase views.
 namespace bloodtoys.app
 
 /// Slab node capacity used by the showcase renderer so complex views build without resizing.
@@ -126,11 +126,14 @@ priv fn verify_tool_window<S, Msg: std.Storable>(
 /// Checks the layout editor with a template, a custom grid on one of two monitors, a canvas and its
 /// create dialog.
 priv fn verify_zone_editor(large: ui.Size) -> bool {
-    let deleting = zone_editor_grid_showcase()
-    apply_zone_editor(mut deleting, .AskDelete)
-    let discarding = zone_editor_grid_showcase()
-    apply_zone_editor(mut discarding, .PickLayout { ix: 0u64 })
-    for s in [zone_editor_showcase(), zone_editor_grid_showcase(), zone_editor_canvas_showcase(), zone_editor_create_showcase(), deleting, discarding] {
+    for s in [
+        zone_editor_showcase(),
+        zone_editor_grid_showcase(),
+        zone_editor_canvas_showcase(),
+        zone_editor_create_showcase(),
+        zone_editor_delete_showcase(),
+        zone_editor_discard_showcase(),
+    ] {
         if !verify_tool_window("editor", s, [ZONE_EDITOR_MIN_SIZE, ZONE_EDITOR_SIZE, large],
             zone_editor_titlebar_h(), zone_editor_header_client_rects, ["import", "apply"], draw_zone_editor_view) { return false }
     }
@@ -156,7 +159,7 @@ priv fn verify_tool_windows() -> bool {
     editor && code && flac && rename && resizer
 }
 
-/// Renders all 19 native Windows 11 D3D12 + DirectWrite showcase PNGs at 125% DPI into `out_dir`.
+/// Renders all 21 native Windows 11 D3D12 + DirectWrite showcase PNGs at 125% DPI into `out_dir`.
 /// Returns `0` only if every PNG rendered and wrote cleanly as a non-empty file, and the tool windows
 /// hold together at every size they can take.
 pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.WindowHost } {
@@ -339,6 +342,12 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
         zones_overlay_span_showcase(),
         draw_zones_overlay,
     ) {
+        ok = false
+    }
+    if !zone_editor_shot(out_dir, "20_zone_creator_delete.png", "BloodToys Delete Layout", zone_editor_delete_showcase()) {
+        ok = false
+    }
+    if !zone_editor_shot(out_dir, "21_zone_creator_discard.png", "BloodToys Unsaved Changes", zone_editor_discard_showcase()) {
         ok = false
     }
 

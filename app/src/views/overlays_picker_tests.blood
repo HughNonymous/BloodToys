@@ -1023,33 +1023,45 @@ test "every editor state is clean at every size" {
 priv fn check_zone_editor_scoped_focus(s: ZoneEditorState, msg: ZoneEditorMsg) -> bool {
     let root = ui.Id.root().child(WinId.ZoneEditor.scope_key())
     let .Some(target) = zone_editor_focus(s, msg, root) else { return false }
-    let scene = ui.Scene.open<ZoneEditorMsg>(1024u64, ZONE_EDITOR_SIZE.w, ZONE_EDITOR_SIZE.h)
+    let scene = ui.Scene.open<AppMsg>(1024u64, ZONE_EDITOR_SIZE.w, ZONE_EDITOR_SIZE.h)
     let fake = ui.FakeShell {}
     let _ = scene.step_with(s, mut fake, ui.OutlineText {}, |st, mut v| {
-        v.col(WinId.ZoneEditor.scope_key(), ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            draw_zone_editor_view(st, mut v)
+        v.scope(WinId.ZoneEditor.scope_key(), |move zmsg| AppMsg.ZoneEditor(move zmsg)) { mut sv =>
+            draw_zone_editor_view(st, mut sv)
         }
     })
     scene.rect_of(target).is_some()
 }
 
 test "zone_editor_focus targets real widgets inside the WinId.ZoneEditor scope for all dialogs" {
-    let s_create = zone_editor_grid_showcase()
+    let s_create = zone_editor_showcase()
     apply_zone_editor(mut s_create, .OpenCreate)
     assert check_zone_editor_scoped_focus(s_create, .OpenCreate)
 
-    let s_del = zone_editor_grid_showcase()
-    apply_zone_editor(mut s_del, .AskDelete)
+    // Opening Create while edited prompts first, then ConfirmDiscard focuses Create's name input!
+    let s_create_dirty = zone_editor_grid_showcase()
+    assert s_create_dirty.edited
+    apply_zone_editor(mut s_create_dirty, .OpenCreate)
+    assert s_create_dirty.pending_discard == .Some(.OpenCreate) && s_create_dirty.creating.is_none()
+    assert check_zone_editor_scoped_focus(s_create_dirty, .OpenCreate)
+    apply_zone_editor(mut s_create_dirty, .ConfirmDiscard)
+    assert s_create_dirty.creating.is_some() && !s_create_dirty.edited
+    assert check_zone_editor_scoped_focus(s_create_dirty, .ConfirmDiscard)
+
+    let s_del = zone_editor_delete_showcase()
     assert check_zone_editor_scoped_focus(s_del, .AskDelete)
 
-    let s_disc = zone_editor_grid_showcase()
-    apply_zone_editor(mut s_disc, .PickLayout { ix: 0u64 })
+    let s_disc = zone_editor_discard_showcase()
     assert check_zone_editor_scoped_focus(s_disc, .PickLayout { ix: 0u64 })
+    apply_zone_editor(mut s_disc, .ConfirmDiscard)
+    assert s_disc.picked == 0u64 && !s_disc.edited
+    assert check_zone_editor_scoped_focus(s_disc, .ConfirmDiscard)
 
     let s_after = zone_editor_grid_showcase()
     assert check_zone_editor_scoped_focus(s_after, .CancelCreate)
     assert check_zone_editor_scoped_focus(s_after, .CancelDelete)
     assert check_zone_editor_scoped_focus(s_after, .CancelDiscard)
+    assert check_zone_editor_scoped_focus(s_after, .EscapeCancelDiscard)
     assert check_zone_editor_scoped_focus(s_after, .DeleteLayout { id: "deleted" })
 }
 

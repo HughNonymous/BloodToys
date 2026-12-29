@@ -461,7 +461,13 @@ pub fn import_custom_layouts_json(json: str) -> Vec<ZoneLayout> fails { ImportEr
                 message: "layout uuid must not be empty"
             }
         }
-        let name = require_str(require_field(item, item_path, "name")?, "$item_path.name")?
+        let name = require_str(require_field(item, item_path, "name")?, "$item_path.name")?.trim()
+        if name.is_empty() {
+            fail ImportError.InvalidValue {
+                path: "$item_path.name"
+                message: "layout name must not be empty"
+            }
+        }
         let kind_str = require_str(require_field(item, item_path, "type")?, "$item_path.type")?
         let info = require_field(item, item_path, "info")?
 
@@ -760,9 +766,10 @@ priv fn match_custom_uuid(uuid: str, layouts: [ZoneLayout]) -> Option<str> {
 }
 
 /// Spacing suffix encoded into materialized Grid/Columns/Rows/PriorityGrid template IDs so two
-/// displays with different template spacing or sensitivity settings never collide onto one ID.
+/// displays with different template spacing or sensitivity settings (even when `show_spacing` is
+/// disabled) never collide onto one ID.
 priv fn template_grid_id(kind_slug: str, count: u32, show_spacing: bool, spacing: i32, sensitivity_radius: i32) -> str {
-    let sp = if show_spacing { "s${spacing}" } else { "soff" }
+    let sp = if show_spacing { "s${spacing}" } else { "soff-${spacing}" }
     "fz-template-${kind_slug}-${count}-${sp}-r${sensitivity_radius}"
 }
 

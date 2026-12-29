@@ -1214,6 +1214,7 @@ pub struct AppRuntime {
     pub persisted_config: bloodtoys.utilities.BloodToysConfig
     pub config: bloodtoys.utilities.BloodToysConfig
     pub config_path: str
+    pub config_file_untrusted: bool = false
     pub last_saved_toml: Option<str> = .None
     pub safety_mode: bloodtoys.win32.SafetyMode
     pub pending_live_taskbar_auth: bool = false
@@ -1287,6 +1288,8 @@ pub struct AppRuntime {
     pub dragging_target: Option<bloodtoys.win32.WindowIdentity> = .None
     pub drag_start_bounds: Option<bloodtoys.zones.Rect> = .None
     pub drag_is_resizing: bool = false
+    pub drag_started_zoomed: bool = false
+    pub drag_start_scale_milli: u32 = 1000u32
     pub drag_snap_state: Option<bloodtoys.zones.DragSnapState> = .None
     pub zone_window_stack: bloodtoys.zones.ZoneWindowStack = bloodtoys.zones.ZoneWindowStack.new()
     pub drag_overlay_active: bool = false
@@ -1726,7 +1729,9 @@ pub fn sync_scale_milli(mut s: AppRuntime, scale_milli: u32) {
     s.hub.scale_milli = clamped
     s.palette.scale_milli = clamped
     s.zones_overlay.scale_milli = clamped
-    s.zone_editor.scale_milli = clamped
+    if !s.vis_zone_editor {
+        s.zone_editor.scale_milli = clamped
+    }
     if !s.vis_aot_frame && s.aot_active_hwnd == 0u64 {
         s.aot_frame.scale_milli = clamped
     }
@@ -2377,6 +2382,8 @@ pub fn cancel_active_drag(mut s: AppRuntime) {
     s.dragging_target = .None
     s.drag_start_bounds = .None
     s.drag_is_resizing = false
+    s.drag_started_zoomed = false
+    s.drag_start_scale_milli = 1000u32
     s.drag_snap_state = .None
     s.drag_overlay_active = false
     s.vis_zones_overlay = false
@@ -3009,26 +3016,36 @@ pub fn AppRuntime.init_live(opts: LaunchOptions) -> AppRuntime
     s.config_path = move cfg_path
     s.hub.config_path_display = move cfg_display
 
-    // Load user BloodToys TOML config directly without a redundant Fs.exists probe; preserve
-    // CLI launch overrides separately from `persisted_config` so Save TOML never clobbers hotkeys.
+    // Load user BloodToys TOML config directly without a redundant Fs.exists probe; distinguish
+    // NotFound (clean first-run) from unreadable/invalid config.toml (pauses auto-save so layout
+    // edits can never overwrite a hand-edited or unreadable config file with defaults).
     if !s.config_path.is_empty() {
-        let raw_opt: Option<str> = try {
+        let read_res: Result<Option<str>, str> = try {
             let bytes = std.sys.Fs.read_regular_bounded(s.config_path, MAX_CONFIG_TOML_BYTES)?
-            .Some(std.text.from_utf8_lossy(bytes.view_of()))
+            .Ok(.Some(std.text.from_utf8_lossy(bytes.view_of())))
         } catch {
-            std.sys.IoError { .. } => .None
+            std.sys.IoError { kind, .. } => if kind is .NotFound { .Ok(.None) } else { .Err("${kind}") }
         }
-        if raw_opt is .Some(toml_src) {
-            let parsed_res: Result<bloodtoys.utilities.BloodToysConfig, bloodtoys.utilities.ConfigError> =
-                try bloodtoys.utilities.parse_config_toml(toml_src)
-            match move parsed_res {
-                .Ok(loaded) => {
-                    apply_persisted_config_with_launch_policy(mut s, loaded)
-                }
-                .Err(err) => {
-                    s.hub.status_banner = .Some("Using default config (could not parse config.toml: ${err})")
+        match move read_res {
+            .Err(kind) => {
+                s.config_file_untrusted = true
+                s.hub.status_banner = .Some("Could not read config.toml (${kind}); auto-save paused until reloaded or saved manually.")
+            }
+            .Ok(.Some(toml_src)) => {
+                let parsed_res: Result<bloodtoys.utilities.BloodToysConfig, bloodtoys.utilities.ConfigError> =
+                    try bloodtoys.utilities.parse_config_toml(toml_src)
+                match move parsed_res {
+                    .Ok(loaded) => {
+                        s.config_file_untrusted = false
+                        apply_persisted_config_with_launch_policy(mut s, loaded)
+                    }
+                    .Err(err) => {
+                        s.config_file_untrusted = true
+                        s.hub.status_banner = .Some("Using default config (could not parse config.toml: ${err}); auto-save paused.")
+                    }
                 }
             }
+            .Ok(.None) => {}
         }
     }
 
@@ -4139,14 +4156,32 @@ priv fn write_config_toml_checked_live(mut s: AppRuntime) -> Result<(), str> nee
     }
 }
 
+/// Pure testable gate for automatic config persistence after Zone Editor / PowerToys import
+/// changes: refuses to overwrite an unreadable or invalid `config.toml` on disk (`config_file_untrusted`).
+pub fn can_auto_save_config_pure(s: AppRuntime) -> bool {
+    !s.config_file_untrusted
+}
+
 /// Auto-saves layout changes from the Zone Editor / PowerToys import silently to `config.toml`,
-/// appending a clear error note if disk persistence fails so edits are never silently lost.
-priv fn save_config_toml_after_zone_edit_live(mut s: AppRuntime) needs { std.sys.Fs } {
+/// refusing to overwrite an untrusted/invalid file on disk and returning `false` on any failure
+/// so callers (such as Apply & close) never close or discard unsaved work after a failed write.
+priv fn save_config_toml_after_zone_edit_live(mut s: AppRuntime) -> bool needs { std.sys.Fs } {
     if s.config_path.is_empty() {
-        return
+        return true
     }
-    if write_config_toml_checked_live(mut s) is .Err(why) {
-        set_zone_editor_status(mut s, "Updated in memory, but could not save config.toml: ${why}")
+    if !can_auto_save_config_pure(s) {
+        set_zone_editor_status(
+            mut s,
+            "Updated in memory. Auto-save is paused because config.toml on disk could not be loaded; reload or click Save TOML in Hub Settings.",
+        )
+        return false
+    }
+    match write_config_toml_checked_live(mut s) {
+        .Ok(_) => true
+        .Err(why) => {
+            set_zone_editor_status(mut s, "Updated in memory, but could not save config.toml: ${why}")
+            false
+        }
     }
 }
 
@@ -4156,6 +4191,7 @@ priv fn save_config_toml_after_zone_edit_live(mut s: AppRuntime) needs { std.sys
 priv fn save_config_toml_live(mut s: AppRuntime) needs { std.sys.Fs } {
     match write_config_toml_checked_live(mut s) {
         .Ok(_) => {
+            s.config_file_untrusted = false
             s.hub.status_banner = .Some("Saved configuration to ${s.hub.config_path_display}.")
         }
         .Err(why) => {
@@ -4176,8 +4212,10 @@ priv fn reload_config_toml_internal(mut s: AppRuntime, from_watch: bool)
         }
         return
     }
+    let missing_file = false
     let text_res: Result<str, str> = try {
         if !std.sys.Fs.exists(s.config_path)? {
+            missing_file = true
             .Err("Configuration file does not exist yet. Click Save TOML to create it.")
         } else {
             let bytes = std.sys.Fs.read_regular_bounded(s.config_path, MAX_CONFIG_TOML_BYTES)?
@@ -4188,6 +4226,9 @@ priv fn reload_config_toml_internal(mut s: AppRuntime, from_watch: bool)
     }
     match move text_res {
         .Err(why) => {
+            if !missing_file {
+                s.config_file_untrusted = true
+            }
             s.hub.status_banner = .Some(move why)
         }
         .Ok(src) => {
@@ -4199,12 +4240,14 @@ priv fn reload_config_toml_internal(mut s: AppRuntime, from_watch: bool)
                 try bloodtoys.utilities.parse_config_toml(src)
             match move parsed {
                 .Ok(next_cfg) => {
+                    s.config_file_untrusted = false
                     if apply_reloaded_config_live(mut s, next_cfg) {
                         s.hub.status_banner = .Some("Reloaded configuration from ${s.hub.config_path_display}.")
                     }
                 }
                 .Err(err) => {
-                    s.hub.status_banner = .Some("Invalid config.toml: ${err}")
+                    s.config_file_untrusted = true
+                    s.hub.status_banner = .Some("Invalid config.toml: ${err}; auto-save paused.")
                 }
             }
         }
@@ -4257,20 +4300,18 @@ priv fn set_zone_editor_status(mut s: AppRuntime, msg: str) {
 
 /// Pure testable PowerToys FancyZones import (`custom-layouts.json`, `applied-layouts.json`,
 /// `settings.json`, plus optional Always on Top and Color Picker snapshots).
-/// Never writes to PowerToys files; validates every custom layout, upserts strictly by ID,
-/// matches monitors by unique instance ID first (rejecting duplicate identical-model collisions),
-/// materializes built-in templates directly for each monitor's `work_area` with exact spacing &
-/// sensitivity, and preserves untouched/blank monitors' previous effective layouts.
+/// Returns `true` ONLY when at least one layout, binding, or settings block was actually imported
+/// (so failed or empty imports never trigger an auto-save write to `config.toml`).
 pub fn import_powertoys_zones_pure(
     mut s: AppRuntime,
     snap: bloodtoys.win32.PowerToysImportSnapshot,
-) {
+) -> bool {
     if snap.fancyzones_custom_layouts_json.is_none()
         && snap.fancyzones_applied_layouts_json.is_none()
         && snap.fancyzones_settings_json.is_none()
     {
         set_zone_editor_status(mut s, "No PowerToys FancyZones configuration found on this PC.")
-        return
+        return false
     }
 
     // Snapshot every display's effective layout BEFORE mutating presets or primary fallback so
@@ -4465,31 +4506,43 @@ pub fn import_powertoys_zones_pure(
     refresh_active_zones_overlay(mut s)
     sync_hub_mirrors(mut s)
 
-    if custom_imported == 0u64 && bindings_applied == 0u64 && !settings_imported && !aot_imported && !cp_imported {
+    let any_imported = custom_imported > 0u64
+        || bindings_applied > 0u64
+        || settings_imported
+        || aot_imported
+        || cp_imported
+    if !any_imported {
         if custom_failed || applied_failed || settings_failed {
             set_zone_editor_status(mut s, "Could not parse PowerToys FancyZones files.")
         } else {
             set_zone_editor_status(mut s, "No PowerToys FancyZones layouts or settings to import.")
         }
-    } else {
-        let extras = ""
-        if settings_imported { extras.push(", settings") }
-        if aot_imported { extras.push(", Always on Top") }
-        if cp_imported { extras.push(", Color Picker") }
-        set_zone_editor_status(
-            mut s,
-            "Imported ${custom_imported} layout(s), ${bindings_applied} display binding(s)${extras} from PowerToys (read-only).",
-        )
+        return false
     }
+    let extras = ""
+    if settings_imported { extras.push(", settings") }
+    if aot_imported { extras.push(", Always on Top") }
+    if cp_imported { extras.push(", Color Picker") }
+    let warn = if custom_failed || applied_failed || settings_failed {
+        " (some FancyZones files could not be parsed)"
+    } else {
+        ""
+    }
+    set_zone_editor_status(
+        mut s,
+        "Imported ${custom_imported} layout(s), ${bindings_applied} display binding(s)${extras} from PowerToys (read-only)${warn}.",
+    )
+    true
 }
 
 /// Imports read-only PowerToys FancyZones layouts, display bindings, and settings without modifying
-/// PowerToys files, and persists the imported configuration to `config.toml`.
+/// PowerToys files, persisting to `config.toml` ONLY when the import actually updated state.
 priv fn import_powertoys_zones_live(mut s: AppRuntime) needs { std.sys.Env, std.sys.Fs, bloodtoys.win32.Win32Sys } {
     refresh_monitors_live(mut s)
     let snap = bloodtoys.win32.discover_powertoys_imports()
-    import_powertoys_zones_pure(mut s, snap)
-    save_config_toml_after_zone_edit_live(mut s)
+    if import_powertoys_zones_pure(mut s, snap) {
+        let _ = save_config_toml_after_zone_edit_live(mut s)
+    }
 }
 
 /// Hides the AlwaysOnTop accent frame immediately and marks both shell and `.AotFrame` dirty.
@@ -5074,7 +5127,27 @@ pub fn start_color_picker_with(
         )
         return false
     }
+    let same_ids = mons.len() == s.monitors.len()
+        && s.monitor_keys.len() == mons.len()
+        && s.monitor_pnp_ids.len() == mons.len()
+        && s.monitor_instance_ids.len() == mons.len()
+    if same_ids {
+        for i in 0u64..mons.len() {
+            if mons[i].monitor_id != s.monitors[i].monitor_id {
+                same_ids = false
+                break
+            }
+        }
+    }
     s.monitors = move mons
+    if !same_ids {
+        // Invalidate parallel monitor identity arrays when display topology changed so
+        // `refresh_monitors_light_live` triggers a full identity refresh on next drag/import.
+        s.monitor_keys.clear()
+        s.monitor_pnp_ids.clear()
+        s.monitor_instance_ids.clear()
+        s.zones_overlay_resolved_for_id = 0u64
+    }
     begin_color_picker_state_pure(mut s)
 }
 
@@ -7567,20 +7640,24 @@ pub fn step_live_drag_pure(
     sel
 }
 
-/// Pure testable mid-drag resize/maximize guard: detects when a `MoveSizeStart` session is
-/// actually a manual window border resize (`cur.w != start.w || cur.h != start.h`) or a maximize
-/// (`is_zoomed`), latches `s.drag_is_resizing = true`, and hides `ZonesOverlay` immediately so
-/// manual resizing can never snap or undo maximization.
-pub fn check_drag_resize_or_maximize_pure(
+/// Pure testable mid-drag resize guard: detects genuine border resizing (either an active
+/// Windows border-resize cursor `IDC_SIZE*` OR a same-DPI size change on a window that did NOT
+/// start maximized), latches `s.drag_is_resizing = true`, and hides `ZonesOverlay` immediately.
+/// Deliberately permits maximized-window drags (where Windows restores the window mid-drag) and
+/// mixed-DPI cross-monitor drags (where `WM_DPICHANGED` adjusts window size).
+pub fn check_drag_resize_pure(
     mut s: AppRuntime,
     cur_bounds: Option<bloodtoys.zones.Rect>,
-    is_zoomed: bool,
+    cur_scale_milli: u32,
+    cursor_is_resize: bool,
 ) -> bool {
-    let resized = match (s.drag_start_bounds, cur_bounds) {
-        (.Some(start_r), .Some(cur_r)) => cur_r.w != start_r.w || cur_r.h != start_r.h
-        _ => false
-    }
-    if !is_zoomed && !resized {
+    let same_dpi_resize = !s.drag_started_zoomed
+        && cur_scale_milli == s.drag_start_scale_milli
+        && match (s.drag_start_bounds, cur_bounds) {
+            (.Some(start_r), .Some(cur_r)) => cur_r.w != start_r.w || cur_r.h != start_r.h
+            _ => false
+        }
+    if !cursor_is_resize && !same_dpi_resize {
         return false
     }
     s.drag_is_resizing = true
@@ -7596,11 +7673,13 @@ pub fn check_drag_resize_or_maximize_pure(
 }
 
 /// Pure testable `MoveSizeEnd` finalizer:
-/// 1. Rejects snapping and `restore_size` whenever the window was manually resized or maximized
-///    (evicting it from `ZoneWindowStack` cleanly instead of snapping or un-maximizing).
+/// 1. Checks `is_zoomed` strictly AT DROP (so dragging a maximized window works cleanly while
+///    maximizing a window never snaps or un-maximizes) and rejects manual border resizes
+///    (while allowing maximized-restore and mixed-DPI `WM_DPICHANGED` size changes).
 /// 2. Fails closed on snap when `final_input` is `.None` (never committing stale cached rects).
 /// 3. Preserves the verified active same-monitor selection if Shift or Ctrl was released at the
-///    exact moment the mouse button was dropped, while still honoring Escape dismissal.
+///    exact moment the mouse button was dropped (including multi-zone Ctrl spans even when a
+///    boundary hover would pick a different multi-zone set), while honoring Escape dismissal.
 /// 4. Restores pre-snap outer dimensions on unsnap when `restore_size` is enabled and removes
 ///    the window from `ZoneWindowStack` ONLY when `restore_fn` succeeds (preserving `orig_rect`
 ///    on restore failure).
@@ -7617,16 +7696,20 @@ pub fn finalize_drag_drop_with(
     if !s.config.modules.zones || drag.hwnd == 0u64 {
         return false
     }
-    let resized = s.drag_is_resizing || match (s.drag_start_bounds, cur_bounds) {
+    let size_changed = match (s.drag_start_bounds, cur_bounds) {
         (.Some(start_r), .Some(end_r)) => start_r.w != end_r.w || start_r.h != end_r.h
         _ => false
     }
+    let same_dpi_resized = !s.drag_started_zoomed
+        && mon.scale_milli == s.drag_start_scale_milli
+        && size_changed
+    let resized = s.drag_is_resizing || same_dpi_resized
     let moved = match (s.drag_start_bounds, cur_bounds) {
         (.Some(start_r), .Some(end_r)) => start_r.x != end_r.x || start_r.y != end_r.y
         _ => false
     }
 
-    // Manual border resize or maximize MUST NEVER commit a snap or override the user's new size.
+    // Manual border resize or maximized-at-drop MUST NEVER commit a snap or override the new size.
     if is_zoomed || resized {
         bloodtoys.zones.remove_window(mut s.zone_window_stack, drag.hwnd)
         return false
@@ -7685,9 +7768,9 @@ pub fn finalize_drag_drop_with(
                 && !inp.ctrl_down
                 && prev_mon_id == mon.monitor_id
                 && (prev_sel is .Multi { .. })
-                && !(stepped is .Multi { .. })
+                && stepped != prev_sel
             {
-                // Simultaneous Ctrl+mouse release on the same monitor: keep spanned target.
+                // Simultaneous Ctrl+mouse release on the same monitor: keep exact anchored span.
                 prev_sel
             } else if overlay_now {
                 stepped
@@ -8223,30 +8306,41 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
                             protected_drag_in_batch = true
                             refresh_monitors_light_live(mut rt)
                             rt.dragging_target = .Some(drag_id)
-                            rt.drag_start_bounds = bloodtoys.win32.get_window_rect(drag_id.hwnd)
-                            rt.drag_is_resizing = false
+                            let start_bounds = bloodtoys.win32.get_window_rect(drag_id.hwnd)
+                            rt.drag_start_bounds = start_bounds
+                            rt.drag_is_resizing = bloodtoys.win32.is_resize_cursor_active()
+                            rt.drag_started_zoomed = bloodtoys.win32.Win32Sys.is_zoomed(drag_id.hwnd) != 0i32
+                            let start_mon = match start_bounds {
+                                .Some(r) => find_monitor_for_rect(rt.monitors.view_of(), r) ?? fallback_monitor(rt)
+                                .None => fallback_monitor(rt)
+                            }
+                            rt.drag_start_scale_milli = start_mon.scale_milli
                             rt.last_drag_valid = false
-                            if sample_live_drag_input() is .Some(init_inp) {
-                                rt.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(init_inp))
-                                let mon = find_monitor_for_point(
-                                    rt.monitors.view_of(),
-                                    init_inp.cursor.x,
-                                    init_inp.cursor.y,
-                                ) ?? fallback_monitor(rt)
-                                if mon.monitor_id != rt.zones_overlay_monitor_id
-                                    || mon.monitor_id != rt.zones_overlay_resolved_for_id
-                                    || mon.work_area != rt.zones_overlay.work_area
-                                    || mon.scale_milli != rt.zones_overlay.scale_milli
-                                {
-                                    refresh_zones_overlay_for_monitor(mut rt, mon)
-                                }
-                                // In auto-show mode (shift_drag == false) or when Shift is already
-                                // held at drag start, step immediately so the overlay & 120 Hz
-                                // cadence engage on frame 0 without waiting for the next 33ms tick.
-                                if !rt.config.zones.shift_drag || init_inp.shift_down {
-                                    let _ = step_live_drag_pure(mut rt, init_inp, mon)
-                                    rt.last_drag_input = init_inp
-                                    rt.last_drag_valid = true
+                            if !rt.drag_is_resizing {
+                                if sample_live_drag_input() is .Some(init_inp) {
+                                    rt.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(init_inp))
+                                    let mon = find_monitor_for_point(
+                                        rt.monitors.view_of(),
+                                        init_inp.cursor.x,
+                                        init_inp.cursor.y,
+                                    ) ?? fallback_monitor(rt)
+                                    if mon.monitor_id != rt.zones_overlay_monitor_id
+                                        || mon.monitor_id != rt.zones_overlay_resolved_for_id
+                                        || mon.work_area != rt.zones_overlay.work_area
+                                        || mon.scale_milli != rt.zones_overlay.scale_milli
+                                    {
+                                        refresh_zones_overlay_for_monitor(mut rt, mon)
+                                    }
+                                    // In auto-show mode (shift_drag == false) or when Shift is already
+                                    // held at drag start, step immediately so the overlay & 120 Hz
+                                    // cadence engage on frame 0 without waiting for the next 33ms tick.
+                                    if !rt.config.zones.shift_drag || init_inp.shift_down {
+                                        let _ = step_live_drag_pure(mut rt, init_inp, mon)
+                                        rt.last_drag_input = init_inp
+                                        rt.last_drag_valid = true
+                                    }
+                                } else {
+                                    rt.drag_snap_state = .None
                                 }
                             } else {
                                 rt.drag_snap_state = .None
@@ -8314,19 +8408,30 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
 
     // 2. Drive full PowerToys FancyZones live drag overlay via `DragSnapState` (Shift+Drag,
     //    auto-show, Right-click toggle, Middle-click multi-zone span, Ctrl-span, Escape dismiss,
-    //    per-monitor layouts). Skips sampling when resizing/maximizing or during inactive hidden
-    //    drags without activation keys held, and invalidates `.ZonesOverlay` ONLY on state change!
+    //    per-monitor layouts). Skips sampling when resizing or during untoggled inactive hidden
+    //    drags with all modifiers released, and invalidates `.ZonesOverlay` ONLY on state change!
     if s.dragging_target is .Some(drag) {
         if !s.config.modules.zones {
             cancel_active_drag_live(mut s)
         } else if !s.drag_is_resizing {
             let cur_r = bloodtoys.win32.get_window_rect(drag.hwnd)
-            let zoomed = bloodtoys.win32.Win32Sys.is_zoomed(drag.hwnd) != 0i32
-            if !check_drag_resize_or_maximize_pure(mut s, cur_r, zoomed) {
+            let cur_scale = match cur_r {
+                .Some(r) => (find_monitor_for_rect(s.monitors.view_of(), r) ?? fallback_monitor(s)).scale_milli
+                .None => s.drag_start_scale_milli
+            }
+            let cursor_resize = bloodtoys.win32.is_resize_cursor_active()
+            if !check_drag_resize_pure(mut s, cur_r, cur_scale, cursor_resize) {
+                let mouse_toggled = match s.drag_snap_state {
+                    .Some(dst) => dst.mouse_toggled
+                    .None => false
+                }
                 let fast_skip_hidden = !s.drag_overlay_active
+                    && !mouse_toggled
                     && s.config.zones.shift_drag
                     && (!s.last_drag_valid
-                        || (!s.last_drag_input.rbutton_down
+                        || (!s.last_drag_input.shift_down
+                            && !s.last_drag_input.ctrl_down
+                            && !s.last_drag_input.rbutton_down
                             && !s.last_drag_input.mbutton_down
                             && !s.last_drag_input.escape_down))
                     && !bloodtoys.win32.is_shift_down()
@@ -9591,7 +9696,7 @@ pub fn handle_window_open_failures_with(
 /// Pure ZoneEditor CRUD/edit/focus reducer returning `true` when persisted custom layouts or
 /// monitor bindings changed (signaling live auto-save to `config.toml`).
 priv fn handle_zone_editor_msg_returning_saved_flag(mut s: AppRuntime, move msg: ZoneEditorMsg) -> bool {
-    let was_inner_cancel = msg is .CancelDrag | .CancelRename | .CancelCreate | .CancelDelete | .CancelDiscard
+    let was_inner_cancel = msg is .CancelDrag | .CancelRename | .CancelCreate | .CancelDelete | .CancelDiscard | .EscapeCancelDiscard
         || (msg is .Merge && s.zone_editor.merging)
     if was_inner_cancel {
         s.zone_editor_esc_must_release = true
@@ -9608,6 +9713,7 @@ priv fn handle_zone_editor_msg_returning_saved_flag(mut s: AppRuntime, move msg:
         .CancelCreate => .Some(.CancelCreate)
         .CancelDelete => .Some(.CancelDelete)
         .CancelDiscard => .Some(.CancelDiscard)
+        .EscapeCancelDiscard => .Some(.EscapeCancelDiscard)
         .ConfirmDiscard => .Some(.ConfirmDiscard)
         .DeleteLayout { id } => .Some(.DeleteLayout { id: id.clone() })
         _ => .None
@@ -9803,6 +9909,11 @@ pub fn apply_zone_editor_draft_to_runtime(mut s: AppRuntime) {
     s.zone_editor.layouts = s.hub.zone_presets.clone()
     s.zone_editor.picked = ix
     s.zone_editor.draft = applied.clone()
+    if saved_copy_from_template {
+        // Reset history onto the newly created custom copy so Undo can never restore the old
+        // built-in template ID back into `draft` while `picked` points at the custom slot.
+        s.zone_editor.history.clear(applied)
+    }
     s.zone_editor.edited = false
     s.zone_editor.pending_discard = .None
     s.zone_editor.error = ""
@@ -9821,6 +9932,64 @@ pub fn apply_zone_editor_draft_to_runtime(mut s: AppRuntime) {
     } else {
         set_zone_editor_status(mut s, "Applied layout \"${applied.name}\" to ${sel_mon_label}.")
     }
+}
+
+/// Pure testable handler for `ZoneEditorMsg.SaveAndContinue` ("Apply & close", "Apply & switch",
+/// "Apply & create"): applies the draft, verifies disk save via `save_fn`, and ONLY completes
+/// the pending transition when BOTH validation and persistence succeed. On save failure, keeps
+/// the Zone Editor open with an explicit error so edits are never lost by closing or quitting.
+pub fn save_and_continue_zone_editor_with(
+    mut s: AppRuntime,
+    mut cmds: ui.Cmds<AppMsg>,
+    save_fn: (mut AppRuntime) -> bool from { save_fn },
+    on_shutdown: (mut AppRuntime) -> bool from { on_shutdown },
+) -> bool {
+    let target = s.zone_editor.pending_discard
+    let target_layout_id: Option<str> = match target {
+        .Some(.PickLayout { ix }) => if ix < s.zone_editor.layouts.len() {
+            .Some(s.zone_editor.layouts[ix].id.clone())
+        } else {
+            .None
+        }
+        _ => .None
+    }
+    apply_zone_editor_draft_to_runtime(mut s)
+    if !s.zone_editor.error.is_empty() {
+        return false
+    }
+    if !save_fn(mut s) {
+        // Keep the editor open and surface the error clearly instead of closing/quitting.
+        s.zone_editor.error = "Applied in memory, but could not save config.toml. Fix config.toml or save manually before closing."
+        mark_window_dirty(mut s, .ZoneEditor)
+        return false
+    }
+    s.zone_editor.pending_discard = .None
+    let editor_root = ui.Id.root().child(WinId.ZoneEditor.scope_key())
+    match target {
+        .Some(.PickLayout { .. }) => {
+            if target_layout_id is .Some(tid) {
+                if find_layout_index_by_id(s.zone_editor.layouts.view_of(), tid) is .Some(next_ix) {
+                    open_layout(mut s.zone_editor, next_ix)
+                    if zone_editor_focus(s.zone_editor, .ConfirmDiscard, editor_root) is .Some(fid) {
+                        s.needs_zone_editor_focus = .Some(fid)
+                    }
+                }
+            }
+        }
+        .Some(.OpenCreate) => {
+            s.zone_editor.creating = .Some(CreateLayoutDraft {
+                name: free_layout_name(s.zone_editor.layouts.view_of(), "Custom layout", true)
+            })
+            if zone_editor_focus(s.zone_editor, .OpenCreate, editor_root) is .Some(fid) {
+                s.needs_zone_editor_focus = .Some(fid)
+            }
+        }
+        .Some(.Close) => {
+            let _ = handle_window_closed_with(mut s, .ZoneEditor, mut cmds, on_shutdown)
+        }
+        .None => {}
+    }
+    true
 }
 
 /// Pure testable handler for `AwakeMsg.ReleaseNow`: invokes `release_fn(mut s)` and clears
@@ -10289,47 +10458,33 @@ pub fn update_app(
                 .Apply => {
                     apply_zone_editor_draft_to_runtime(mut s)
                     if s.zone_editor.error.is_empty() {
-                        save_config_toml_after_zone_edit_live(mut s)
+                        let _ = save_config_toml_after_zone_edit_live(mut s)
                     }
                 }
                 .SaveAndContinue => {
-                    let target = s.zone_editor.pending_discard
-                    let target_layout_id: Option<str> = match target {
-                        .Some(.PickLayout { ix }) => if ix < s.zone_editor.layouts.len() {
-                            .Some(s.zone_editor.layouts[ix].id.clone())
-                        } else {
-                            .None
-                        }
-                        _ => .None
-                    }
-                    apply_zone_editor_draft_to_runtime(mut s)
-                    if s.zone_editor.error.is_empty() {
-                        s.zone_editor.pending_discard = .None
-                        save_config_toml_after_zone_edit_live(mut s)
-                        match target {
-                            .Some(.PickLayout { .. }) => {
-                                if target_layout_id is .Some(tid) {
-                                    if find_layout_index_by_id(s.zone_editor.layouts.view_of(), tid) is .Some(next_ix) {
-                                        open_layout(mut s.zone_editor, next_ix)
-                                        let editor_root = ui.Id.root().child(WinId.ZoneEditor.scope_key())
-                                        if zone_editor_focus(s.zone_editor, .ConfirmDiscard, editor_root) is .Some(fid) {
-                                            s.needs_zone_editor_focus = .Some(fid)
-                                        }
-                                    }
-                                }
-                            }
-                            .Some(.Close) => {
-                                handle_window_closed(mut s, .ZoneEditor, mut cmds)
-                            }
-                            .None => {}
-                        }
-                    }
+                    let _ = save_and_continue_zone_editor_with(
+                        mut s,
+                        mut cmds,
+                        |mut rt| save_config_toml_after_zone_edit_live(mut rt),
+                        |mut rt| shutdown_runtime(mut rt),
+                    )
                 }
                 .ConfirmDiscard => {
                     let was_close = s.zone_editor.pending_discard is .Some(.Close)
                     let _ = handle_zone_editor_msg_returning_saved_flag(mut s, .ConfirmDiscard)
                     if was_close {
                         handle_window_closed(mut s, .ZoneEditor, mut cmds)
+                    }
+                }
+                .EscapeCancelDiscard => {
+                    let esc_held = if std.os.target() is .Windows {
+                        bloodtoys.win32.is_escape_down()
+                    } else {
+                        monotonic_ms() < s.zone_editor_esc_block_until_ms
+                    }
+                    if handle_zone_editor_escape_close_pure(mut s, esc_held) {
+                        let _ = handle_zone_editor_msg_returning_saved_flag(mut s, .EscapeCancelDiscard)
+                        s.zone_editor_esc_block_until_ms = monotonic_ms() + 400u64
                     }
                 }
                 .EscapeClose => {
@@ -10339,6 +10494,12 @@ pub fn update_app(
                         monotonic_ms() < s.zone_editor_esc_block_until_ms
                     }
                     if handle_zone_editor_escape_close_pure(mut s, esc_held) {
+                        if s.zone_editor.edited {
+                            // Latch Esc release so holding Esc on an edited draft opens the
+                            // unsaved-changes prompt without immediately dismissing it.
+                            s.zone_editor_esc_must_release = true
+                            s.zone_editor_esc_block_until_ms = monotonic_ms() + 400u64
+                        }
                         handle_window_closed(mut s, .ZoneEditor, mut cmds)
                     }
                 }
@@ -10349,7 +10510,7 @@ pub fn update_app(
                         s.zone_editor_esc_block_until_ms = monotonic_ms() + 400u64
                     }
                     if mutated {
-                        save_config_toml_after_zone_edit_live(mut s)
+                        let _ = save_config_toml_after_zone_edit_live(mut s)
                     }
                 }
             }

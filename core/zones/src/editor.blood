@@ -62,6 +62,12 @@ pub enum EditorError {
 
 /// Validates structural invariants of a `ZoneLayout` before persistence or editing.
 pub fn validate_layout(layout: ZoneLayout) fails { EditorError } {
+    if layout.id.trim().is_empty() {
+        fail EditorError.InvalidLayout { message: "layout id must not be empty" }
+    }
+    if layout.name.trim().is_empty() {
+        fail EditorError.InvalidLayout { message: "layout name must not be empty" }
+    }
     if layout.sensitivity_radius < 0 || layout.sensitivity_radius > MAX_SENSITIVITY_RADIUS {
         fail EditorError.InvalidSensitivity { radius: layout.sensitivity_radius }
     }

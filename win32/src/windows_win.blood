@@ -26,6 +26,54 @@ pub fn get_monitor_device_name(hmon: u64) -> str needs { Win32Sys } {
 }
 
 priv const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1u32
+priv const CURSOR_SHOWING: u32 = 1u32
+priv const IDC_SIZENWSE: u64 = 32642u64
+priv const IDC_SIZENESW: u64 = 32643u64
+priv const IDC_SIZEWE: u64 = 32644u64
+priv const IDC_SIZENS: u64 = 32645u64
+
+/// Pure predicate checking whether `h_cursor` matches one of the four standard Windows border
+/// resize cursors (`IDC_SIZENWSE`, `IDC_SIZENESW`, `IDC_SIZEWE`, `IDC_SIZENS`).
+@budget(max_heap_allocs: 0)
+pub fn is_resize_cursor_handle(
+    h_cursor: u64,
+    nwse: u64,
+    nesw: u64,
+    we: u64,
+    ns: u64,
+) -> bool {
+    if h_cursor == 0u64 {
+        return false
+    }
+    (nwse != 0u64 && h_cursor == nwse)
+        || (nesw != 0u64 && h_cursor == nesw)
+        || (we != 0u64 && h_cursor == we)
+        || (ns != 0u64 && h_cursor == ns)
+}
+
+/// Returns `true` when the active Windows system cursor is a window-border resize cursor
+/// (`IDC_SIZENWSE`, `IDC_SIZENESW`, `IDC_SIZEWE`, or `IDC_SIZENS`), matching PowerToys
+/// FancyZones' move-vs-resize disambiguation without falsely flagging maximized-restore or
+/// mixed-DPI drags.
+pub fn is_resize_cursor_active() -> bool needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    let ci = WinCursorInfo { cb_size: 24u32 }
+    if Win32Sys.get_cursor_info(mut ci) == 0i32 {
+        return false
+    }
+    if (ci.flags & CURSOR_SHOWING) == 0u32 || ci.h_cursor == 0u64 {
+        return false
+    }
+    is_resize_cursor_handle(
+        ci.h_cursor,
+        Win32Sys.load_cursor_w(0u64, IDC_SIZENWSE),
+        Win32Sys.load_cursor_w(0u64, IDC_SIZENESW),
+        Win32Sys.load_cursor_w(0u64, IDC_SIZEWE),
+        Win32Sys.load_cursor_w(0u64, IDC_SIZENS),
+    )
+}
 
 priv fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
     let sb: [u8] = s

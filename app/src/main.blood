@@ -927,9 +927,9 @@ pub fn main() -> u8 {
                     attach_parent_console_for_cli(false)
                     let code = dump_all_showcase_shots(out_dir)
                     if code == 0u8 {
-                        let _ = write_stdout_line("ok: rendered 19 showcase PNGs")
+                        let _ = write_stdout_line("ok: rendered 21 showcase PNGs")
                     } else {
-                        write_stderr_line("error: failed to render all 19 showcase PNGs (code ${code})")
+                        write_stderr_line("error: failed to render all 21 showcase PNGs (code ${code})")
                     }
                     code
                 }

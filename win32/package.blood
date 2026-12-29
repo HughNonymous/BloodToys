@@ -40,6 +40,8 @@ Package {
             "BringWindowToTop",
             "ShowWindowAsync",
             "IsHungAppWindow",
+            "GetCursorInfo",
+            "LoadCursorW",
             "CreateWindowExW",
             "DestroyWindow",
             "SetWindowLongPtrW",

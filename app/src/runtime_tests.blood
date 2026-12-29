@@ -3284,7 +3284,7 @@ test "Full PowerToys import wires PnP monitor bindings, template materialization
         }"##)
     }
     s.needs_hotkeys_rebind = false
-    import_powertoys_zones_pure(mut s, snap)
+    assert import_powertoys_zones_pure(mut s, snap)
 
     assert resolve_layout_for_monitor(s, m1).id == "{C688A023-DF3C-48AA-B633-CDEB2A02F93F}"
     assert resolve_layout_for_monitor(s, m2).id == "fz-template-columns-5-s12-r25"
@@ -3335,11 +3335,13 @@ test "Gate FZ-B hardening: resize/maximize guards, fail-closed drop, simultaneou
     s.config.zones.shift_drag = false
     s.drag_start_bounds = .Some(start_r)
     s.drag_is_resizing = false
+    s.drag_started_zoomed = false
+    s.drag_start_scale_milli = m1.scale_milli
     s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(inp_z0))
     let _ = step_live_drag_pure(mut s, inp_z0, m1)
     assert s.drag_overlay_active && s.vis_zones_overlay
     let resized_r = bloodtoys.zones.Rect.new(100, 100, 920, 600)
-    assert check_drag_resize_or_maximize_pure(mut s, .Some(resized_r), false)
+    assert check_drag_resize_pure(mut s, .Some(resized_r), m1.scale_milli, false)
     assert s.drag_is_resizing && !s.drag_overlay_active && !s.vis_zones_overlay
     let snapped_on_resize = false
     let _ = finalize_drag_drop_with(
@@ -3353,6 +3355,80 @@ test "Gate FZ-B hardening: resize/maximize guards, fail-closed drop, simultaneou
         |_h, _p, _g, _ow, _oh, _ax, _ay| false,
     )
     assert !snapped_on_resize
+
+    // 1b. Resize cursor (`IDC_SIZE*`) immediately latches resize and hides overlay even before size changes.
+    s.drag_start_bounds = .Some(start_r)
+    s.drag_is_resizing = false
+    s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(inp_z0))
+    let _ = step_live_drag_pure(mut s, inp_z0, m1)
+    assert s.drag_overlay_active
+    assert check_drag_resize_pure(mut s, .Some(start_r), m1.scale_milli, true)
+    assert s.drag_is_resizing && !s.drag_overlay_active
+
+    // 1c. Dragging a maximized window (starts zoomed, Windows restores mid-drag) STILL SNAPS cleanly!
+    s.config.zones.shift_drag = true
+    let shift_max = bloodtoys.zones.DragInputSnapshot { shift_down: true, ..inp_z0 }
+    let max_bounds = bloodtoys.zones.Rect.new(0, 0, 1920, 1040)
+    let restored_mid = bloodtoys.zones.Rect.new(200, 80, 900, 620)
+    s.drag_start_bounds = .Some(max_bounds)
+    s.drag_is_resizing = false
+    s.drag_started_zoomed = true
+    s.drag_start_scale_milli = m1.scale_milli
+    s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(shift_max))
+    let _ = step_live_drag_pure(mut s, shift_max, m1)
+    assert !check_drag_resize_pure(mut s, .Some(restored_mid), m1.scale_milli, false)
+    assert !s.drag_is_resizing && s.drag_overlay_active
+    let snapped_from_max = false
+    assert finalize_drag_drop_with(
+        mut s,
+        win_w,
+        .Some(shift_max),
+        m1,
+        .Some(restored_mid),
+        false,
+        |_h, _p, _g, _r| { snapped_from_max = true; true },
+        |_h, _p, _g, _ow, _oh, _ax, _ay| false,
+    )
+    assert snapped_from_max
+
+    // 1d. Mixed-DPI cross-monitor drag (125% -> 100%, WM_DPICHANGED changes size) STILL SNAPS cleanly!
+    let m2_100 = bloodtoys.win32.MonitorWorkArea {
+        monitor_id: 21u64
+        full_bounds: bloodtoys.zones.Rect.new(1920, 0, 2560, 1440)
+        work_area: bloodtoys.zones.Rect.new(1920, 0, 2560, 1400)
+        scale_milli: 1000u32
+        is_primary: false
+    }
+    let m1_125 = bloodtoys.win32.MonitorWorkArea { scale_milli: 1250u32, ..m1 }
+    set_monitors_pure(mut s, [m1_125, m2_100], ["dev:\\\\.\\DISPLAY1", "dev:\\\\.\\DISPLAY2"], ["MON1", "MON2"])
+    let dpi_resized = bloodtoys.zones.Rect.new(2020, 120, 640, 480)
+    let shift_m2 = bloodtoys.zones.DragInputSnapshot { cursor: bloodtoys.zones.Point { x: 2200, y: 200 }, shift_down: true, ..inp_z0 }
+    s.drag_start_bounds = .Some(start_r)
+    s.drag_is_resizing = false
+    s.drag_started_zoomed = false
+    s.drag_start_scale_milli = 1250u32
+    s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(shift_m2))
+    let _ = step_live_drag_pure(mut s, shift_m2, m2_100)
+    assert !check_drag_resize_pure(mut s, .Some(dpi_resized), m2_100.scale_milli, false)
+    assert !s.drag_is_resizing && s.drag_overlay_active
+    let snapped_mixed_dpi = false
+    assert finalize_drag_drop_with(
+        mut s,
+        win_w,
+        .Some(shift_m2),
+        m2_100,
+        .Some(dpi_resized),
+        false,
+        |_h, _p, _g, _r| { snapped_mixed_dpi = true; true },
+        |_h, _p, _g, _ow, _oh, _ax, _ay| false,
+    )
+    assert snapped_mixed_dpi
+
+    // Restore single-monitor state for remaining assertions.
+    set_monitors_pure(mut s, [m1], ["dev:\\\\.\\DISPLAY1"], ["MON4800"])
+    s.drag_started_zoomed = false
+    s.drag_start_scale_milli = m1.scale_milli
+    s.config.zones.shift_drag = false
 
     // 2. Maximized window drop MUST NOT snap or undo maximization even if overlay was active.
     s.drag_start_bounds = .Some(start_r)
@@ -3414,6 +3490,34 @@ test "Gate FZ-B hardening: resize/maximize guards, fail-closed drop, simultaneou
         |_h, _p, _g, _ow, _oh, _ax, _ay| false,
     )
     assert ok_sim && snapped_sim
+
+    // 4b. Simultaneous Ctrl release at mouse-up preserves exact anchored multi-zone span
+    //     even if the drop cursor sits on a boundary between two other zones!
+    let shift_ctrl_z0 = bloodtoys.zones.DragInputSnapshot { shift_down: true, ctrl_down: true, ..inp_z0 }
+    let shift_ctrl_z3 = bloodtoys.zones.DragInputSnapshot { cursor: bloodtoys.zones.Point { x: 1500, y: 800 }, shift_down: true, ctrl_down: true, ..inp_z0 }
+    let release_ctrl_boundary = bloodtoys.zones.DragInputSnapshot { cursor: bloodtoys.zones.Point { x: 960, y: 800 }, shift_down: true, ctrl_down: false, ..inp_z0 }
+    s.drag_start_bounds = .Some(start_r)
+    s.drag_is_resizing = false
+    s.drag_started_zoomed = false
+    s.drag_start_scale_milli = m1.scale_milli
+    s.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(shift_ctrl_z0))
+    let _ = step_live_drag_pure(mut s, shift_ctrl_z0, m1)
+    let span_all4 = step_live_drag_pure(mut s, shift_ctrl_z3, m1)
+    let .Some(expected_all4) = span_all4.target_rect() else { assert false; return }
+    s.last_drag_input = shift_ctrl_z3
+    s.last_drag_valid = true
+    let ctrl_committed_rect: Option<bloodtoys.zones.Rect> = .None
+    assert finalize_drag_drop_with(
+        mut s,
+        win_w,
+        .Some(release_ctrl_boundary),
+        m1,
+        .Some(moved_r),
+        false,
+        |_h, _p, _g, r| { ctrl_committed_rect = .Some(r); true },
+        |_h, _p, _g, _ow, _oh, _ax, _ay| false,
+    )
+    assert ctrl_committed_rect == .Some(expected_all4)
 
     // 5. Failed restore_size preserves saved orig_rect in ZoneWindowStack!
     s.config.zones.restore_size = true
@@ -3518,7 +3622,7 @@ test "Gate FZ-B hardening: blank/unmatched monitor preservation, identical-model
             ]
         }"#)
     }
-    import_powertoys_zones_pure(mut s, snap)
+    assert import_powertoys_zones_pure(mut s, snap)
 
     // Display 1 materialized exact PowerToys Focus geometry (100,100) + 40%x40%, NOT centered builtin-focus!
     let l1 = resolve_layout_for_monitor(s, m1)
@@ -3532,7 +3636,23 @@ test "Gate FZ-B hardening: blank/unmatched monitor preservation, identical-model
     // Display 2 ("blank") kept its previous effective layout and did NOT inherit Display 1's Focus!
     assert resolve_layout_for_monitor(s, m2).id == prev_m2_id
 
-    // Two identical-model monitors with NO instance IDs MUST reject ambiguous model-only match.
+    // Two identical-model monitors with NO instance IDs MUST parse cleanly AND reject ambiguous model-only match.
+    let amb_applied_json = r#"{
+        "applied-layouts": [
+            {
+                "device": { "monitor": "MON4800" },
+                "applied-layout": {
+                    "uuid": "{00000000-0000-0000-0000-000000000000}",
+                    "type": "columns",
+                    "zone-count": 5,
+                    "show-spacing": true,
+                    "spacing": 8,
+                    "sensitivity-radius": 20
+                }
+            }
+        ]
+    }"#
+    assert (try bloodtoys.zones.import_applied_layouts_json(amb_applied_json)) is .Ok(_)
     let s_amb = AppRuntime.new_offline(LaunchOptions {})
     set_monitors_pure(
         mut s_amb,
@@ -3541,19 +3661,23 @@ test "Gate FZ-B hardening: blank/unmatched monitor preservation, identical-model
         ["MON4800", "MON4800"],
     )
     let amb_snap = bloodtoys.win32.PowerToysImportSnapshot {
-        fancyzones_applied_layouts_json: .Some(r#"{
-            "applied-layouts": [
-                {
-                    "device": { "monitor": "MON4800" },
-                    "applied-layout": { "type": "columns", "zone-count": 5, "show-spacing": true, "spacing": 8, "sensitivity-radius": 20 }
-                }
-            ]
-        }"#)
+        fancyzones_applied_layouts_json: .Some(amb_applied_json)
     }
     let before_m1 = resolve_layout_for_monitor(s_amb, m1).id
-    import_powertoys_zones_pure(mut s_amb, amb_snap)
+    assert !import_powertoys_zones_pure(mut s_amb, amb_snap)
     assert resolve_layout_for_monitor(s_amb, m1).id == before_m1
     assert resolve_layout_for_monitor(s_amb, m2).id == before_m1
+
+    // Empty / failed import returns false (never triggers auto-save), and untrusted config.toml pauses auto-save.
+    assert !import_powertoys_zones_pure(mut s_amb, bloodtoys.win32.PowerToysImportSnapshot {})
+    assert can_auto_save_config_pure(s_amb)
+    s_amb.config_file_untrusted = true
+    assert !can_auto_save_config_pure(s_amb)
+
+    // ColorPicker monitor topology change invalidates stale parallel identity arrays.
+    let m3 = bloodtoys.win32.MonitorWorkArea { monitor_id: 99u64, ..m1 }
+    let _ = start_color_picker_with(mut s_amb, || .Ok([m3]))
+    assert s_amb.monitor_keys.is_empty() && s_amb.monitor_pnp_ids.is_empty() && s_amb.monitor_instance_ids.is_empty()
 }
 
 test "Gate FZ-B hardening: reload draft ID reconciliation, active_layout_id collisions, template preservation, Esc repeat guard, and unsaved close prompt" {
@@ -3612,7 +3736,8 @@ test "Gate FZ-B hardening: reload draft ID reconciliation, active_layout_id coll
     let _ = handle_window_closed_with(mut s, .ZoneEditor, mut cmds, |_rt| true)
     assert !s.vis_zone_editor
 
-    // Applying an edited built-in template saves a custom copy and leaves the built-in pristine!
+    // Applying an edited built-in template saves a custom copy, resets history so Undo can never
+    // restore the old built-in ID onto the custom slot, and leaves the built-in pristine!
     let s_tpl = AppRuntime.new_offline(LaunchOptions {})
     let orig_grid4 = s_tpl.hub.zone_presets[2u64].clone()
     open_layout(mut s_tpl.zone_editor, 2u64)
@@ -3625,6 +3750,46 @@ test "Gate FZ-B hardening: reload draft ID reconciliation, active_layout_id coll
     assert s_tpl.hub.zone_presets[2u64] == orig_grid4
     assert s_tpl.zone_editor.picked >= s_tpl.zone_editor.first_imported
     assert s_tpl.zone_editor.draft.id.starts_with(CUSTOM_ID_PREFIX)
+    assert !s_tpl.zone_editor.history.can_undo()
+    handle_zone_editor_msg_pure(mut s_tpl, .Undo)
+    assert s_tpl.zone_editor.draft.id == s_tpl.zone_editor.layouts[s_tpl.zone_editor.picked].id
+
+    // Failed "Apply & close" MUST keep Zone Editor open and NEVER quit or lose edits!
+    s_tpl.vis_hub = false
+    s_tpl.vis_zone_editor = true
+    handle_zone_editor_msg_pure(mut s_tpl, .SetSensitivity { px: 45 })
+    assert s_tpl.zone_editor.edited
+    let cmds_fail = ui.Cmds.new<AppMsg>()
+    assert !handle_window_closed_with(mut s_tpl, .ZoneEditor, mut cmds_fail, |_rt| true)
+    assert s_tpl.zone_editor.pending_discard == .Some(.Close)
+    let saved_fail = save_and_continue_zone_editor_with(
+        mut s_tpl,
+        mut cmds_fail,
+        |_rt| false,
+        |_rt| true,
+    )
+    assert !saved_fail && s_tpl.vis_zone_editor && !s_tpl.quit_requested && !s_tpl.zone_editor.error.is_empty()
+
+    // OpenCreate while edited prompts first; "Apply & create" saves then opens Create dialog!
+    s_tpl.zone_editor.error = ""
+    handle_zone_editor_msg_pure(mut s_tpl, .SetSensitivity { px: 50 })
+    handle_zone_editor_msg_pure(mut s_tpl, .OpenCreate)
+    assert s_tpl.zone_editor.pending_discard == .Some(.OpenCreate) && s_tpl.zone_editor.creating.is_none()
+    let cmds_ok = ui.Cmds.new<AppMsg>()
+    assert save_and_continue_zone_editor_with(
+        mut s_tpl,
+        mut cmds_ok,
+        |_rt| true,
+        |_rt| true,
+    )
+    assert s_tpl.zone_editor.creating.is_some() && s_tpl.zone_editor.pending_discard.is_none()
+    handle_zone_editor_msg_pure(mut s_tpl, .CancelCreate)
+
+    // Hub DPI change does NOT overwrite an already-open Zone Editor window's own monitor DPI.
+    s_tpl.vis_zone_editor = true
+    s_tpl.zone_editor.scale_milli = 1000u32
+    sync_scale_milli(mut s_tpl, 1500u32)
+    assert s_tpl.zone_editor.scale_milli == 1000u32
 
     // Monitor reorder preserves Zone Editor selection by stable monitor key, NOT ordinal!
     let m_a = bloodtoys.win32.MonitorWorkArea {
