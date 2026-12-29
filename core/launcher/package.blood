@@ -1,7 +1,7 @@
 /// Pure command palette query parsing, fuzzy ranking, and calculator engine.
 Package {
     name: "bloodtoys.launcher"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "src"
     caps: []
     deps: [

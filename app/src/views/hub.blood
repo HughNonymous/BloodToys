@@ -20,8 +20,8 @@ pub const ZONE_SENSITIVITY_STEP: i32 = 5
 pub const ZONE_OPACITY_STEP: i32 = 5
 
 /// Version shown in the footer.
-pub const APP_VERSION: str = "0.1.0"
-priv const APP_VERSION_LABEL: str = "v0.1.0"
+pub const APP_VERSION: str = "0.2.0"
+priv const APP_VERSION_LABEL: str = "v0.2.0"
 
 /// Thickest Always on Top frame the configuration accepts. The overlay draws any thickness up to
 /// this one flush with the window, at every scale.

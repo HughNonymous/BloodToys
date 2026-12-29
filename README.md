@@ -8,12 +8,12 @@ PowerToys and TranslucentTB as one native Windows 11 app, written in Blood.
 
 </div>
 
-PowerToys usually runs around a dozen background processes and half a gigabyte of RAM for everyday desktop tools. TranslucentTB adds another 85 MB on top of that just to clear the taskbar. BloodToys folds the modules you use every day into a single Windows 11 executable written in [Blood](https://github.com/anomalyco/blood), sitting around 11 MB of working-set memory in local smoke runs.
+PowerToys usually runs around a dozen background processes and half a gigabyte of RAM for everyday desktop tools. TranslucentTB adds another 85 MB on top of that just to clear the taskbar. BloodToys folds the modules you use every day into a single Windows 11 GUI executable written in [Blood](https://github.com/anomalyco/blood), sitting around 12 MB of working-set memory in local smoke runs with no background console window.
 
 The UI draws directly on Direct3D 12 and DirectWrite through Blood's `pkg/ui`. Floating panels fall back to opaque OLED dark fills on Windows while `pkg/ui` does not yet expose native Acrylic backdrops on Win32. System integration calls Windows DLLs straight from `.blood` with no WebView2, Electron, .NET runtime, or custom C glue in this repo.
 
 > [!NOTE]
-> BloodToys `v0.1.0` targets Windows 11 x86-64 on pre-alpha Blood `0.0.25`. Prebuilt binaries are published on [GitHub Releases](https://github.com/HughNonymous/BloodToys/releases). Layouts, CLI flags, and config keys may still change between `0.x` releases.
+> BloodToys `v0.2.0` targets Windows 11 x86-64 on pre-alpha Blood `0.0.25`. Prebuilt binaries are published on [GitHub Releases](https://github.com/HughNonymous/BloodToys/releases). Layouts, CLI flags, and config keys may still change between `0.x` releases.
 
 ## Screenshots
 
@@ -23,9 +23,13 @@ Rendered on Windows 11 with Direct3D 12 and DirectWrite.
 | --- | --- |
 | ![Control Hub overview](docs/screenshots/hub-overview.png) | ![Command Palette fuzzy search](docs/screenshots/command-palette.png) |
 
-| Window Zones Editor | Color Picker |
+| Window Zones Grid Creator | Window Zones Canvas Creator |
 | --- | --- |
-| ![Window Zones Editor](docs/screenshots/zone-editor.png) | ![Color Picker inspector](docs/screenshots/color-inspector.png) |
+| ![Window Zones Grid Creator](docs/screenshots/zone-editor.png) | ![Window Zones Canvas Creator](docs/screenshots/zone-creator-canvas.png) |
+
+| Multi-Zone Drag Span | Color Picker |
+| --- | --- |
+| ![Multi-Zone Drag Span](docs/screenshots/zones-overlay-span.png) | ![Color Picker inspector](docs/screenshots/color-inspector.png) |
 
 | Peek | PowerRename |
 | --- | --- |
@@ -36,7 +40,7 @@ Rendered on Windows 11 with Direct3D 12 and DirectWrite.
 | Module | Replaces | Scope |
 | --- | --- | --- |
 | Taskbar | TranslucentTB | Dynamic clear, blur, acrylic, and opaque states across desktop, maximized windows, Start, Search, battery saver, and fullscreen, with read-only TranslucentTB config import |
-| Window zones | FancyZones | Canvas and grid layouts, DWM extended-frame shadow math, drag-snap overlay with Ctrl-to-span, keyboard zone cycling, interactive editor, and read-only FancyZones layout import |
+| Window zones | FancyZones | Interactive Grid and Canvas layout creator (draggable dividers, 8 resize handles, split/merge, 64-step undo/redo, per-monitor layouts), Shift+Drag, auto-show, right-click toggle, middle-click and Ctrl multi-zone spanning, Escape cancel, DWM shadow math, `restore_size`, same-zone window switching, and read-only PowerToys FancyZones import (`custom-layouts.json`, `applied-layouts.json`, `settings.json`) |
 | Command palette | PowerToys Run & Command Palette | Global-hotkey launcher with Smith-Waterman fuzzy search across Start Menu apps, open windows, Steam games, files, commands, and an exact calculator |
 | Always on Top | AlwaysOnTop | Global hotkey pin toggle with a rounded accent border that steps aside for fullscreen windows |
 | Color Picker | ColorPicker | Per-monitor click-capturing pixel loupe with HEX, RGB, HSL, OKLCH, linear sRGB, Display P3, ACEScg, shade strip, and WCAG 2.1 contrast |
@@ -44,13 +48,13 @@ Rendered on Windows 11 with Direct3D 12 and DirectWrite.
 
 ## Performance
 
-Measured on an optimized `--release --opt=3 --lto=thin` Windows 11 x86-64 binary (`bloodtoys.exe --bench` and `--smoke`, 9 MB single file):
+Measured on an optimized `--release --opt=3 --lto=thin` Windows 11 x86-64 binary (`bloodtoys.exe --bench` and `--smoke`, 9.5 MB single GUI executable):
 
-- **Memory and idle load:** ~11 MB working set in smoke runs, 0 redraws per second while idle, and 0 taskbar probes per second in safe-test mode.
-- **Cold UI startup:** ~2.0 ms to first interactive frame (`init_live`), with launcher catalog indexing running asynchronously off the UI thread and folder watching attached after the first frame.
-- **Live desktop polling:** ~80 ns empty WinEvent queue poll (zero syscalls, zero allocations) and ~99 µs lightweight foreground/tray heartbeat probe.
-- **Command Palette search:** ~13 µs per fuzzy query across a live 666-entry desktop catalog, and 144 µs across 10,000 entries using parallel SoA arrays, ASCII bitmasks, SSE2 subsequence filtering, and branch-and-bound Smith-Waterman pruning.
-- **Bulk tools and media:** 0.15 µs header-only image dimension probes when queueing files in Image Resizer (over 8,000x faster than decoding full pixels), 615 µs for a 1,000-file PowerRename dependency chain, 248 µs for large Markdown previews, and persistent `CreateDIBSection` capture with pixel-diff skipping in Color Picker.
+- **Memory and idle load.** About 12 MB working set in smoke runs, 0 redraws per second while idle, and 0 taskbar probes per second in safe-test mode.
+- **Cold UI startup.** About 2.6 ms to first interactive frame (`init_live`), with launcher catalog indexing running asynchronously off the UI thread and folder watching attached after the first frame.
+- **Live desktop polling.** About 86 ns empty WinEvent queue poll (zero syscalls, zero allocations) and ~121 µs lightweight foreground/tray heartbeat probe.
+- **Command Palette search.** About 13.5 µs per fuzzy query across a live 666-entry desktop catalog, and 144 µs across 10,000 entries using parallel SoA arrays, ASCII bitmasks, SSE2 subsequence filtering, and branch-and-bound Smith-Waterman pruning.
+- **Bulk tools and media.** 0.14 µs header-only image dimension probes when queueing files in Image Resizer (over 9,000x faster than decoding full pixels), 615 µs for a 1,000-file PowerRename dependency chain, 248 µs for large Markdown previews, and persistent `CreateDIBSection` capture with pixel-diff skipping in Color Picker.
 
 ## Architecture
 
@@ -106,7 +110,7 @@ Run the app or headless verification commands:
 .\bloodtoys.exe --smoke              # Headless runtime, hotkey, hook, and teardown smoke check
 .\bloodtoys.exe --self-test          # Direct3D 12 UI kit and Win32 handle/NTFS self-tests
 .\bloodtoys.exe --bench              # Headless Windows startup, polling, probe, and search timings
-.\bloodtoys.exe --dump-shots .\shots # Render all 15 UI views to PNG
+.\bloodtoys.exe --dump-shots .\shots # Render all 21 UI views to PNG
 ```
 
 ## License

@@ -1,7 +1,7 @@
 /// Win32 FFI bindings and OS adapters (taskbar, DWM, hotkeys, WinEvents, screen capture, indexing).
 Package {
     name: "bloodtoys.win32"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "src"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
