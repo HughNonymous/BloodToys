@@ -6,9 +6,9 @@ namespace bloodtoys.app
 pub const ZONES_OVERLAY_SHOWCASE_SIZE: ui.Size = ui.Size { w: 1280.0, h: 720.0 }
 
 /// Size the layout editor opens at.
-pub const ZONE_EDITOR_SIZE: ui.Size = ui.Size { w: 980.0, h: 640.0 }
+pub const ZONE_EDITOR_SIZE: ui.Size = ui.Size { w: 1100.0, h: 660.0 }
 /// Smallest size the layout editor is laid out for.
-pub const ZONE_EDITOR_MIN_SIZE: ui.Size = ui.Size { w: 840.0, h: 560.0 }
+pub const ZONE_EDITOR_MIN_SIZE: ui.Size = ui.Size { w: 880.0, h: 580.0 }
 
 /// Pixels one press of the spacing stepper adds or removes.
 const SPACING_STEP: i32 = 4
@@ -18,24 +18,53 @@ const SENSITIVITY_STEP: i32 = 5
 /// Wide enough for the longest built-in layout name on one line.
 const EDITOR_GALLERY_W: f32 = 288.0
 /// Height of every layout card.
-const EDITOR_CARD_H: f32 = 68.0
+const EDITOR_CARD_H: f32 = 60.0
 /// Height kept for the layout's name, so an error replaces it without moving the monitor.
 const EDITOR_STRIP_H: f32 = 60.0
-/// Window width under which the edit bar needs a third line.
-const EDITOR_NARROW_BELOW: f32 = 912.0
+/// Window widths under which the edit bar of a grid or a canvas needs a third line.
+const EDITOR_GRID_NARROW_BELOW: f32 = 912.0
+const EDITOR_CANVAS_NARROW_BELOW: f32 = 1040.0
+/// What the layout's name leaves to the "Edited" mark and the buttons beside it.
+const EDITOR_HEADING_TOOLS_W: f32 = 264.0
 /// "Import PowerToys" and "Apply layout" in the header.
 const EDITOR_HEADER_WIDTHS: [f32; 2] = [164.0, 108.0]
 /// Gap added between zones on the scaled-down monitor, so a few pixels of spacing still show.
 const EDITOR_GAP_BOOST: f32 = 5.0
+
+/// Points the pointer travels before a press on a zone or divider moves it.
+const DRAG_SLOP: f32 = 3.0
+/// How far a divider can be grabbed from its line, on each side.
+const SEAM_REACH: f32 = 12.0
+/// Shortest stretch of a divider worth grabbing.
+const SEAM_MIN_LEN: f32 = 16.0
+/// How far an arrow key moves a divider: one percent of the room.
+const DIVIDER_NUDGE_BP: i32 = 100
+/// Side of the area a resize handle answers in, and of the square it shows.
+const HANDLE_HIT: f32 = 24.0
+const HANDLE_GRIP: f32 = 8.0
+/// Pixels an arrow key or a stepper moves a canvas zone when it is not on a grid.
+const CANVAS_NUDGE: i32 = 8
+/// Grid that canvas zones can move on, in pixels.
+const CANVAS_GRID_STEP: i32 = 16
+/// Most rows or columns a new grid starts with. Splitting adds more.
+const CREATE_MAX_TRACKS: u32 = 6u32
+/// Start of the ids of layouts made in the editor.
+const CUSTOM_ID_PREFIX: str = "custom"
+
+const CREATE_DIALOG_W: f32 = 500.0
+const CREATE_PREVIEW_W: f32 = 224.0
+const CREATE_PREVIEW_H: f32 = 126.0
+const DELETE_DIALOG_W: f32 = 400.0
+const DISCARD_DIALOG_W: f32 = 440.0
 
 /// Reach of the light around a lit zone, where there is room for it.
 const GLOW_REACH: f32 = 20.0
 /// Reach of the light inside a lit zone.
 const GLOW_INSET: f32 = 14.0
 
-priv const SNAP_FILL_TOP: ui.Color = ui.Color { r: 0.012286488, g: 0.061246052, b: 0.08865558, a: 0.82 }
-priv const SNAP_FILL_BOTTOM: ui.Color = ui.Color { r: 0.0065120906, g: 0.024157632, b: 0.034339808, a: 0.82 }
-priv const SNAP_BADGE_BORDER: ui.Color = ui.Color { r: 0.026241222, g: 0.1682694, b: 0.25015828, a: 1.0 }
+/// What the overlay's status pill says a drag does.
+const OVERLAY_HINT: str = "Drop to snap  •  Ctrl or middle-click to span  •  Esc to cancel"
+
 priv const ZONE_EDITOR_ACTIVE_BG: ui.Color = ui.Color { r: 0.007499032, g: 0.02842604, b: 0.0409152, a: 1.0 }
 priv const BACKDROP_TOP: ui.Color = ui.Color { r: 0.009134059, g: 0.014443844, b: 0.02842604, a: 1.0 }
 priv const BACKDROP_BOTTOM: ui.Color = ui.Color { r: 0.002428216, g: 0.00303527, b: 0.0047769533, a: 1.0 }
@@ -84,10 +113,10 @@ priv fn rect_at<Msg>(mut v: ui.View<Msg>, key: str, r: ui.Rect, style: ui.StyleI
     }
 }
 
-/// Ice light along the edge of `r`, `reach` points deep: outside the edge, or inside it from
+/// Light in `ink` along the edge of `r`, `reach` points deep: outside the edge, or inside it from
 /// `edge_w` inwards. Each ring is one physical pixel and a little fainter than the one before, so
 /// the light fades without steps.
-priv fn ice_glow<Msg>(mut v: ui.View<Msg>, th: bloodtoys.ui_kit.Theme, key: str, r: ui.Rect, radius: f32, edge_w: f32, reach: f32, outside: bool) {
+priv fn edge_glow<Msg>(mut v: ui.View<Msg>, th: bloodtoys.ui_kit.Theme, key: str, ink: ui.Color, r: ui.Rect, radius: f32, edge_w: f32, reach: f32, outside: bool) {
     let rings = std.f32.floor(ui.nonneg_f32(reach) / th.hair).to_u64()
     let peak: f32 = if outside { 0.26 } else { 0.20 }
     v.stack(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -100,7 +129,7 @@ priv fn ice_glow<Msg>(mut v: ui.View<Msg>, th: bloodtoys.ui_kit.Theme, key: str,
             let near = 1.0 - (i.to_f32() + 0.5) / rings.to_f32()
             let ring = v.style(ui.Style {
                 border_w: th.hair
-                border: .Some(th.pal.accent_ice.with_alpha(peak * near * near * near))
+                border: .Some(ink.with_alpha(peak * near * near * near))
                 radius: ui.nonneg_f32(radius + by)
             })
             v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
@@ -165,10 +194,8 @@ priv struct TileName {
     selected: bool = false
 }
 
-/// Fills the current `stack` with a pressable tile. Its label is spoken only, so the caller layers
-/// its own artwork on top. The control is `action`.
-priv fn press_tile<Msg>(mut v: ui.View<Msg>, paint: TilePaint, tile: TileName, move on_press: Msg) {
-    let action_id = v.scope_id().child("action")
+/// Fills the current `stack` with the face of a tile whose control is `action_id`.
+priv fn tile_face<Msg>(mut v: ui.View<Msg>, paint: TilePaint, action_id: ui.Id) {
     let face = v.style(ui.Style {
         bg: .Some(paint.bg)
         hover_bg: .Some(paint.hover_bg)
@@ -180,12 +207,23 @@ priv fn press_tile<Msg>(mut v: ui.View<Msg>, paint: TilePaint, tile: TileName, m
         inherit_hover: true
         focus_for: action_id
     })
-    let spoken = v.style(ui.Style {
+    v.rect("face", ui.Box { w: .Fill, h: .Fill, style: face })
+    v.decorative()
+}
+
+/// Style of a control whose label is only spoken.
+priv fn spoken_only<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         font: ui.Font.aligned(0.0, bloodtoys.ui_kit.FACE_REGULAR, .Center)
     })
-    v.rect("face", ui.Box { w: .Fill, h: .Fill, style: face })
-    v.decorative()
+}
+
+/// Fills the current `stack` with a pressable tile. Its label is spoken only, so the caller layers
+/// its own artwork on top. The control is `action`.
+priv fn press_tile<Msg>(mut v: ui.View<Msg>, paint: TilePaint, tile: TileName, move on_press: Msg) {
+    tile_face(mut v, paint, v.scope_id().child("action"))
+    let spoken = spoken_only(mut v)
     v.button_box("action", tile.name, .Fill, .Fill, spoken, move on_press)
     v.describe(if tile.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, tile.detail)
 }
@@ -223,6 +261,14 @@ pub struct ZonesOverlayState {
     pub scale_milli: u32 = 1250u32
     /// Paint a dark desktop behind the zones for screenshots. Keep it off on a live overlay.
     pub showcase_backdrop: bool = false
+    /// Number every zone. The lit target always says which zones it covers.
+    pub show_zone_numbers: bool = true
+    /// Colour of the lit target, `#RRGGBB`. Anything else falls back to the accent colour.
+    pub highlight_color_hex: str = "#0078D7"
+    /// How much of the desktop the lit target covers, from `0` (its outline only) to `100`.
+    pub highlight_opacity: u32 = 50u32
+    /// Replaces what the status pill says a drag does.
+    pub span_hint: str = ""
 }
 
 /// Overlay for `layout` on `work_area` with nothing selected yet.
@@ -241,6 +287,34 @@ priv fn zones_overlay_showcase() -> ZonesOverlayState {
     s.selection = bloodtoys.zones.hit_test(s.zones, bloodtoys.zones.Point { x: 1062, y: 1066 }, bloodtoys.zones.DEFAULT_SENSITIVITY_RADIUS, false)
     s.showcase_backdrop = true
     s
+}
+
+/// `4 Grid` with the drag spanning its top half, in a colour and strength of the user's own and
+/// without numbers.
+priv fn zones_overlay_span_showcase() -> ZonesOverlayState {
+    let s = new_zones_overlay(bloodtoys.zones.preset_four_grid(), bloodtoys.zones.Rect.new(0, 0, 3840, 2160), 1250u32)
+    s.selection = bloodtoys.zones.span_indices(s.zones, [0u64, 1u64])
+    s.showcase_backdrop = true
+    s.show_zone_numbers = false
+    s.highlight_color_hex = "#8B5CF6"
+    s.highlight_opacity = 70u32
+    s
+}
+
+/// Colour the lit target is drawn in.
+@budget(max_heap_allocs: 0)
+priv fn highlight_ink(s: ZonesOverlayState, th: bloodtoys.ui_kit.Theme) -> ui.Color {
+    if bloodtoys.taskbar.parse_hex_rgba(s.highlight_color_hex) is .Some(rgba) { ui.Color.from_rgb(rgba >> 8u32, 1.0) } else { th.pal.accent_ice }
+}
+
+/// Top and bottom colour of the lit target. More opacity means more colour and less desktop. The
+/// curve keeps the size readable over a bright window from a third of the way up.
+@budget(max_heap_allocs: 0)
+priv fn highlight_fill(ink: ui.Color, base: ui.Color, opacity: u32) -> (ui.Color, ui.Color) {
+    let t = std.num.min<u32>(opacity, 100u32).to_f32() / 100.0
+    let clear = 1.0 - t
+    let alpha = 1.0 - clear * clear * std.f32.sqrt(clear)
+    (bloodtoys.ui_kit.over_surface(base, ink, 0.64 * t).with_alpha(alpha), bloodtoys.ui_kit.over_surface(base, ink, 0.36 * t).with_alpha(alpha))
 }
 
 /// The lit zones and the size a dropped window gets: `Zone 1` or `Zones 2 + 3`, then `2026 × 2045`.
@@ -315,7 +389,7 @@ priv fn draw_zones_overlay(s: ZonesOverlayState, mut v: ui.View<ZonesOverlayMsg>
                 let digit = std.f32.round(std.f32.clamp(side * 0.14, bloodtoys.ui_kit.TYPE_SUBTITLE, 64.0))
                 v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
                     v.row("zone", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, align: .Center, justify: .Center, style: idle }) { mut v =>
-                        if side >= 24.0 {
+                        if s.show_zone_numbers && side >= 24.0 {
                             bloodtoys.ui_kit.text_hug(mut v, "n", "${i + 1u64}", ui.Font.sized(digit, bloodtoys.ui_kit.FACE_SEMIBOLD), std.f32.ceil(digit * 0.35) * 4.0, p.text_secondary)
                         }
                     }
@@ -324,6 +398,7 @@ priv fn draw_zones_overlay(s: ZonesOverlayState, mut v: ui.View<ZonesOverlayMsg>
         }
         if s.selection.target_rect() is .Some(target) {
             let t_stamp = stamp_f32(stamp_ui_rect(stamp_snap_selection(stamp_zones_rect(0u64, s.work_area), s.selection), screen), th.hair)
+            t_stamp = ui.stamp_mix(stamp_str(t_stamp, s.highlight_color_hex), s.highlight_opacity.to_u64())
             for sp in spots { t_stamp = stamp_ui_rect(t_stamp, sp) }
             if v.begin_memo("target", t_stamp) is .Some(g) {
                 draw_snap_target(s, th, screen, map_rect(th, s.work_area, screen, target), spots, mut v)
@@ -340,15 +415,12 @@ priv fn draw_snap_target(s: ZonesOverlayState, th: bloodtoys.ui_kit.Theme, scree
     let p = th.pal
     let radius = bloodtoys.ui_kit.RADIUS_MD
     let edge_w = th.snap(2.0)
-    let is_dark = p.bg_void == bloodtoys.ui_kit.OLED_DARK.bg_void && p.accent_ice == bloodtoys.ui_kit.OLED_DARK.accent_ice
+    let ink = highlight_ink(s, th)
+    let (from, to) = highlight_fill(ink, p.bg_void, s.highlight_opacity)
     let fill = v.style(ui.Style {
-        gradient: .Some(ui.Gradient {
-            from: if is_dark { SNAP_FILL_TOP } else { bloodtoys.ui_kit.over_surface(p.bg_void, p.accent_ice, 0.32).with_alpha(0.82) }
-            to: if is_dark { SNAP_FILL_BOTTOM } else { bloodtoys.ui_kit.over_surface(p.bg_void, p.accent_ice, 0.18).with_alpha(0.82) }
-            vertical: true
-        })
+        gradient: .Some(ui.Gradient { from, to, vertical: true })
         border_w: edge_w
-        border: .Some(p.accent_ice)
+        border: .Some(ink)
         radius
     })
     let (who, size) = selection_label(s.selection)
@@ -369,21 +441,21 @@ priv fn draw_snap_target(s: ZonesOverlayState, th: bloodtoys.ui_kit.Theme, scree
     let badge_st = v.style(ui.Style {
         bg: .Some(p.bg_glass)
         border_w: th.hair
-        border: .Some(if is_dark { SNAP_BADGE_BORDER } else { bloodtoys.ui_kit.over_surface(p.bg_void, p.accent_ice, 0.55) })
+        border: .Some(bloodtoys.ui_kit.over_surface(p.bg_void, ink, 0.55))
         corners: .Capsule
         shadow_blur: 24.0
         shadow_dy: 8.0
         shadow_alpha: 0.40
     })
     v.stack("target", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        ice_glow(mut v, th, "glow", target, radius, edge_w, glow_room(target, spots, s.selection, screen), true)
+        edge_glow(mut v, th, "glow", ink, target, radius, edge_w, glow_room(target, spots, s.selection, screen), true)
         rect_at(mut v, "fill", target, fill)
-        ice_glow(mut v, th, "inner", target, radius, edge_w, GLOW_INSET, false)
+        edge_glow(mut v, th, "inner", ink, target, radius, edge_w, GLOW_INSET, false)
         if s.selection is bloodtoys.zones.SnapSelection.Multi { indices, .. } {
             let member = v.style(ui.Style {
-                bg: .Some(p.accent_ice.with_alpha(0.06))
+                bg: .Some(ink.with_alpha(0.06))
                 border_w: th.hair
-                border: .Some(p.accent_ice.with_alpha(0.45))
+                border: .Some(ink.with_alpha(0.45))
                 radius
             })
             v.stack("members", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -415,12 +487,12 @@ priv fn draw_overlay_hud(s: ZonesOverlayState, th: bloodtoys.ui_kit.Theme, mut v
     v.col("hud", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: bloodtoys.ui_kit.SP_32 } }) { mut v =>
         bloodtoys.ui_kit.overlay_panel(mut v, th, "pill", bloodtoys.ui_kit.OverlayPanel { w: .Hug, pad: gap, solid: true }) { mut v =>
             v.row("line", ui.Box { w: .Hug, h: .Fixed { pt: bloodtoys.ui_kit.LINE_BODY }, gap, align: .Center }) { mut v =>
-                bloodtoys.ui_kit.ui_icon(mut v, "icon", .Zones, bloodtoys.ui_kit.ICON_16, p.accent_ice)
+                bloodtoys.ui_kit.ui_icon(mut v, "icon", .Zones, bloodtoys.ui_kit.ICON_16, p.text_secondary)
                 bloodtoys.ui_kit.text_hug(mut v, "name", s.layout_name, bloodtoys.ui_kit.font_body_strong(), bloodtoys.ui_kit.LINE_BODY, p.text_primary)
                 pill_rule(mut v, th, "r1")
                 bloodtoys.ui_kit.text_hug(mut v, "area", monitor_label(s.work_area.w, s.work_area.h, s.scale_milli), bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
                 pill_rule(mut v, th, "r2")
-                bloodtoys.ui_kit.text_hug(mut v, "hint", "Drop to snap  •  Hold Ctrl to span", bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
+                bloodtoys.ui_kit.text_hug(mut v, "hint", if s.span_hint.len() > 0u64 { s.span_hint } else { OVERLAY_HINT }, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
             }
         }
     }
@@ -430,32 +502,127 @@ priv fn draw_overlay_hud(s: ZonesOverlayState, th: bloodtoys.ui_kit.Theme, mut v
 // Layout editor
 // ---------------------------------------------------------------------------
 
-/// Sent by `draw_zone_editor_view`. `ZoneEditorState.apply` handles every edit; `Import`, `Apply`
-/// and `Close` are for the host.
-@derive(Copy, Eq, Show)
+/// Sent by `draw_zone_editor_view`. `apply_zone_editor` handles every edit; `Import`, `Apply` and
+/// `Close` are for the host, which also saves `ZoneEditorState.layouts` when a message changes its
+/// custom layouts.
+@derive(Eq, Show)
 pub enum ZoneEditorMsg {
     PickLayout { ix: u64 }
+    /// Edit for another monitor, an index into `ZoneEditorState.monitors`.
+    SelectMonitor { ix: u64 }
     /// Select a zone, or finish a merge that `Merge` started.
     PickZone { ix: u64 }
+    Undo
+    Redo
+
+    // Grid layouts
     /// `horizontal` cuts across, leaving a top and a bottom zone.
     Split { horizontal: bool }
     /// Start merging the active zone, or give up on the merge under way.
     Merge
+    /// One pointer event of a divider drag. `delta_bp` counts from where the drag started, in
+    /// hundredths of a percent of the room the zones share.
+    DragDivider { phase: ui.DragKind, axis: bloodtoys.zones.GridAxis, index: u64, delta_bp: i32 }
+    NudgeDivider { axis: bloodtoys.zones.GridAxis, index: u64, delta_bp: i32 }
+    /// Give the tracks on both sides of a divider the same size.
+    CenterDivider { axis: bloodtoys.zones.GridAxis, index: u64 }
     SetSpacing { px: i32 }
-    SetSensitivity { px: i32 }
     ShowSpacing { on: bool }
+
+    // Canvas layouts
+    /// One pointer event of a zone being moved or resized. `dx` and `dy` count from where the drag
+    /// started, in pixels of the monitor.
+    DragZone { phase: ui.DragKind, ix: u64, handle: bloodtoys.zones.ResizeHandle, dx: i32, dy: i32 }
+    NudgeZone { ix: u64, handle: bloodtoys.zones.ResizeHandle, dx: i32, dy: i32 }
+    AddZone
+    DuplicateZone
+    DeleteZone
+    /// Draw the active zone over the ones it overlaps.
+    RaiseZone
+    SnapToEdges { on: bool }
+    SnapToGrid { on: bool }
+
+    SetSensitivity { px: i32 }
+    /// `Esc` during a drag: put everything back where the drag started.
+    CancelDrag
     DismissError
+
+    // The list of layouts
+    OpenCreate
+    CreateName { text: str }
+    CreateKind { canvas: bool }
+    CreateRows { count: u32 }
+    CreateColumns { count: u32 }
+    ConfirmCreate
+    CancelCreate
+    /// Copy the layout as it looks now, unsaved edits included, into the custom layouts.
+    DuplicateLayout
+    StartRename
+    RenameText { text: str }
+    CommitRename
+    CancelRename
+    /// Ask before deleting the picked layout.
+    AskDelete
+    CancelDelete
+    /// Remove a custom layout. Monitors that use `id` need another layout, which is up to the host.
+    DeleteLayout { id: str }
+    /// Confirm discarding unsaved edits and proceed with `pending_discard`.
+    ConfirmDiscard
+    /// Apply unsaved edits first, then proceed with `pending_discard`.
+    SaveAndContinue
+    /// Keep editing and dismiss the unsaved-changes prompt.
+    CancelDiscard
+
     Import
     Apply
+    /// `Esc` pressed with no inner dialog, rename, drag, or merge active.
+    EscapeClose
     Close
+}
+
+/// What the user asked to do while the current draft had unsaved edits.
+@derive(Copy, Eq, Show)
+pub enum DiscardTarget {
+    Close
+    PickLayout { ix: u64 }
+}
+
+/// A monitor the editor can edit for.
+@derive(Eq, Show)
+pub struct ZoneEditorMonitor {
+    /// Stable identity the host saves its layout under.
+    pub key: str
+    /// What the monitor selector calls it, such as `Display 1`.
+    pub label: str
+    pub monitor: bloodtoys.zones.Rect
+    pub work_area: bloodtoys.zones.Rect
+    pub scale_milli: u32
+    /// Layout this monitor uses now, or empty.
+    pub active_layout_id: str
+}
+
+/// The new layout described by the create dialog.
+@derive(Eq, Show)
+pub struct CreateLayoutDraft {
+    pub name: str
+    pub canvas: bool = false
+    pub rows: u32 = 2u32
+    pub cols: u32 = 3u32
+}
+
+/// What the pointer is dragging in the editor.
+@derive(Copy, Eq, Show)
+pub enum ZoneEditorDrag {
+    Divider { axis: bloodtoys.zones.GridAxis, index: u64 }
+    Zone { handle: bloodtoys.zones.ResizeHandle }
 }
 
 /// The layout editor: a gallery of layouts and an editable copy of the picked one.
 @derive(Eq)
 pub struct ZoneEditorState {
-    /// Built-in layouts, then imported ones.
+    /// Templates, then custom layouts: the ones made here and the ones imported from PowerToys.
     pub layouts: Vec<bloodtoys.zones.ZoneLayout>
-    /// Index in `layouts` of the first imported one.
+    /// Index in `layouts` of the first custom one.
     pub first_imported: u64
     pub picked: u64 = 0u64
     /// Copy being edited. `Apply` saves this one.
@@ -469,7 +636,29 @@ pub struct ZoneEditorState {
     pub monitor: bloodtoys.zones.Rect
     /// Part of `monitor` the taskbar leaves free.
     pub work_area: bloodtoys.zones.Rect
+    /// Scale of the monitor the editor window is on, which its hairlines follow.
     pub scale_milli: u32 = 1250u32
+    /// Every monitor there is a layout for. Empty when the host only knows `monitor`.
+    pub monitors: Vec<ZoneEditorMonitor> = []
+    /// Index in `monitors` of the one `monitor` and `work_area` describe.
+    pub selected_monitor: u64 = 0u64
+    /// Steps `Undo` and `Redo` walk through. A drag is one step.
+    pub history: bloodtoys.zones.EditorHistory
+    /// `draft` as it was when the drag under way started.
+    pub drag_baseline: Option<bloodtoys.zones.ZoneLayout> = Option.None
+    pub dragging: Option<ZoneEditorDrag> = Option.None
+    /// Canvas zones stick to the edges of the screen and of other zones.
+    pub snap_to_edges: bool = true
+    /// Canvas zones move in steps of this many pixels, or freely at `0`.
+    pub grid_step_px: i32 = 0
+    /// What the create dialog says while it is open.
+    pub creating: Option<CreateLayoutDraft> = Option.None
+    /// Name typed so far while the layout is being renamed.
+    pub renaming: Option<str> = Option.None
+    /// The editor is asking whether to delete the picked layout.
+    pub confirm_delete: bool = false
+    /// The editor is asking whether to apply or discard unsaved edits before switching or closing.
+    pub pending_discard: Option<DiscardTarget> = Option.None
     /// Why the last edit was refused, or empty.
     pub error: str = ""
     /// The window has a live OS Acrylic backdrop, so its chrome lets some of it through.
@@ -483,7 +672,8 @@ priv fn new_zone_editor(imported: [bloodtoys.zones.ZoneLayout], monitor: bloodto
     let layouts = bloodtoys.zones.builtin_presets()
     let first_imported = layouts.len()
     for layout in imported { layouts.push(layout.clone()) }
-    ZoneEditorState { layouts, first_imported, draft: bloodtoys.zones.default_layout(), monitor, work_area, scale_milli }
+    let draft = bloodtoys.zones.default_layout()
+    ZoneEditorState { layouts, first_imported, history: bloodtoys.zones.EditorHistory.new(draft), draft, monitor, work_area, scale_milli }
 }
 
 /// `Priority Grid` on a 3840 × 2160 monitor at 125% with its middle zone active.
@@ -495,6 +685,51 @@ priv fn zone_editor_showcase() -> ZoneEditorState {
     s
 }
 
+/// A custom grid after a merge and a divider drag, on the first of two monitors.
+priv fn zone_editor_grid_showcase() -> ZoneEditorState {
+    let s = zone_editor_showcase()
+    let main = bloodtoys.zones.Rect.new(0, 0, 3840, 2160)
+    let side = bloodtoys.zones.Rect.new(3840, 0, 2560, 1440)
+    s.monitors = [
+        ZoneEditorMonitor {
+            key: "main", label: "Display 1", monitor: main, work_area: bloodtoys.zones.Rect.new(0, 0, 3840, 2100)
+            scale_milli: 1250u32, active_layout_id: s.layouts[3u64].id.clone()
+        },
+        ZoneEditorMonitor {
+            key: "side", label: "Display 2", monitor: side, work_area: side
+            scale_milli: 1000u32, active_layout_id: s.layouts[4u64].id.clone()
+        },
+    ]
+    apply_zone_editor(mut s, .SelectMonitor { ix: 0u64 })
+    apply_zone_editor(mut s, .OpenCreate)
+    apply_zone_editor(mut s, .CreateName { text: "Streaming desk" })
+    apply_zone_editor(mut s, .ConfirmCreate)
+    apply_zone_editor(mut s, .PickZone { ix: 1u64 })
+    apply_zone_editor(mut s, .Merge)
+    apply_zone_editor(mut s, .PickZone { ix: 4u64 })
+    apply_zone_editor(mut s, .NudgeDivider { axis: .Vertical, index: 0u64, delta_bp: -1000 })
+    apply_zone_editor(mut s, .NudgeDivider { axis: .Vertical, index: 1u64, delta_bp: 1000 })
+    apply_zone_editor(mut s, .NudgeDivider { axis: .Horizontal, index: 0u64, delta_bp: 800 })
+    apply_zone_editor(mut s, .Undo)
+    s
+}
+
+/// `1 Big + 2 Small` with its top right zone active, so all eight handles show.
+priv fn zone_editor_canvas_showcase() -> ZoneEditorState {
+    let s = zone_editor_showcase()
+    apply_zone_editor(mut s, .PickLayout { ix: 0u64 })
+    apply_zone_editor(mut s, .PickZone { ix: 1u64 })
+    apply_zone_editor(mut s, .NudgeZone { ix: 1u64, handle: .South, dx: 0, dy: -96 })
+    s
+}
+
+/// The create dialog over the editor.
+priv fn zone_editor_create_showcase() -> ZoneEditorState {
+    let s = zone_editor_showcase()
+    apply_zone_editor(mut s, .OpenCreate)
+    s
+}
+
 /// What to tell the user when `core` refuses an edit.
 priv fn edit_refusal(e: bloodtoys.zones.EditorError) -> str {
     match e {
@@ -502,7 +737,11 @@ priv fn edit_refusal(e: bloodtoys.zones.EditorError) -> str {
         bloodtoys.zones.EditorError.ZoneTooSmall { index } => "Zone ${index + 1u64} is too small to split."
         bloodtoys.zones.EditorError.SameZone { .. } => "Pick a different zone to merge with."
         bloodtoys.zones.EditorError.ZonesNotMergeable { a, b, .. } => "Zones ${a + 1u64} and ${b + 1u64} don't form a rectangle together."
-        bloodtoys.zones.EditorError.WrongLayoutKind { .. } => "This layout has fixed gaps. Pick a grid layout to change them."
+        bloodtoys.zones.EditorError.WrongLayoutKind { expected } => if expected == "canvas" {
+            "Zones in a grid share their edges. Pick a canvas layout to place them freely."
+        } else {
+            "This layout has fixed gaps. Pick a grid layout to change them."
+        }
         bloodtoys.zones.EditorError.InvalidSpacing { .. } => "Spacing goes from 0 to ${bloodtoys.zones.MAX_ZONE_SPACING} px."
         bloodtoys.zones.EditorError.InvalidSensitivity { .. } => "Sensitivity goes from 0 to ${bloodtoys.zones.MAX_SENSITIVITY_RADIUS} px."
         bloodtoys.zones.EditorError.InvalidRect { message } => "Not a usable layout: $message."
@@ -510,66 +749,432 @@ priv fn edit_refusal(e: bloodtoys.zones.EditorError) -> str {
     }
 }
 
-/// Records how an edit went: either `draft` changed, or `error` says why it did not.
-priv fn note_edit(mut s: ZoneEditorState, outcome: Result<(), bloodtoys.zones.EditorError>) {
-    match outcome {
-        .Ok(_) => {
-            s.edited = true
-            s.error = ""
+@budget(max_heap_allocs: 0)
+priv fn is_canvas(layout: bloodtoys.zones.ZoneLayout) -> bool {
+    layout.kind is bloodtoys.zones.LayoutKind.Canvas { .. }
+}
+
+/// The picked layout is one of the user's own, so it can be renamed and deleted.
+@budget(max_heap_allocs: 0)
+priv fn picked_is_custom(s: ZoneEditorState) -> bool {
+    s.picked >= s.first_imported && s.picked < s.layouts.len()
+}
+
+/// Scale of the monitor being edited for, which need not be the one the editor window is on.
+@budget(max_heap_allocs: 0)
+priv fn edited_monitor_scale(s: ZoneEditorState) -> u32 {
+    if s.selected_monitor < s.monitors.len() { s.monitors[s.selected_monitor].scale_milli } else { s.scale_milli }
+}
+
+/// Index of the layout the selected monitor uses now.
+@budget(max_heap_allocs: 0)
+priv fn layout_in_use(s: ZoneEditorState) -> Option<u64> {
+    if s.selected_monitor >= s.monitors.len() { return .None }
+    for i in 0u64..s.layouts.len() {
+        if s.layouts[i].id == s.monitors[s.selected_monitor].active_layout_id { return .Some(i) }
+    }
+    .None
+}
+
+/// At most `max` bytes of `text`, cut between characters.
+priv fn clip_name(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let head: view str = text[0u64..text.floor_char_boundary(max)]
+    head.to_owned()
+}
+
+/// First of `stem`, `stem 2`, `stem 3` that no layout is called. `numbered` starts at `stem 1`.
+priv fn free_layout_name(layouts: [bloodtoys.zones.ZoneLayout], stem: str, numbered: bool) -> str {
+    // Leaves room for a number of up to four digits.
+    let base = clip_name(stem, bloodtoys.zones.MAX_LAYOUT_NAME_LEN - 5u64)
+    for n in 1u64..=layouts.len() {
+        let name = if n == 1u64 && !numbered { base.clone() } else { "$base $n" }
+        let taken = for l in layouts { if l.name == name { break true } } else { false }
+        if !taken { return name }
+    }
+    "$base ${layouts.len() + 1u64}"
+}
+
+/// `layout` with a canvas measured in pixels of `work_area`, so an edit moves by whole pixels of the
+/// monitor it is made on. Nothing on screen moves.
+priv fn canvas_in_pixels(layout: bloodtoys.zones.ZoneLayout, work_area: bloodtoys.zones.Rect) -> bloodtoys.zones.ZoneLayout {
+    let out = layout.clone()
+    if work_area.is_empty() || !is_canvas(layout) { return out }
+    let zones = [bloodtoys.zones.Rect.new(z.x - work_area.x, z.y - work_area.y, z.w, z.h) for z in bloodtoys.zones.resolve_zones(layout, work_area)]
+    out.kind = bloodtoys.zones.LayoutKind.Canvas { ref_width: work_area.w, ref_height: work_area.h, zones }
+    out
+}
+
+/// Layout `c` describes, under `id`.
+priv fn build_created(c: CreateLayoutDraft, id: str, work_area: bloodtoys.zones.Rect) -> bloodtoys.zones.ZoneLayout fails { bloodtoys.zones.EditorError } {
+    if c.canvas {
+        bloodtoys.zones.create_custom_canvas_layout(id, c.name, work_area.w, work_area.h, bloodtoys.zones.DEFAULT_SENSITIVITY_RADIUS)?
+    } else {
+        bloodtoys.zones.create_custom_grid_layout(id, c.name, c.rows, c.cols, bloodtoys.zones.DEFAULT_ZONE_SPACING, bloodtoys.zones.DEFAULT_SENSITIVITY_RADIUS)?
+    }
+}
+
+/// Position that gives the tracks on both sides of a divider the same size.
+priv fn centered_divider_bp(layout: bloodtoys.zones.ZoneLayout, axis: bloodtoys.zones.GridAxis, index: u64) -> Option<u32> {
+    let bloodtoys.zones.LayoutKind.Grid { row_pct, col_pct, .. } = layout.kind else { return .None }
+    let tracks: view Vec<u32> = if axis is .Vertical { col_pct } else { row_pct }
+    if index >= tracks.len() || tracks.len() - index < 2u64 { return .None }
+    let (total, twice_mid) = (0u64, 0u64)
+    for i in 0u64..tracks.len() {
+        let w = tracks[i].to_u64()
+        total += w
+        if i < index { twice_mid += w * 2u64 } else if i <= index + 1u64 { twice_mid += w }
+    }
+    if total == 0u64 { return .None }
+    .Some((twice_mid * 5000u64 / total).to_u32())
+}
+
+/// Opens layout `ix` for editing, dropping whatever was under way.
+priv fn open_layout(mut s: ZoneEditorState, ix: u64) {
+    s.draft = s.layouts[ix].clone()
+    s.history.clear(s.draft)
+    s.picked = ix
+    s.edited = false
+    s.active_zone = 0u64
+    s.merging = false
+    s.drag_baseline = .None
+    s.dragging = .None
+    s.renaming = .None
+    s.confirm_delete = false
+    s.pending_discard = .None
+    s.error = ""
+}
+
+/// Adds a custom layout to the list and opens it.
+priv fn adopt_layout(mut s: ZoneEditorState, made: Result<bloodtoys.zones.ZoneLayout, bloodtoys.zones.EditorError>) {
+    match made {
+        .Ok(layout) => {
+            s.layouts.push(layout.clone())
+            open_layout(mut s, s.layouts.len() - 1u64)
         }
         .Err(e) => { s.error = edit_refusal(e) }
     }
+}
+
+/// Records what changed since `before` as one step, unless nothing did.
+priv fn record_edit(mut s: ZoneEditorState, before: bloodtoys.zones.ZoneLayout) {
+    if s.draft != before {
+        // The host may have replaced the draft since the last step. `push` ignores a repeat.
+        s.history.push(before)
+        s.history.push(s.draft)
+        s.status_note = .None
+    }
+    refresh_draft_facts(mut s)
+}
+
+/// Brings `edited` and `active_zone` back in line with the draft.
+priv fn refresh_draft_facts(mut s: ZoneEditorState) {
+    s.edited = s.picked >= s.layouts.len() || s.draft != s.layouts[s.picked]
     let count = bloodtoys.zones.zone_count(s.draft)
     if s.active_zone >= count { s.active_zone = if count > 0u64 { count - 1u64 } else { 0u64 } }
 }
 
+/// Records how an edit went: either the draft moved on from `before`, or `error` says why it did not.
+priv fn note_edit(mut s: ZoneEditorState, before: bloodtoys.zones.ZoneLayout, outcome: Result<(), bloodtoys.zones.EditorError>) {
+    match outcome {
+        .Ok(_) => { s.error = "" }
+        .Err(e) => { s.error = edit_refusal(e) }
+    }
+    record_edit(mut s, before)
+}
+
+/// Takes `next` as the draft when an edit made it differ from the draft in pixels. The same zones
+/// written in another unit are no change.
+priv fn note_canvas_edit(mut s: ZoneEditorState, next: bloodtoys.zones.ZoneLayout, outcome: Result<(), bloodtoys.zones.EditorError>) {
+    let before = s.draft.clone()
+    if outcome is .Ok(_) && next != canvas_in_pixels(before, s.work_area) { s.draft = next.clone() }
+    note_edit(mut s, before, outcome)
+}
+
+priv fn begin_drag(mut s: ZoneEditorState, what: ZoneEditorDrag) {
+    s.drag_baseline = .Some(s.draft.clone())
+    s.dragging = .Some(what)
+    s.error = ""
+}
+
+/// Forgets the drag under way. `Esc` and a lost pointer also put the draft back.
+priv fn end_drag(mut s: ZoneEditorState) {
+    s.drag_baseline = .None
+    s.dragging = .None
+}
+
+priv fn cancel_drag(mut s: ZoneEditorState) {
+    if s.drag_baseline is .Some(base) { s.draft = base.clone() }
+    end_drag(mut s)
+    refresh_draft_facts(mut s)
+}
+
+/// Shows `next` for a drag that started from `base`. Letting go records it as one step.
+priv fn show_drag(mut s: ZoneEditorState, phase: ui.DragKind, base: bloodtoys.zones.ZoneLayout, next: bloodtoys.zones.ZoneLayout) {
+    s.draft = next.clone()
+    if phase is .End {
+        end_drag(mut s)
+        record_edit(mut s, base)
+    }
+}
+
 /// Applies one message to the editor. Host messages leave it unchanged.
-priv fn apply_zone_editor(mut s: ZoneEditorState, msg: ZoneEditorMsg) {
-    match msg {
+priv fn apply_zone_editor(mut s: ZoneEditorState, move msg: ZoneEditorMsg) {
+    // Anything but the drag itself ends it first, so no edit starts from a half-moved zone.
+    if s.drag_baseline is .Some(_) && !(msg is .DragDivider { .. } | .DragZone { .. }) { cancel_drag(mut s) }
+    match move msg {
         ZoneEditorMsg.PickLayout { ix } => {
-            if ix >= s.layouts.len() { return }
-            s.draft = s.layouts[ix].clone()
-            s.picked = ix
-            s.edited = false
-            s.active_zone = 0u64
-            s.merging = false
-            s.error = ""
+            if ix >= s.layouts.len() || ix == s.picked { return }
+            if s.edited {
+                s.merging = false
+                s.renaming = .None
+                s.error = ""
+                s.pending_discard = .Some(.PickLayout { ix })
+                return
+            }
+            open_layout(mut s, ix)
+        }
+        ZoneEditorMsg.SelectMonitor { ix } => {
+            if ix >= s.monitors.len() { return }
+            s.selected_monitor = ix
+            s.monitor = s.monitors[ix].monitor
+            s.work_area = s.monitors[ix].work_area
+            // Unsaved edits stay, so a layout can be tried on every monitor.
+            if !s.edited && layout_in_use(s) is .Some(used) { open_layout(mut s, used) }
         }
         ZoneEditorMsg.PickZone { ix } => {
+            if ix >= bloodtoys.zones.zone_count(s.draft) { return }
             if !s.merging {
                 s.active_zone = ix
                 s.error = ""
                 return
             }
+            let before = s.draft.clone()
             let kept = std.num.min<u64>(s.active_zone, ix)
             let outcome = try bloodtoys.zones.merge_zones(mut s.draft, s.active_zone, ix)
             if outcome is .Ok(_) { s.active_zone = kept }
             s.merging = false
-            note_edit(mut s, outcome)
+            note_edit(mut s, before, outcome)
         }
+        ZoneEditorMsg.Undo => step_history(mut s, false)
+        ZoneEditorMsg.Redo => step_history(mut s, true)
+
         ZoneEditorMsg.Split { horizontal } => {
+            let before = s.draft.clone()
             s.merging = false
             let outcome = try bloodtoys.zones.split_zone(mut s.draft, s.active_zone, horizontal)
-            note_edit(mut s, outcome)
+            note_edit(mut s, before, outcome)
         }
         ZoneEditorMsg.Merge => {
             s.merging = !s.merging
             s.error = ""
         }
-        ZoneEditorMsg.SetSpacing { px } => {
-            let outcome = try bloodtoys.zones.set_spacing(mut s.draft, px)
-            note_edit(mut s, outcome)
+        ZoneEditorMsg.DragDivider { phase, axis, index, delta_bp } => {
+            match phase {
+                .Start => begin_drag(mut s, .Divider { axis, index })
+                .Cancel => cancel_drag(mut s)
+                .Move | .End => {
+                    let .Some(base) = s.drag_baseline.clone() else { return }
+                    let next = base.clone()
+                    if delta_bp != 0 && (try bloodtoys.zones.resize_grid_divider(mut next, axis, index, delta_bp)) is .Err(e) { s.error = edit_refusal(e) }
+                    show_drag(mut s, phase, base, next)
+                }
+            }
         }
-        ZoneEditorMsg.SetSensitivity { px } => {
-            let outcome = try bloodtoys.zones.set_sensitivity(mut s.draft, px)
-            note_edit(mut s, outcome)
+        ZoneEditorMsg.NudgeDivider { axis, index, delta_bp } => {
+            let before = s.draft.clone()
+            let outcome = try bloodtoys.zones.resize_grid_divider(mut s.draft, axis, index, delta_bp)
+            note_edit(mut s, before, outcome)
+        }
+        ZoneEditorMsg.CenterDivider { axis, index } => {
+            let .Some(target) = centered_divider_bp(s.draft, axis, index) else { return }
+            let before = s.draft.clone()
+            let outcome = try bloodtoys.zones.set_grid_divider_ratio(mut s.draft, axis, index, target)
+            note_edit(mut s, before, outcome)
+        }
+        ZoneEditorMsg.SetSpacing { px } => {
+            let before = s.draft.clone()
+            let outcome = try bloodtoys.zones.set_spacing(mut s.draft, px)
+            note_edit(mut s, before, outcome)
         }
         ZoneEditorMsg.ShowSpacing { on } => {
+            let before = s.draft.clone()
             let outcome = try bloodtoys.zones.set_show_spacing(mut s.draft, on)
-            note_edit(mut s, outcome)
+            note_edit(mut s, before, outcome)
         }
+
+        ZoneEditorMsg.DragZone { phase, ix, handle, dx, dy } => {
+            match phase {
+                .Start => {
+                    if ix >= bloodtoys.zones.zone_count(s.draft) { return }
+                    begin_drag(mut s, .Zone { handle })
+                    s.active_zone = ix
+                }
+                .Cancel => cancel_drag(mut s)
+                .Move | .End => {
+                    let .Some(base) = s.drag_baseline.clone() else { return }
+                    let next = base.clone()
+                    if dx != 0 || dy != 0 {
+                        next = canvas_in_pixels(base, s.work_area)
+                        if (try bloodtoys.zones.transform_canvas_zone(mut next, ix, handle, dx, dy, s.grid_step_px, s.snap_to_edges)) is .Err(e) { s.error = edit_refusal(e) }
+                        if next == canvas_in_pixels(base, s.work_area) { next = base.clone() }
+                    }
+                    show_drag(mut s, phase, base, next)
+                }
+            }
+        }
+        ZoneEditorMsg.NudgeZone { ix, handle, dx, dy } => {
+            let next = canvas_in_pixels(s.draft, s.work_area)
+            // A nudge says exactly how far to go, so edges don't pull on it.
+            let outcome = try bloodtoys.zones.transform_canvas_zone(mut next, ix, handle, dx, dy, s.grid_step_px, false)
+            note_canvas_edit(mut s, next, outcome)
+        }
+        ZoneEditorMsg.AddZone => {
+            let next = canvas_in_pixels(s.draft, s.work_area)
+            match try bloodtoys.zones.add_canvas_zone(mut next) {
+                .Ok(at) => {
+                    note_canvas_edit(mut s, next, .Ok(()))
+                    s.active_zone = at
+                }
+                .Err(e) => { s.error = edit_refusal(e) }
+            }
+        }
+        ZoneEditorMsg.DuplicateZone => {
+            let next = canvas_in_pixels(s.draft, s.work_area)
+            match try bloodtoys.zones.duplicate_canvas_zone(mut next, s.active_zone) {
+                .Ok(at) => {
+                    note_canvas_edit(mut s, next, .Ok(()))
+                    s.active_zone = at
+                }
+                .Err(e) => { s.error = edit_refusal(e) }
+            }
+        }
+        ZoneEditorMsg.DeleteZone => {
+            let next = canvas_in_pixels(s.draft, s.work_area)
+            let outcome = try bloodtoys.zones.delete_canvas_zone(mut next, s.active_zone)
+            note_canvas_edit(mut s, next, outcome)
+        }
+        ZoneEditorMsg.RaiseZone => {
+            let next = canvas_in_pixels(s.draft, s.work_area)
+            match try bloodtoys.zones.bring_canvas_zone_to_front(mut next, s.active_zone) {
+                .Ok(at) => {
+                    note_canvas_edit(mut s, next, .Ok(()))
+                    s.active_zone = at
+                }
+                .Err(e) => { s.error = edit_refusal(e) }
+            }
+        }
+        ZoneEditorMsg.SnapToEdges { on } => { s.snap_to_edges = on }
+        ZoneEditorMsg.SnapToGrid { on } => { s.grid_step_px = if on { CANVAS_GRID_STEP } else { 0 } }
+
+        ZoneEditorMsg.SetSensitivity { px } => {
+            let before = s.draft.clone()
+            let outcome = try bloodtoys.zones.set_sensitivity(mut s.draft, px)
+            note_edit(mut s, before, outcome)
+        }
+        ZoneEditorMsg.CancelDrag => {}
         ZoneEditorMsg.DismissError => { s.error = "" }
-        ZoneEditorMsg.Import | ZoneEditorMsg.Apply | ZoneEditorMsg.Close => {}
+
+        ZoneEditorMsg.OpenCreate => {
+            s.merging = false
+            s.renaming = .None
+            s.creating = .Some(CreateLayoutDraft { name: free_layout_name(s.layouts, "Custom layout", true) })
+        }
+        ZoneEditorMsg.CreateName { text } => {
+            if s.creating is .Some(c) { s.creating = .Some(CreateLayoutDraft { name: clip_name(text, bloodtoys.zones.MAX_LAYOUT_NAME_LEN), canvas: c.canvas, rows: c.rows, cols: c.cols }) }
+        }
+        ZoneEditorMsg.CreateKind { canvas } => {
+            if s.creating is .Some(c) { s.creating = .Some(CreateLayoutDraft { name: c.name.clone(), canvas, rows: c.rows, cols: c.cols }) }
+        }
+        ZoneEditorMsg.CreateRows { count } => {
+            if s.creating is .Some(c) { s.creating = .Some(CreateLayoutDraft { name: c.name.clone(), canvas: c.canvas, rows: std.num.clamp(count, 1u32, CREATE_MAX_TRACKS), cols: c.cols }) }
+        }
+        ZoneEditorMsg.CreateColumns { count } => {
+            if s.creating is .Some(c) { s.creating = .Some(CreateLayoutDraft { name: c.name.clone(), canvas: c.canvas, rows: c.rows, cols: std.num.clamp(count, 1u32, CREATE_MAX_TRACKS) }) }
+        }
+        ZoneEditorMsg.ConfirmCreate => {
+            let .Some(c) = s.creating.clone() else { return }
+            // The dialog stays open until the layout has a name.
+            if c.name.trim().is_empty() { return }
+            s.creating = .None
+            let id = bloodtoys.zones.allocate_unique_layout_id(s.layouts, CUSTOM_ID_PREFIX)
+            adopt_layout(mut s, try build_created(c, id, s.work_area))
+        }
+        ZoneEditorMsg.CancelCreate => { s.creating = .None }
+        ZoneEditorMsg.DuplicateLayout => {
+            let id = bloodtoys.zones.allocate_unique_layout_id(s.layouts, CUSTOM_ID_PREFIX)
+            let stem = "${clip_name(s.draft.name, bloodtoys.zones.MAX_LAYOUT_NAME_LEN - 10u64).trim()} copy"
+            let name = free_layout_name(s.layouts, stem, false)
+            adopt_layout(mut s, try bloodtoys.zones.duplicate_layout(s.draft, id, name))
+        }
+        ZoneEditorMsg.StartRename => {
+            if picked_is_custom(s) {
+                s.merging = false
+                s.renaming = .Some(s.draft.name.clone())
+            } else {
+                s.error = "Templates keep their names. Duplicate this one to name the copy."
+            }
+        }
+        ZoneEditorMsg.RenameText { text } => {
+            if s.renaming is .Some(_) { s.renaming = .Some(clip_name(text, bloodtoys.zones.MAX_LAYOUT_NAME_LEN)) }
+        }
+        ZoneEditorMsg.CommitRename => {
+            let .Some(text) = s.renaming.clone() else { return }
+            s.renaming = .None
+            // An empty name keeps the old one, as in File Explorer.
+            if text.trim().is_empty() || !picked_is_custom(s) { return }
+            let before = s.draft.clone()
+            let outcome = try bloodtoys.zones.rename_layout(mut s.draft, text)
+            keep_custom_name(mut s)
+            note_edit(mut s, before, outcome)
+        }
+        ZoneEditorMsg.CancelRename => { s.renaming = .None }
+        ZoneEditorMsg.AskDelete => { s.confirm_delete = picked_is_custom(s) }
+        ZoneEditorMsg.CancelDelete => { s.confirm_delete = false }
+        ZoneEditorMsg.DeleteLayout { id } => {
+            s.confirm_delete = false
+            let found: Option<u64> = for i in 0u64..s.layouts.len() { if s.layouts[i].id == id { break .Some(i) } } else { .None }
+            let .Some(ix) = found else { return }
+            if ix < s.first_imported {
+                s.error = "Templates can't be deleted."
+                return
+            }
+            let _ = s.layouts.try_remove(ix)
+            if s.picked == ix {
+                open_layout(mut s, std.num.min<u64>(ix, s.layouts.len() - 1u64))
+            } else if s.picked > ix {
+                s.picked -= 1u64
+            }
+        }
+        ZoneEditorMsg.ConfirmDiscard => {
+            let target = s.pending_discard
+            s.pending_discard = .None
+            match target {
+                .Some(.PickLayout { ix }) => if ix < s.layouts.len() { open_layout(mut s, ix) }
+                .Some(.Close) => { s.edited = false }
+                .None => {}
+            }
+        }
+        ZoneEditorMsg.CancelDiscard => { s.pending_discard = .None }
+        ZoneEditorMsg.SaveAndContinue | ZoneEditorMsg.EscapeClose | ZoneEditorMsg.Import | ZoneEditorMsg.Apply | ZoneEditorMsg.Close => {}
+    }
+}
+
+/// Undoes or redoes one step.
+priv fn step_history(mut s: ZoneEditorState, forward: bool) {
+    let moved = if forward { s.history.redo(mut s.draft) } else { s.history.undo(mut s.draft) }
+    if !moved { return }
+    s.merging = false
+    s.error = ""
+    s.status_note = .None
+    keep_custom_name(mut s)
+    refresh_draft_facts(mut s)
+}
+
+/// A new name takes effect in the list right away, while other edits wait for `Apply`.
+priv fn keep_custom_name(mut s: ZoneEditorState) {
+    if picked_is_custom(s) && std.text.eq_ignore_ascii_case(s.layouts[s.picked].id, s.draft.id) {
+        s.layouts[s.picked].name = s.draft.name.clone()
     }
 }
 
@@ -608,10 +1213,54 @@ pub fn zone_editor_header_client_rects(vp_w: f32) -> Vec<f32> {
     bloodtoys.ui_kit.header_client_rects(vp_w, EDITOR_HEADER_WIDTHS)
 }
 
+/// Control to give keyboard focus after `msg`, for an editor drawn under `root`: the name field of a
+/// dialog or rename that just opened, the safe cancel button of a confirmation dialog, or the card
+/// of the active layout once a dialog closes.
+priv fn zone_editor_focus(s: ZoneEditorState, msg: ZoneEditorMsg, root: ui.Id) -> Option<ui.Id> {
+    let window = root.child("editor")
+    let main = window.child("body").child("main")
+    let modal_closed = s.creating is .None && !s.confirm_delete && s.pending_discard is .None
+    match msg {
+        ZoneEditorMsg.OpenCreate => .Some(window.child("create").child("dialog").child("card").child("body").child("name").child("field").child("box").child("input"))
+        ZoneEditorMsg.StartRename => if s.renaming is .Some(_) {
+            .Some(main.child("work").child("sheet").child("workspace").child("strip").child("heading").child("line").child("rename").child("box").child("input"))
+        } else { .None }
+        ZoneEditorMsg.AskDelete => if s.confirm_delete {
+            .Some(window.child("confirm").child("dialog").child("card").child("body").child("buttons").child("cancel").child("action"))
+        } else { .None }
+        ZoneEditorMsg.PickLayout { .. } | ZoneEditorMsg.EscapeClose | ZoneEditorMsg.Close => if s.pending_discard is .Some(_) {
+            .Some(window.child("discard").child("dialog").child("card").child("body").child("buttons").child("cancel").child("action"))
+        } else { .None }
+        ZoneEditorMsg.ConfirmCreate
+        | ZoneEditorMsg.DuplicateLayout
+        | ZoneEditorMsg.CommitRename
+        | ZoneEditorMsg.CancelRename
+        | ZoneEditorMsg.CancelCreate
+        | ZoneEditorMsg.CancelDelete
+        | ZoneEditorMsg.CancelDiscard
+        | ZoneEditorMsg.ConfirmDiscard
+        | ZoneEditorMsg.DeleteLayout { .. } => if modal_closed && s.picked < s.layouts.len() {
+            .Some(main.child("gallery").child("list").index(s.picked).child("action"))
+        } else { .None }
+        _ => .None
+    }
+}
+
+/// `bloodtoys.ui_kit.tool_window` for the editor, with a dialog that covers all of it, header
+/// included.
+@inline
+priv fn editor_window(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme, acrylic: bool, body: |mut ui.View<ZoneEditorMsg>| -> (), dialog: |mut ui.View<ZoneEditorMsg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(if acrylic { th.pal.bg_glass.with_alpha(0.72) } else { th.pal.bg_void }), corners: .Sharp })
+    v.stack("editor", ui.Box { w: .Fill, h: .Fill, style: st }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v => body(mut v) }
+        dialog(mut v)
+    }
+}
+
 /// Draws the editor over its whole window.
 priv fn draw_zone_editor_view(s: ZoneEditorState, mut v: ui.View<ZoneEditorMsg>) {
     let th = bloodtoys.ui_kit.Theme.dark(s.scale_milli.to_u64())
-    bloodtoys.ui_kit.tool_window(mut v, th, "editor", s.acrylic) { mut v =>
+    editor_window(mut v, th, s.acrylic, |mut v| {
         draw_editor_header(s, th, mut v)
         v.row("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             draw_layout_gallery(s, th, mut v)
@@ -620,13 +1269,39 @@ priv fn draw_zone_editor_view(s: ZoneEditorState, mut v: ui.View<ZoneEditorMsg>)
             }
         }
         if s.status_note is .Some(note) { bloodtoys.ui_kit.tool_status(mut v, th, "status", note) }
+    }, |mut v| {
+        if s.creating is .Some(c) {
+            draw_create_dialog(s, c, th, mut v)
+        } else if s.confirm_delete && picked_is_custom(s) {
+            draw_delete_dialog(s, th, mut v)
+        } else if s.pending_discard is .Some(target) {
+            draw_discard_dialog(s, target, th, mut v)
+        }
+    })
+    if s.creating is .None && !s.confirm_delete && s.pending_discard is .None { bind_editor_keys(s, mut v) }
+}
+
+/// Shortcuts of the editor itself. `Esc` gives up the innermost thing under way before it asks to
+/// close the window. A focused text field keeps `Delete`, `Ctrl+Z` and `Ctrl+Y` for its own text.
+priv fn bind_editor_keys(s: ZoneEditorState, mut v: ui.View<ZoneEditorMsg>) {
+    let ctrl = ui.Mods { ctrl: true }
+    v.key(ui.KeyIn.Escape, ui.Mods {},
+        if s.drag_baseline is .Some(_) { .CancelDrag }
+        else if s.renaming is .Some(_) { .CancelRename }
+        else if s.merging { .Merge }
+        else { .EscapeClose })
+    let (y, z): (u32, u32) = ('y', 'z')
+    v.key(ui.KeyIn.Char { ch: z }, ctrl, .Undo)
+    v.key(ui.KeyIn.Char { ch: y }, ctrl, .Redo)
+    v.key(ui.KeyIn.Char { ch: z }, ui.Mods { ctrl: true, shift: true }, .Redo)
+    if is_canvas(s.draft) && bloodtoys.zones.zone_count(s.draft) > 1u64 {
+        v.key(ui.KeyIn.Delete, ui.Mods {}, .DeleteZone)
     }
-    v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
 }
 
 priv fn draw_editor_header(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
     bloodtoys.ui_kit.tool_header(mut v, th, "header", .Zones, "Window Zones Editor") { mut v =>
-        bloodtoys.ui_kit.readout_pill(mut v, th, "monitor", monitor_label(s.monitor.w, s.monitor.h, s.scale_milli))
+        bloodtoys.ui_kit.readout_pill(mut v, th, "monitor", monitor_label(s.monitor.w, s.monitor.h, edited_monitor_scale(s)))
         bloodtoys.ui_kit.header_gap(mut v)
         bloodtoys.ui_kit.header_actions(mut v) { mut v =>
             bloodtoys.ui_kit.header_button(mut v, th, "import", bloodtoys.ui_kit.Button { label: "Import PowerToys", icon: .Some(bloodtoys.ui_kit.UiIcon.Import) }, EDITOR_HEADER_WIDTHS[0u64], .Import)
@@ -634,6 +1309,8 @@ priv fn draw_editor_header(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v
         }
     }
 }
+
+// The list of layouts
 
 @budget(max_heap_allocs: 0)
 priv fn stamp_zone_layout(acc: u64, layout: bloodtoys.zones.ZoneLayout) -> u64 {
@@ -658,45 +1335,54 @@ priv fn stamp_zone_layout(acc: u64, layout: bloodtoys.zones.ZoneLayout) -> u64 {
     }
 }
 
-priv fn emit_gallery_items(s: ZoneEditorState, group_pad: ui.Insets, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
-    let p = th.pal
+priv fn draw_gallery_section(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme, key: str, title: str, first: bool) {
+    let pad = ui.Insets { left: bloodtoys.ui_kit.SP_4, top: if first { 0.0 } else { bloodtoys.ui_kit.SP_12 }, right: 0.0, bottom: 0.0 }
+    v.row(key, ui.Box { w: .Fill, h: .Hug, pad }) { mut v =>
+        bloodtoys.ui_kit.text_line(mut v, "title", title, bloodtoys.ui_kit.font_caption_strong(), bloodtoys.ui_kit.LINE_CAPTION, th.pal.text_secondary)
+        v.describe_heading()
+    }
+}
+
+priv fn emit_gallery_items(s: ZoneEditorState, in_use: Option<u64>, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    draw_gallery_section(mut v, th, "templates", "Templates", true)
     for i in 0u64..s.layouts.len() {
-        if i == s.first_imported {
-            v.row("imported", ui.Box { w: .Fill, h: .Hug, pad: group_pad }) { mut v =>
-                bloodtoys.ui_kit.text_line(mut v, "title", "Imported", bloodtoys.ui_kit.font_caption_strong(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
-                v.describe_heading()
-            }
-        }
+        if i == s.first_imported { draw_gallery_section(mut v, th, "custom", "Custom", false) }
         v.stack_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
             let picked = i == s.picked
             // An edited draft no longer matches its miniature, so no zone is lit there.
             let lit: Option<u64> = if picked && !s.edited { .Some(s.active_zone) } else { .None }
-            draw_layout_card(s.layouts[i], i, picked, lit, th, mut v)
+            draw_layout_card(s.layouts[i], i, picked, in_use is .Some(used) && used == i, lit, th, mut v)
+        }
+    }
+    if s.first_imported >= s.layouts.len() {
+        draw_gallery_section(mut v, th, "custom", "Custom", false)
+        v.row("none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(bloodtoys.ui_kit.SP_4, 0.0) }) { mut v =>
+            bloodtoys.ui_kit.text_block(mut v, "txt", "Layouts you create, duplicate or import show up here.", bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, th.pal.text_muted)
         }
     }
 }
 
 priv fn draw_layout_gallery(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
-    let p = th.pal
-    let head_pad = ui.Insets.xy(bloodtoys.ui_kit.SP_16, 0.0)
-    let group_pad = ui.Insets { left: bloodtoys.ui_kit.SP_4, top: bloodtoys.ui_kit.SP_12, right: 0.0, bottom: bloodtoys.ui_kit.SP_4 }
+    let edge = bloodtoys.ui_kit.SP_12
+    let in_use = layout_in_use(s)
     v.col("gallery", ui.Box { w: .Fixed { pt: EDITOR_GALLERY_W }, h: .Fill }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_48 }, align: .Center, pad: head_pad }) { mut v =>
-            bloodtoys.ui_kit.text_line(mut v, "title", "Layouts", bloodtoys.ui_kit.font_body_strong(), bloodtoys.ui_kit.LINE_BODY, p.text_primary)
-            v.describe_heading()
+        v.row("head", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: edge, top: bloodtoys.ui_kit.SP_8, right: edge, bottom: edge } }) { mut v =>
+            bloodtoys.ui_kit.action_button(mut v, th, "new", bloodtoys.ui_kit.Button {
+                label: "Create new layout", icon: .Some(bloodtoys.ui_kit.UiIcon.Plus), height: bloodtoys.ui_kit.CONTROL_36, width: EDITOR_GALLERY_W - edge * 2.0
+            }, .OpenCreate)
         }
-        let inset = ui.Insets { left: bloodtoys.ui_kit.SP_12, top: 0.0, right: bloodtoys.ui_kit.SP_12, bottom: bloodtoys.ui_kit.SP_12 }
-        bloodtoys.ui_kit.scroll_view(mut v, "list", inset, bloodtoys.ui_kit.SP_8) { mut v =>
+        bloodtoys.ui_kit.scroll_view(mut v, "list", ui.Insets { left: edge, top: 0.0, right: edge, bottom: edge }, bloodtoys.ui_kit.SP_8) { mut v =>
             if s.layouts.len() > 12u64 {
                 let gallery_lit: u64 = if !s.edited { s.active_zone + 1u64 } else { 0u64 }
                 let g_stamp = ui.stamp_mix(ui.stamp_mix(ui.stamp_mix(stamp_f32(s.layouts.len(), th.hair), s.picked), gallery_lit), s.first_imported)
+                g_stamp = ui.stamp_mix(g_stamp, if in_use is .Some(used) { used + 1u64 } else { 0u64 })
                 for layout in s.layouts { g_stamp = stamp_zone_layout(g_stamp, layout) }
                 if v.begin_memo("gallery_items", g_stamp) is .Some(g) {
-                    emit_gallery_items(s, group_pad, th, mut v)
+                    emit_gallery_items(s, in_use, th, mut v)
                     v.end_memo(move g)
                 }
             } else {
-                emit_gallery_items(s, group_pad, th, mut v)
+                emit_gallery_items(s, in_use, th, mut v)
             }
         }
     }
@@ -707,10 +1393,11 @@ priv const EDITOR_NAME_W: f32 = EDITOR_GALLERY_W - EDITOR_THUMB_W - bloodtoys.ui
 priv const EDITOR_THUMB_W: f32 = 80.0
 
 /// One gallery entry. Every card is one height, so a name too long for its line loses its middle.
-priv fn draw_layout_card(layout: bloodtoys.zones.ZoneLayout, ix: u64, picked: bool, lit: Option<u64>, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+priv fn draw_layout_card(layout: bloodtoys.zones.ZoneLayout, ix: u64, picked: bool, in_use: bool, lit: Option<u64>, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
     let p = th.pal
     let thumbs = thumbnail_rects(layout)
     let count = zones_label(thumbs.len())
+    if in_use { count.push("  •  In use") }
     let paint = TilePaint {
         bg: if picked { p.bg_elevated } else { p.bg_surface }
         hover_bg: if picked { p.bg_elevated } else { p.bg_hover }
@@ -720,8 +1407,8 @@ priv fn draw_layout_card(layout: bloodtoys.zones.ZoneLayout, ix: u64, picked: bo
         border_w: th.hair
         radius: bloodtoys.ui_kit.RADIUS_MD
     }
-    press_tile(mut v, paint, TileName { name: layout.name.clone(), detail: count.clone(), selected: picked }, .PickLayout { ix })
-    v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: EDITOR_CARD_H }, gap: bloodtoys.ui_kit.SP_12, align: .Center, pad: ui.Insets.xy(bloodtoys.ui_kit.SP_12, bloodtoys.ui_kit.SP_8) }) { mut v =>
+    press_tile(mut v, paint, TileName { name: layout.name.clone(), detail: if in_use { "${zones_label(thumbs.len())}, in use" } else { count.clone() }, selected: picked }, .PickLayout { ix })
+    v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: EDITOR_CARD_H }, gap: bloodtoys.ui_kit.SP_12, align: .Center, pad: ui.Insets.xy(bloodtoys.ui_kit.SP_12, 0.0) }) { mut v =>
         v.decorative()
         bloodtoys.ui_kit.mini_zone_preview(mut v, th, "preview", bloodtoys.ui_kit.ZonePreview { w: EDITOR_THUMB_W, h: th.snap(45.0), active: lit }, thumbs)
         v.col("copy", ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -733,25 +1420,30 @@ priv fn draw_layout_card(layout: bloodtoys.zones.ZoneLayout, ix: u64, picked: bo
     }
 }
 
+// The workspace
+
 priv fn draw_zone_workspace(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
     let zones = bloodtoys.zones.resolve_zones(s.draft, s.work_area)
     let (side, edge, gap) = (bloodtoys.ui_kit.SP_20, bloodtoys.ui_kit.SP_16, bloodtoys.ui_kit.SP_12)
     // The monitor takes what the fixed rows leave.
     let window = v.vp()
-    let narrow = window.w < EDITOR_NARROW_BELOW
+    let narrow = window.w < if is_canvas(s.draft) { EDITOR_CANVAS_NARROW_BELOW } else { EDITOR_GRID_NARROW_BELOW }
+    let several = s.monitors.len() > 1u64
     let room = ui.Size {
         w: window.w - EDITOR_GALLERY_W - th.hair - side * 2.0
         h: window.h - bloodtoys.ui_kit.TOOL_HEADER_H - th.hair - EDITOR_STRIP_H - edit_bar_h(narrow) - edge * 2.0 - gap * 2.0
+            - if several { bloodtoys.ui_kit.CONTROL_32 + gap } else { 0.0 }
             - bloodtoys.ui_kit.tool_status_h(mut v, th, window.w, s.status_note)
     }
     v.col("workspace", ui.Box { w: .Fill, h: .Fill, gap, pad: ui.Insets.xy(side, edge) }) { mut v =>
+        if several { draw_monitor_bar(s, room.w, th, mut v) }
         v.row("strip", ui.Box { w: .Fill, h: .Fixed { pt: EDITOR_STRIP_H }, align: .Center }) { mut v =>
             if s.error.len() > 0u64 {
                 bloodtoys.ui_kit.banner(mut v, th, "refused", bloodtoys.ui_kit.Banner { title: "That change didn't work", body: s.error.clone(), tone: .Rose }) { mut v =>
                     bloodtoys.ui_kit.icon_button(mut v, th, "dismiss", bloodtoys.ui_kit.IconButton { name: "Dismiss", icon: .Close, size: bloodtoys.ui_kit.CONTROL_28, glyph: bloodtoys.ui_kit.ICON_12 }, .DismissError)
                 }
             } else {
-                draw_draft_heading(s, zones.len(), th, mut v)
+                draw_draft_heading(s, zones.len(), room.w, th, mut v)
             }
         }
         v.col("stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -761,26 +1453,101 @@ priv fn draw_zone_workspace(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut 
     }
 }
 
-/// Name of the layout being edited, and what a click on a zone does next.
-priv fn draw_draft_heading(s: ZoneEditorState, count: u64, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
-    let p = th.pal
-    let (hint, ink) = if s.merging {
-        ("Pick the zone to merge with zone ${s.active_zone + 1u64}", p.accent_ice)
-    } else {
-        ("${zones_label(count)}. Pick one to split or merge it.", p.text_secondary)
+/// Which monitor the layout is for. One monitor needs no choice; its size is in the header.
+priv fn draw_monitor_bar(s: ZoneEditorState, room: f32, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let labels: Vec<str> = []
+    let widest: f32 = 0.0
+    for i in 0u64..s.monitors.len() {
+        let label = s.monitors[i].label.clone()
+        // The selector needs distinct labels.
+        for seen in labels { if seen == label { label = "$label (${i + 1u64})"; break } }
+        widest = std.num.max<f32>(widest, v.measure_text(label, bloodtoys.ui_kit.font_body_strong()))
+        labels.push(label)
     }
-    v.col("heading", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-        bloodtoys.ui_kit.text_line(mut v, "name", s.draft.name, bloodtoys.ui_kit.font_title(), bloodtoys.ui_kit.LINE_TITLE, p.text_primary)
-        v.describe_heading()
-        bloodtoys.ui_kit.text_line(mut v, "hint", hint, bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, ink)
-        v.describe_live_polite()
+    let w = std.num.min<f32>(room, th.snap((widest + bloodtoys.ui_kit.SP_32) * labels.len().to_f32()))
+    v.row("monitors", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
+        bloodtoys.ui_kit.segmented_bar(mut v, th, "bar", labels, s.selected_monitor, |i| .SelectMonitor { ix: i })
     }
-    if s.edited { bloodtoys.ui_kit.status_pill(mut v, th, "edited", "Edited", .Neutral) }
 }
 
-/// `zones` with wider gaps for a monitor drawn at `px_per_pt` pixels to a point, or `.None` when
-/// `zones` should be drawn unchanged. True to scale, 16 pixels of spacing would be a hairline.
-priv fn drawn_zones(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], px_per_pt: f32) -> Option<Vec<bloodtoys.zones.Rect>> {
+/// What a click or drag in the picture does next.
+priv fn draft_hint(s: ZoneEditorState, count: u64) -> str {
+    if s.merging { return "Pick the zone to merge with zone ${s.active_zone + 1u64}" }
+    if is_canvas(s.draft) { return "${zones_label(count)}. Drag one to move it, or a handle to resize it." }
+    if count > 1u64 { return "${zones_label(count)}. Drag a divider to resize, or pick a zone to split or merge it." }
+    "${zones_label(count)}. Split it to make more."
+}
+
+/// Name of the layout being edited, what can be done with the layout, and what a click does next.
+priv fn draw_draft_heading(s: ZoneEditorState, count: u64, room: f32, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let p = th.pal
+    v.col("heading", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_32 }, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
+            if s.renaming is .Some(text) {
+                name_field(mut v, th, "rename", "Layout name", text, bloodtoys.ui_kit.CONTROL_32, .CommitRename, |move t| .RenameText { text: move t })
+                bloodtoys.ui_kit.action_button(mut v, th, "save", bloodtoys.ui_kit.Button { label: "Rename", disabled: text.trim().is_empty() }, .CommitRename)
+                bloodtoys.ui_kit.action_button(mut v, th, "keep", bloodtoys.ui_kit.Button { label: "Cancel", variant: .Ghost, name: "Cancel rename" }, .CancelRename)
+            } else {
+                let font = bloodtoys.ui_kit.font_title()
+                let name_st = v.style(ui.Style { color: .Some(p.text_primary), font, text_trim: .Cap })
+                peek_draw_fit_text(mut v, "name", s.draft.name, font, room - EDITOR_HEADING_TOOLS_W, .Fill, bloodtoys.ui_kit.LINE_TITLE, name_st)
+                v.describe_heading()
+                if s.edited { bloodtoys.ui_kit.status_pill(mut v, th, "edited", "Edited", .Neutral) }
+                draw_layout_tools(s, th, mut v)
+            }
+        }
+        bloodtoys.ui_kit.text_line(mut v, "hint", draft_hint(s, count), bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, if s.merging { p.accent_ice } else { p.text_secondary })
+        v.describe_live_polite()
+    }
+}
+
+/// Undo and redo, then what can be done with the whole layout.
+priv fn draw_layout_tools(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let custom = picked_is_custom(s)
+    v.row("tools", ui.Box { w: .Hug, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_32 }, gap: bloodtoys.ui_kit.SP_4, align: .Center }) { mut v =>
+        bloodtoys.ui_kit.icon_button(mut v, th, "undo", bloodtoys.ui_kit.IconButton { name: "Undo", icon: .Undo, disabled: !s.history.can_undo() }, .Undo)
+        bloodtoys.ui_kit.icon_button(mut v, th, "redo", bloodtoys.ui_kit.IconButton { name: "Redo", icon: .Redo, disabled: !s.history.can_redo() }, .Redo)
+        pill_rule(mut v, th, "rule")
+        bloodtoys.ui_kit.icon_button(mut v, th, "rename", bloodtoys.ui_kit.IconButton { name: "Rename layout", icon: .Edit, disabled: !custom }, .StartRename)
+        bloodtoys.ui_kit.icon_button(mut v, th, "copy", bloodtoys.ui_kit.IconButton { name: "Duplicate layout", icon: .Copy }, .DuplicateLayout)
+        bloodtoys.ui_kit.icon_button(mut v, th, "delete", bloodtoys.ui_kit.IconButton { name: "Delete layout", icon: .Delete, disabled: !custom }, .AskDelete)
+    }
+}
+
+/// Text field for a layout name, `h` points high. `Enter` in it sends `on_enter`. The editable node
+/// is `<key>/box/input`.
+@inline
+priv fn name_field(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme, key: str, label: str, value: str, h: f32, move on_enter: ZoneEditorMsg, send: |move str| -> ZoneEditorMsg) {
+    let p = th.pal
+    let input_id = v.scope_id().child(key).child("box").child("input")
+    let shell = v.style(ui.Style {
+        bg: .Some(p.bg_well)
+        border_w: th.hair
+        border: .Some(p.border_control)
+        radius: bloodtoys.ui_kit.RADIUS_SM
+        focus_for: input_id
+    })
+    let ink = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        border: .Some(ui.Color.clear())
+        color: .Some(p.text_primary)
+        caret_ink: .Some(p.text_primary)
+        font: bloodtoys.ui_kit.font_body()
+        pad: ui.Insets.xy(bloodtoys.ui_kit.SP_12, 0.0)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.stack("box", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: shell }) { mut v =>
+            v.field("input", label, value, ui.FieldSpec { h: .Fill, style: ink }, send)
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, move on_enter)
+        }
+    }
+}
+
+// The monitor
+
+/// `s.draft` with wider gaps for a monitor drawn at `px_per_pt` pixels to a point, or `.None` when it
+/// should be drawn unchanged. True to scale, 16 pixels of spacing would be a hairline.
+priv fn drawn_draft(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], px_per_pt: f32) -> Option<bloodtoys.zones.ZoneLayout> {
     let .Some((px, shown)) = grid_spacing(s.draft) else { return .None }
     if !shown || px <= 0 || !std.f32.is_finite(px_per_pt) { return .None }
     let boosted = std.num.min<i32>(bloodtoys.zones.MAX_ZONE_SPACING, px + std.f32.round(EDITOR_GAP_BOOST * px_per_pt).to_i32())
@@ -790,16 +1557,27 @@ priv fn drawn_zones(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], px_per_pt
     let out = bloodtoys.zones.resolve_zones(wide, s.work_area)
     if out.len() != zones.len() { return .None }
     for z in out { if z.is_empty() { return .None } }
-    .Some(move out)
+    .Some(move wide)
 }
 
-/// The monitor to scale, with each zone as a button.
+/// The monitor drawn to scale: its glass inside the frame, and how many pixels a point covers. The
+/// frame is as wide on every side, so the two directions differ a little.
+@derive(Copy)
+priv struct Stage {
+    /// The whole picture, in its own points.
+    frame: ui.Size
+    glass: ui.Rect
+    px_per_pt: ui.Size
+}
+
+/// The monitor to scale, with the draft's zones to pick, drag and resize.
 priv fn draw_monitor(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], fit: ui.Size, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
     let p = th.pal
     let bezel = th.snap(bloodtoys.ui_kit.SP_8)
     let (w, h) = (th.snap(fit.w), th.snap(fit.h))
     if !(w > bezel * 2.0) || !(h > bezel * 2.0) { return }
     let glass = ui.Rect.new(bezel, bezel, w - bezel * 2.0, h - bezel * 2.0)
+    let stage = Stage { frame: ui.Size { w, h }, glass, px_per_pt: ui.Size { w: s.monitor.w.to_f32() / glass.w, h: s.monitor.h.to_f32() / glass.h } }
     let frame_st = v.style(ui.Style {
         bg: .Some(p.bg_void)
         border_w: th.hair
@@ -809,50 +1587,14 @@ priv fn draw_monitor(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], fit: ui.
         shadow_dy: 8.0
         shadow_alpha: 0.35
     })
-    let tag_font = bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION)
-    match drawn_zones(s, zones, s.monitor.w.to_f32() / glass.w) {
-        .Some(list) => draw_monitor_zones(s, th, zones, list.view_of(), w, h, glass, frame_st, tag_font, mut v)
-        .None => draw_monitor_zones(s, th, zones, zones, w, h, glass, frame_st, tag_font, mut v)
-    }
-}
-
-priv fn draw_monitor_zones(
-    s: ZoneEditorState,
-    th: bloodtoys.ui_kit.Theme,
-    zones: [bloodtoys.zones.Rect],
-    drawn: [bloodtoys.zones.Rect],
-    w: f32,
-    h: f32,
-    glass: ui.Rect,
-    frame_st: ui.StyleId,
-    tag_font: ui.Font,
-    mut v: ui.View<ZoneEditorMsg>,
-) {
-    let p = th.pal
     v.stack("monitor", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: frame_st }) { mut v =>
-        for i in 0u64..zones.len() {
-            let r = map_rect(th, s.monitor, glass, drawn[i])
-            let active = i == s.active_zone
-            let size = px_label(zones[i].w, zones[i].h)
-            let tag_w = v.measure_text(size, tag_font)
-            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
-                v.stack("zone", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }) { mut v =>
-                    press_tile(mut v, zone_paint(p, th, active), TileName { name: "Zone ${i + 1u64}", detail: size.clone(), selected: active }, .PickZone { ix: i })
-                    v.col("tag", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                        v.decorative()
-                        if r.w >= 24.0 && r.h >= 32.0 {
-                            bloodtoys.ui_kit.text_hug(mut v, "n", "${i + 1u64}", bloodtoys.ui_kit.font_title(), bloodtoys.ui_kit.LINE_TITLE, if active { p.accent_ice } else { p.text_secondary })
-                        }
-                        if r.w >= tag_w + bloodtoys.ui_kit.SP_12 && r.h >= 56.0 {
-                            bloodtoys.ui_kit.text_hug(mut v, "size", size, tag_font, bloodtoys.ui_kit.LINE_CAPTION, if active { p.text_primary } else { p.text_muted })
-                        }
-                    }
-                }
+        if is_canvas(s.draft) {
+            draw_canvas_zones(s, zones, stage, th, mut v)
+        } else {
+            match drawn_draft(s, zones, stage.px_per_pt.w) {
+                .Some(wide) => draw_grid_zones(s, zones, wide, stage, th, mut v)
+                .None => draw_grid_zones(s, zones, s.draft, stage, th, mut v)
             }
-        }
-        // The light stays inside the active zone, clear of its neighbours.
-        if s.active_zone < drawn.len() {
-            ice_glow(mut v, th, "glow", map_rect(th, s.monitor, glass, drawn[s.active_zone]), bloodtoys.ui_kit.RADIUS_SM, th.snap(2.0), GLOW_INSET, false)
         }
     }
 }
@@ -870,6 +1612,399 @@ priv fn zone_paint(p: bloodtoys.ui_kit.OledPalette, th: bloodtoys.ui_kit.Theme, 
     TilePaint { bg: p.bg_surface, hover_bg: p.bg_hover, pressed_bg: p.bg_active, border: p.border_default, hover_border: p.border_strong, border_w: th.hair, radius: bloodtoys.ui_kit.RADIUS_SM }
 }
 
+/// Number and size in the middle of a zone, as far as they fit.
+priv fn draw_zone_tag(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme, ix: u64, room: ui.Size, size: str, active: bool) {
+    let p = th.pal
+    let font = bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_CAPTION)
+    let size_fits = room.w >= v.measure_text(size, font) + bloodtoys.ui_kit.SP_12 && room.h >= 56.0
+    v.col("tag", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        if room.w >= 24.0 && room.h >= 32.0 {
+            bloodtoys.ui_kit.text_hug(mut v, "n", "${ix + 1u64}", bloodtoys.ui_kit.font_title(), bloodtoys.ui_kit.LINE_TITLE, if active { p.accent_ice } else { p.text_secondary })
+        }
+        if size_fits {
+            bloodtoys.ui_kit.text_hug(mut v, "size", size, font, bloodtoys.ui_kit.LINE_CAPTION, if active { p.text_primary } else { p.text_muted })
+        }
+    }
+}
+
+/// How far the pointer went since the drag started, in monitor pixels. Below `DRAG_SLOP` it counts
+/// as a click that shook.
+@budget(max_heap_allocs: 0)
+priv fn drag_distance(ev: ui.DragEvent, px_per_pt: ui.Size) -> (f32, f32) {
+    let (dx, dy) = (ev.x - ev.start_x, ev.y - ev.start_y)
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) || (dx.abs() < DRAG_SLOP && dy.abs() < DRAG_SLOP) { return (0.0, 0.0) }
+    (dx * px_per_pt.w, dy * px_per_pt.h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn whole(px: f32) -> i32 { std.f32.round(std.f32.clamp(px, -100_000.0, 100_000.0)).to_i32() }
+
+// Grid
+
+/// A stretch of a grid divider that can be dragged, in points on the picture. Two zones share it, or
+/// several on one side. Stretches never overlap each other.
+priv struct Seam {
+    /// `c0.1` is the second stretch of the divider after column 1. It stays put while dragging.
+    key: str
+    axis: bloodtoys.zones.GridAxis
+    index: u64
+    ratio_bp: u32
+    hit: ui.Rect
+    /// Middle of the divider line, across it.
+    line: f32
+    /// Where along the line its grips sit.
+    grips: Vec<f32>
+}
+
+/// Splits `from..to` at `cuts`, leaving out `reach` on both sides of each.
+priv fn split_span(from: f32, to: f32, cuts: [f32], reach: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let start = from
+    loop {
+        let next: Option<f32> = .None
+        for c in cuts { if c + reach > start && c - reach < to && (next is .None || next is .Some(n) && c < n) { next = .Some(c) } }
+        let .Some(c) = next else { break }
+        if c - reach > start { out.push((start, c - reach)) }
+        start = c + reach
+    }
+    if to > start { out.push((start, to)) }
+    out
+}
+
+/// Every stretch of `layout`'s dividers on the picture. Column dividers run through the crossings;
+/// row dividers stop short of them, so each point belongs to one control.
+priv fn grid_seams(layout: bloodtoys.zones.ZoneLayout, s: ZoneEditorState, stage: Stage, th: bloodtoys.ui_kit.Theme, reach: ui.Size, gap: f32) -> Vec<Seam> {
+    let all = bloodtoys.zones.grid_dividers(layout, s.work_area)
+    let k = stage.px_per_pt
+    let (left, top) = (stage.glass.x - s.monitor.x.to_f32() / k.w, stage.glass.y - s.monitor.y.to_f32() / k.h)
+    // Position and ends of each divider on the picture.
+    let lines: Vec<(f32, f32, f32)> = []
+    for d in all {
+        let (across, along) = if d.axis is .Vertical { (left, top) } else { (top, left) }
+        let (kx, ky) = if d.axis is .Vertical { (k.w, k.h) } else { (k.h, k.w) }
+        lines.push((
+            th.snap(across + d.pos_px.to_f32() / kx),
+            th.snap(along + d.span_start_px.to_f32() / ky),
+            th.snap(along + d.span_end_px.to_f32() / ky),
+        ))
+    }
+    // A divider ends where the zones do, half a gap away from the one it meets.
+    let near = gap * 0.5 + 1.5
+    let out: Vec<Seam> = []
+    for i in 0u64..all.len() {
+        let d = all[i]
+        let (pos, from, to) = lines[i]
+        let vertical = d.axis is .Vertical
+        let run = 0u64
+        for j in 0u64..i { if all[j].axis == d.axis && all[j].index == d.index { run += 1u64 } }
+        let crossings: Vec<f32> = []
+        for j in 0u64..all.len() {
+            if all[j].axis == d.axis { continue }
+            let (other, other_from, other_to) = lines[j]
+            if other < from - near || other > to + near || pos < other_from - near || pos > other_to + near { continue }
+            let ends_here = (other - from).abs() <= near || (other - to).abs() <= near
+            let passes = pos > other_from + near && pos < other_to - near
+            // At a corner both end; the column divider gives way there.
+            if vertical || passes || !ends_here { crossings.push(other) }
+        }
+        if vertical {
+            let (y0, y1) = (from, to)
+            for c in crossings {
+                if (c - from).abs() <= near { y0 = c + reach.h } else if (c - to).abs() <= near { y1 = c - reach.h }
+            }
+            if !(y1 - y0 >= SEAM_MIN_LEN) { continue }
+            out.push(Seam {
+                key: "c${d.index}.$run", axis: d.axis, index: d.index, ratio_bp: d.ratio_bp
+                hit: ui.Rect.new(pos - reach.w, y0, reach.w * 2.0, y1 - y0), line: pos
+                grips: [(a + b) * 0.5 for (a, b) in split_span(from, to, crossings, gap * 0.5)]
+            })
+        } else {
+            let parts = split_span(from, to, crossings, reach.w)
+            for i_part in 0u64..parts.len() {
+                let (x0, x1) = parts[i_part]
+                if !(x1 - x0 >= SEAM_MIN_LEN) { continue }
+                // The zones above and below reach closer to the crossing than the control does.
+                let (a, b) = (if x0 > from { x0 - reach.w + gap * 0.5 } else { x0 }, if x1 < to { x1 + reach.w - gap * 0.5 } else { x1 })
+                out.push(Seam {
+                    key: "r${d.index}.$run.$i_part", axis: d.axis, index: d.index, ratio_bp: d.ratio_bp
+                    hit: ui.Rect.new(x0, pos - reach.h, x1 - x0, reach.h * 2.0), line: pos, grips: [(a + b) * 0.5]
+                })
+            }
+        }
+    }
+    out
+}
+
+/// The part of `zone` that no divider claims.
+priv fn zone_press_rect(zone: ui.Rect, seams: [Seam]) -> ui.Rect {
+    let (x0, y0, x1, y1) = (zone.x, zone.y, zone.right(), zone.bottom())
+    for seam in seams {
+        let h = seam.hit
+        if h.right() <= zone.x || h.x >= zone.right() || h.bottom() <= zone.y || h.y >= zone.bottom() { continue }
+        if seam.axis is .Vertical {
+            if seam.line > zone.x + zone.w * 0.5 { x1 = std.num.min<f32>(x1, h.x) } else { x0 = std.num.max<f32>(x0, h.right()) }
+        } else {
+            if seam.line > zone.y + zone.h * 0.5 { y1 = std.num.min<f32>(y1, h.y) } else { y0 = std.num.max<f32>(y0, h.bottom()) }
+        }
+    }
+    ui.Rect.new(x0, y0, ui.nonneg_f32(x1 - x0), ui.nonneg_f32(y1 - y0))
+}
+
+/// Pixels `tracks` zones in a row share once their gaps are off, so a divider follows the pointer.
+@budget(max_heap_allocs: 0)
+priv fn track_room(len: i32, tracks: u64, gap: i32) -> f32 {
+    std.num.max<f32>(1.0, len.to_f32() - (tracks + 1u64).to_f32() * gap.to_f32())
+}
+
+/// The zones of a grid as buttons, with a draggable divider on every seam between them. `drawn` is
+/// the draft with gaps wide enough to see.
+priv fn draw_grid_zones(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], drawn: bloodtoys.zones.ZoneLayout, stage: Stage, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let bloodtoys.zones.LayoutKind.Grid { rows, cols, spacing, show_spacing, .. } = drawn.kind else { return }
+    let spots = [map_rect(th, s.monitor, stage.glass, r) for r in bloodtoys.zones.resolve_zones(drawn, s.work_area)]
+    if spots.len() != zones.len() { return }
+    let gap_px = if show_spacing { spacing } else { 0 }
+    let gap = gap_px.to_f32() / std.num.min<f32>(stage.px_per_pt.w, stage.px_per_pt.h)
+    // Keep dividers at a comfortable 24 pt target whenever every adjacent zone retains at least
+    // 24 pt of clickable space, scaling down smoothly on narrow zones.
+    let thin = stage.frame
+    for r in spots { thin = ui.Size { w: std.num.min<f32>(thin.w, r.w), h: std.num.min<f32>(thin.h, r.h) } }
+    let reach = ui.Size {
+        w: th.snap(std.f32.clamp(gap * 0.5 + std.num.max<f32>(thin.w * 0.25, (thin.w - 24.0) * 0.5), 6.0, SEAM_REACH))
+        h: th.snap(std.f32.clamp(gap * 0.5 + std.num.max<f32>(thin.h * 0.25, (thin.h - 24.0) * 0.5), 6.0, SEAM_REACH))
+    }
+    let seams = grid_seams(drawn, s, stage, th, reach, gap)
+    for i in 0u64..zones.len() {
+        let r = spots[i]
+        let active = i == s.active_zone
+        let size = px_label(zones[i].w, zones[i].h)
+        let press = zone_press_rect(r, seams)
+        v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("zone", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }) { mut v =>
+                let action_id = v.scope_id().child("press").child("action")
+                tile_face(mut v, zone_paint(th.pal, th, active), action_id)
+                draw_zone_tag(mut v, th, i, ui.Size { w: r.w, h: r.h }, size, active)
+                v.col("press", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: press.x - r.x, top: press.y - r.y, right: r.right() - press.right(), bottom: r.bottom() - press.bottom() } }) { mut v =>
+                    let spoken = spoken_only(mut v)
+                    v.button_box("action", "Zone ${i + 1u64}", .Fill, .Fill, spoken, .PickZone { ix: i })
+                    v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, size)
+                }
+            }
+        }
+    }
+    // The light stays inside the active zone, clear of its neighbours.
+    if s.active_zone < spots.len() {
+        edge_glow(mut v, th, "glow", th.pal.accent_ice, spots[s.active_zone], bloodtoys.ui_kit.RADIUS_SM, th.snap(2.0), GLOW_INSET, false)
+    }
+    // While a merge waits for its second zone, only zones can be picked.
+    if s.merging { return }
+    let room = ui.Size { w: track_room(s.work_area.w, cols.to_u64(), gap_px), h: track_room(s.work_area.h, rows.to_u64(), gap_px) }
+    v.stack("dividers", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for seam in seams { draw_seam(s, seam, stage, room, th, mut v) }
+    }
+}
+
+/// One stretch of a divider: grips at rest, the whole line lit under the pointer and while dragging.
+priv fn draw_seam(s: ZoneEditorState, seam: Seam, stage: Stage, room: ui.Size, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let p = th.pal
+    let (axis, index) = (seam.axis, seam.index)
+    let vertical = axis is .Vertical
+    let held = s.dragging is .Some(ZoneEditorDrag.Divider { axis: a, index: i }) && a == axis && i == index
+    let hit = seam.hit
+    let (line_w, grip_w) = (th.snap(2.0), th.snap(4.0))
+    let grip_len = th.snap(std.f32.clamp(if vertical { hit.h } else { hit.w } * 0.4, 12.0, 28.0))
+    v.col(seam.key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: hit.x, top: hit.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.stack("seam", ui.Box { w: .Fixed { pt: hit.w }, h: .Fixed { pt: hit.h } }) { mut v =>
+            let action_id = v.scope_id().child("action")
+            let line_st = v.style(ui.Style {
+                bg: .Some(p.accent_ice.with_alpha(0.55))
+                corners: .Capsule
+                opacity: if held { 1.0 } else { 0.0 }
+                hover_opacity: .Some(1.0)
+                inherit_hover: true
+            })
+            let grip_st = v.style(ui.Style {
+                bg: .Some(if held { p.accent_ice } else { p.border_control })
+                hover_bg: .Some(p.accent_ice)
+                pressed_bg: .Some(p.accent_ice)
+                corners: .Capsule
+                inherit_hover: true
+                focus_for: action_id
+            })
+            let line = if vertical { ui.Rect.new((hit.w - line_w) * 0.5, 0.0, line_w, hit.h) } else { ui.Rect.new(0.0, (hit.h - line_w) * 0.5, hit.w, line_w) }
+            rect_at(mut v, "line", line, line_st)
+            v.stack("grips", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.decorative()
+                for g in 0u64..seam.grips.len() {
+                    let at = th.snap(seam.grips[g] - grip_len * 0.5)
+                    let r = if vertical { ui.Rect.new((hit.w - grip_w) * 0.5, at - hit.y, grip_w, grip_len) } else { ui.Rect.new(at - hit.x, (hit.h - grip_w) * 0.5, grip_len, grip_w) }
+                    v.col_ix(g, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: ui.nonneg_f32(r.x), top: ui.nonneg_f32(r.y), right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.rect("mark", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: grip_st })
+                    }
+                }
+            }
+            let spoken = spoken_only(mut v)
+            let what = if vertical { "columns" } else { "rows" }
+            v.button_box("action", "Divider between $what ${index + 1u64} and ${index + 2u64}", .Fill, .Fill, spoken, .CenterDivider { axis, index })
+            v.describe(0u8, "${(seam.ratio_bp + 50u32) / 100u32}%")
+            v.describe_click_label("Make both $what the same size")
+            let (less, more) = if vertical { (ui.KeyIn.Left, ui.KeyIn.Right) } else { (ui.KeyIn.Up, ui.KeyIn.Down) }
+            v.on_key(less, ui.Mods {}, .NudgeDivider { axis, index, delta_bp: -DIVIDER_NUDGE_BP })
+            v.on_key(more, ui.Mods {}, .NudgeDivider { axis, index, delta_bp: DIVIDER_NUDGE_BP })
+            v.on_drag(|ev: ui.DragEvent| -> Option<ZoneEditorMsg> {
+                let (dx, dy) = drag_distance(ev, stage.px_per_pt)
+                let share = if vertical { dx / room.w } else { dy / room.h }
+                .Some(ZoneEditorMsg.DragDivider { phase: ev.kind, axis, index, delta_bp: whole(share * 10_000.0) })
+            })
+        }
+    }
+}
+
+// Canvas
+
+/// Where the handles of a zone start and end along one axis: the first handle covers
+/// `from - HANDLE_HIT..from`, the middle ones `from..to` and the last `to..to + HANDLE_HIT`.
+@derive(Copy, Eq, Show)
+priv struct HandleSpan {
+    from: f32
+    to: f32
+}
+
+/// Handle positions for a zone from `lo` to `hi` on a picture `limit` points long. Each handle and
+/// the middle of the zone keep `HANDLE_HIT` points, so on a small zone the handles move outwards.
+@budget(max_heap_allocs: 0)
+priv fn handle_span(lo: f32, hi: f32, limit: f32) -> HandleSpan {
+    let inset = std.num.min<f32>(HANDLE_HIT * 0.5, (hi - lo - HANDLE_HIT) * 0.5)
+    let (from, to) = (lo + inset, hi - inset)
+    if from < HANDLE_HIT {
+        from = HANDLE_HIT
+        to = std.num.max<f32>(to, from + HANDLE_HIT)
+    }
+    if to > limit - HANDLE_HIT {
+        to = limit - HANDLE_HIT
+        from = std.num.min<f32>(from, to - HANDLE_HIT)
+    }
+    HandleSpan { from, to }
+}
+
+/// The eight resize handles with what they are called, by row and column of the frame around a zone.
+priv const HANDLES: [(bloodtoys.zones.ResizeHandle, str, u64, u64); 8] = [
+    (.NorthWest, "top left corner", 0u64, 0u64),
+    (.North, "top edge", 0u64, 1u64),
+    (.NorthEast, "top right corner", 0u64, 2u64),
+    (.East, "right edge", 1u64, 2u64),
+    (.SouthEast, "bottom right corner", 2u64, 2u64),
+    (.South, "bottom edge", 2u64, 1u64),
+    (.SouthWest, "bottom left corner", 2u64, 0u64),
+    (.West, "left edge", 1u64, 0u64),
+]
+
+/// `(start, length, grip)` of column or row `slot` of the frame around a zone from `lo` to `hi`.
+@budget(max_heap_allocs: 0)
+priv fn handle_slot(span: HandleSpan, lo: f32, hi: f32, slot: u64) -> (f32, f32, f32) {
+    // The grip sits on the zone's edge, unless a small zone pushed its handle further out.
+    let half = HANDLE_GRIP * 0.5 + 1.0
+    if slot == 0u64 { return (span.from - HANDLE_HIT, HANDLE_HIT, std.f32.clamp(lo, span.from - HANDLE_HIT + half, span.from - half)) }
+    if slot == 1u64 { return (span.from, span.to - span.from, (span.from + span.to) * 0.5) }
+    (span.to, HANDLE_HIT, std.f32.clamp(hi, span.to + half, span.to + HANDLE_HIT - half))
+}
+
+/// The zones of a canvas in stacking order, with handles around the active one.
+///
+/// Canvas zones may overlap, so their controls are labels with a press action instead of buttons,
+/// whose hit areas have to stay apart. A screen reader still calls them buttons.
+priv fn draw_canvas_zones(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], stage: Stage, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let p = th.pal
+    let spots = [map_rect(th, s.monitor, stage.glass, r) for r in zones]
+    for i in 0u64..zones.len() {
+        let r = spots[i]
+        let active = i == s.active_zone
+        let size = px_label(zones[i].w, zones[i].h)
+        // A zone too small to hit gets a larger target around it.
+        let (across, down) = (handle_span(r.x, r.right(), stage.frame.w), handle_span(r.y, r.bottom(), stage.frame.h))
+        let (left, top) = (std.num.min<f32>(r.x, across.from), std.num.min<f32>(r.y, down.from))
+        let hit = ui.Rect.new(left, top, std.num.max<f32>(r.right(), across.to) - left, std.num.max<f32>(r.bottom(), down.to) - top)
+        v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: hit.x, top: hit.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("zone", ui.Box { w: .Fixed { pt: hit.w }, h: .Fixed { pt: hit.h } }) { mut v =>
+                let action_id = v.scope_id().child("action")
+                v.col("art", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x - hit.x, top: r.y - hit.y, right: hit.right() - r.right(), bottom: hit.bottom() - r.bottom() } }) { mut v =>
+                    v.decorative()
+                    v.stack("tile", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        tile_face(mut v, zone_paint(p, th, active), action_id)
+                        draw_zone_tag(mut v, th, i, ui.Size { w: r.w, h: r.h }, size, active)
+                    }
+                }
+                drag_target(mut v, "Zone ${i + 1u64}", if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, size, i, .Move, nudge_step(s), stage.px_per_pt)
+            }
+        }
+    }
+    if s.active_zone >= spots.len() { return }
+    let r = spots[s.active_zone]
+    edge_glow(mut v, th, "glow", p.accent_ice, r, bloodtoys.ui_kit.RADIUS_SM, th.snap(2.0), GLOW_INSET, false)
+    // The active zone keeps its outline where another zone covers it.
+    rect_at(mut v, "outline", r, v.style(ui.Style { border_w: th.snap(2.0), border: .Some(p.accent_ice), radius: bloodtoys.ui_kit.RADIUS_SM }))
+    draw_handles(s, r, stage, th, mut v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nudge_step(s: ZoneEditorState) -> i32 { if s.grid_step_px > 1 { s.grid_step_px } else { CANVAS_NUDGE } }
+
+/// Fills the current `stack` with a control that drags `handle` of zone `ix`. The arrow keys nudge it.
+/// The control is `action`.
+priv fn drag_target(mut v: ui.View<ZoneEditorMsg>, name: str, flags: u8, detail: str, ix: u64, handle: bloodtoys.zones.ResizeHandle, step: i32, px_per_pt: ui.Size) {
+    let spoken = spoken_only(mut v)
+    v.text_box("action", name, .Fill, .Fill, spoken)
+    v.on_click(.PickZone { ix })
+    v.describe(flags, detail)
+    if !(handle is .North | .South) {
+        v.on_key(ui.KeyIn.Left, ui.Mods {}, .NudgeZone { ix, handle, dx: -step, dy: 0 })
+        v.on_key(ui.KeyIn.Right, ui.Mods {}, .NudgeZone { ix, handle, dx: step, dy: 0 })
+    }
+    if !(handle is .West | .East) {
+        v.on_key(ui.KeyIn.Up, ui.Mods {}, .NudgeZone { ix, handle, dx: 0, dy: -step })
+        v.on_key(ui.KeyIn.Down, ui.Mods {}, .NudgeZone { ix, handle, dx: 0, dy: step })
+    }
+    v.on_drag(|ev: ui.DragEvent| -> Option<ZoneEditorMsg> {
+        let (dx, dy) = drag_distance(ev, px_per_pt)
+        .Some(ZoneEditorMsg.DragZone { phase: ev.kind, ix, handle, dx: whole(dx), dy: whole(dy) })
+    })
+}
+
+/// Handles on the corners and edges of the active zone, which is at `r` on the picture.
+priv fn draw_handles(s: ZoneEditorState, r: ui.Rect, stage: Stage, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let p = th.pal
+    let across = handle_span(r.x, r.right(), stage.frame.w)
+    let down = handle_span(r.y, r.bottom(), stage.frame.h)
+    let grip = th.snap(HANDLE_GRIP)
+    v.stack("handles", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for k in 0u64..HANDLES.len() {
+            let (handle, name, row, col) = HANDLES[k]
+            let (x, w, grip_x) = handle_slot(across, r.x, r.right(), col)
+            let (y, h, grip_y) = handle_slot(down, r.y, r.bottom(), row)
+            let held = s.dragging is .Some(ZoneEditorDrag.Zone { handle: moving }) && moving == handle
+            v.col_ix(k, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.stack("handle", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+                    let action_id = v.scope_id().child("action")
+                    let grip_st = v.style(ui.Style {
+                        bg: .Some(if held { p.accent_ice } else { p.bg_void })
+                        hover_bg: .Some(p.accent_ice)
+                        pressed_bg: .Some(p.accent_ice)
+                        border_w: th.snap(1.6)
+                        border: .Some(p.accent_ice)
+                        radius: th.snap(2.0)
+                        inherit_hover: true
+                        focus_for: action_id
+                    })
+                    rect_at(mut v, "grip", ui.Rect.new(th.snap(grip_x - grip * 0.5) - x, th.snap(grip_y - grip * 0.5) - y, grip, grip), grip_st)
+                    drag_target(mut v, "Resize zone ${s.active_zone + 1u64}, $name", 0u8, "", s.active_zone, handle, nudge_step(s), stage.px_per_pt)
+                }
+            }
+        }
+    }
+}
+
+// The edit bar
+
 /// Height of the edit bar: 32 pt lines with 12 pt between and around them.
 @budget(max_heap_allocs: 0)
 priv fn edit_bar_h(narrow: bool) -> f32 {
@@ -877,67 +2012,249 @@ priv fn edit_bar_h(narrow: bool) -> f32 {
     lines * (bloodtoys.ui_kit.CONTROL_32 + bloodtoys.ui_kit.SP_12) + bloodtoys.ui_kit.SP_12
 }
 
+/// Edits for the active zone, then the settings of the whole layout. In a `narrow` window what sits
+/// at the right of both lines moves to a third.
+priv fn draw_edit_bar(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], narrow: bool, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    bloodtoys.ui_kit.card(mut v, th, "bar", bloodtoys.ui_kit.CardSpec { pad: bloodtoys.ui_kit.SP_12 }) { mut v =>
+        if is_canvas(s.draft) { draw_canvas_tools(s, zones, narrow, th, mut v) } else { draw_grid_tools(s, zones, narrow, th, mut v) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tool_line() -> ui.Box {
+    ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_32 }, gap: bloodtoys.ui_kit.SP_8, align: .Center }
+}
+
+/// Label before a control on the same line.
+priv fn tool_label(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme, key: str, text: str) {
+    bloodtoys.ui_kit.text_hug(mut v, key, text, bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, th.pal.text_secondary)
+}
+
+/// Switch with its label in front.
+priv fn tool_switch(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme, key: str, label: str, on: bool, move msg: ZoneEditorMsg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fill, gap: bloodtoys.ui_kit.SP_8, align: .Center }) { mut v =>
+        tool_label(mut v, th, "label", label)
+        bloodtoys.ui_kit.toggle_switch(mut v, th, "toggle", label, on, move msg)
+    }
+}
+
+/// How close to a shared edge a drop selects both zones.
+priv fn draw_reach(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let (px, most) = (s.draft.sensitivity_radius, bloodtoys.zones.MAX_SENSITIVITY_RADIUS)
+    tool_label(mut v, th, "reach_label", "Sensitivity")
+    bloodtoys.ui_kit.number_stepper(mut v, th, "reach", bloodtoys.ui_kit.NumberStepper {
+        label: "sensitivity", value: "$px", unit: "px"
+        can_decrease: px > 0, can_increase: px < most
+    }, .SetSensitivity { px: std.num.max<i32>(0, px - SENSITIVITY_STEP) }, .SetSensitivity { px: std.num.min<i32>(most, px + SENSITIVITY_STEP) })
+}
+
 /// Size of the active zone.
 priv fn draw_active_size(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
     if s.active_zone >= zones.len() { return }
     let z = zones[s.active_zone]
-    bloodtoys.ui_kit.text_hug(mut v, "zone", "Zone ${s.active_zone + 1u64}", bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, th.pal.text_secondary)
+    tool_label(mut v, th, "zone", "Zone ${s.active_zone + 1u64}")
     bloodtoys.ui_kit.text_hug(mut v, "size", px_label(z.w, z.h), bloodtoys.ui_kit.font_tabular(bloodtoys.ui_kit.TYPE_BODY), bloodtoys.ui_kit.LINE_BODY, th.pal.text_primary)
 }
 
-/// Whether the layout keeps its gaps. A canvas has none to show.
-priv fn draw_show_spacing(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
-    if grid_spacing(s.draft) is .Some((_, shown)) {
-        bloodtoys.ui_kit.text_hug(mut v, "show_label", "Show spacing", bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, th.pal.text_secondary)
-        bloodtoys.ui_kit.toggle_switch(mut v, th, "show", "Show spacing", shown, .ShowSpacing { on: !shown })
+priv fn draw_grid_tools(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], narrow: bool, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let has_zone = s.active_zone < zones.len()
+    let (px, shown) = grid_spacing(s.draft) ?? (0, false)
+    let most = bloodtoys.zones.MAX_ZONE_SPACING
+    v.row("edit", tool_line()) { mut v =>
+        bloodtoys.ui_kit.action_button(mut v, th, "split_h", bloodtoys.ui_kit.Button { label: "Split horizontal", icon: .Some(bloodtoys.ui_kit.UiIcon.SplitRows), disabled: !has_zone }, .Split { horizontal: true })
+        bloodtoys.ui_kit.action_button(mut v, th, "split_v", bloodtoys.ui_kit.Button { label: "Split vertical", icon: .Some(bloodtoys.ui_kit.UiIcon.SplitColumns), disabled: !has_zone }, .Split { horizontal: false })
+        bloodtoys.ui_kit.action_button(mut v, th, "merge", bloodtoys.ui_kit.Button { label: if s.merging { "Cancel merge" } else { "Merge" }, disabled: zones.len() < 2u64 }, .Merge)
+        if !narrow {
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            draw_active_size(s, zones, th, mut v)
+        }
+    }
+    v.row("settings", tool_line()) { mut v =>
+        tool_label(mut v, th, "spacing_label", "Spacing")
+        bloodtoys.ui_kit.number_stepper(mut v, th, "spacing", bloodtoys.ui_kit.NumberStepper {
+            label: "spacing", value: "$px", unit: "px"
+            can_decrease: px > 0, can_increase: px < most
+        }, .SetSpacing { px: std.num.max<i32>(0, px - SPACING_STEP) }, .SetSpacing { px: std.num.min<i32>(most, px + SPACING_STEP) })
+        v.spacer("s1", .Fixed { pt: bloodtoys.ui_kit.SP_8 }, .Fixed { pt: 1.0 })
+        draw_reach(s, th, mut v)
+        if !narrow {
+            v.spacer("s2", .Fill, .Fixed { pt: 1.0 })
+            tool_switch(mut v, th, "show", "Show spacing", shown, .ShowSpacing { on: !shown })
+        }
+    }
+    if narrow {
+        v.row("facts", tool_line()) { mut v =>
+            draw_active_size(s, zones, th, mut v)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            tool_switch(mut v, th, "show", "Show spacing", shown, .ShowSpacing { on: !shown })
+        }
     }
 }
 
-/// Edits for the active zone, then the settings of the whole layout. In a `narrow` window what sits
-/// at the right of both lines moves to a third.
-priv fn draw_edit_bar(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], narrow: bool, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+priv fn draw_canvas_tools(s: ZoneEditorState, zones: [bloodtoys.zones.Rect], narrow: bool, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let count = zones.len()
+    let full = count >= bloodtoys.zones.MAX_CANVAS_ZONES
+    let has_zone = s.active_zone < count
+    v.row("edit", tool_line()) { mut v =>
+        bloodtoys.ui_kit.action_button(mut v, th, "add", bloodtoys.ui_kit.Button { label: "Add zone", icon: .Some(bloodtoys.ui_kit.UiIcon.Plus), disabled: full }, .AddZone)
+        bloodtoys.ui_kit.action_button(mut v, th, "copy", bloodtoys.ui_kit.Button { label: "Duplicate", name: "Duplicate zone", disabled: full || !has_zone }, .DuplicateZone)
+        bloodtoys.ui_kit.action_button(mut v, th, "delete", bloodtoys.ui_kit.Button { label: "Delete", name: "Delete zone", disabled: count < 2u64 || !has_zone }, .DeleteZone)
+        bloodtoys.ui_kit.action_button(mut v, th, "raise", bloodtoys.ui_kit.Button { label: "Bring to front", disabled: !has_zone || s.active_zone + 1u64 == count }, .RaiseZone)
+        if !narrow {
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            draw_snap_switches(s, th, mut v)
+        }
+    }
+    v.row("place", tool_line()) { mut v =>
+        if has_zone { draw_place_steppers(s, zones[s.active_zone], th, mut v) }
+        if !narrow {
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            draw_reach(s, th, mut v)
+        }
+    }
+    if narrow {
+        v.row("facts", tool_line()) { mut v =>
+            draw_reach(s, th, mut v)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            draw_snap_switches(s, th, mut v)
+        }
+    }
+}
+
+/// What a dragged canvas zone sticks to.
+priv fn draw_snap_switches(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let grid = s.grid_step_px > 1
+    tool_switch(mut v, th, "edges", "Snap to edges", s.snap_to_edges, .SnapToEdges { on: !s.snap_to_edges })
+    v.spacer("between", .Fixed { pt: bloodtoys.ui_kit.SP_4 }, .Fixed { pt: 1.0 })
+    tool_switch(mut v, th, "grid", "${CANVAS_GRID_STEP} px grid", grid, .SnapToGrid { on: !grid })
+}
+
+/// Position and size of the active zone, `z`, in pixels of the monitor.
+priv fn draw_place_steppers(s: ZoneEditorState, z: bloodtoys.zones.Rect, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let (ix, step, area) = (s.active_zone, nudge_step(s), s.work_area)
+    let (x, y) = (z.x - area.x, z.y - area.y)
+    let least_w = std.num.min<i32>(bloodtoys.zones.MIN_CANVAS_ZONE_PX, area.w)
+    let least_h = std.num.min<i32>(bloodtoys.zones.MIN_CANVAS_ZONE_PX, area.h)
+    let (room_x, room_y) = (x + z.w < area.w, y + z.h < area.h)
+    place_stepper(mut v, th, "x", "X", "left position", x, x > 0, room_x, .NudgeZone { ix, handle: .Move, dx: -step, dy: 0 }, .NudgeZone { ix, handle: .Move, dx: step, dy: 0 })
+    place_stepper(mut v, th, "y", "Y", "top position", y, y > 0, room_y, .NudgeZone { ix, handle: .Move, dx: 0, dy: -step }, .NudgeZone { ix, handle: .Move, dx: 0, dy: step })
+    place_stepper(mut v, th, "w", "W", "width", z.w, z.w > least_w, room_x, .NudgeZone { ix, handle: .East, dx: -step, dy: 0 }, .NudgeZone { ix, handle: .East, dx: step, dy: 0 })
+    place_stepper(mut v, th, "h", "H", "height", z.h, z.h > least_h, room_y, .NudgeZone { ix, handle: .South, dx: 0, dy: -step }, .NudgeZone { ix, handle: .South, dx: 0, dy: step })
+}
+
+priv fn place_stepper(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme, key: str, tag: str, label: str, px: i32, can_decrease: bool, can_increase: bool, move less: ZoneEditorMsg, move more: ZoneEditorMsg) {
+    bloodtoys.ui_kit.number_stepper(mut v, th, key, bloodtoys.ui_kit.NumberStepper { label: label.clone(), tag: tag.clone(), value: "$px", can_decrease, can_increase, compact: true }, move less, move more)
+}
+
+// Dialogs
+
+/// Dialog `w` points wide over the whole editor, which stops answering while it is open. Content
+/// lives under `<key>/dialog/card/body`. `Esc` sends `on_escape`.
+@inline
+priv fn editor_dialog(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme, key: str, w: f32, title: str, move on_escape: ZoneEditorMsg, body: |mut ui.View<ZoneEditorMsg>| -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, bg: .Some(th.pal.bg_void.with_alpha(0.76)) })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, move on_escape)
+        v.col("dialog", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
+            v.describe_dialog()
+            bloodtoys.ui_kit.overlay_panel(mut v, th, "card", bloodtoys.ui_kit.OverlayPanel { pad: bloodtoys.ui_kit.SP_24, gap: bloodtoys.ui_kit.SP_16, solid: true }) { mut v =>
+                bloodtoys.ui_kit.text_line(mut v, "title", title, bloodtoys.ui_kit.font_title(), bloodtoys.ui_kit.LINE_TITLE, th.pal.text_primary)
+                v.describe_heading()
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// Name, kind and starting shape of a new layout, with a picture of what `Create layout` makes.
+priv fn draw_create_dialog(s: ZoneEditorState, c: CreateLayoutDraft, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
     let p = th.pal
-    let line = ui.Box { w: .Fill, h: .Fixed { pt: bloodtoys.ui_kit.CONTROL_32 }, gap: bloodtoys.ui_kit.SP_8, align: .Center }
-    let has_zone = s.active_zone < zones.len()
-    let reach = s.draft.sensitivity_radius
-    bloodtoys.ui_kit.card(mut v, th, "bar", bloodtoys.ui_kit.CardSpec { pad: bloodtoys.ui_kit.SP_12 }) { mut v =>
-        v.row("edit", line) { mut v =>
-            bloodtoys.ui_kit.action_button(mut v, th, "split_h", bloodtoys.ui_kit.Button { label: "Split horizontal", icon: .Some(bloodtoys.ui_kit.UiIcon.SplitRows), disabled: !has_zone }, .Split { horizontal: true })
-            bloodtoys.ui_kit.action_button(mut v, th, "split_v", bloodtoys.ui_kit.Button { label: "Split vertical", icon: .Some(bloodtoys.ui_kit.UiIcon.SplitColumns), disabled: !has_zone }, .Split { horizontal: false })
-            bloodtoys.ui_kit.action_button(mut v, th, "merge", bloodtoys.ui_kit.Button { label: if s.merging { "Cancel merge" } else { "Merge" }, disabled: zones.len() < 2u64 }, .Merge)
-            if !narrow {
-                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-                draw_active_size(s, zones, th, mut v)
+    editor_dialog(mut v, th, "create", CREATE_DIALOG_W, "Create layout", .CancelCreate) { mut v =>
+        v.col("name", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_4 }) { mut v =>
+            bloodtoys.ui_kit.text_line(mut v, "label", "Name", bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
+            v.decorative()
+            name_field(mut v, th, "field", "Name", c.name, bloodtoys.ui_kit.CONTROL_36, .ConfirmCreate, |move t| .CreateName { text: move t })
+        }
+        v.row("kinds", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
+            kind_card(mut v, th, "grid", "Grid", "Zones fill the screen and share edges", !c.canvas, .CreateKind { canvas: false })
+            kind_card(mut v, th, "canvas", "Canvas", "Zones go anywhere and can overlap", c.canvas, .CreateKind { canvas: true })
+        }
+        v.row("shape", ui.Box { w: .Fill, h: .Fixed { pt: CREATE_PREVIEW_H }, gap: bloodtoys.ui_kit.SP_20, align: .Center }) { mut v =>
+            let named = CreateLayoutDraft { name: "Preview", canvas: c.canvas, rows: c.rows, cols: c.cols }
+            let sample = match try build_created(named, "preview", s.work_area) { .Ok(layout) => thumbnail_rects(layout), .Err(_) => [] }
+            bloodtoys.ui_kit.mini_zone_preview(mut v, th, "preview", bloodtoys.ui_kit.ZonePreview { w: CREATE_PREVIEW_W, h: CREATE_PREVIEW_H, numbered: c.rows <= 4u32 && c.cols <= 4u32 }, sample)
+            if c.canvas {
+                bloodtoys.ui_kit.text_block(mut v, "about", "Starts with one zone in the middle. Add, move and resize zones in the editor.", bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_secondary)
+            } else {
+                v.col("tracks", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_12 }) { mut v =>
+                    track_row(mut v, th, "rows", "Rows", "rows", c.rows, .CreateRows { count: less_track(c.rows) }, .CreateRows { count: c.rows + 1u32 })
+                    track_row(mut v, th, "cols", "Columns", "columns", c.cols, .CreateColumns { count: less_track(c.cols) }, .CreateColumns { count: c.cols + 1u32 })
+                }
             }
         }
-        v.row("settings", line) { mut v =>
-            bloodtoys.ui_kit.text_hug(mut v, "spacing_label", "Spacing", bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_secondary)
-            let spacing = grid_spacing(s.draft)
-            let (px, _) = spacing ?? (0, false)
-            let is_grid = spacing is .Some(_)
-            let max_px = bloodtoys.zones.MAX_ZONE_SPACING
-            bloodtoys.ui_kit.number_stepper(mut v, th, "spacing", bloodtoys.ui_kit.NumberStepper {
-                label: "spacing", value: if is_grid { "$px" } else { "Fixed" }, unit: if is_grid { "px" } else { "" }
-                can_decrease: is_grid && px > 0, can_increase: is_grid && px < max_px
-            }, .SetSpacing { px: std.num.max<i32>(0, px - SPACING_STEP) }, .SetSpacing { px: std.num.min<i32>(max_px, px + SPACING_STEP) })
-            v.spacer("s1", .Fixed { pt: bloodtoys.ui_kit.SP_8 }, .Fixed { pt: 1.0 })
-            bloodtoys.ui_kit.text_hug(mut v, "reach_label", "Sensitivity", bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, p.text_secondary)
-            let max_reach = bloodtoys.zones.MAX_SENSITIVITY_RADIUS
-            bloodtoys.ui_kit.number_stepper(mut v, th, "reach", bloodtoys.ui_kit.NumberStepper {
-                label: "sensitivity", value: "$reach", unit: "px"
-                can_decrease: reach > 0, can_increase: reach < max_reach
-            }, .SetSensitivity { px: std.num.max<i32>(0, reach - SENSITIVITY_STEP) }, .SetSensitivity { px: std.num.min<i32>(max_reach, reach + SENSITIVITY_STEP) })
-            if !narrow {
-                v.spacer("s2", .Fill, .Fixed { pt: 1.0 })
-                draw_show_spacing(s, th, mut v)
-            }
+        dialog_buttons(mut v, th, .CancelCreate, "make", bloodtoys.ui_kit.Button { label: "Create layout", variant: .Primary, disabled: c.name.trim().is_empty() }, .ConfirmCreate)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn less_track(n: u32) -> u32 { if n > 1u32 { n - 1u32 } else { 1u32 } }
+
+/// One of the two kinds of layout to choose from. The control is `<key>/action`.
+priv fn kind_card(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme, key: str, title: str, about: str, picked: bool, move msg: ZoneEditorMsg) {
+    let p = th.pal
+    let paint = TilePaint {
+        bg: if picked { p.bg_elevated } else { p.bg_surface }
+        hover_bg: if picked { p.bg_elevated } else { p.bg_hover }
+        pressed_bg: p.bg_active
+        border: if picked { p.accent_ice } else { p.border_default }
+        hover_border: if picked { p.accent_ice } else { p.border_strong }
+        border_w: th.hair
+        radius: bloodtoys.ui_kit.RADIUS_MD
+    }
+    v.stack(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        press_tile(mut v, paint, TileName { name: title.clone(), detail: about.clone(), selected: picked }, move msg)
+        v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.all(bloodtoys.ui_kit.SP_12) }) { mut v =>
+            v.decorative()
+            bloodtoys.ui_kit.text_line(mut v, "title", title, bloodtoys.ui_kit.font_body_strong(), bloodtoys.ui_kit.LINE_BODY, p.text_primary)
+            bloodtoys.ui_kit.text_block(mut v, "about", about, bloodtoys.ui_kit.font_caption(), bloodtoys.ui_kit.LINE_CAPTION, p.text_secondary)
         }
-        if narrow {
-            v.row("facts", line) { mut v =>
-                draw_active_size(s, zones, th, mut v)
-                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-                draw_show_spacing(s, th, mut v)
-            }
+    }
+}
+
+/// How many rows or columns a new grid starts with.
+priv fn track_row(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme, key: str, label: str, spoken: str, count: u32, move less: ZoneEditorMsg, move more: ZoneEditorMsg) {
+    v.row(key, tool_line()) { mut v =>
+        bloodtoys.ui_kit.text_line(mut v, "label", label, bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, th.pal.text_secondary)
+        bloodtoys.ui_kit.number_stepper(mut v, th, "step", bloodtoys.ui_kit.NumberStepper { label: spoken.clone(), value: "$count", can_decrease: count > 1u32, can_increase: count < CREATE_MAX_TRACKS }, move less, move more)
+    }
+}
+
+/// `Cancel` and the button that goes ahead, at the bottom right of a dialog.
+priv fn dialog_buttons(mut v: ui.View<ZoneEditorMsg>, th: bloodtoys.ui_kit.Theme, on_cancel: ZoneEditorMsg, key: str, go: bloodtoys.ui_kit.Button, move on_go: ZoneEditorMsg) {
+    v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, justify: .End, pad: ui.Insets { left: 0.0, top: bloodtoys.ui_kit.SP_8, right: 0.0, bottom: 0.0 } }) { mut v =>
+        bloodtoys.ui_kit.action_button_on_enter(mut v, th, "cancel", bloodtoys.ui_kit.Button { label: "Cancel" }, on_cancel.clone(), on_cancel.clone())
+        bloodtoys.ui_kit.action_button(mut v, th, key, go, move on_go)
+    }
+}
+
+/// Deleting a layout can't be undone, so the editor asks first.
+priv fn draw_delete_dialog(s: ZoneEditorState, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    if !picked_is_custom(s) { return }
+    editor_dialog(mut v, th, "confirm", DELETE_DIALOG_W, "Delete this layout?", .CancelDelete) { mut v =>
+        bloodtoys.ui_kit.text_block(mut v, "about", "This removes “${s.layouts[s.picked].name}” from BloodToys. You can't undo it.", bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, th.pal.text_secondary)
+        dialog_buttons(mut v, th, .CancelDelete, "delete", bloodtoys.ui_kit.Button { label: "Delete", variant: .Danger, name: "Delete layout" }, .DeleteLayout { id: s.layouts[s.picked].id.clone() })
+    }
+}
+
+/// Leaving an edited draft asks whether to apply or discard changes first.
+priv fn draw_discard_dialog(s: ZoneEditorState, target: DiscardTarget, th: bloodtoys.ui_kit.Theme, mut v: ui.View<ZoneEditorMsg>) {
+    let save_label = if target is .Close { "Apply & close" } else { "Apply & switch" }
+    editor_dialog(mut v, th, "discard", DISCARD_DIALOG_W, "Unsaved changes", .CancelDiscard) { mut v =>
+        bloodtoys.ui_kit.text_block(mut v, "about", "You have unsaved edits to “${s.draft.name}”. Apply them before leaving, or discard them?", bloodtoys.ui_kit.font_body(), bloodtoys.ui_kit.LINE_BODY, th.pal.text_secondary)
+        v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: bloodtoys.ui_kit.SP_8, justify: .End, pad: ui.Insets { left: 0.0, top: bloodtoys.ui_kit.SP_8, right: 0.0, bottom: 0.0 } }) { mut v =>
+            bloodtoys.ui_kit.action_button_on_enter(mut v, th, "cancel", bloodtoys.ui_kit.Button { label: "Keep editing" }, .CancelDiscard, .CancelDiscard)
+            bloodtoys.ui_kit.action_button(mut v, th, "discard", bloodtoys.ui_kit.Button { label: "Discard", variant: .Danger, name: "Discard changes" }, .ConfirmDiscard)
+            bloodtoys.ui_kit.action_button(mut v, th, "save", bloodtoys.ui_kit.Button { label: save_label, variant: .Primary }, .SaveAndContinue)
         }
     }
 }

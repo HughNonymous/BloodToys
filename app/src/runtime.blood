@@ -77,6 +77,12 @@ priv extern service AppWinHostSys {
     ) -> u32 = "blood_win_set_titlebar"
     @target(os: "windows")
     fn system_appearance(@ptr mut out_words: [u32], cap: u32) -> u32 = "blood_win_system_appearance"
+    @target(os: "windows")
+    fn attach_console(pid: u32) -> i32 = "AttachConsole"
+    @target(os: "windows")
+    fn get_std_handle(std_handle: i32) -> Option<AppWinPtr> = "GetStdHandle"
+    @target(os: "windows")
+    fn set_std_handle(std_handle: i32, handle: Option<AppWinPtr>) -> i32 = "SetStdHandle"
 }
 
 /// Resolves and freshly validates the real Win32 `HWND` for a live `ui.app.Runner` host handle
@@ -409,6 +415,7 @@ pub enum AppMsg {
     Resizer(ResizerMsg)
     Awake(AwakeMsg)
     FocusPaletteInput
+    FocusZoneEditor(ui.Id)
     HotkeyPressed(i32)
     Tick
     WindowClosed(WinId)
@@ -545,9 +552,9 @@ priv fn taskbar_rules_from_config(cfg: bloodtoys.utilities.TaskbarConfig) -> blo
     cfg.to_taskbar_rules()
 }
 
-/// Merges persisted `custom_layouts` onto built-in presets: overrides built-ins matching by `id`
-/// (or case-insensitive `name`) in place and appends additional imported/custom layouts after
-/// `first_imported`.
+/// Merges persisted/imported custom layouts into the built-in preset list strictly by layout ID
+/// (ASCII case-insensitive), so custom layouts sharing a display name with another layout NEVER
+/// overwrite a distinct ID. Returns `(merged_presets, first_imported)`.
 pub fn merge_zone_presets(
     custom_layouts: [bloodtoys.zones.ZoneLayout],
 ) -> (Vec<bloodtoys.zones.ZoneLayout>, u64) {
@@ -556,9 +563,7 @@ pub fn merge_zone_presets(
     for custom in custom_layouts {
         let matched: Option<u64> = .None
         for i in 0u64..merged.len() {
-            if merged[i].id == custom.id
-                || std.text.eq_ignore_ascii_case(merged[i].name, custom.name)
-            {
+            if std.text.eq_ignore_ascii_case(merged[i].id, custom.id) {
                 matched = .Some(i)
                 break
             }
@@ -571,15 +576,13 @@ pub fn merge_zone_presets(
     (move merged, first_imported)
 }
 
-/// Inserts or replaces `layout` inside `custom_layouts` (matching by `id` or case-insensitive `name`).
+/// Inserts or replaces `layout` inside `custom_layouts` strictly by ASCII case-insensitive `id`.
 pub fn upsert_custom_zone_layout(
     mut custom_layouts: Vec<bloodtoys.zones.ZoneLayout>,
     layout: bloodtoys.zones.ZoneLayout,
 ) {
     for i in 0u64..custom_layouts.len() {
-        if custom_layouts[i].id == layout.id
-            || std.text.eq_ignore_ascii_case(custom_layouts[i].name, layout.name)
-        {
+        if std.text.eq_ignore_ascii_case(custom_layouts[i].id, layout.id) {
             custom_layouts[i] = layout.clone()
             return
         }
@@ -587,17 +590,48 @@ pub fn upsert_custom_zone_layout(
     custom_layouts.push(layout.clone())
 }
 
-/// Returns `true` when `layout` has an explicit persisted override in `custom_layouts`.
+/// Returns `true` when `layout` has an explicit persisted override in `custom_layouts` (by `id`).
 priv fn is_custom_zone_layout(
     custom_layouts: [bloodtoys.zones.ZoneLayout],
     layout: bloodtoys.zones.ZoneLayout,
 ) -> bool {
     for c in custom_layouts {
-        if c.id == layout.id || std.text.eq_ignore_ascii_case(c.name, layout.name) {
+        if std.text.eq_ignore_ascii_case(c.id, layout.id) {
             return true
         }
     }
     false
+}
+
+/// Removes any layout matching `layout_id` (ASCII case-insensitive) from `layouts`.
+priv fn remove_layout_by_id(mut layouts: Vec<bloodtoys.zones.ZoneLayout>, layout_id: str) -> bool {
+    let removed = false
+    let i: u64 = 0u64
+    while i < layouts.len() {
+        if std.text.eq_ignore_ascii_case(layouts[i].id, layout_id) {
+            let _ = layouts.try_remove(i)
+            removed = true
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Finds a layout index strictly by ASCII case-insensitive `id`.
+priv fn find_layout_index_by_id(
+    presets: [bloodtoys.zones.ZoneLayout],
+    layout_id: str,
+) -> Option<u64> {
+    if layout_id.trim().is_empty() {
+        return .None
+    }
+    for i in 0u64..presets.len() {
+        if std.text.eq_ignore_ascii_case(presets[i].id, layout_id) {
+            return .Some(i)
+        }
+    }
+    .None
 }
 
 /// ASCII case-insensitive comparison returning `< 0`, `0`, or `> 0`.
@@ -860,14 +894,39 @@ priv fn default_color_field(format: str) -> ColorField {
     }
 }
 
-/// Finds the preset index matching `name` (case-insensitive), falling back to `0`.
-priv fn find_layout_index(presets: [bloodtoys.zones.ZoneLayout], name: str) -> u64 {
+/// Finds the preset index matching `name_or_id` (ID first, then case-insensitive name), falling back to `0`.
+priv fn find_layout_index(presets: [bloodtoys.zones.ZoneLayout], name_or_id: str) -> u64 {
+    if find_layout_index_by_id(presets, name_or_id) is .Some(ix) {
+        return ix
+    }
     for i in 0u64..presets.len() {
-        if std.text.eq_ignore_ascii_case(presets[i].name, name) {
+        if std.text.eq_ignore_ascii_case(presets[i].name, name_or_id) {
             return i
         }
     }
     0u64
+}
+
+/// Resolves the active preset index by stable `active_id` first, falling back to legacy `active_name`.
+priv fn find_active_layout_index(
+    presets: [bloodtoys.zones.ZoneLayout],
+    active_id: str,
+    active_name: str,
+) -> u64 {
+    if find_layout_index_by_id(presets, active_id) is .Some(ix) {
+        return ix
+    }
+    find_layout_index(presets, active_name)
+}
+
+/// Returns `true` when `layout_id` matches one of BloodToys's immutable built-in template IDs.
+priv fn is_builtin_preset_id(layout_id: str) -> bool {
+    for b in bloodtoys.zones.builtin_presets() {
+        if std.text.eq_ignore_ascii_case(b.id, layout_id) {
+            return true
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -953,6 +1012,16 @@ pub enum ActivePickerState {
     PendingSpawn { target: PickerTarget }
     /// Live dedicated STA picker thread running; polled non-blockingly on ticks.
     Running { target: PickerTarget, handle: bloodtoys.win32.PickerHandle }
+}
+
+/// Returns `true` when `Win+Left`/`Win+Right` (or SafeTest equivalents) should be registered
+/// and accepted for Window Zones: enabled whenever SafeTest hotkeys are active OR the user opted
+/// into overriding Windows Snap shortcuts (`config.zones.override_snap_hotkeys`).
+@budget(max_heap_allocs: 0)
+pub fn zones_snap_arrows_allowed(s: AppRuntime) -> bool {
+    s.config.modules.zones
+        && ((effective_hotkey_config(s).preset is .SafeTest)
+            || s.config.zones.override_snap_hotkeys)
 }
 
 /// Returns `true` when CLI launch flags force the SafeTest hotkey preset.
@@ -1194,11 +1263,17 @@ pub struct AppRuntime {
 
     // Display & host appearance
     pub monitors: Vec<bloodtoys.win32.MonitorWorkArea> = []
+    pub monitor_keys: Vec<str> = []
+    pub monitor_pnp_ids: Vec<str> = []
+    pub monitor_instance_ids: Vec<str> = []
     pub active_monitor_bounds: bloodtoys.zones.Rect
     pub active_work_area: bloodtoys.zones.Rect
     pub zones_overlay_origin: ui.app.Point = ui.app.Point.new(0.0, 0.0)
     pub zones_overlay_size: ui.Size = ui.Size { w: 1920.0, h: 1040.0 }
     pub zones_overlay_monitor_id: u64 = 0u64
+    pub zones_overlay_resolved_for_id: u64 = 0u64
+    pub drag_active_mon_key: str = ""
+    pub drag_active_sensitivity: i32 = bloodtoys.zones.DEFAULT_SENSITIVITY_RADIUS
     pub scale_milli: u32 = 1250u32
     pub reduce_motion: bool = false
     pub acrylic_enabled: bool = true
@@ -1210,18 +1285,23 @@ pub struct AppRuntime {
     pub own_hwnds: Vec<u64> = []
     pub last_foreground_hwnd: u64 = 0u64
     pub dragging_target: Option<bloodtoys.win32.WindowIdentity> = .None
+    pub drag_start_bounds: Option<bloodtoys.zones.Rect> = .None
+    pub drag_is_resizing: bool = false
+    pub drag_snap_state: Option<bloodtoys.zones.DragSnapState> = .None
+    pub zone_window_stack: bloodtoys.zones.ZoneWindowStack = bloodtoys.zones.ZoneWindowStack.new()
     pub drag_overlay_active: bool = false
     pub last_snap_zone_idx: Option<u64> = .None
-    priv last_drag_cursor_x: i32 = 0i32
-    priv last_drag_cursor_y: i32 = 0i32
-    priv last_drag_ctrl: bool = false
-    priv last_drag_shift: bool = false
-    priv last_drag_valid: bool = false
-    priv last_drag_hit_mask: bloodtoys.zones.HitMask = bloodtoys.zones.HitMask {
-        mask: 0u64
-        count: 0u8
-        rect: bloodtoys.zones.Rect { x: 0, y: 0, w: 0, h: 0 }
+    pub zone_editor_esc_must_release: bool = false
+    pub zone_editor_esc_block_until_ms: u64 = 0u64
+    priv last_drag_input: bloodtoys.zones.DragInputSnapshot = bloodtoys.zones.DragInputSnapshot {
+        cursor: bloodtoys.zones.Point { x: 0, y: 0 }
+        shift_down: false
+        ctrl_down: false
+        rbutton_down: false
+        mbutton_down: false
+        escape_down: false
     }
+    priv last_drag_valid: bool = false
 
     // ColorPicker live state (per-monitor single-DPI backdrops, up to 4 displays)
     pub color_history: bloodtoys.color_peek.ColorHistory
@@ -1341,6 +1421,7 @@ pub struct AppRuntime {
     pub titlebar_applied_w: [f32; 15] = [0.0; 15]
     pub last_cutout_rect: ui.Rect = ui.Rect.zero()
     pub needs_palette_focus: bool = false
+    pub needs_zone_editor_focus: Option<ui.Id> = .None
     pub needs_hotkeys_rebind: bool = true
     pub hotkeys_bound_hwnd: u64 = 0u64
 
@@ -1377,7 +1458,11 @@ pub fn AppRuntime.new_offline(opts: LaunchOptions) -> AppRuntime {
     let taskbar_ctrl = bloodtoys.taskbar.TaskbarController.with_mode(move tb_rules, tb_exec)
 
     let (presets, first_imported) = merge_zone_presets(config.zones.custom_layouts.view_of())
-    let active_idx = find_layout_index(presets.view_of(), config.zones.active_layout_name)
+    let active_idx = find_active_layout_index(
+        presets.view_of(),
+        config.zones.active_layout_id,
+        config.zones.active_layout_name,
+    )
     let active_layout = if active_idx < presets.len() {
         presets[active_idx].clone()
     } else {
@@ -1424,10 +1509,24 @@ pub fn AppRuntime.new_offline(opts: LaunchOptions) -> AppRuntime {
     }
 
     let zones_overlay = new_zones_overlay(active_layout, default_work, scale_milli)
+    zones_overlay.show_zone_numbers = config.zones.show_zone_numbers
+    zones_overlay.highlight_color_hex = config.zones.highlight_color_hex.clone()
+    zones_overlay.highlight_opacity = config.zones.highlight_opacity
     let zone_editor = new_zone_editor([], default_monitor, default_work, scale_milli)
     zone_editor.layouts = presets
     zone_editor.first_imported = first_imported
-    apply_zone_editor(mut zone_editor, .PickLayout { ix: active_idx })
+    zone_editor.monitors = [ZoneEditorMonitor {
+        key: "primary:${default_monitor.x},${default_monitor.y}:${default_monitor.w}x${default_monitor.h}"
+        label: "Display 1"
+        monitor: default_monitor
+        work_area: default_work
+        scale_milli
+        active_layout_id: active_layout.id.clone()
+    }]
+    zone_editor.selected_monitor = 0u64
+    if active_idx < zone_editor.layouts.len() {
+        open_layout(mut zone_editor, active_idx)
+    }
 
     let aot_frame = AotFrameState {
         thickness_pt: px_to_pt(config.aot.frame_thickness_px, scale_milli)
@@ -1711,22 +1810,6 @@ pub fn active_zone_show_spacing(s: AppRuntime) -> bool {
     }
 }
 
-/// Runs FancyZones hit-testing against `s.zones_overlay.zones` using the active layout's own
-/// `sensitivity_radius` (falling back to `s.config.zones.sensitivity_radius` only if no active
-/// layout exists).
-pub fn hit_test_active_zones_overlay(
-    s: AppRuntime,
-    cursor: bloodtoys.zones.Point,
-    allow_multi: bool,
-) -> bloodtoys.zones.SnapSelection {
-    bloodtoys.zones.hit_test(
-        s.zones_overlay.zones.view_of(),
-        cursor,
-        active_zone_sensitivity_radius(s),
-        allow_multi,
-    )
-}
-
 /// Generation-gated mirror synchronization used on periodic background ticks:
 /// does ZERO `config`, `HotkeyConfig`, or `taskbar_rule_rows` clones when idle and sets
 /// `dirty_windows_mask` ONLY for windows whose displayed state actually changed!
@@ -1979,31 +2062,295 @@ priv fn sync_awake_until_display_live(mut s: AppRuntime) needs { bloodtoys.win32
     sync_awake_until_display_with(mut s, local_hms)
 }
 
+/// Returns the cached stable monitor key for `mon` without invoking Win32 on hot paths.
+pub fn monitor_key_for(s: AppRuntime, mon: bloodtoys.win32.MonitorWorkArea) -> str {
+    let n = std.num.min<u64>(s.monitors.len(), s.monitor_keys.len())
+    for i in 0u64..n {
+        if s.monitors[i].monitor_id == mon.monitor_id && mon.monitor_id != 0u64 {
+            return s.monitor_keys[i].clone()
+        }
+    }
+    for i in 0u64..n {
+        if s.monitors[i].full_bounds == mon.full_bounds && s.monitors[i].is_primary == mon.is_primary {
+            return s.monitor_keys[i].clone()
+        }
+    }
+    bloodtoys.win32.monitor_stable_key_for_device(mon, "")
+}
+
+/// Resolves the active `ZoneLayout` bound to `mon` (honoring `config.zones.monitor_layouts`
+/// per-monitor bindings before falling back to the Hub's active layout).
+pub fn resolve_layout_for_monitor(
+    s: AppRuntime,
+    mon: bloodtoys.win32.MonitorWorkArea,
+) -> bloodtoys.zones.ZoneLayout {
+    let key = monitor_key_for(s, mon)
+    for b in s.config.zones.monitor_layouts {
+        if std.text.eq_ignore_ascii_case(b.monitor_key, key) {
+            if find_layout_index_by_id(s.hub.zone_presets.view_of(), b.layout_id) is .Some(ix) {
+                return s.hub.zone_presets[ix].clone()
+            }
+        }
+    }
+    if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+        s.hub.zone_presets[s.hub.active_layout_idx].clone()
+    } else {
+        bloodtoys.zones.default_layout()
+    }
+}
+
+/// Sets or updates the persisted per-monitor layout binding for `mon_key` -> `layout_id`.
+pub fn set_monitor_layout_binding_pure(mut s: AppRuntime, mon_key: str, layout_id: str) {
+    let key = mon_key.trim()
+    let lid = layout_id.trim()
+    if key.is_empty() || lid.is_empty() {
+        return
+    }
+    for i in 0u64..s.config.zones.monitor_layouts.len() {
+        if std.text.eq_ignore_ascii_case(s.config.zones.monitor_layouts[i].monitor_key, key) {
+            s.config.zones.monitor_layouts[i].layout_id = lid
+            bump_config_gen(mut s)
+            return
+        }
+    }
+    s.config.zones.monitor_layouts.push(bloodtoys.utilities.MonitorLayoutBinding {
+        monitor_key: key
+        layout_id: lid
+    })
+    bump_config_gen(mut s)
+}
+
+/// Clears any per-monitor layout binding pointing to a deleted `layout_id`.
+pub fn remove_monitor_bindings_for_layout_pure(mut s: AppRuntime, layout_id: str) {
+    let i: u64 = 0u64
+    let removed = false
+    while i < s.config.zones.monitor_layouts.len() {
+        if std.text.eq_ignore_ascii_case(s.config.zones.monitor_layouts[i].layout_id, layout_id) {
+            let _ = s.config.zones.monitor_layouts.try_remove(i)
+            removed = true
+        } else {
+            i += 1u64
+        }
+    }
+    if removed {
+        bump_config_gen(mut s)
+    }
+}
+
+/// Synchronizes `s.zone_editor.monitors` from `s.monitors` (or fallback single monitor) while
+/// preserving the user's currently selected display by stable `key` (never by ordinal index)
+/// and updating ONLY the edited monitor's geometry/work_area (keeping `zone_editor.scale_milli`
+/// tied strictly to the editor window's own monitor DPI).
+pub fn sync_zone_editor_monitors(mut s: AppRuntime) {
+    let prev_key: Option<str> = if s.zone_editor.selected_monitor < s.zone_editor.monitors.len() {
+        .Some(s.zone_editor.monitors[s.zone_editor.selected_monitor].key.clone())
+    } else {
+        .None
+    }
+    let list: Vec<ZoneEditorMonitor> = []
+    if s.monitors.is_empty() {
+        let fb = fallback_monitor(s)
+        let active_l = resolve_layout_for_monitor(s, fb)
+        list.push(ZoneEditorMonitor {
+            key: monitor_key_for(s, fb)
+            label: "Display 1"
+            monitor: fb.full_bounds
+            work_area: fb.work_area
+            scale_milli: fb.scale_milli
+            active_layout_id: active_l.id
+        })
+    } else {
+        for i in 0u64..s.monitors.len() {
+            let mon = s.monitors[i]
+            let active_l = resolve_layout_for_monitor(s, mon)
+            list.push(ZoneEditorMonitor {
+                key: monitor_key_for(s, mon)
+                label: "Display ${i + 1u64}"
+                monitor: mon.full_bounds
+                work_area: mon.work_area
+                scale_milli: mon.scale_milli
+                active_layout_id: active_l.id
+            })
+        }
+    }
+    s.zone_editor.monitors = move list
+    let matched_ix: Option<u64> = match prev_key {
+        .Some(want) => {
+            let found: Option<u64> = .None
+            for i in 0u64..s.zone_editor.monitors.len() {
+                if std.text.eq_ignore_ascii_case(s.zone_editor.monitors[i].key, want) {
+                    found = .Some(i)
+                    break
+                }
+            }
+            found
+        }
+        .None => .None
+    }
+    s.zone_editor.selected_monitor = match matched_ix {
+        .Some(ix) => ix
+        .None => if s.zone_editor.selected_monitor < s.zone_editor.monitors.len() {
+            s.zone_editor.selected_monitor
+        } else {
+            0u64
+        }
+    }
+    if s.zone_editor.selected_monitor < s.zone_editor.monitors.len() {
+        let chosen = s.zone_editor.monitors[s.zone_editor.selected_monitor]
+        s.zone_editor.monitor = chosen.monitor
+        s.zone_editor.work_area = chosen.work_area
+    }
+}
+
+/// Replaces cached monitor list, stable keys, PnP model IDs, and unique instance IDs atomically.
+pub fn set_monitors_with_instances_pure(
+    mut s: AppRuntime,
+    move mons: Vec<bloodtoys.win32.MonitorWorkArea>,
+    move keys: Vec<str>,
+    move pnp_ids: Vec<str>,
+    move instance_ids: Vec<str>,
+) {
+    if mons.is_empty() {
+        return
+    }
+    s.active_monitor_bounds = mons[0u64].full_bounds
+    s.active_work_area = mons[0u64].work_area
+    s.scale_milli = mons[0u64].scale_milli
+    s.monitors = move mons
+    s.monitor_keys = move keys
+    s.monitor_pnp_ids = move pnp_ids
+    s.monitor_instance_ids = move instance_ids
+    s.zones_overlay_resolved_for_id = 0u64
+    sync_zone_editor_monitors(mut s)
+    if s.vis_zones_overlay {
+        let cur_mon = find_monitor_for_point(
+            s.monitors.view_of(),
+            s.zones_overlay.work_area.x + s.zones_overlay.work_area.w / 2,
+            s.zones_overlay.work_area.y + s.zones_overlay.work_area.h / 2,
+        ) ?? s.monitors[0u64]
+        refresh_zones_overlay_for_monitor(mut s, cur_mon)
+    }
+}
+
+/// Replaces cached monitor list, stable keys, and PnP hardware IDs atomically.
+priv fn set_monitors_pure(
+    mut s: AppRuntime,
+    move mons: Vec<bloodtoys.win32.MonitorWorkArea>,
+    move keys: Vec<str>,
+    move pnp_ids: Vec<str>,
+) {
+    let empty_insts: Vec<str> = []
+    for _ in 0u64..mons.len() {
+        empty_insts.push("")
+    }
+    set_monitors_with_instances_pure(mut s, move mons, move keys, move pnp_ids, move empty_insts)
+}
+
+/// Full live monitor refresh including `EnumDisplayDevicesW` stable keys, PnP model IDs, and
+/// unique hardware instance IDs (called on startup, monitor topology change, and PowerToys import).
+priv fn refresh_monitors_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    let mons = bloodtoys.win32.list_monitors()
+    if mons.is_empty() {
+        return
+    }
+    let keys: Vec<str> = Vec.with_capacity(mons.len())
+    let pnp_ids: Vec<str> = Vec.with_capacity(mons.len())
+    let inst_ids: Vec<str> = Vec.with_capacity(mons.len())
+    for m in mons {
+        keys.push(bloodtoys.win32.monitor_stable_key(m))
+        pnp_ids.push(bloodtoys.win32.get_monitor_hardware_id(m.monitor_id))
+        inst_ids.push(bloodtoys.win32.get_monitor_instance_id(m.monitor_id))
+    }
+    set_monitors_with_instances_pure(mut s, move mons, move keys, move pnp_ids, move inst_ids)
+}
+
+/// Lightweight hot-path monitor refresh for drag start and snap hotkeys: enumerates live monitor
+/// work areas/scales via `list_monitors()` without calling `EnumDisplayDevicesW` unless the
+/// connected HMONITOR topology actually changed.
+priv fn refresh_monitors_light_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32Sys } {
+    let mons = bloodtoys.win32.list_monitors()
+    if mons.is_empty() {
+        return
+    }
+    let same_topology = mons.len() == s.monitors.len()
+        && s.monitor_keys.len() == mons.len()
+        && s.monitor_pnp_ids.len() == mons.len()
+        && s.monitor_instance_ids.len() == mons.len()
+    if same_topology {
+        for i in 0u64..mons.len() {
+            if mons[i].monitor_id != s.monitors[i].monitor_id {
+                same_topology = false
+                break
+            }
+        }
+    }
+    if !same_topology {
+        refresh_monitors_live(mut s)
+        return
+    }
+    let geom_changed = for i in 0u64..mons.len() {
+        if mons[i].full_bounds != s.monitors[i].full_bounds
+            || mons[i].work_area != s.monitors[i].work_area
+            || mons[i].scale_milli != s.monitors[i].scale_milli
+            || mons[i].is_primary != s.monitors[i].is_primary
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    if geom_changed {
+        s.active_monitor_bounds = mons[0u64].full_bounds
+        s.active_work_area = mons[0u64].work_area
+        s.scale_milli = mons[0u64].scale_milli
+        s.monitors = move mons
+        s.zones_overlay_resolved_for_id = 0u64
+        sync_zone_editor_monitors(mut s)
+    }
+}
+
+/// Synchronizes `s.zones_overlay` visual appearance fields (`show_zone_numbers`, highlight color,
+/// highlight opacity) from `s.config.zones`, marking `.ZonesOverlay` dirty if visible and changed.
+priv fn sync_zones_overlay_appearance(mut s: AppRuntime) {
+    let changed = s.zones_overlay.show_zone_numbers != s.config.zones.show_zone_numbers
+        || s.zones_overlay.highlight_color_hex != s.config.zones.highlight_color_hex
+        || s.zones_overlay.highlight_opacity != s.config.zones.highlight_opacity
+    if changed {
+        s.zones_overlay.show_zone_numbers = s.config.zones.show_zone_numbers
+        s.zones_overlay.highlight_color_hex = s.config.zones.highlight_color_hex.clone()
+        s.zones_overlay.highlight_opacity = s.config.zones.highlight_opacity
+        if s.vis_zones_overlay {
+            mark_window_dirty(mut s, .ZonesOverlay)
+        }
+    }
+}
+
 /// Refreshes `s.zones_overlay` for `mon` (mixed-DPI work area, logical origin, and scale)
 /// reusing `s.zones_overlay.zones` via `resolve_zones_into` (0 allocs on monitor switch).
 priv fn refresh_zones_overlay_for_monitor(
     mut s: AppRuntime,
     mon: bloodtoys.win32.MonitorWorkArea,
 ) {
-    let layout = if s.hub.active_layout_idx < s.hub.zone_presets.len() {
-        s.hub.zone_presets[s.hub.active_layout_idx].clone()
-    } else {
-        bloodtoys.zones.default_layout()
-    }
+    let layout = resolve_layout_for_monitor(s, mon)
     bloodtoys.zones.resolve_zones_into(layout, mon.work_area, mut s.zones_overlay.zones)
     if s.zones_overlay.layout_name != layout.name {
         s.zones_overlay.layout_name = layout.name.clone()
     }
     s.zones_overlay.work_area = mon.work_area
     s.zones_overlay.scale_milli = mon.scale_milli
+    s.zones_overlay.show_zone_numbers = s.config.zones.show_zone_numbers
+    s.zones_overlay.highlight_color_hex = s.config.zones.highlight_color_hex.clone()
+    s.zones_overlay.highlight_opacity = s.config.zones.highlight_opacity
     s.zones_overlay.selection = .None
     s.zones_overlay_origin = phys_point_on_monitor_to_logical(mon, mon.work_area.x, mon.work_area.y)
     s.zones_overlay_size = phys_size_on_monitor_to_logical(mon, mon.work_area.w, mon.work_area.h)
     s.zones_overlay_monitor_id = mon.monitor_id
-    s.last_drag_hit_mask = bloodtoys.zones.HitMask {
-        mask: 0u64
-        count: 0u8
-        rect: bloodtoys.zones.Rect { x: 0, y: 0, w: 0, h: 0 }
+    s.zones_overlay_resolved_for_id = mon.monitor_id
+    s.drag_active_mon_key = monitor_key_for(s, mon)
+    s.drag_active_sensitivity = layout.sensitivity_radius
+    if move std.mem.replace(mut s.drag_snap_state, .None) is .Some(dst) {
+        dst.on_layout_or_monitor_changed()
+        s.drag_snap_state = .Some(move dst)
     }
     s.last_drag_valid = false
     if s.vis_zones_overlay {
@@ -2028,17 +2375,73 @@ priv fn cancel_active_drag_live(mut s: AppRuntime) needs { bloodtoys.win32.Win32
 pub fn cancel_active_drag(mut s: AppRuntime) {
     let was_vis = s.vis_zones_overlay
     s.dragging_target = .None
+    s.drag_start_bounds = .None
+    s.drag_is_resizing = false
+    s.drag_snap_state = .None
     s.drag_overlay_active = false
     s.vis_zones_overlay = false
     s.zones_overlay.selection = .None
+    s.zones_overlay.span_hint = ""
     s.last_drag_valid = false
-    s.last_drag_hit_mask = bloodtoys.zones.HitMask {
-        mask: 0u64
-        count: 0u8
-        rect: bloodtoys.zones.Rect { x: 0, y: 0, w: 0, h: 0 }
-    }
     if was_vis {
         mark_shell_changed(mut s)
+        mark_window_dirty(mut s, .ZonesOverlay)
+    }
+}
+
+/// Returns `true` when the Zone Editor holds in-progress user work (unsaved draft edits,
+/// inline rename, create dialog, delete prompt, or discard confirmation).
+@budget(max_heap_allocs: 0)
+priv fn zone_editor_has_active_work(ze: ZoneEditorState) -> bool {
+    ze.edited
+        || ze.renaming.is_some()
+        || ze.creating.is_some()
+        || ze.confirm_delete
+        || ze.pending_discard.is_some()
+}
+
+/// Replaces `s.zone_editor.layouts` from `s.hub.zone_presets` and reconciles `s.zone_editor.picked`
+/// strictly by `s.zone_editor.draft.id` whenever `preserve_active_work` is true and the user has
+/// active edits/dialogs/renames, preventing config reloads or imports from redirecting Rename or
+/// Delete onto the wrong layout index.
+priv fn reconcile_zone_editor_gallery_pure(
+    mut s: AppRuntime,
+    first_imported: Option<u64>,
+    preserve_active_work: bool,
+) {
+    s.zone_editor.layouts = s.hub.zone_presets.clone()
+    if first_imported is .Some(fi) {
+        s.zone_editor.first_imported = fi
+    }
+    sync_zone_editor_monitors(mut s)
+    if preserve_active_work && zone_editor_has_active_work(s.zone_editor) {
+        match find_layout_index_by_id(s.zone_editor.layouts.view_of(), s.zone_editor.draft.id) {
+            .Some(found_ix) => {
+                s.zone_editor.picked = found_ix
+                if found_ix < s.zone_editor.first_imported {
+                    s.zone_editor.renaming = .None
+                    s.zone_editor.confirm_delete = false
+                }
+            }
+            .None => {
+                // Draft's originating layout disappeared externally: detach safely so neither
+                // Rename nor Delete can touch an unrelated layout at the stale index.
+                s.zone_editor.picked = s.zone_editor.layouts.len()
+                s.zone_editor.renaming = .None
+                s.zone_editor.confirm_delete = false
+                s.zone_editor.pending_discard = .None
+            }
+        }
+        return
+    }
+    let pick_ix = if s.zone_editor.selected_monitor < s.zone_editor.monitors.len() {
+        let aid = s.zone_editor.monitors[s.zone_editor.selected_monitor].active_layout_id
+        find_layout_index_by_id(s.zone_editor.layouts.view_of(), aid) ?? s.hub.active_layout_idx
+    } else {
+        s.hub.active_layout_idx
+    }
+    if pick_ix < s.zone_editor.layouts.len() {
+        open_layout(mut s.zone_editor, pick_ix)
     }
 }
 
@@ -2093,15 +2496,18 @@ priv fn apply_zones_config_to_presets(mut s: AppRuntime) {
         s.hub.status_banner = .Some("Some zone presets could not apply spacing or sensitivity from config.toml.")
     }
     s.hub.zone_presets = move merged
-    s.hub.active_layout_idx = find_layout_index(
+    s.hub.active_layout_idx = find_active_layout_index(
         s.hub.zone_presets.view_of(),
+        s.config.zones.active_layout_id,
         s.config.zones.active_layout_name,
     )
-    s.zone_editor.layouts = s.hub.zone_presets.clone()
-    s.zone_editor.first_imported = first_imported
-    if !s.zone_editor.edited && s.hub.active_layout_idx < s.zone_editor.layouts.len() {
-        apply_zone_editor(mut s.zone_editor, .PickLayout { ix: s.hub.active_layout_idx })
+    if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+        let act = s.hub.zone_presets[s.hub.active_layout_idx]
+        s.config.zones.active_layout_id = act.id.clone()
+        s.config.zones.active_layout_name = act.name.clone()
     }
+    reconcile_zone_editor_gallery_pure(mut s, .Some(first_imported), true)
+    sync_zones_overlay_appearance(mut s)
     refresh_active_zones_overlay(mut s)
 }
 
@@ -2118,6 +2524,7 @@ pub fn apply_config_diff(mut s: AppRuntime, new_cfg: bloodtoys.utilities.BloodTo
     }
     if diff.zones_changed {
         apply_zones_config_to_presets(mut s)
+        s.needs_hotkeys_rebind = true
     }
     if diff.awake_changed {
         let cur_mode = s.awake_state.mode
@@ -2642,17 +3049,9 @@ pub fn AppRuntime.init_live(opts: LaunchOptions) -> AppRuntime
     s.reduce_motion = reduce_motion
     s.system_accent_rgba = accent_opt ?? bloodtoys.win32.get_system_accent_rgba()
 
-    // Query live monitors (primary monitor is first, carrying per-monitor DPI scale_milli) and real refresh rate.
-    let mons = bloodtoys.win32.list_monitors()
-    if !mons.is_empty() {
-        s.active_monitor_bounds = mons[0u64].full_bounds
-        s.active_work_area = mons[0u64].work_area
-        s.scale_milli = mons[0u64].scale_milli
-        s.monitors = move mons
-        s.zone_editor.monitor = s.active_monitor_bounds
-        s.zone_editor.work_area = s.active_work_area
-        refresh_active_zones_overlay(mut s)
-    }
+    // Query live monitors (primary monitor is first, carrying per-monitor DPI, stable key, and PnP ID).
+    refresh_monitors_live(mut s)
+    refresh_active_zones_overlay(mut s)
     s.hub.refresh_hz = bloodtoys.win32.get_primary_refresh_hz()
 
     // Query real process working set RAM via K32GetProcessMemoryInfo.
@@ -3275,17 +3674,16 @@ pub fn apply_palette_msg_pure(mut s: AppRuntime, msg: PaletteMsg, now_ms: u64) {
 }
 
 /// Syncs an active-layout edit performed in Hub into persisted `s.config.zones.custom_layouts`,
-/// refreshes `s.zone_editor.layouts` (preserving any unsaved Zone Editor draft), and updates the
-/// active zones drag overlay.
+/// refreshes `s.zone_editor.layouts` (preserving any active Zone Editor work by ID), and updates
+/// the active zones drag overlay.
 priv fn sync_active_hub_zone_edit(mut s: AppRuntime) {
     if s.hub.active_layout_idx < s.hub.zone_presets.len() {
         let ix = s.hub.active_layout_idx
         let edited_layout = s.hub.zone_presets[ix].clone()
-        upsert_custom_zone_layout(mut s.config.zones.custom_layouts, edited_layout.clone())
-        s.zone_editor.layouts = s.hub.zone_presets.clone()
-        if !s.zone_editor.edited && s.zone_editor.picked == ix {
-            s.zone_editor.draft = move edited_layout
-        }
+        s.config.zones.active_layout_id = edited_layout.id.clone()
+        s.config.zones.active_layout_name = edited_layout.name.clone()
+        upsert_custom_zone_layout(mut s.config.zones.custom_layouts, edited_layout)
+        reconcile_zone_editor_gallery_pure(mut s, .None, true)
         refresh_active_zones_overlay(mut s)
     }
 }
@@ -3337,7 +3735,14 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
             if ix < s.hub.zone_presets.len() {
                 s.hub.active_layout_idx = ix
                 let chosen = s.hub.zone_presets[ix]
+                s.config.zones.active_layout_id = chosen.id.clone()
                 s.config.zones.active_layout_name = chosen.name.clone()
+                if !s.monitors.is_empty() {
+                    let prim_key = monitor_key_for(s, s.monitors[0u64])
+                    set_monitor_layout_binding_pure(mut s, prim_key, chosen.id)
+                    sync_zone_editor_monitors(mut s)
+                }
+                bump_config_gen(mut s)
                 refresh_active_zones_overlay(mut s)
                 sync_hub_mirrors(mut s)
             }
@@ -3384,6 +3789,46 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
         }
         .ZonesToggleShiftDrag => {
             s.config.zones.shift_drag = !s.config.zones.shift_drag
+            bump_config_gen(mut s)
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesToggleMouseSwitch => {
+            s.config.zones.mouse_switch = !s.config.zones.mouse_switch
+            bump_config_gen(mut s)
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesToggleMiddleClickSpan => {
+            s.config.zones.middle_click_span = !s.config.zones.middle_click_span
+            bump_config_gen(mut s)
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesToggleWindowSwitching => {
+            s.config.zones.window_switching = !s.config.zones.window_switching
+            bump_config_gen(mut s)
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesToggleRestoreSize => {
+            s.config.zones.restore_size = !s.config.zones.restore_size
+            bump_config_gen(mut s)
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesToggleOverrideSnap => {
+            s.config.zones.override_snap_hotkeys = !s.config.zones.override_snap_hotkeys
+            s.needs_hotkeys_rebind = true
+            bump_config_gen(mut s)
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesToggleShowNumbers => {
+            s.config.zones.show_zone_numbers = !s.config.zones.show_zone_numbers
+            bump_config_gen(mut s)
+            sync_zones_overlay_appearance(mut s)
+            sync_hub_mirrors(mut s)
+        }
+        .ZonesStepHighlightOpacity(delta) => {
+            let opacity = std.num.min<u32>(s.config.zones.highlight_opacity, 100u32).to_i32()
+            s.config.zones.highlight_opacity = std.num.clamp<i32>(opacity + std.num.clamp<i32>(delta, -100i32, 100i32), 0i32, 100i32).to_u32()
+            bump_config_gen(mut s)
+            sync_zones_overlay_appearance(mut s)
             sync_hub_mirrors(mut s)
         }
         .ZonesToggleShowSpacing => {
@@ -3408,11 +3853,11 @@ pub fn apply_hub_msg_pure(mut s: AppRuntime, msg: HubMsg) {
                 s.hub.status_banner = .Some("Window Zones is disabled. Enable it in the Hub to edit layouts.")
                 return
             }
-            s.zone_editor.layouts = s.hub.zone_presets.clone()
-            if !(s.vis_zone_editor && s.zone_editor.edited) {
+            let keep_work = s.vis_zone_editor && zone_editor_has_active_work(s.zone_editor)
+            if !keep_work {
                 s.zone_editor.status_note = .None
-                apply_zone_editor(mut s.zone_editor, .PickLayout { ix: s.hub.active_layout_idx })
             }
+            reconcile_zone_editor_gallery_pure(mut s, .None, keep_work)
             s.vis_zone_editor = true
             sync_hub_mirrors(mut s)
         }
@@ -3662,18 +4107,20 @@ pub fn should_ignore_watch_self_write(s: AppRuntime, file_text: str) -> bool {
     s.last_saved_toml is .Some(saved) && saved == file_text
 }
 
-/// Saves user-persisted preferences (`s.persisted_config`) to `%LOCALAPPDATA%\BloodToys\config.toml`,
-/// syncing live taskbar rules and custom zone layouts without clobbering saved hotkeys with
-/// temporary CLI launch overrides, and recording `last_saved_toml` to suppress self-write reloads.
-priv fn save_config_toml_live(mut s: AppRuntime) needs { std.sys.Fs } {
+/// Writes `s.persisted_config` to `s.config_path`, refusing oversized payloads that would fail
+/// reload (`MAX_CONFIG_TOML_BYTES`). Returns `.Ok(())` on write success (or when no `config_path`
+/// is configured in offline mode), or `.Err(reason)` on failure.
+priv fn write_config_toml_checked_live(mut s: AppRuntime) -> Result<(), str> needs { std.sys.Fs } {
     if s.config_path.is_empty() {
-        s.hub.status_banner = .Some("Could not resolve %LOCALAPPDATA%\\BloodToys\\config.toml.")
-        return
+        return .Err("Could not resolve %LOCALAPPDATA%\\BloodToys\\config.toml.")
     }
     s.config.taskbar.apply_taskbar_rules(s.taskbar_ctrl.rules)
     sync_persisted_user_fields(mut s)
     let (parent, _) = path_parent_and_leaf(s.config_path)
     let text = bloodtoys.utilities.serialize_config_toml(s.persisted_config)
+    if text.len() > MAX_CONFIG_TOML_BYTES {
+        return .Err("Configuration exceeds the 1 MiB file limit. Remove unused custom layouts before saving.")
+    }
     let bytes = std.bytes.of_str(text)
     let wrote = try {
         if !parent.is_empty() {
@@ -3686,9 +4133,34 @@ priv fn save_config_toml_live(mut s: AppRuntime) needs { std.sys.Fs } {
     }
     if wrote {
         s.last_saved_toml = .Some(move text)
-        s.hub.status_banner = .Some("Saved configuration to ${s.hub.config_path_display}.")
+        .Ok(())
     } else {
-        s.hub.status_banner = .Some("Could not write ${s.hub.config_path_display}.")
+        .Err("Could not write ${s.hub.config_path_display}.")
+    }
+}
+
+/// Auto-saves layout changes from the Zone Editor / PowerToys import silently to `config.toml`,
+/// appending a clear error note if disk persistence fails so edits are never silently lost.
+priv fn save_config_toml_after_zone_edit_live(mut s: AppRuntime) needs { std.sys.Fs } {
+    if s.config_path.is_empty() {
+        return
+    }
+    if write_config_toml_checked_live(mut s) is .Err(why) {
+        set_zone_editor_status(mut s, "Updated in memory, but could not save config.toml: ${why}")
+    }
+}
+
+/// Saves user-persisted preferences (`s.persisted_config`) to `%LOCALAPPDATA%\BloodToys\config.toml`,
+/// syncing live taskbar rules and custom zone layouts without clobbering saved hotkeys with
+/// temporary CLI launch overrides, and recording `last_saved_toml` to suppress self-write reloads.
+priv fn save_config_toml_live(mut s: AppRuntime) needs { std.sys.Fs } {
+    match write_config_toml_checked_live(mut s) {
+        .Ok(_) => {
+            s.hub.status_banner = .Some("Saved configuration to ${s.hub.config_path_display}.")
+        }
+        .Err(why) => {
+            s.hub.status_banner = .Some(move why)
+        }
     }
 }
 
@@ -3783,54 +4255,241 @@ priv fn set_zone_editor_status(mut s: AppRuntime, msg: str) {
     s.hub.status_banner = .Some(msg.clone())
 }
 
-/// Imports read-only PowerToys FancyZones custom layouts without modifying PowerToys files.
-priv fn import_powertoys_zones_live(mut s: AppRuntime) needs { std.sys.Env, std.sys.Fs } {
-    let snap = bloodtoys.win32.discover_powertoys_imports()
-    let .Some(json) = snap.fancyzones_custom_layouts_json else {
-        set_zone_editor_status(mut s, "No PowerToys FancyZones custom-layouts.json found on this PC.")
+/// Pure testable PowerToys FancyZones import (`custom-layouts.json`, `applied-layouts.json`,
+/// `settings.json`, plus optional Always on Top and Color Picker snapshots).
+/// Never writes to PowerToys files; validates every custom layout, upserts strictly by ID,
+/// matches monitors by unique instance ID first (rejecting duplicate identical-model collisions),
+/// materializes built-in templates directly for each monitor's `work_area` with exact spacing &
+/// sensitivity, and preserves untouched/blank monitors' previous effective layouts.
+pub fn import_powertoys_zones_pure(
+    mut s: AppRuntime,
+    snap: bloodtoys.win32.PowerToysImportSnapshot,
+) {
+    if snap.fancyzones_custom_layouts_json.is_none()
+        && snap.fancyzones_applied_layouts_json.is_none()
+        && snap.fancyzones_settings_json.is_none()
+    {
+        set_zone_editor_status(mut s, "No PowerToys FancyZones configuration found on this PC.")
         return
     }
-    let parsed: Result<Vec<bloodtoys.zones.ZoneLayout>, bloodtoys.zones.ImportError> =
-        try bloodtoys.zones.import_custom_layouts_json(json)
-    match move parsed {
-        .Ok(layouts) => {
-            if layouts.is_empty() {
-                set_zone_editor_status(mut s, "PowerToys custom-layouts.json contains no custom layouts.")
-                return
-            }
-            let added: u64 = 0u64
-            for layout in layouts {
-                let exists = for cur in s.hub.zone_presets {
-                    if cur.id == layout.id || std.text.eq_ignore_ascii_case(cur.name, layout.name) {
-                        break true
+
+    // Snapshot every display's effective layout BEFORE mutating presets or primary fallback so
+    // `"blank"` or unmatched displays keep their previous assignment rather than inheriting Display 1's.
+    let mon_count = if s.monitors.is_empty() { 1u64 } else { s.monitors.len() }
+    let prev_mon_keys: Vec<str> = Vec.with_capacity(mon_count)
+    let prev_effective_ids: Vec<str> = Vec.with_capacity(mon_count)
+    let bound_this_import: Vec<bool> = Vec.with_capacity(mon_count)
+    for i in 0u64..mon_count {
+        let mon = if i < s.monitors.len() { s.monitors[i] } else { fallback_monitor(s) }
+        prev_mon_keys.push(monitor_key_for(s, mon))
+        prev_effective_ids.push(resolve_layout_for_monitor(s, mon).id.clone())
+        bound_this_import.push(false)
+    }
+
+    let custom_imported: u64 = 0u64
+    let custom_failed = false
+    if snap.fancyzones_custom_layouts_json is .Some(json) {
+        let parsed: Result<Vec<bloodtoys.zones.ZoneLayout>, bloodtoys.zones.ImportError> =
+            try bloodtoys.zones.import_custom_layouts_json(json)
+        match move parsed {
+            .Ok(layouts) => {
+                for layout in layouts {
+                    if layout.id.trim().is_empty() || (try bloodtoys.zones.validate_layout(layout)) is .Err(_) {
+                        continue
                     }
-                } else {
-                    false
-                }
-                if !exists {
-                    s.hub.zone_presets.push(layout.clone())
-                    s.zone_editor.layouts.push(layout.clone())
                     upsert_custom_zone_layout(mut s.config.zones.custom_layouts, layout.clone())
-                    added += 1u64
+                    if find_layout_index_by_id(s.hub.zone_presets.view_of(), layout.id) is .Some(ix) {
+                        s.hub.zone_presets[ix] = layout.clone()
+                    } else {
+                        s.hub.zone_presets.push(layout.clone())
+                    }
+                    custom_imported += 1u64
                 }
             }
-            if snap.aot_settings_json is .Some(aot_json) {
-                s.config.aot = bloodtoys.utilities.import_powertoys_aot_json(aot_json)
+            .Err(_) => {
+                custom_failed = true
             }
-            if snap.color_picker_settings_json is .Some(cp_json) {
-                let cp = bloodtoys.color_peek.import_powertoys_color_settings(cp_json)
-                if cp.valid {
-                    s.color_history = cp.history
-                    s.color_inspector.history = s.color_history.clone()
-                }
-            }
-            sync_hub_mirrors(mut s)
-            set_zone_editor_status(mut s, "Imported ${added} FancyZones layout(s) from PowerToys (read-only).")
-        }
-        .Err(_) => {
-            set_zone_editor_status(mut s, "Could not parse PowerToys custom-layouts.json.")
         }
     }
+
+    let settings_imported = false
+    let settings_failed = false
+    if snap.fancyzones_settings_json is .Some(sjson) {
+        let parsed_s: Result<bloodtoys.zones.FancyZonesSettingsImport, bloodtoys.zones.ImportError> =
+            try bloodtoys.zones.parse_fancyzones_settings_json(sjson)
+        match parsed_s {
+            .Ok(fz) => {
+                s.config.zones.shift_drag = fz.shift_drag
+                s.config.zones.mouse_switch = fz.mouse_switch
+                s.config.zones.middle_click_span = fz.middle_click_span
+                s.config.zones.override_snap_hotkeys = fz.override_snap_hotkeys
+                s.config.zones.window_switching = fz.window_switching
+                s.config.zones.restore_size = fz.restore_size
+                s.config.zones.show_zone_numbers = fz.show_zone_numbers
+                s.config.zones.highlight_color_hex = fz.highlight_color_hex
+                s.config.zones.highlight_opacity = fz.highlight_opacity
+                s.needs_hotkeys_rebind = true
+                settings_imported = true
+            }
+            .Err(_) => {
+                settings_failed = true
+            }
+        }
+    }
+
+    let bindings_applied: u64 = 0u64
+    let applied_failed = false
+    if snap.fancyzones_applied_layouts_json is .Some(ajson) {
+        let parsed_a: Result<Vec<bloodtoys.zones.AppliedBinding>, bloodtoys.zones.ImportError> =
+            try bloodtoys.zones.import_applied_layouts_json(ajson)
+        match move parsed_a {
+            .Ok(bindings) => {
+                for i in 0u64..mon_count {
+                    let mon = if i < s.monitors.len() { s.monitors[i] } else { fallback_monitor(s) }
+                    let mon_key = prev_mon_keys[i].clone()
+                    let inst_hint = if i < s.monitor_instance_ids.len() { s.monitor_instance_ids[i] } else { "" }
+                    let pnp_hint = if i < s.monitor_pnp_ids.len() { s.monitor_pnp_ids[i] } else { "" }
+
+                    // Check whether another connected display shares `pnp_hint`: identical-model
+                    // displays without unique instance IDs must NOT match by ambiguous model ID.
+                    let shared_model = false
+                    if !pnp_hint.is_empty() {
+                        for j in 0u64..mon_count {
+                            if j != i && j < s.monitor_pnp_ids.len()
+                                && std.text.eq_ignore_ascii_case(s.monitor_pnp_ids[j], pnp_hint)
+                            {
+                                shared_model = true
+                                break
+                            }
+                        }
+                    }
+
+                    let binding_opt: Option<bloodtoys.zones.AppliedBinding> = if !inst_hint.is_empty() {
+                        bloodtoys.zones.resolve_applied_binding_for_monitor(bindings.view_of(), inst_hint, "")
+                    } else {
+                        .None
+                    }
+                    if binding_opt.is_none() && !pnp_hint.is_empty() && !shared_model {
+                        binding_opt = bloodtoys.zones.resolve_applied_binding_for_monitor(bindings.view_of(), pnp_hint, "")
+                    }
+                    if binding_opt.is_none() && !mon_key.is_empty() {
+                        binding_opt = bloodtoys.zones.resolve_applied_binding_for_monitor(bindings.view_of(), mon_key, "")
+                    }
+                    if binding_opt.is_none() && inst_hint.is_empty() && pnp_hint.is_empty() && mon_count <= 1u64 {
+                        binding_opt = bloodtoys.zones.resolve_applied_binding_for_monitor(bindings.view_of(), "", "")
+                    }
+
+                    if binding_opt is .Some(binding) {
+                        let ltype = binding.layout_type.trim()
+                        if std.text.eq_ignore_ascii_case(ltype, "blank") {
+                            continue
+                        }
+                        let resolved_id: Option<str> = if std.text.eq_ignore_ascii_case(ltype, "custom") {
+                            match find_layout_index_by_id(s.hub.zone_presets.view_of(), binding.layout_uuid) {
+                                .Some(ix) => .Some(s.hub.zone_presets[ix].id.clone())
+                                .None => .None
+                            }
+                        } else {
+                            // Always materialize PowerToys templates (`focus`, `columns`, `rows`,
+                            // `grid`, `priority-grid`) directly for `mon.work_area` so imported
+                            // Focus geometry, zone count, spacing, and sensitivity stay 1:1 exact.
+                            match bloodtoys.zones.materialize_applied_template(binding, mon.work_area) {
+                                .Some(tpl) => {
+                                    if (try bloodtoys.zones.validate_layout(tpl)) is .Ok(_) {
+                                        let tid = tpl.id.clone()
+                                        upsert_custom_zone_layout(mut s.config.zones.custom_layouts, tpl.clone())
+                                        if find_layout_index_by_id(s.hub.zone_presets.view_of(), tpl.id) is .Some(ix) {
+                                            s.hub.zone_presets[ix] = move tpl
+                                        } else {
+                                            s.hub.zone_presets.push(move tpl)
+                                        }
+                                        .Some(move tid)
+                                    } else {
+                                        .None
+                                    }
+                                }
+                                .None => .None
+                            }
+                        }
+
+                        if resolved_id is .Some(lid) {
+                            set_monitor_layout_binding_pure(mut s, mon_key, lid.clone())
+                            bound_this_import[i] = true
+                            bindings_applied += 1u64
+                            if i == 0u64 {
+                                if find_layout_index_by_id(s.hub.zone_presets.view_of(), lid) is .Some(ix) {
+                                    s.hub.active_layout_idx = ix
+                                    s.config.zones.active_layout_id = s.hub.zone_presets[ix].id.clone()
+                                    s.config.zones.active_layout_name = s.hub.zone_presets[ix].name.clone()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(_) => {
+                applied_failed = true
+            }
+        }
+    }
+
+    // Explicitly pin every untouched/blank monitor to its previous effective layout if Display 1's
+    // update changed the global fallback, preventing unintended layout inheritance.
+    for i in 0u64..mon_count {
+        if !bound_this_import[i] && !prev_effective_ids[i].is_empty() {
+            let mon = if i < s.monitors.len() { s.monitors[i] } else { fallback_monitor(s) }
+            if !std.text.eq_ignore_ascii_case(resolve_layout_for_monitor(s, mon).id, prev_effective_ids[i]) {
+                set_monitor_layout_binding_pure(mut s, prev_mon_keys[i], prev_effective_ids[i])
+            }
+        }
+    }
+
+    let aot_imported = false
+    if snap.aot_settings_json is .Some(aot_json) {
+        s.config.aot = bloodtoys.utilities.import_powertoys_aot_json(aot_json)
+        aot_imported = true
+    }
+    let cp_imported = false
+    if snap.color_picker_settings_json is .Some(cp_json) {
+        let cp = bloodtoys.color_peek.import_powertoys_color_settings(cp_json)
+        if cp.valid {
+            s.color_history = cp.history
+            s.color_inspector.history = s.color_history.clone()
+            cp_imported = true
+        }
+    }
+
+    reconcile_zone_editor_gallery_pure(mut s, .None, true)
+    bump_config_gen(mut s)
+    sync_zones_overlay_appearance(mut s)
+    refresh_active_zones_overlay(mut s)
+    sync_hub_mirrors(mut s)
+
+    if custom_imported == 0u64 && bindings_applied == 0u64 && !settings_imported && !aot_imported && !cp_imported {
+        if custom_failed || applied_failed || settings_failed {
+            set_zone_editor_status(mut s, "Could not parse PowerToys FancyZones files.")
+        } else {
+            set_zone_editor_status(mut s, "No PowerToys FancyZones layouts or settings to import.")
+        }
+    } else {
+        let extras = ""
+        if settings_imported { extras.push(", settings") }
+        if aot_imported { extras.push(", Always on Top") }
+        if cp_imported { extras.push(", Color Picker") }
+        set_zone_editor_status(
+            mut s,
+            "Imported ${custom_imported} layout(s), ${bindings_applied} display binding(s)${extras} from PowerToys (read-only).",
+        )
+    }
+}
+
+/// Imports read-only PowerToys FancyZones layouts, display bindings, and settings without modifying
+/// PowerToys files, and persists the imported configuration to `config.toml`.
+priv fn import_powertoys_zones_live(mut s: AppRuntime) needs { std.sys.Env, std.sys.Fs, bloodtoys.win32.Win32Sys } {
+    refresh_monitors_live(mut s)
+    let snap = bloodtoys.win32.discover_powertoys_imports()
+    import_powertoys_zones_pure(mut s, snap)
+    save_config_toml_after_zone_edit_live(mut s)
 }
 
 /// Hides the AlwaysOnTop accent frame immediately and marks both shell and `.AotFrame` dirty.
@@ -6413,32 +7072,81 @@ pub fn step_resizer_run_live(mut s: AppRuntime) needs { std.sys.Fs, bloodtoys.wi
     }
 }
 
-/// Snaps the active external user window using a FancyZones keyboard shortcut via the centralized
-/// shell-safe, identity-verified `snap_window_to_zone_checked` guard on the window's monitor.
-priv fn snap_foreground_by_hotkey(mut s: AppRuntime, hk_id: i32) needs { bloodtoys.win32.Win32Sys } {
-    if !s.config.modules.zones {
-        return
+/// Pure testable keyboard snap & same-zone window switching handler (`Win+Left/Right/PgUp/PgDn`).
+/// Enforces `zones_snap_arrows_allowed(s)` on `SNAP_LEFT`/`SNAP_RIGHT` (blocking queued arrow
+/// events when arrow override is disabled in Standard mode). When `window_switching` is enabled
+/// and `SNAP_NEXT`/`SNAP_PREV` is pressed while multiple live windows share the foreground
+/// window's zone, cycles focus among them — pruning ONLY `.DeadOrRecycled` entries and stopping
+/// cleanly on `.FocusDenied` without pruning live siblings or snapping elsewhere.
+pub fn snap_foreground_by_hotkey_with(
+    mut s: AppRuntime,
+    hk_id: i32,
+    target_id: bloodtoys.win32.WindowIdentity,
+    target_bounds: Option<bloodtoys.zones.Rect>,
+    mon: bloodtoys.win32.MonitorWorkArea,
+    snap_fn: (u64, u32, u64, bloodtoys.zones.Rect) -> bool from { snap_fn },
+    focus_fn: (u64, u32, u64) -> bloodtoys.win32.FocusWindowOutcome from { focus_fn },
+) -> bool {
+    if !s.config.modules.zones || target_id.hwnd == 0u64 {
+        return false
     }
-    let target_hwnd = resolve_external_target_hwnd(s)
-    if target_hwnd == 0u64 {
-        return
+    if (hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_LEFT
+        || hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_RIGHT)
+        && !zones_snap_arrows_allowed(s)
+    {
+        return false
     }
-    let .Some(target_id) = bloodtoys.win32.capture_external_window_identity(target_hwnd) else {
-        return
-    }
-    if bloodtoys.win32.get_window_extended_bounds(target_id.hwnd) is .Some(bounds) {
-        let mons = bloodtoys.win32.list_monitors()
-        if !mons.is_empty() {
-            s.monitors = move mons
-        }
-        let mon = find_monitor_for_rect(s.monitors.view_of(), bounds) ?? fallback_monitor(s)
-        refresh_zones_overlay_for_monitor(mut s, mon)
-    }
+    refresh_zones_overlay_for_monitor(mut s, mon)
     if s.zones_overlay.zones.is_empty() {
-        return
+        return false
     }
+    let mon_key = monitor_key_for(s, mon)
+
+    // PowerToys window switching (`Win+PgUp`/`Win+PgDn`): cycle sibling windows stacked in the
+    // same zone first, pruning ONLY confirmed dead/recycled entries and never evicting live
+    // windows when `SetForegroundWindow` is transiently denied.
+    if s.config.zones.window_switching
+        && (hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_NEXT
+            || hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_PREV)
+    {
+        let forward = hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_NEXT
+        let attempts: u64 = 0u64
+        while attempts < bloodtoys.zones.MAX_TRACKED_ZONE_WINDOWS {
+            attempts += 1u64
+            let .Some((sib_hwnd, sib_pid, sib_gen)) = bloodtoys.zones.cycle_window_in_zone(
+                s.zone_window_stack,
+                target_id.hwnd,
+                target_id.pid,
+                target_id.generation,
+                forward,
+            ) else {
+                break
+            }
+            match focus_fn(sib_hwnd, sib_pid, sib_gen) {
+                .Focused => {
+                    s.last_foreground_hwnd = sib_hwnd
+                    return true
+                }
+                .DeadOrRecycled => {
+                    bloodtoys.zones.remove_window(mut s.zone_window_stack, sib_hwnd)
+                }
+                .FocusDenied => {
+                    return false
+                }
+            }
+        }
+    }
+
     let zones = s.zones_overlay.zones.view_of()
-    let cur = s.last_snap_zone_idx
+    let cur: Option<u64> = match bloodtoys.zones.zone_of_window(
+        s.zone_window_stack,
+        target_id.hwnd,
+        target_id.pid,
+        target_id.generation,
+    ) {
+        .Some((zmon, zix)) => if std.text.eq_ignore_ascii_case(zmon, mon_key) { .Some(zix) } else { s.last_snap_zone_idx }
+        .None => s.last_snap_zone_idx
+    }
     let next_idx: Option<u64> = if hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_NEXT {
         bloodtoys.zones.next_zone(zones, cur)
     } else if hk_id == bloodtoys.win32.HOTKEY_ID_SNAP_PREV {
@@ -6463,15 +7171,61 @@ priv fn snap_foreground_by_hotkey(mut s: AppRuntime, hk_id: i32) needs { bloodto
         .None
     }
     if next_idx is .Some(ix) && ix < zones.len() {
-        if bloodtoys.win32.snap_window_to_zone_checked(
+        let orig_rect: Option<bloodtoys.zones.Rect> = if bloodtoys.zones.peek_original_rect(
+            s.zone_window_stack,
             target_id.hwnd,
             target_id.pid,
             target_id.generation,
-            zones[ix],
-        ) {
+        ).is_some() {
+            .None
+        } else {
+            target_bounds
+        }
+        if snap_fn(target_id.hwnd, target_id.pid, target_id.generation, zones[ix]) {
+            bloodtoys.zones.record_snap(
+                mut s.zone_window_stack,
+                mon_key,
+                ix,
+                target_id.hwnd,
+                target_id.pid,
+                target_id.generation,
+                orig_rect,
+            )
             s.last_snap_zone_idx = .Some(ix)
+            return true
         }
     }
+    false
+}
+
+/// Snaps the active external user window (or cycles stacked zone windows) using a FancyZones
+/// keyboard shortcut via the shell-safe, identity-verified Win32 adapters on the window's monitor.
+priv fn snap_foreground_by_hotkey(mut s: AppRuntime, hk_id: i32) needs { bloodtoys.win32.Win32Sys } {
+    if !s.config.modules.zones {
+        return
+    }
+    let target_hwnd = resolve_external_target_hwnd(s)
+    if target_hwnd == 0u64 {
+        return
+    }
+    let .Some(target_id) = bloodtoys.win32.capture_external_window_identity(target_hwnd) else {
+        return
+    }
+    let outer_bounds_opt = bloodtoys.win32.get_window_rect(target_id.hwnd)
+    refresh_monitors_light_live(mut s)
+    let mon = match outer_bounds_opt {
+        .Some(b) => find_monitor_for_rect(s.monitors.view_of(), b) ?? fallback_monitor(s)
+        .None => fallback_monitor(s)
+    }
+    let _ = snap_foreground_by_hotkey_with(
+        mut s,
+        hk_id,
+        target_id,
+        outer_bounds_opt,
+        mon,
+        |hwnd, pid, gen, rect| bloodtoys.win32.snap_window_to_zone_checked(hwnd, pid, gen, rect),
+        |hwnd, pid, gen| bloodtoys.win32.focus_window_checked_status(hwnd, pid, gen),
+    )
 }
 
 /// Dispatches a built-in `bloodtoys.launcher.ActionId` invoked from the Command Palette.
@@ -6729,8 +7483,8 @@ priv fn handle_global_hotkey_live(
 }
 
 /// Returns `true` when high-cadence 8ms (~120 Hz) polling is active.
-/// Keeps 33ms cadence while dragging a window WITHOUT Shift (escalating to 8ms ONLY once
-/// `drag_overlay_active` is active, or during ColorPicker capture).
+/// Keeps 33ms cadence while dragging a window WITHOUT FancyZones active (escalating to 8ms
+/// immediately once `drag_overlay_active` turns on, or during ColorPicker capture).
 @budget(max_heap_allocs: 0)
 pub fn is_high_cadence_active(s: AppRuntime) -> bool {
     s.drag_overlay_active
@@ -6739,25 +7493,282 @@ pub fn is_high_cadence_active(s: AppRuntime) -> bool {
         || any_color_backdrop_visible(s)
 }
 
-/// Converts a zero-alloc 64-bit `HitMask` into `SnapSelection` (0 heap allocs for 0/1 zones).
-priv fn hit_mask_to_snap_selection(hm: bloodtoys.zones.HitMask) -> bloodtoys.zones.SnapSelection {
-    if hm.count == 0u8 || hm.mask == 0u64 {
-        return .None
+/// Computes the primary zone index stored in `ZoneWindowStack` for a `SnapSelection`.
+@budget(max_heap_allocs: 0)
+priv fn primary_zone_index_for_selection(sel: bloodtoys.zones.SnapSelection) -> u64 {
+    match sel {
+        .Single { index, .. } => index
+        .Multi { indices, .. } => if !indices.is_empty() { indices[0u64] } else { 0u64 }
+        .None => 0u64
     }
-    if hm.count == 1u8 {
-        return .Single {
-            index: std.u64.trailing_zeros(hm.mask)
-            rect: hm.rect
+}
+
+/// Pure testable FancyZones drag-snap reducer driven by `DragSnapState` (`step_drag_snap`).
+/// Handles Shift+Drag, auto-show mode, Right-click toggle (`mouse_switch`), Middle-click multi-zone
+/// span (`middle_click_span`), Ctrl-span, Escape dismissal, and per-monitor layout/geometry switches
+/// while invalidating `.ZonesOverlay` ONLY when visibility, monitor/geometry, selection, or hint
+/// actually changes (and never re-invalidating repeatedly when resolved zones are empty).
+pub fn step_live_drag_pure(
+    mut s: AppRuntime,
+    input: bloodtoys.zones.DragInputSnapshot,
+    mon: bloodtoys.win32.MonitorWorkArea,
+) -> bloodtoys.zones.SnapSelection {
+    let mon_switched = mon.monitor_id != s.zones_overlay_monitor_id
+        || mon.monitor_id != s.zones_overlay_resolved_for_id
+        || mon.work_area != s.zones_overlay.work_area
+        || mon.scale_milli != s.zones_overlay.scale_milli
+    if mon_switched {
+        refresh_zones_overlay_for_monitor(mut s, mon)
+    }
+
+    let dst = match move std.mem.replace(mut s.drag_snap_state, .None) {
+        .Some(existing) => move existing
+        .None => bloodtoys.zones.DragSnapState.begin(input)
+    }
+    let cfg = bloodtoys.zones.DragBehaviorConfig {
+        shift_drag: s.config.zones.shift_drag
+        mouse_switch: s.config.zones.mouse_switch
+        middle_click_span: s.config.zones.middle_click_span
+    }
+    let sel = bloodtoys.zones.step_drag_snap(
+        mut dst,
+        cfg,
+        input,
+        s.zones_overlay.zones.view_of(),
+        s.drag_active_sensitivity,
+    )
+    let should_show = dst.overlay_visible
+    let next_hint = if dst.span_mode_middle {
+        "Spanning multiple zones  •  Middle-click to finish  •  Esc to cancel"
+    } else if s.config.zones.middle_click_span {
+        OVERLAY_HINT
+    } else {
+        "Drop to snap  •  Hold Ctrl to span  •  Esc to cancel"
+    }
+    s.drag_snap_state = .Some(move dst)
+
+    let overlay_toggled = should_show != s.drag_overlay_active || should_show != s.vis_zones_overlay
+    if overlay_toggled {
+        s.drag_overlay_active = should_show
+        s.vis_zones_overlay = should_show
+        mark_shell_changed(mut s)
+    }
+    let sel_changed = sel != s.zones_overlay.selection
+    let hint_changed = next_hint != s.zones_overlay.span_hint
+    if sel_changed {
+        s.zones_overlay.selection = sel.clone()
+    }
+    if hint_changed {
+        s.zones_overlay.span_hint = move next_hint
+    }
+    if should_show && (mon_switched || overlay_toggled || sel_changed || hint_changed) {
+        mark_window_dirty(mut s, .ZonesOverlay)
+    }
+    sel
+}
+
+/// Pure testable mid-drag resize/maximize guard: detects when a `MoveSizeStart` session is
+/// actually a manual window border resize (`cur.w != start.w || cur.h != start.h`) or a maximize
+/// (`is_zoomed`), latches `s.drag_is_resizing = true`, and hides `ZonesOverlay` immediately so
+/// manual resizing can never snap or undo maximization.
+pub fn check_drag_resize_or_maximize_pure(
+    mut s: AppRuntime,
+    cur_bounds: Option<bloodtoys.zones.Rect>,
+    is_zoomed: bool,
+) -> bool {
+    let resized = match (s.drag_start_bounds, cur_bounds) {
+        (.Some(start_r), .Some(cur_r)) => cur_r.w != start_r.w || cur_r.h != start_r.h
+        _ => false
+    }
+    if !is_zoomed && !resized {
+        return false
+    }
+    s.drag_is_resizing = true
+    if s.drag_overlay_active || s.vis_zones_overlay {
+        s.drag_overlay_active = false
+        s.vis_zones_overlay = false
+        s.zones_overlay.selection = .None
+        s.zones_overlay.span_hint = ""
+        mark_shell_changed(mut s)
+        mark_window_dirty(mut s, .ZonesOverlay)
+    }
+    true
+}
+
+/// Pure testable `MoveSizeEnd` finalizer:
+/// 1. Rejects snapping and `restore_size` whenever the window was manually resized or maximized
+///    (evicting it from `ZoneWindowStack` cleanly instead of snapping or un-maximizing).
+/// 2. Fails closed on snap when `final_input` is `.None` (never committing stale cached rects).
+/// 3. Preserves the verified active same-monitor selection if Shift or Ctrl was released at the
+///    exact moment the mouse button was dropped, while still honoring Escape dismissal.
+/// 4. Restores pre-snap outer dimensions on unsnap when `restore_size` is enabled and removes
+///    the window from `ZoneWindowStack` ONLY when `restore_fn` succeeds (preserving `orig_rect`
+///    on restore failure).
+pub fn finalize_drag_drop_with(
+    mut s: AppRuntime,
+    drag: bloodtoys.win32.WindowIdentity,
+    final_input: Option<bloodtoys.zones.DragInputSnapshot>,
+    mon: bloodtoys.win32.MonitorWorkArea,
+    cur_bounds: Option<bloodtoys.zones.Rect>,
+    is_zoomed: bool,
+    snap_fn: (u64, u32, u64, bloodtoys.zones.Rect) -> bool from { snap_fn },
+    restore_fn: (u64, u32, u64, i32, i32, i32, i32) -> bool from { restore_fn },
+) -> bool {
+    if !s.config.modules.zones || drag.hwnd == 0u64 {
+        return false
+    }
+    let resized = s.drag_is_resizing || match (s.drag_start_bounds, cur_bounds) {
+        (.Some(start_r), .Some(end_r)) => start_r.w != end_r.w || start_r.h != end_r.h
+        _ => false
+    }
+    let moved = match (s.drag_start_bounds, cur_bounds) {
+        (.Some(start_r), .Some(end_r)) => start_r.x != end_r.x || start_r.y != end_r.y
+        _ => false
+    }
+
+    // Manual border resize or maximize MUST NEVER commit a snap or override the user's new size.
+    if is_zoomed || resized {
+        bloodtoys.zones.remove_window(mut s.zone_window_stack, drag.hwnd)
+        return false
+    }
+
+    // Snapshot live active selection before evaluating drop-time input so releasing Shift or Ctrl
+    // at the exact same instant as releasing the mouse button does not drop an active snap/span.
+    let prev_overlay_on = s.drag_overlay_active
+    let prev_mon_id = s.zones_overlay_monitor_id
+    let prev_sel = s.zones_overlay.selection.clone()
+    let prev_dismissed = match s.drag_snap_state {
+        .Some(dst) => dst.dismissed_by_escape
+        .None => false
+    }
+    let prev_mouse_toggled = match s.drag_snap_state {
+        .Some(dst) => dst.mouse_toggled
+        .None => false
+    }
+    let prev_shift = s.last_drag_valid && s.last_drag_input.shift_down
+    let prev_ctrl = s.last_drag_valid && s.last_drag_input.ctrl_down
+
+    // Fail closed on snap whenever final cursor/modifier sampling failed (`final_input.is_none()`).
+    let commit_sel: bloodtoys.zones.SnapSelection = match final_input {
+        .Some(inp) => {
+            let stepped = step_live_drag_pure(mut s, inp, mon)
+            let dismissed_now = inp.escape_down || match s.drag_snap_state {
+                .Some(dst) => dst.dismissed_by_escape
+                .None => false
+            }
+            let overlay_now = match s.drag_snap_state {
+                .Some(dst) => dst.overlay_visible
+                .None => s.drag_overlay_active
+            }
+            // In auto-show mode (`!shift_drag`), a stationary titlebar click with no movement
+            // (and no Shift/right-click override) must not snap the window unexpectedly.
+            let stationary_auto_click = !s.config.zones.shift_drag
+                && !moved
+                && !inp.shift_down
+                && !prev_mouse_toggled
+            if dismissed_now || stationary_auto_click {
+                .None
+            } else if !overlay_now
+                && prev_overlay_on
+                && !prev_dismissed
+                && prev_shift
+                && !inp.shift_down
+                && prev_mon_id == mon.monitor_id
+                && prev_sel.target_rect().is_some()
+            {
+                // Simultaneous Shift+mouse release on the same monitor: keep active target.
+                prev_sel
+            } else if overlay_now
+                && prev_overlay_on
+                && !prev_dismissed
+                && prev_ctrl
+                && !inp.ctrl_down
+                && prev_mon_id == mon.monitor_id
+                && (prev_sel is .Multi { .. })
+                && !(stepped is .Multi { .. })
+            {
+                // Simultaneous Ctrl+mouse release on the same monitor: keep spanned target.
+                prev_sel
+            } else if overlay_now {
+                stepped
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    if commit_sel.target_rect() is .Some(target_rect) {
+        let orig_rect: Option<bloodtoys.zones.Rect> = if bloodtoys.zones.peek_original_rect(
+            s.zone_window_stack,
+            drag.hwnd,
+            drag.pid,
+            drag.generation,
+        ).is_some() {
+            .None
+        } else {
+            s.drag_start_bounds
+        }
+        if snap_fn(drag.hwnd, drag.pid, drag.generation, target_rect) {
+            let mon_key = monitor_key_for(s, mon)
+            let primary_ix = primary_zone_index_for_selection(commit_sel)
+            bloodtoys.zones.record_snap(
+                mut s.zone_window_stack,
+                mon_key,
+                primary_ix,
+                drag.hwnd,
+                drag.pid,
+                drag.generation,
+                orig_rect,
+            )
+            s.last_snap_zone_idx = .Some(primary_ix)
+            return true
+        }
+        return false
+    }
+
+    // Dropped without snapping: if the window was previously snapped and actually moved without
+    // manual border resize, honor `restore_size` and remove from stack ONLY when restore succeeds
+    // (preserving `orig_rect` if `restore_fn` fails).
+    if moved {
+        let keep_saved_bounds = false
+        if s.config.zones.restore_size {
+            if bloodtoys.zones.peek_original_rect(
+                s.zone_window_stack,
+                drag.hwnd,
+                drag.pid,
+                drag.generation,
+            ) is .Some(orig_rect) {
+                let (ax, ay) = match final_input {
+                    .Some(inp) => (inp.cursor.x, inp.cursor.y)
+                    .None => match cur_bounds {
+                        .Some(r) => (r.x + r.w / 2, r.y + r.h / 2)
+                        .None => (mon.work_area.x + mon.work_area.w / 2, mon.work_area.y + mon.work_area.h / 2)
+                    }
+                }
+                if !restore_fn(drag.hwnd, drag.pid, drag.generation, orig_rect.w, orig_rect.h, ax, ay) {
+                    keep_saved_bounds = true
+                }
+            }
+        }
+        if !keep_saved_bounds {
+            bloodtoys.zones.remove_window(mut s.zone_window_stack, drag.hwnd)
         }
     }
-    let indices: Vec<u64> = Vec.with_capacity(hm.count.to_u64())
-    let rem = hm.mask
-    while rem != 0u64 {
-        let idx = std.u64.trailing_zeros(rem)
-        rem = rem & (rem - 1u64)
-        indices.push(idx)
-    }
-    .Multi { indices: move indices, rect: hm.rect }
+    false
+}
+
+/// Samples a live `DragInputSnapshot` from Win32 cursor and async key/mouse button states.
+priv fn sample_live_drag_input() -> Option<bloodtoys.zones.DragInputSnapshot> needs { bloodtoys.win32.Win32Sys } {
+    let .Some(cursor) = bloodtoys.win32.try_get_cursor_pos() else { return .None }
+    .Some(bloodtoys.zones.DragInputSnapshot {
+        cursor
+        shift_down: bloodtoys.win32.is_shift_down()
+        ctrl_down: bloodtoys.win32.is_vk_down(VK_CONTROL)
+        rbutton_down: bloodtoys.win32.is_rbutton_down()
+        mbutton_down: bloodtoys.win32.is_mbutton_down()
+        escape_down: bloodtoys.win32.is_escape_down()
+    })
 }
 
 /// Begins a drained WinEvent batch: if the ring queue overflowed, immediately cancels any active
@@ -7177,6 +8188,17 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
         let _ = close_loupe_session_live(mut s)
     }
 
+    // 0d. Release Zone Editor Esc repeat guard once the physical Escape key is released.
+    if s.zone_editor_esc_must_release {
+        if std.os.target() is .Windows {
+            if !bloodtoys.win32.is_escape_down() {
+                s.zone_editor_esc_must_release = false
+            }
+        } else if now_mono >= s.zone_editor_esc_block_until_ms {
+            s.zone_editor_esc_must_release = false
+        }
+    }
+
     // 1. Drain bounded WinEvent ring queue in a SINGLE lock + 0 syscalls + 0 allocs when empty!
     let ring_overflowed = false
     let events = move std.mem.replace(mut s.win_event_scratch, [])
@@ -7199,12 +8221,36 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
                     .Some(drag_id) => {
                         if bloodtoys.win32.protect_drag_hwnd(drag_id.hwnd) {
                             protected_drag_in_batch = true
-                            let mons = bloodtoys.win32.list_monitors()
-                            if !mons.is_empty() {
-                                rt.monitors = move mons
-                            }
+                            refresh_monitors_light_live(mut rt)
                             rt.dragging_target = .Some(drag_id)
+                            rt.drag_start_bounds = bloodtoys.win32.get_window_rect(drag_id.hwnd)
+                            rt.drag_is_resizing = false
                             rt.last_drag_valid = false
+                            if sample_live_drag_input() is .Some(init_inp) {
+                                rt.drag_snap_state = .Some(bloodtoys.zones.DragSnapState.begin(init_inp))
+                                let mon = find_monitor_for_point(
+                                    rt.monitors.view_of(),
+                                    init_inp.cursor.x,
+                                    init_inp.cursor.y,
+                                ) ?? fallback_monitor(rt)
+                                if mon.monitor_id != rt.zones_overlay_monitor_id
+                                    || mon.monitor_id != rt.zones_overlay_resolved_for_id
+                                    || mon.work_area != rt.zones_overlay.work_area
+                                    || mon.scale_milli != rt.zones_overlay.scale_milli
+                                {
+                                    refresh_zones_overlay_for_monitor(mut rt, mon)
+                                }
+                                // In auto-show mode (shift_drag == false) or when Shift is already
+                                // held at drag start, step immediately so the overlay & 120 Hz
+                                // cadence engage on frame 0 without waiting for the next 33ms tick.
+                                if !rt.config.zones.shift_drag || init_inp.shift_down {
+                                    let _ = step_live_drag_pure(mut rt, init_inp, mon)
+                                    rt.last_drag_input = init_inp
+                                    rt.last_drag_valid = true
+                                }
+                            } else {
+                                rt.drag_snap_state = .None
+                            }
                         } else {
                             cancel_active_drag_live(mut rt)
                         }
@@ -7216,36 +8262,34 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
                 if hwnd != 0u64 && hwnd == rt.aot_active_hwnd {
                     rt.aot_geom_dirty = true
                 }
-                let shift_ok = !rt.config.zones.shift_drag || bloodtoys.win32.is_shift_down()
-                if hwnd != 0u64
-                    && hwnd == drag.hwnd
-                    && rt.config.modules.zones
-                    && rt.drag_overlay_active
-                    && shift_ok
-                {
-                    if bloodtoys.win32.try_get_cursor_pos() is .Some(cursor) {
-                        let mon = find_monitor_for_point(
+                if hwnd != 0u64 && hwnd == drag.hwnd && rt.config.modules.zones {
+                    let final_inp = sample_live_drag_input()
+                    let mon = match final_inp {
+                        .Some(inp) => find_monitor_for_point(
                             rt.monitors.view_of(),
-                            cursor.x,
-                            cursor.y,
+                            inp.cursor.x,
+                            inp.cursor.y,
                         ) ?? fallback_monitor(rt)
-                        if mon.monitor_id != rt.zones_overlay_monitor_id {
-                            refresh_zones_overlay_for_monitor(mut rt, mon)
-                        }
-                        let allow_multi = bloodtoys.win32.is_vk_down(VK_CONTROL)
-                        let sel = hit_test_active_zones_overlay(rt, cursor, allow_multi)
-                        if sel.target_rect() is .Some(target_rect) {
-                            let _ = bloodtoys.win32.snap_window_to_zone_checked(
-                                drag.hwnd,
-                                drag.pid,
-                                drag.generation,
-                                target_rect,
-                            )
-                        }
+                        .None => fallback_monitor(rt)
                     }
+                    let cur_bounds = bloodtoys.win32.get_window_rect(drag.hwnd)
+                    let zoomed = bloodtoys.win32.Win32Sys.is_zoomed(drag.hwnd) != 0i32
+                    let _ = finalize_drag_drop_with(
+                        mut rt,
+                        drag,
+                        final_inp,
+                        mon,
+                        cur_bounds,
+                        zoomed,
+                        |h, p, g, rect| bloodtoys.win32.snap_window_to_zone_checked(h, p, g, rect),
+                        |h, p, g, ow, oh, ax, ay| {
+                            bloodtoys.win32.restore_window_size_checked(h, p, g, ow, oh, ax, ay)
+                        },
+                    )
                 }
             },
             |mut rt, hwnd| {
+                bloodtoys.zones.remove_window(mut rt.zone_window_stack, hwnd)
                 let _ = bloodtoys.win32.evict_destroyed_aot(mut rt.aot_reg, hwnd)
                 handle_aot_window_evicted_pure(mut rt, hwnd)
                 sync_tracked_aot_hwnd_if_changed(mut rt)
@@ -7268,67 +8312,37 @@ priv fn step_runtime_tick_live(mut s: AppRuntime, mut cmds: ui.Cmds<AppMsg>)
         s.aot_geom_dirty = true
     }
 
-    // 2. Drive FancyZones Shift+Drag live overlay with 0-alloc `hit_test_mask` & cursor/modifier caching.
-    //    Invalidates `.ZonesOverlay` ONLY when zone selection or monitor actually transitions!
-    if s.dragging_target.is_some() {
+    // 2. Drive full PowerToys FancyZones live drag overlay via `DragSnapState` (Shift+Drag,
+    //    auto-show, Right-click toggle, Middle-click multi-zone span, Ctrl-span, Escape dismiss,
+    //    per-monitor layouts). Skips sampling when resizing/maximizing or during inactive hidden
+    //    drags without activation keys held, and invalidates `.ZonesOverlay` ONLY on state change!
+    if s.dragging_target is .Some(drag) {
         if !s.config.modules.zones {
             cancel_active_drag_live(mut s)
-        } else {
-            let should_show = !s.config.zones.shift_drag || bloodtoys.win32.is_shift_down()
-            let overlay_toggled = should_show != s.drag_overlay_active || should_show != s.vis_zones_overlay
-            if overlay_toggled {
-                s.drag_overlay_active = should_show
-                s.vis_zones_overlay = should_show
-                s.last_drag_valid = false
-                mark_shell_changed(mut s)
-            }
-            if should_show {
-                if bloodtoys.win32.try_get_cursor_pos() is .Some(cursor) {
-                    let allow_multi = bloodtoys.win32.is_vk_down(VK_CONTROL)
-                    if !s.last_drag_valid
-                        || cursor.x != s.last_drag_cursor_x
-                        || cursor.y != s.last_drag_cursor_y
-                        || allow_multi != s.last_drag_ctrl
-                        || should_show != s.last_drag_shift
-                    {
-                        s.last_drag_cursor_x = cursor.x
-                        s.last_drag_cursor_y = cursor.y
-                        s.last_drag_ctrl = allow_multi
-                        s.last_drag_shift = should_show
-                        s.last_drag_valid = true
-                        let mon = find_monitor_for_point(s.monitors.view_of(), cursor.x, cursor.y)
-                            ?? fallback_monitor(s)
-                        let mon_switched = mon.monitor_id != s.zones_overlay_monitor_id
-                        if mon_switched {
-                            refresh_zones_overlay_for_monitor(mut s, mon)
-                        }
-                        if s.zones_overlay.zones.len() <= 64u64 {
-                            let hm = bloodtoys.zones.hit_test_mask(
-                                s.zones_overlay.zones.view_of(),
-                                cursor,
-                                active_zone_sensitivity_radius(s),
-                                allow_multi,
-                            )
-                            if mon_switched || overlay_toggled || hm != s.last_drag_hit_mask {
-                                s.last_drag_hit_mask = hm
-                                s.zones_overlay.selection = hit_mask_to_snap_selection(hm)
-                                mark_window_dirty(mut s, .ZonesOverlay)
-                            }
-                        } else {
-                            let next_sel = hit_test_active_zones_overlay(s, cursor, allow_multi)
-                            if mon_switched || overlay_toggled || next_sel != s.zones_overlay.selection {
-                                s.zones_overlay.selection = move next_sel
-                                mark_window_dirty(mut s, .ZonesOverlay)
-                            }
+        } else if !s.drag_is_resizing {
+            let cur_r = bloodtoys.win32.get_window_rect(drag.hwnd)
+            let zoomed = bloodtoys.win32.Win32Sys.is_zoomed(drag.hwnd) != 0i32
+            if !check_drag_resize_or_maximize_pure(mut s, cur_r, zoomed) {
+                let fast_skip_hidden = !s.drag_overlay_active
+                    && s.config.zones.shift_drag
+                    && (!s.last_drag_valid
+                        || (!s.last_drag_input.rbutton_down
+                            && !s.last_drag_input.mbutton_down
+                            && !s.last_drag_input.escape_down))
+                    && !bloodtoys.win32.is_shift_down()
+                    && !(s.config.zones.mouse_switch
+                        && (bloodtoys.win32.is_rbutton_down()
+                            || (!s.config.zones.middle_click_span && bloodtoys.win32.is_mbutton_down())))
+                if !fast_skip_hidden {
+                    if sample_live_drag_input() is .Some(inp) {
+                        if !s.last_drag_valid || inp != s.last_drag_input {
+                            s.last_drag_input = inp
+                            s.last_drag_valid = true
+                            let mon = find_monitor_for_point(s.monitors.view_of(), inp.cursor.x, inp.cursor.y)
+                                ?? fallback_monitor(s)
+                            let _ = step_live_drag_pure(mut s, inp, mon)
                         }
                     }
-                }
-            } else if !(s.zones_overlay.selection is .None) {
-                s.zones_overlay.selection = .None
-                s.last_drag_hit_mask = bloodtoys.zones.HitMask {
-                    mask: 0u64
-                    count: 0u8
-                    rect: bloodtoys.zones.Rect { x: 0, y: 0, w: 0, h: 0 }
                 }
             }
         }
@@ -8574,27 +9588,239 @@ pub fn handle_window_open_failures_with(
     false
 }
 
-/// Pure ZoneEditor Apply reducer: updates `s.hub.zone_presets`, `s.zone_editor.layouts`, AND
-/// persisted `s.config.zones.custom_layouts`, surfacing the result in BOTH ZoneEditor and Hub!
+/// Pure ZoneEditor CRUD/edit/focus reducer returning `true` when persisted custom layouts or
+/// monitor bindings changed (signaling live auto-save to `config.toml`).
+priv fn handle_zone_editor_msg_returning_saved_flag(mut s: AppRuntime, move msg: ZoneEditorMsg) -> bool {
+    let was_inner_cancel = msg is .CancelDrag | .CancelRename | .CancelCreate | .CancelDelete | .CancelDiscard
+        || (msg is .Merge && s.zone_editor.merging)
+    if was_inner_cancel {
+        s.zone_editor_esc_must_release = true
+    }
+    let focus_probe: Option<ZoneEditorMsg> = match msg {
+        .OpenCreate => .Some(.OpenCreate)
+        .StartRename => .Some(.StartRename)
+        .AskDelete => .Some(.AskDelete)
+        .PickLayout { ix } => .Some(.PickLayout { ix })
+        .ConfirmCreate => .Some(.ConfirmCreate)
+        .DuplicateLayout => .Some(.DuplicateLayout)
+        .CommitRename => .Some(.CommitRename)
+        .CancelRename => .Some(.CancelRename)
+        .CancelCreate => .Some(.CancelCreate)
+        .CancelDelete => .Some(.CancelDelete)
+        .CancelDiscard => .Some(.CancelDiscard)
+        .ConfirmDiscard => .Some(.ConfirmDiscard)
+        .DeleteLayout { id } => .Some(.DeleteLayout { id: id.clone() })
+        _ => .None
+    }
+    let clear_status = msg is .PickLayout { .. } | .ConfirmCreate | .DuplicateLayout | .DeleteLayout { .. }
+    let is_create_or_dup = msg is .ConfirmCreate | .DuplicateLayout
+    let is_rename_or_hist = msg is .CommitRename | .Undo | .Redo
+    let delete_id: Option<str> = match msg {
+        .DeleteLayout { id } => .Some(id.clone())
+        _ => .None
+    }
+    let prev_count = s.zone_editor.layouts.len()
+    if clear_status {
+        s.zone_editor.status_note = .None
+    }
+
+    apply_zone_editor(mut s.zone_editor, move msg)
+
+    let persisted_changed = false
+    if is_create_or_dup
+        && s.zone_editor.layouts.len() > prev_count
+        && s.zone_editor.picked < s.zone_editor.layouts.len()
+    {
+        let created = s.zone_editor.layouts[s.zone_editor.picked].clone()
+        upsert_custom_zone_layout(mut s.config.zones.custom_layouts, created)
+        if find_layout_index_by_id(s.hub.zone_presets.view_of(), created.id) is .Some(ix) {
+            s.hub.zone_presets[ix] = created.clone()
+        } else {
+            s.hub.zone_presets.push(created.clone())
+        }
+        bump_config_gen(mut s)
+        sync_hub_mirrors(mut s)
+        persisted_changed = true
+    } else if is_rename_or_hist
+        && s.zone_editor.picked >= s.zone_editor.first_imported
+        && s.zone_editor.picked < s.zone_editor.layouts.len()
+        && std.text.eq_ignore_ascii_case(s.zone_editor.layouts[s.zone_editor.picked].id, s.zone_editor.draft.id)
+    {
+        let cur = s.zone_editor.layouts[s.zone_editor.picked]
+        let new_name = cur.name.clone()
+        let cur_id = cur.id.clone()
+        let changed = false
+        for i in 0u64..s.config.zones.custom_layouts.len() {
+            if std.text.eq_ignore_ascii_case(s.config.zones.custom_layouts[i].id, cur_id)
+                && s.config.zones.custom_layouts[i].name != new_name
+            {
+                s.config.zones.custom_layouts[i].name = new_name.clone()
+                changed = true
+            }
+        }
+        if find_layout_index_by_id(s.hub.zone_presets.view_of(), cur_id) is .Some(hix) {
+            if s.hub.zone_presets[hix].name != new_name {
+                s.hub.zone_presets[hix].name = new_name.clone()
+                changed = true
+            }
+            if hix == s.hub.active_layout_idx && s.config.zones.active_layout_name != new_name {
+                s.config.zones.active_layout_id = cur_id.clone()
+                s.config.zones.active_layout_name = new_name.clone()
+                changed = true
+            }
+        }
+        if changed {
+            bump_config_gen(mut s)
+            refresh_active_zones_overlay(mut s)
+            sync_hub_mirrors(mut s)
+            persisted_changed = true
+        }
+    } else if delete_id is .Some(del_id) && s.zone_editor.layouts.len() < prev_count {
+        let prev_hub_active_id = if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+            s.hub.zone_presets[s.hub.active_layout_idx].id.clone()
+        } else {
+            ""
+        }
+        let _ = remove_layout_by_id(mut s.config.zones.custom_layouts, del_id)
+        let _ = remove_layout_by_id(mut s.hub.zone_presets, del_id)
+        remove_monitor_bindings_for_layout_pure(mut s, del_id)
+        s.hub.active_layout_idx =
+            find_layout_index_by_id(s.hub.zone_presets.view_of(), prev_hub_active_id) ?? 0u64
+        if !s.monitors.is_empty() {
+            let prim_layout = resolve_layout_for_monitor(s, s.monitors[0u64])
+            s.hub.active_layout_idx =
+                find_layout_index_by_id(s.hub.zone_presets.view_of(), prim_layout.id) ?? 0u64
+        }
+        if s.hub.active_layout_idx < s.hub.zone_presets.len() {
+            let act = s.hub.zone_presets[s.hub.active_layout_idx]
+            s.config.zones.active_layout_id = act.id.clone()
+            s.config.zones.active_layout_name = act.name.clone()
+        }
+        sync_zone_editor_monitors(mut s)
+        bump_config_gen(mut s)
+        refresh_active_zones_overlay(mut s)
+        sync_hub_mirrors(mut s)
+        set_zone_editor_status(mut s, "Deleted custom layout.")
+        persisted_changed = true
+    }
+
+    if move focus_probe is .Some(probe) {
+        let editor_root = ui.Id.root().child(WinId.ZoneEditor.scope_key())
+        if zone_editor_focus(s.zone_editor, probe, editor_root) is .Some(fid) {
+            s.needs_zone_editor_focus = .Some(fid)
+        }
+    }
+    persisted_changed
+}
+
+/// Pure ZoneEditor CRUD/edit/focus reducer: applies `msg` to `s.zone_editor`, immediately
+/// persists created, duplicated, renamed, undone/redone, and deleted custom layouts into
+/// `s.config.zones.custom_layouts` & `s.hub.zone_presets` (clearing deleted monitor bindings),
+/// and queues keyboard focus via `zone_editor_focus` without altering the editor window's own DPI.
+priv fn handle_zone_editor_msg_pure(mut s: AppRuntime, move msg: ZoneEditorMsg) {
+    let _ = handle_zone_editor_msg_returning_saved_flag(mut s, move msg)
+}
+
+/// Pure testable Esc-repeat guard for Zone Editor: blocks `.EscapeClose` while `Esc` is still
+/// held after cancelling an inner dialog, rename, drag, or merge, and clears the latch as soon
+/// as `Esc` is released.
+pub fn handle_zone_editor_escape_close_pure(mut s: AppRuntime, esc_still_held: bool) -> bool {
+    if s.zone_editor_esc_must_release {
+        if esc_still_held {
+            return false
+        }
+        s.zone_editor_esc_must_release = false
+    }
+    true
+}
+
+/// Pure ZoneEditor Apply reducer: validates `draft`, preserves immutable built-in templates
+/// (saving edited templates as new custom copies instead of overwriting them in place, and
+/// binding unedited templates cleanly without polluting `custom_layouts`), binds to the selected
+/// display in `config.zones.monitor_layouts`, persists `active_layout_id` alongside name, and
+/// surfaces the result in both ZoneEditor and Hub.
 pub fn apply_zone_editor_draft_to_runtime(mut s: AppRuntime) {
     let applied = s.zone_editor.draft.clone()
-    let ix = s.zone_editor.picked
-    if ix < s.hub.zone_presets.len() {
-        s.hub.zone_presets[ix] = applied.clone()
-    } else {
-        s.hub.zone_presets.push(applied.clone())
-        ix = s.hub.zone_presets.len() - 1u64
+    if (try bloodtoys.zones.validate_layout(applied)) is .Err(e) {
+        s.zone_editor.error = edit_refusal(e)
+        return
     }
-    upsert_custom_zone_layout(mut s.config.zones.custom_layouts, applied)
+    let is_builtin = s.zone_editor.picked < s.zone_editor.first_imported
+        || is_builtin_preset_id(applied.id)
+    let saved_copy_from_template = false
+    let ix: u64 = if is_builtin && s.zone_editor.edited {
+        // Never overwrite a built-in template permanently: save edited template as a new custom copy.
+        let new_id = bloodtoys.zones.allocate_unique_layout_id(
+            s.hub.zone_presets.view_of(),
+            CUSTOM_ID_PREFIX,
+        )
+        let new_name = free_layout_name(
+            s.hub.zone_presets.view_of(),
+            "${applied.name} (custom)",
+            false,
+        )
+        applied.id = move new_id
+        applied.name = move new_name
+        upsert_custom_zone_layout(mut s.config.zones.custom_layouts, applied)
+        s.hub.zone_presets.push(applied.clone())
+        saved_copy_from_template = true
+        s.hub.zone_presets.len() - 1u64
+    } else if is_builtin {
+        // Applying an unedited built-in template binds it directly without creating a custom override.
+        find_layout_index_by_id(s.hub.zone_presets.view_of(), applied.id) ?? s.zone_editor.picked
+    } else {
+        upsert_custom_zone_layout(mut s.config.zones.custom_layouts, applied)
+        match find_layout_index_by_id(s.hub.zone_presets.view_of(), applied.id) {
+            .Some(found) => {
+                s.hub.zone_presets[found] = applied.clone()
+                found
+            }
+            .None => {
+                s.hub.zone_presets.push(applied.clone())
+                s.hub.zone_presets.len() - 1u64
+            }
+        }
+    }
+
+    let sel_mon_label = ""
+    if s.zone_editor.selected_monitor < s.zone_editor.monitors.len() {
+        let sel_mon = s.zone_editor.monitors[s.zone_editor.selected_monitor]
+        set_monitor_layout_binding_pure(mut s, sel_mon.key, applied.id)
+        if s.zone_editor.monitors.len() > 1u64 {
+            sel_mon_label = sel_mon.label.clone()
+        }
+        if s.zone_editor.selected_monitor == 0u64 {
+            s.hub.active_layout_idx = ix
+            s.config.zones.active_layout_id = applied.id.clone()
+            s.config.zones.active_layout_name = applied.name.clone()
+        }
+    } else {
+        s.hub.active_layout_idx = ix
+        s.config.zones.active_layout_id = applied.id.clone()
+        s.config.zones.active_layout_name = applied.name.clone()
+    }
+
     s.zone_editor.layouts = s.hub.zone_presets.clone()
     s.zone_editor.picked = ix
     s.zone_editor.draft = applied.clone()
     s.zone_editor.edited = false
-    s.hub.active_layout_idx = ix
-    s.config.zones.active_layout_name = applied.name.clone()
+    s.zone_editor.pending_discard = .None
+    s.zone_editor.error = ""
+    sync_zone_editor_monitors(mut s)
+    bump_config_gen(mut s)
     refresh_active_zones_overlay(mut s)
     sync_hub_mirrors(mut s)
-    set_zone_editor_status(mut s, "Applied layout \"${applied.name}\".")
+    if saved_copy_from_template {
+        if sel_mon_label.is_empty() {
+            set_zone_editor_status(mut s, "Saved custom layout \"${applied.name}\" and applied it.")
+        } else {
+            set_zone_editor_status(mut s, "Saved custom layout \"${applied.name}\" and applied it to ${sel_mon_label}.")
+        }
+    } else if sel_mon_label.is_empty() {
+        set_zone_editor_status(mut s, "Applied layout \"${applied.name}\".")
+    } else {
+        set_zone_editor_status(mut s, "Applied layout \"${applied.name}\" to ${sel_mon_label}.")
+    }
 }
 
 /// Pure testable handler for `AwakeMsg.ReleaseNow`: invokes `release_fn(mut s)` and clears
@@ -8736,7 +9962,23 @@ pub fn handle_window_closed_with(
             s.needs_palette_focus = false
         }
         .ZonesOverlay => { cancel_active_drag(mut s) }
-        .ZoneEditor => { s.vis_zone_editor = false }
+        .ZoneEditor => {
+            if s.zone_editor.edited && !s.quitting && !s.quit_requested {
+                s.zone_editor.creating = .None
+                s.zone_editor.confirm_delete = false
+                s.zone_editor.renaming = .None
+                s.zone_editor.merging = false
+                s.zone_editor.pending_discard = .Some(.Close)
+                let editor_root = ui.Id.root().child(WinId.ZoneEditor.scope_key())
+                if zone_editor_focus(s.zone_editor, .Close, editor_root) is .Some(fid) {
+                    s.needs_zone_editor_focus = .Some(fid)
+                }
+                mark_window_dirty(mut s, .ZoneEditor)
+                return false
+            }
+            s.zone_editor.pending_discard = .None
+            s.vis_zone_editor = false
+        }
         .AotFrame => { s.vis_aot_frame = false }
         .ColorLoupe
         | .ColorPickBackdrop0
@@ -8794,6 +10036,9 @@ pub fn update_app(
         .FocusPaletteInput => {
             s.needs_palette_focus = false
             cmds.focus(scoped_palette_input_id())
+        }
+        .FocusZoneEditor(target_id) => {
+            cmds.focus(target_id)
         }
         .HotkeyPressed(hk_id) => {
             handle_global_hotkey_live(mut s, hk_id, mut cmds)
@@ -9039,15 +10284,73 @@ pub fn update_app(
             }
         }
         .ZoneEditor(emsg) => {
-            match emsg {
+            match move emsg {
                 .Import => import_powertoys_zones_live(mut s)
-                .Apply => apply_zone_editor_draft_to_runtime(mut s)
+                .Apply => {
+                    apply_zone_editor_draft_to_runtime(mut s)
+                    if s.zone_editor.error.is_empty() {
+                        save_config_toml_after_zone_edit_live(mut s)
+                    }
+                }
+                .SaveAndContinue => {
+                    let target = s.zone_editor.pending_discard
+                    let target_layout_id: Option<str> = match target {
+                        .Some(.PickLayout { ix }) => if ix < s.zone_editor.layouts.len() {
+                            .Some(s.zone_editor.layouts[ix].id.clone())
+                        } else {
+                            .None
+                        }
+                        _ => .None
+                    }
+                    apply_zone_editor_draft_to_runtime(mut s)
+                    if s.zone_editor.error.is_empty() {
+                        s.zone_editor.pending_discard = .None
+                        save_config_toml_after_zone_edit_live(mut s)
+                        match target {
+                            .Some(.PickLayout { .. }) => {
+                                if target_layout_id is .Some(tid) {
+                                    if find_layout_index_by_id(s.zone_editor.layouts.view_of(), tid) is .Some(next_ix) {
+                                        open_layout(mut s.zone_editor, next_ix)
+                                        let editor_root = ui.Id.root().child(WinId.ZoneEditor.scope_key())
+                                        if zone_editor_focus(s.zone_editor, .ConfirmDiscard, editor_root) is .Some(fid) {
+                                            s.needs_zone_editor_focus = .Some(fid)
+                                        }
+                                    }
+                                }
+                            }
+                            .Some(.Close) => {
+                                handle_window_closed(mut s, .ZoneEditor, mut cmds)
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .ConfirmDiscard => {
+                    let was_close = s.zone_editor.pending_discard is .Some(.Close)
+                    let _ = handle_zone_editor_msg_returning_saved_flag(mut s, .ConfirmDiscard)
+                    if was_close {
+                        handle_window_closed(mut s, .ZoneEditor, mut cmds)
+                    }
+                }
+                .EscapeClose => {
+                    let esc_held = if std.os.target() is .Windows {
+                        bloodtoys.win32.is_escape_down()
+                    } else {
+                        monotonic_ms() < s.zone_editor_esc_block_until_ms
+                    }
+                    if handle_zone_editor_escape_close_pure(mut s, esc_held) {
+                        handle_window_closed(mut s, .ZoneEditor, mut cmds)
+                    }
+                }
                 .Close => handle_window_closed(mut s, .ZoneEditor, mut cmds)
                 other => {
-                    if other is .PickLayout { .. } {
-                        s.zone_editor.status_note = .None
+                    let mutated = handle_zone_editor_msg_returning_saved_flag(mut s, move other)
+                    if s.zone_editor_esc_must_release {
+                        s.zone_editor_esc_block_until_ms = monotonic_ms() + 400u64
                     }
-                    apply_zone_editor(mut s.zone_editor, other)
+                    if mutated {
+                        save_config_toml_after_zone_edit_live(mut s)
+                    }
                 }
             }
         }
@@ -9489,6 +10792,7 @@ priv fn sync_runner_post_turn(
         let _ = bloodtoys.win32.retry_unresolved_removals(mut reg)
         let force_safe = effective_hotkey_safe_test(s)
         let mask = bloodtoys.win32.HotkeyModuleMask.from_modules(s.config.modules)
+        mask.zones_snap_arrows = zones_snap_arrows_allowed(s)
         let outcomes = bloodtoys.win32.register_enabled_hotkeys(
             mut reg,
             s.hub_hwnd,
@@ -9725,9 +11029,15 @@ priv fn sync_runner_post_turn(
         s.last_palette_h = 0.0
     }
 
-    // 7. Focus the Command Palette search input when Palette opens.
+    // 7. Focus the Command Palette search input when Palette opens, and Zone Editor inputs
+    //    (create modal name, inline rename, or newly created layout card) when queued.
     if s.vis_palette && s.needs_palette_focus && r.is_open(.Palette) {
         let _ = r.send(mut s, .Palette, AppMsg.FocusPaletteInput, update_app)
+    }
+    if s.vis_zone_editor && r.is_open(.ZoneEditor) {
+        if std.mem.replace(mut s.needs_zone_editor_focus, .None) is .Some(fid) {
+            let _ = r.send(mut s, .ZoneEditor, AppMsg.FocusZoneEditor(fid), update_app)
+        }
     }
 }
 

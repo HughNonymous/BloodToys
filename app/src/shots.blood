@@ -1,4 +1,4 @@
-/// Offscreen D3D12 + DirectWrite screenshot exporter for all 15 BloodToys showcase views.
+/// Offscreen D3D12 + DirectWrite screenshot exporter for all 19 BloodToys showcase views.
 namespace bloodtoys.app
 
 /// Slab node capacity used by the showcase renderer so complex views build without resizing.
@@ -79,6 +79,11 @@ priv fn palette_shot(out_dir: str, filename: str, title: str, s: PaletteViewStat
     render_and_verify_shot(out_dir, filename, PALETTE_PANEL_W, palette_panel_h(s), title, s, draw_palette_view)
 }
 
+/// Layout editor showcases drawn at the size its window opens at.
+priv fn zone_editor_shot(out_dir: str, filename: str, title: str, s: ZoneEditorState) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    render_and_verify_shot(out_dir, filename, ZONE_EDITOR_SIZE.w, ZONE_EDITOR_SIZE.h, title, s, draw_zone_editor_view)
+}
+
 /// Verifies `palette_input_id()` resolves inside a standalone `draw_palette_view` scene.
 priv fn verify_palette_input_focus_target(s: PaletteViewState) -> bool {
     let scene = ui.Scene.open<PaletteMsg>(SHOT_NODE_CAP, 720.0, 480.0)
@@ -118,11 +123,24 @@ priv fn verify_tool_window<S, Msg: std.Storable>(
     true
 }
 
+/// Checks the layout editor with a template, a custom grid on one of two monitors, a canvas and its
+/// create dialog.
+priv fn verify_zone_editor(large: ui.Size) -> bool {
+    let deleting = zone_editor_grid_showcase()
+    apply_zone_editor(mut deleting, .AskDelete)
+    let discarding = zone_editor_grid_showcase()
+    apply_zone_editor(mut discarding, .PickLayout { ix: 0u64 })
+    for s in [zone_editor_showcase(), zone_editor_grid_showcase(), zone_editor_canvas_showcase(), zone_editor_create_showcase(), deleting, discarding] {
+        if !verify_tool_window("editor", s, [ZONE_EDITOR_MIN_SIZE, ZONE_EDITOR_SIZE, large],
+            zone_editor_titlebar_h(), zone_editor_header_client_rects, ["import", "apply"], draw_zone_editor_view) { return false }
+    }
+    true
+}
+
 /// Checks the four resizable tool windows at their smallest, opening and enlarged sizes.
 priv fn verify_tool_windows() -> bool {
     let large = ui.Size { w: 1600.0, h: 1000.0 }
-    let editor = verify_tool_window("editor", zone_editor_showcase(), [ZONE_EDITOR_MIN_SIZE, ZONE_EDITOR_SIZE, large],
-        zone_editor_titlebar_h(), zone_editor_header_client_rects, ["import", "apply"], draw_zone_editor_view)
+    let editor = verify_zone_editor(large)
     let peek_sizes: [ui.Size; 3] = [ui.Size { w: PEEK_MIN_W, h: PEEK_MIN_H }, ui.Size { w: PEEK_PANEL_W, h: PEEK_PANEL_H }, large]
     let peek_buttons: [str; 4] = ["choose", "open", "reveal", "copy"]
     let code = verify_tool_window("peek", PeekViewState.sample_code_showcase(), peek_sizes,
@@ -138,7 +156,7 @@ priv fn verify_tool_windows() -> bool {
     editor && code && flac && rename && resizer
 }
 
-/// Renders all 15 native Windows 11 D3D12 + DirectWrite showcase PNGs at 125% DPI into `out_dir`.
+/// Renders all 19 native Windows 11 D3D12 + DirectWrite showcase PNGs at 125% DPI into `out_dir`.
 /// Returns `0` only if every PNG rendered and wrote cleanly as a non-empty file, and the tool windows
 /// hold together at every size they can take.
 pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.WindowHost } {
@@ -212,15 +230,7 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
     ) {
         ok = false
     }
-    if !render_and_verify_shot(
-        out_dir,
-        "07_zone_editor.png",
-        ZONE_EDITOR_SIZE.w,
-        ZONE_EDITOR_SIZE.h,
-        "BloodToys Window Zones Editor",
-        zone_editor_showcase(),
-        draw_zone_editor_view,
-    ) {
+    if !zone_editor_shot(out_dir, "07_zone_editor.png", "BloodToys Window Zones Editor", zone_editor_showcase()) {
         ok = false
     }
     if !render_and_verify_shot(
@@ -308,6 +318,26 @@ pub fn dump_all_showcase_shots(out_dir: str) -> u8 needs { std.sys.Fs, ui.Window
         "BloodToys Awake",
         AwakePanelState.sample_showcase(),
         draw_awake_view,
+    ) {
+        ok = false
+    }
+    if !zone_editor_shot(out_dir, "16_zone_creator_grid.png", "BloodToys Layout Creator Grid", zone_editor_grid_showcase()) {
+        ok = false
+    }
+    if !zone_editor_shot(out_dir, "17_zone_creator_canvas.png", "BloodToys Layout Creator Canvas", zone_editor_canvas_showcase()) {
+        ok = false
+    }
+    if !zone_editor_shot(out_dir, "18_zone_creator_create.png", "BloodToys Create Layout", zone_editor_create_showcase()) {
+        ok = false
+    }
+    if !render_and_verify_shot(
+        out_dir,
+        "19_zones_overlay_span.png",
+        ZONES_OVERLAY_SHOWCASE_SIZE.w,
+        ZONES_OVERLAY_SHOWCASE_SIZE.h,
+        "BloodToys Window Zones Span",
+        zones_overlay_span_showcase(),
+        draw_zones_overlay,
     ) {
         ok = false
     }

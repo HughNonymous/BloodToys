@@ -12,3 +12,59 @@ test "app headless FakeShell smoke frame renders cleanly" {
     let kind = scene.step_with(state, mut sh, ui.OutlineText {}, draw_smoke_app)
     assert !(kind is ui.engine.FrameKind.Idle)
 }
+
+test "attach_parent_console_with preserves redirected streams and skips unnecessary attach" {
+    // 1. Both stdout & stderr already redirected: skips AttachConsole completely.
+    let calls1: u64 = 0u64
+    let restored1: Vec<(i32, u64)> = []
+    attach_parent_console_with(
+        false,
+        |h| {
+            if h == WIN_STD_INPUT_HANDLE { 10u64 }
+            else if h == WIN_STD_OUTPUT_HANDLE { 20u64 }
+            else { 30u64 }
+        },
+        |h, v| restored1.push((h, v)),
+        |_pid| {
+            calls1 += 1u64
+            true
+        },
+    )
+    assert calls1 == 0u64 && restored1.is_empty()
+
+    // 2. Stdout redirected (pipe), stderr unattached: attaches and restores redirected stdout + stdin!
+    let calls2: u64 = 0u64
+    let restored2: Vec<(i32, u64)> = []
+    attach_parent_console_with(
+        false,
+        |h| {
+            if h == WIN_STD_INPUT_HANDLE { 11u64 }
+            else if h == WIN_STD_OUTPUT_HANDLE { 22u64 }
+            else { WIN_INVALID_HANDLE }
+        },
+        |h, v| restored2.push((h, v)),
+        |pid| {
+            assert pid == WIN_ATTACH_PARENT_PROCESS
+            calls2 += 1u64
+            true
+        },
+    )
+    assert calls2 == 1u64
+    assert restored2 == [(WIN_STD_INPUT_HANDLE, 11u64), (WIN_STD_OUTPUT_HANDLE, 22u64)]
+
+    // 3. stderr_only skips AttachConsole whenever stderr is already redirected (even if stdout is null).
+    let calls3: u64 = 0u64
+    let restored3: Vec<(i32, u64)> = []
+    attach_parent_console_with(
+        true,
+        |h| {
+            if h == WIN_STD_ERROR_HANDLE { 33u64 } else { 0u64 }
+        },
+        |h, v| restored3.push((h, v)),
+        |_pid| {
+            calls3 += 1u64
+            true
+        },
+    )
+    assert calls3 == 0u64 && restored3.is_empty()
+}

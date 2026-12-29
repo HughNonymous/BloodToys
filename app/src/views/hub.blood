@@ -16,6 +16,9 @@ pub const ZONE_SPACING_STEP: i32 = 4
 /// Pixels one press of the snap sensitivity stepper adds or removes.
 pub const ZONE_SENSITIVITY_STEP: i32 = 5
 
+/// Percentage points one press of the highlight opacity stepper adds or removes.
+pub const ZONE_OPACITY_STEP: i32 = 5
+
 /// Version shown in the footer.
 pub const APP_VERSION: str = "0.1.0"
 priv const APP_VERSION_LABEL: str = "v0.1.0"
@@ -204,6 +207,19 @@ pub enum HubMsg {
     ZonesStepSensitivity(i32)
     ZonesToggleShiftDrag
     ZonesToggleShowSpacing
+    /// Right-click shows or hides the zones during a drag.
+    ZonesToggleMouseSwitch
+    /// Middle-click selects several zones during a drag.
+    ZonesToggleMiddleClickSpan
+    /// `Win + Page Up` and `Win + Page Down` go through the windows in a zone.
+    ZonesToggleWindowSwitching
+    /// A window that leaves its zone gets its earlier size back.
+    ZonesToggleRestoreSize
+    /// `Win + arrow keys` move windows between zones instead of screen halves.
+    ZonesToggleOverrideSnap
+    ZonesToggleShowNumbers
+    /// Change in percentage points, negative for a fainter highlight.
+    ZonesStepHighlightOpacity(i32)
     ZonesOpenEditor
     ZonesImportPowerToys
     /// Change in pixels, negative to shrink.
@@ -1184,12 +1200,16 @@ priv fn draw_active_layout(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoy
     }
 }
 
-priv fn draw_snapping(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
+/// When zones show up during a drag, and which shortcuts reach them.
+priv fn draw_zone_activation(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
     let zones: view bloodtoys.utilities.ZonesConfig = s.config.zones
-    let shown = layout_spacing_shown(s)
-    titled_group(mut v, th, "snapping", "Snapping", "") { mut v =>
+    titled_group(mut v, th, "activation", "Activation & Dragging", "") { mut v =>
         switch_row(mut v, "shift", th, "Shift + Drag", "Zones appear only while Shift is held. Off shows them on every drag.", zones.shift_drag, .ZonesToggleShiftDrag)
         bloodtoys.ui_kit.group_divider(mut v, th, "d1")
+        switch_row(mut v, "right_click", th, "Right-click toggles zones", "Right-click during a drag to show or hide the zones", zones.mouse_switch, .ZonesToggleMouseSwitch)
+        bloodtoys.ui_kit.group_divider(mut v, th, "d2")
+        switch_row(mut v, "middle_click", th, "Middle-click spans multiple zones", "Middle-click during a drag to fill more than one zone", zones.middle_click_span, .ZonesToggleMiddleClickSpan)
+        bloodtoys.ui_kit.group_divider(mut v, th, "d3")
         bloodtoys.ui_kit.setting_row(mut v, th, "sensitivity", "Sensitivity", "How close to a shared edge selects the zones on both sides") { mut v =>
             bloodtoys.ui_kit.number_stepper(mut v, th, "step", bloodtoys.ui_kit.NumberStepper {
                 label: "sensitivity"
@@ -1199,11 +1219,39 @@ priv fn draw_snapping(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_
                 can_increase: zones.sensitivity_radius < bloodtoys.zones.MAX_SENSITIVITY_RADIUS
             }, .ZonesStepSensitivity(-ZONE_SENSITIVITY_STEP), .ZonesStepSensitivity(ZONE_SENSITIVITY_STEP))
         }
+        bloodtoys.ui_kit.group_divider(mut v, th, "d4")
+        switch_row(mut v, "override_snap", th, "Override Windows Snap shortcuts", "Win + arrow keys move windows between zones instead of screen halves", zones.override_snap_hotkeys, .ZonesToggleOverrideSnap)
+    }
+}
+
+/// What happens to snapped windows, and how zones look.
+priv fn draw_zone_behavior(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit.Theme) {
+    let zones: view bloodtoys.utilities.ZonesConfig = s.config.zones
+    let shown = layout_spacing_shown(s)
+    // A canvas keeps the gaps it was drawn with, so there is no spacing to change.
+    let is_grid = shown is .Some(_)
+    let opacity = std.num.min<u32>(zones.highlight_opacity, 100u32)
+    titled_group(mut v, th, "behavior", "Behavior & Appearance", "") { mut v =>
+        switch_row(mut v, "switching", th, "Switch windows in zone", "Win + Page Up and Win + Page Down go through the windows that share a zone", zones.window_switching, .ZonesToggleWindowSwitching)
+        bloodtoys.ui_kit.group_divider(mut v, th, "d1")
+        switch_row(mut v, "restore_size", th, "Restore window size on unsnap", "A window dragged out of its zone gets its earlier size back", zones.restore_size, .ZonesToggleRestoreSize)
         bloodtoys.ui_kit.group_divider(mut v, th, "d2")
-        switch_row(mut v, "gaps", th, "Show spacing",
-            if shown is .None { "This layout was drawn freehand, so its gaps are part of the drawing." } else { "Leave a gap between neighboring windows" },
-            shown ?? (zones.spacing > 0), .ZonesToggleShowSpacing)
+        switch_row(mut v, "numbers", th, "Show zone numbers", "Number the zones during a drag", zones.show_zone_numbers, .ZonesToggleShowNumbers)
         bloodtoys.ui_kit.group_divider(mut v, th, "d3")
+        bloodtoys.ui_kit.setting_row(mut v, th, "opacity", "Highlight opacity", "How solid the zone under the pointer looks") { mut v =>
+            bloodtoys.ui_kit.number_stepper(mut v, th, "step", bloodtoys.ui_kit.NumberStepper {
+                label: "highlight opacity"
+                value: "$opacity%"
+                can_decrease: opacity > 0u32
+                can_increase: opacity < 100u32
+            }, .ZonesStepHighlightOpacity(-ZONE_OPACITY_STEP), .ZonesStepHighlightOpacity(ZONE_OPACITY_STEP))
+        }
+        bloodtoys.ui_kit.group_divider(mut v, th, "d4")
+        bloodtoys.ui_kit.setting_row(mut v, th, "gaps", "Show spacing",
+            if is_grid { "Leave a gap between neighboring windows" } else { "This layout was drawn freehand, so its gaps are part of the drawing." }) { mut v =>
+            bloodtoys.ui_kit.toggle_switch_when(mut v, th, "toggle", "Show spacing", bloodtoys.ui_kit.SwitchState { on: shown ?? (zones.spacing > 0), enabled: is_grid }, .ZonesToggleShowSpacing)
+        }
+        bloodtoys.ui_kit.group_divider(mut v, th, "d5")
         bloodtoys.ui_kit.setting_row(mut v, th, "spacing", "Spacing", "Gap between zones in grid layouts") { mut v =>
             bloodtoys.ui_kit.number_stepper(mut v, th, "step", bloodtoys.ui_kit.NumberStepper {
                 label: "spacing"
@@ -1211,6 +1259,7 @@ priv fn draw_snapping(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_
                 unit: "px"
                 can_decrease: zones.spacing > 0
                 can_increase: zones.spacing < bloodtoys.zones.MAX_ZONE_SPACING
+                disabled: !is_grid
             }, .ZonesStepSpacing(-ZONE_SPACING_STEP), .ZonesStepSpacing(ZONE_SPACING_STEP))
         }
     }
@@ -1239,7 +1288,8 @@ priv fn draw_zones(s: HubViewState, mut v: ui.View<HubMsg>, th: bloodtoys.ui_kit
             }
         }
     }
-    draw_snapping(s, mut v, th)
+    draw_zone_activation(s, mut v, th)
+    draw_zone_behavior(s, mut v, th)
 }
 
 // ---------------------------------------------------------------------------

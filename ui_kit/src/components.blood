@@ -349,6 +349,16 @@ pub struct Button {
 
 /// Push button sending `on_press`. The control is `<key>/action`.
 pub fn action_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Button, move on_press: Msg) {
+    button_control(mut v, th, key, button, move on_press, .None)
+}
+
+/// `action_button` that keeps `Enter` for itself while it has focus. A dialog that binds `Enter` to
+/// its main action needs this for `Cancel`. Pass the same message twice.
+pub fn action_button_on_enter<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Button, move on_press: Msg, move on_enter: Msg) {
+    button_control(mut v, th, key, button, move on_press, .Some(move on_enter))
+}
+
+priv fn button_control<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Button, move on_press: Msg, move on_enter: Option<Msg>) {
     let s = button_style(th.pal, button.variant, button.disabled)
     let action_id = v.scope_id().child(key).child("action")
     let face = if button.variant is ButtonVariant.Primary { FACE_SEMIBOLD } else { FACE_MEDIUM }
@@ -384,6 +394,10 @@ pub fn action_button<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, button: Butt
             v.button_box("action", button.name, .Fill, .Fill, action_st, move on_press)
         } else {
             v.button_box("action", button.label, label_w, .Fill, action_st, move on_press)
+        }
+        match move on_enter {
+            .Some(msg) => v.on_key(ui.KeyIn.Enter, ui.Mods {}, move msg)
+            .None => {}
         }
         if button.disabled { v.describe(ui.DISABLED, "") }
         if renamed {
@@ -461,7 +475,25 @@ pub fn toggle_switch<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, 
 /// Switch whose on state takes `tone`: Ice for overlays that draw in Ice, Amber for test modes.
 /// Everything else uses `toggle_switch`.
 pub fn toggle_switch_toned<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, on: bool, tone: Tone, move on_toggle: Msg) {
+    switch_control(mut v, th, key, label, SwitchState { on }, tone, move on_toggle)
+}
+
+/// What a switch shows, and whether it can be flipped right now.
+@derive(Copy, Eq, Show)
+pub struct SwitchState {
+    pub on: bool
+    pub enabled: bool = true
+}
+
+/// `toggle_switch` that is dimmed and sends nothing while its state is not `enabled`. It keeps its
+/// place and still shows whether the setting is on.
+pub fn toggle_switch_when<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, state: SwitchState, move on_toggle: Msg) {
+    switch_control(mut v, th, key, label, state, .Emerald, move on_toggle)
+}
+
+priv fn switch_control<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label: str, state: SwitchState, tone: Tone, move on_toggle: Msg) {
     let p = th.pal
+    let (on, enabled) = (state.on, state.enabled)
     let (track_on, track_on_hover) = match tone {
         Tone.Ice => if p.bg_surface == OLED_DARK.bg_surface && p.accent_ice == OLED_DARK.accent_ice {
             (SWITCH_ICE_ON_DARK, SWITCH_ICE_ON_HOVER_DARK)
@@ -479,11 +511,11 @@ pub fn toggle_switch_toned<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label:
     let action_st = spoken_button_style(mut v)
     let off_st = v.style(ui.Style {
         corners: .Capsule
-        bg: .Some(p.bg_well)
-        hover_bg: .Some(p.bg_hover)
+        bg: .Some(if enabled { p.bg_well } else { p.bg_disabled })
+        hover_bg: .Some(if enabled { p.bg_hover } else { p.bg_disabled })
         border_w: th.hair
-        border: .Some(p.border_control)
-        hover_border: .Some(p.text_muted)
+        border: .Some(if enabled { p.border_control } else { p.border_disabled })
+        hover_border: .Some(if enabled { p.text_muted } else { p.border_disabled })
         inherit_hover: true
         focus_for: action_id
     })
@@ -492,7 +524,7 @@ pub fn toggle_switch_toned<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label:
         bg: .Some(track_on)
         hover_bg: .Some(track_on_hover)
         inherit_hover: true
-        opacity: if on { 1.0 } else { 0.0 }
+        opacity: if on && enabled { 1.0 } else { 0.0 }
         transition: .Curve(SPRING_SNAPPY)
     })
     let thumb: f32 = 16.0
@@ -501,7 +533,7 @@ pub fn toggle_switch_toned<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label:
     let rail_pad = ui.Insets { left: if on { far } else { inset }, top: inset, right: if on { inset } else { far }, bottom: inset }
     let thumb_st = v.style(ui.Style {
         corners: .Circle
-        bg: .Some(if on { p.text_on_accent } else { p.text_secondary })
+        bg: .Some(if !enabled { p.text_disabled } else if on { p.text_on_accent } else { p.text_secondary })
         shadow_blur: 3.0
         shadow_dy: 1.0
         shadow_alpha: 0.30
@@ -510,6 +542,7 @@ pub fn toggle_switch_toned<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, label:
     v.stack(key, ui.Box { w: .Fixed { pt: SWITCH_W }, h: .Fixed { pt: SWITCH_H } }) { mut v =>
         v.button_box("action", label, .Fill, .Fill, action_st, move on_toggle)
         v.describe_switch(on)
+        if !enabled { v.describe(ui.DISABLED, "") }
         v.rect("off", ui.Box { w: .Fill, h: .Fill, style: off_st })
         v.decorative()
         v.rect("on", ui.Box { w: .Fill, h: .Fill, style: on_st })

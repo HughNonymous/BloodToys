@@ -35,6 +35,7 @@ pub enum UiIcon {
     Edit
     Delete
     Undo
+    Redo
     Refresh
     OpenExternal
     Import
@@ -71,8 +72,8 @@ pub enum UiIcon {
     Error
 }
 
-/// Symbol name understood by `View.icon` on Windows. It has no split, app grid or gamepad glyph, so
-/// buttons and `kind_icon_tile` draw those themselves and only other callers see these stand-ins.
+/// Symbol name understood by `View.icon` on Windows. It has no split, redo, app grid or gamepad glyph,
+/// so buttons and `kind_icon_tile` draw those themselves and only other callers see these stand-ins.
 @budget(max_heap_allocs: 0)
 pub fn UiIcon.symbol(icon: UiIcon) -> str {
     match icon {
@@ -102,6 +103,7 @@ pub fn UiIcon.symbol(icon: UiIcon) -> str {
         UiIcon.Edit => "pencil"
         UiIcon.Delete => "trash"
         UiIcon.Undo => "arrow.uturn.backward"
+        UiIcon.Redo => "arrow.clockwise"
         UiIcon.Refresh => "arrow.clockwise"
         UiIcon.OpenExternal => "arrow.up.right.square"
         UiIcon.Import => "square.and.arrow.down"
@@ -162,6 +164,10 @@ fn overlay_icon<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, icon: UiIcon, w: 
         split_glyph(mut v, th, key, icon is UiIcon.SplitColumns, w, h, size, rest)
         return
     }
+    if icon is UiIcon.Redo {
+        redo_glyph(mut v, key, w, h, size, rest, hover)
+        return
+    }
     let st = v.style(ui.Style {
         color: .Some(rest)
         hover_color: .Some(hover)
@@ -203,6 +209,35 @@ fn split_glyph<Msg>(mut v: ui.View<Msg>, th: Theme, key: str, columns: bool, w: 
             }
         }
     }
+}
+
+/// `Undo` seen in a mirror: same proportions and weight, with the arrow at the top right.
+fn redo_glyph<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32, size: f32, rest: ui.Color, hover: ui.Color) {
+    let rest_st = v.style(ui.Style { hover_opacity: .Some(0.0), inherit_hover: true })
+    let hover_st = v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.decorative()
+        v.canvas_static_styled("rest", ui.Size { w, h }, rest_st) { mut c => paint_redo(mut c, w, h, size, rest) }
+        v.canvas_static_styled("hover", ui.Size { w, h }, hover_st) { mut c => paint_redo(mut c, w, h, size, hover) }
+    }
+}
+
+fn paint_redo(mut c: ui.canvas.Ctx, w: f32, h: f32, size: f32, ink: ui.Color) {
+    let mid = ui.canvas.Pt { x: w * 0.5, y: h * 0.5 }
+    let line = ui.canvas.StrokeStyle { width: size * 0.065, ink }
+    let tip = em_point(mid, size, 0.375, -0.155)
+    c.line(em_point(mid, size, 0.375, -0.5), tip, line)
+    c.line(em_point(mid, size, 0.02, -0.155), tip, line)
+    // Up from the tip, over the top and back down to the lower right.
+    c.line(tip, em_point(mid, size, 0.104, -0.41), line)
+    c.arc(em_point(mid, size, -0.09, -0.215), size * 0.275, 2.3562, 5.4978, line)
+    c.line(em_point(mid, size, -0.284, -0.02), em_point(mid, size, 0.26, 0.485), line)
+}
+
+/// Point `(x, y)` ems from `mid`.
+@budget(max_heap_allocs: 0)
+fn em_point(mid: ui.canvas.Pt, size: f32, x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt { x: mid.x + x * size, y: mid.y + y * size }
 }
 
 /// Four solid tiles, as on the Start button.
@@ -707,6 +742,12 @@ pub struct NumberStepper {
     pub unit: str = ""
     pub can_decrease: bool = true
     pub can_increase: bool = true
+    /// Short tag inside the stepper, before the value, such as `X` for a coordinate.
+    pub tag: str = ""
+    /// Narrower buttons and value, for several steppers on one line.
+    pub compact: bool = false
+    /// The setting has no effect right now. Everything is dimmed and both buttons are off.
+    pub disabled: bool = false
 }
 
 /// `- 16 px +` stepper. Its buttons are `<key>/dec/action` and `<key>/inc/action`.
@@ -720,20 +761,30 @@ pub fn number_stepper<Msg>(
 ) {
     let p = th.pal
     let st = v.style(ui.Style {
-        bg: .Some(p.bg_well)
+        bg: .Some(if step.disabled { p.bg_disabled } else { p.bg_well })
         border_w: th.hair
-        border: .Some(p.border_control)
+        border: .Some(if step.disabled { p.border_disabled } else { p.border_control })
         radius: RADIUS_SM
     })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_32 }, align: .Center, style: st }) { mut v =>
-        icon_button(mut v, th, "dec", IconButton { name: "Decrease ${step.label}", icon: .Minus, size: CONTROL_32, glyph: ICON_12, disabled: !step.can_decrease }, move on_decrease)
-        v.row("value", ui.Box { w: .Hug, h: .Fill, min_w: 56.0, gap: SP_4, align: .Center, justify: .Center }) { mut v =>
-            text_hug(mut v, "num", step.value, font_tabular(TYPE_BODY), LINE_BODY, p.text_primary)
-            if step.unit.len() > 0u64 {
-                text_hug(mut v, "unit", step.unit, font_caption(), LINE_BODY, p.text_muted)
+    let (ink, quiet) = if step.disabled { (p.text_disabled, p.text_disabled) } else { (p.text_primary, p.text_muted) }
+    let side = if step.compact { CONTROL_24 } else { CONTROL_32 }
+    let edge = if step.compact { SP_4 } else { 0.0 }
+    let slot: f32 = if step.compact { 36.0 } else { 56.0 }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_32 }, align: .Center, pad: ui.Insets.xy(edge, 0.0), style: st }) { mut v =>
+        icon_button(mut v, th, "dec", IconButton { name: "Decrease ${step.label}", icon: .Minus, size: side, glyph: ICON_12, disabled: step.disabled || !step.can_decrease }, move on_decrease)
+        if step.tag.len() > 0u64 {
+            v.row("tag", ui.Box { w: .Fixed { pt: SP_16 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                text_hug(mut v, "txt", step.tag, font_caption(), LINE_BODY, quiet)
             }
         }
-        icon_button(mut v, th, "inc", IconButton { name: "Increase ${step.label}", icon: .Plus, size: CONTROL_32, glyph: ICON_12, disabled: !step.can_increase }, move on_increase)
+        // After a tag the digits line up on the right, so they hold still while the value changes.
+        v.row("value", ui.Box { w: .Hug, h: .Fill, min_w: slot, gap: SP_4, align: .Center, justify: if step.tag.len() > 0u64 { .End } else { .Center } }) { mut v =>
+            text_hug(mut v, "num", step.value, font_tabular(TYPE_BODY), LINE_BODY, ink)
+            if step.unit.len() > 0u64 {
+                text_hug(mut v, "unit", step.unit, font_caption(), LINE_BODY, quiet)
+            }
+        }
+        icon_button(mut v, th, "inc", IconButton { name: "Increase ${step.label}", icon: .Plus, size: side, glyph: ICON_12, disabled: step.disabled || !step.can_increase }, move on_increase)
     }
 }
 

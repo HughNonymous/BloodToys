@@ -457,9 +457,19 @@ test "module pages say their name, role and state" {
         ("$page/active/body/feature/copy/head/name", "1 Big + 2 Small, heading"),
         ("$page/layouts/grid/#0/tile/action", "1 Big + 2 Small, button, 3 zones, selected"),
         ("$page/layouts/grid/#2/tile/action", "4 Grid, button, 4 zones"),
-        ("$page/snapping/card/body/shift/control/toggle/action", "Shift + Drag, switch, checked"),
-        ("$page/snapping/card/body/sensitivity/control/step/dec/action", "Decrease sensitivity, button"),
-        ("$page/snapping/card/body/spacing/control/step/inc/action", "Increase spacing, button"),
+        ("$page/activation/card/body/shift/control/toggle/action", "Shift + Drag, switch, checked"),
+        ("$page/activation/card/body/sensitivity/control/step/dec/action", "Decrease sensitivity, button"),
+        ("$page/activation/head/title", "Activation & Dragging, heading"),
+        ("$page/activation/card/body/right_click/control/toggle/action", "Right-click toggles zones, switch, checked"),
+        ("$page/activation/card/body/middle_click/control/toggle/action", "Middle-click spans multiple zones, switch, checked"),
+        ("$page/activation/card/body/override_snap/control/toggle/action", "Override Windows Snap shortcuts, switch"),
+        ("$page/behavior/head/title", "Behavior & Appearance, heading"),
+        ("$page/behavior/card/body/switching/control/toggle/action", "Switch windows in zone, switch, checked"),
+        ("$page/behavior/card/body/restore_size/control/toggle/action", "Restore window size on unsnap, switch"),
+        ("$page/behavior/card/body/numbers/control/toggle/action", "Show zone numbers, switch, checked"),
+        ("$page/behavior/card/body/opacity/control/step/value/num", "50%, text"),
+        ("$page/behavior/card/body/opacity/control/step/dec/action", "Decrease highlight opacity, button"),
+        ("$page/behavior/card/body/opacity/control/step/inc/action", "Increase highlight opacity, button"),
     ]))
     assert diff == ""
 }
@@ -468,6 +478,8 @@ test "module pages say their name, role and state" {
 /// whole page, because a control scrolled out of sight cannot be pressed.
 priv fn pressed(section: HubSection, path: str) -> Option<HubMsg> {
     let app = HubProbe { view: hub_on(section) }
+    // A grid, so its spacing can be changed.
+    app.view.active_layout_idx = 2u64
     let scene = open_view(app, 1180.0, 2400.0, draw_hub_probe)
     let full = if path.starts_with("hub/") { path.clone() } else { "${page_path(section)}/$path" }
     scene.input_with(mut app, .Activate { id: view_id(full) }, draw_hub_probe, on_hub_probe)
@@ -475,7 +487,7 @@ priv fn pressed(section: HubSection, path: str) -> Option<HubMsg> {
 }
 
 test "every hub control sends its own message" {
-    let sends: [(HubSection, str, HubMsg); 42] = [
+    let sends: [(HubSection, str, HubMsg); 50] = [
         (HubSection.Overview, "hub/top/titlebar/search/action", HubMsg.OpenPalette),
         (HubSection.Overview, "hub/body/nav/zones/action", HubMsg.SelectSection(HubSection.Zones)),
         (HubSection.Overview, "hub/body/nav/settings/action", HubMsg.SelectSection(HubSection.Settings)),
@@ -492,12 +504,20 @@ test "every hub control sends its own message" {
         (HubSection.Zones, "active/body/feature/copy/actions/edit/action", HubMsg.ZonesOpenEditor),
         (HubSection.Zones, "active/body/feature/copy/actions/import/action", HubMsg.ZonesImportPowerToys),
         (HubSection.Zones, "layouts/grid/#4/tile/action", HubMsg.ZonesSelectLayout(4u64)),
-        (HubSection.Zones, "snapping/card/body/shift/control/toggle/action", HubMsg.ZonesToggleShiftDrag),
-        (HubSection.Zones, "snapping/card/body/gaps/control/toggle/action", HubMsg.ZonesToggleShowSpacing),
-        (HubSection.Zones, "snapping/card/body/spacing/control/step/dec/action", HubMsg.ZonesStepSpacing(-4)),
-        (HubSection.Zones, "snapping/card/body/spacing/control/step/inc/action", HubMsg.ZonesStepSpacing(4)),
-        (HubSection.Zones, "snapping/card/body/sensitivity/control/step/dec/action", HubMsg.ZonesStepSensitivity(-5)),
-        (HubSection.Zones, "snapping/card/body/sensitivity/control/step/inc/action", HubMsg.ZonesStepSensitivity(5)),
+        (HubSection.Zones, "activation/card/body/shift/control/toggle/action", HubMsg.ZonesToggleShiftDrag),
+        (HubSection.Zones, "activation/card/body/right_click/control/toggle/action", HubMsg.ZonesToggleMouseSwitch),
+        (HubSection.Zones, "activation/card/body/middle_click/control/toggle/action", HubMsg.ZonesToggleMiddleClickSpan),
+        (HubSection.Zones, "activation/card/body/override_snap/control/toggle/action", HubMsg.ZonesToggleOverrideSnap),
+        (HubSection.Zones, "behavior/card/body/switching/control/toggle/action", HubMsg.ZonesToggleWindowSwitching),
+        (HubSection.Zones, "behavior/card/body/restore_size/control/toggle/action", HubMsg.ZonesToggleRestoreSize),
+        (HubSection.Zones, "behavior/card/body/numbers/control/toggle/action", HubMsg.ZonesToggleShowNumbers),
+        (HubSection.Zones, "behavior/card/body/opacity/control/step/dec/action", HubMsg.ZonesStepHighlightOpacity(-5)),
+        (HubSection.Zones, "behavior/card/body/opacity/control/step/inc/action", HubMsg.ZonesStepHighlightOpacity(5)),
+        (HubSection.Zones, "behavior/card/body/gaps/control/toggle/action", HubMsg.ZonesToggleShowSpacing),
+        (HubSection.Zones, "behavior/card/body/spacing/control/step/dec/action", HubMsg.ZonesStepSpacing(-4)),
+        (HubSection.Zones, "behavior/card/body/spacing/control/step/inc/action", HubMsg.ZonesStepSpacing(4)),
+        (HubSection.Zones, "activation/card/body/sensitivity/control/step/dec/action", HubMsg.ZonesStepSensitivity(-5)),
+        (HubSection.Zones, "activation/card/body/sensitivity/control/step/inc/action", HubMsg.ZonesStepSensitivity(5)),
         (HubSection.Launcher, "launch/body/line/open/action", HubMsg.OpenPalette),
         (HubSection.AlwaysOnTop, "frame/card/body/thickness/control/step/dec/action", HubMsg.AotStepThickness(-1)),
         (HubSection.AlwaysOnTop, "frame/card/body/thickness/control/step/inc/action", HubMsg.AotStepThickness(1)),
@@ -539,15 +559,17 @@ test "a status banner can be dismissed and Escape closes the hub" {
 
 test "steppers stop at the ends of their range" {
     let app = HubProbe { view: hub_on(.Zones) }
+    app.view.active_layout_idx = 2u64
     app.view.config.zones.spacing = 0
     app.view.config.zones.sensitivity_radius = bloodtoys.zones.MAX_SENSITIVITY_RADIUS
-    let scene = open_view(app, 1180.0, 760.0, draw_hub_probe)
-    let rows = "${page_path(.Zones)}/snapping/card/body"
-    assert spoken_diff(scene, [
-        ("$rows/spacing/control/step/dec/action", "Decrease spacing, button, dimmed"),
-        ("$rows/sensitivity/control/step/inc/action", "Increase sensitivity, button, dimmed"),
-    ]) == ""
-    for path in ["$rows/spacing/control/step/dec/action", "$rows/sensitivity/control/step/inc/action"] {
+    app.view.config.zones.highlight_opacity = 100u32
+    let scene = open_view(app, 1180.0, 2400.0, draw_hub_probe)
+    let page = page_path(.Zones)
+    let (spacing, reach, opacity) = ("$page/behavior/card/body/spacing/control/step/dec/action", "$page/activation/card/body/sensitivity/control/step/inc/action", "$page/behavior/card/body/opacity/control/step/inc/action")
+    assert scene.a11y.speak(view_id(spacing)) == "Decrease spacing, button, dimmed"
+    assert scene.a11y.speak(view_id(reach)) == "Increase sensitivity, button, dimmed"
+    assert scene.a11y.speak(view_id(opacity)) == "Increase highlight opacity, button, dimmed"
+    for path in [spacing, reach, opacity] {
         scene.input_with(mut app, .Activate { id: view_id(path) }, draw_hub_probe, on_hub_probe)
         assert app.sent is .None
     }
@@ -563,6 +585,71 @@ test "steppers stop at the ends of their range" {
         ("$step/dec/action", "Decrease frame thickness, button"),
         ("$step/inc/action", "Increase frame thickness, button, dimmed"),
     ]) == ""
+}
+
+test "a canvas layout switches its spacing controls off" {
+    let page = "${page_path(.Zones)}/behavior/card/body"
+    let controls: [str; 3] = ["$page/gaps/control/toggle/action", "$page/spacing/control/step/dec/action", "$page/spacing/control/step/inc/action"]
+    let report = ""
+    for ix in 0u64..6u64 {
+        let app = HubProbe { view: hub_on(.Zones) }
+        app.view.active_layout_idx = ix
+        let is_grid = app.view.zone_presets[ix].kind is .Grid { .. }
+        let scene = open_view(app, 1180.0, 2400.0, draw_hub_probe)
+        for path in controls {
+            let dimmed = scene.a11y.speak(view_id(path)).contains("dimmed")
+            if dimmed == is_grid { report.push("\n$ix $path") }
+            app.sent = .None
+            scene.input_with(mut app, .Activate { id: view_id(path) }, draw_hub_probe, on_hub_probe)
+            if app.sent.is_some() != is_grid { report.push("\n$ix $path sent the wrong thing") }
+        }
+        // Everything else still works.
+        scene.input_with(mut app, .Activate { id: view_id("$page/numbers/control/toggle/action") }, draw_hub_probe, on_hub_probe)
+        assert app.sent == .Some(HubMsg.ZonesToggleShowNumbers)
+        for (w, h) in HUB_SIZES { report.push(view_findings(open_hub(app.view, w, h), "layout $ix ${w}x$h")) }
+    }
+    assert report == ""
+}
+
+test "the zones page is strictly clean at every size, whatever its settings" {
+    for (w, h) in HUB_SIZES {
+        for ix in [0u64, 2u64] {
+            let s = hub_on(.Zones)
+            s.active_layout_idx = ix
+            assert strict_findings(open_hub(s, w, h)) == 0u64
+            let z = s.config.zones
+            z.shift_drag = false
+            z.mouse_switch = false
+            z.middle_click_span = false
+            z.window_switching = false
+            z.restore_size = true
+            z.override_snap_hotkeys = true
+            z.show_zone_numbers = false
+            z.highlight_opacity = 0u32
+            s.config.zones = z
+            assert strict_findings(open_hub(s, w, h)) == 0u64
+        }
+    }
+}
+
+test "zone settings from the hub reach the configuration" {
+    let s = AppRuntime.new_offline(LaunchOptions {})
+    apply_hub_msg_pure(mut s, .ZonesToggleMouseSwitch)
+    apply_hub_msg_pure(mut s, .ZonesToggleMiddleClickSpan)
+    apply_hub_msg_pure(mut s, .ZonesToggleWindowSwitching)
+    apply_hub_msg_pure(mut s, .ZonesToggleRestoreSize)
+    apply_hub_msg_pure(mut s, .ZonesToggleOverrideSnap)
+    apply_hub_msg_pure(mut s, .ZonesToggleShowNumbers)
+    let z: view bloodtoys.utilities.ZonesConfig = s.config.zones
+    assert !z.mouse_switch && !z.middle_click_span && !z.window_switching && !z.show_zone_numbers
+    assert z.restore_size && z.override_snap_hotkeys
+    // The hub draws what the host holds.
+    assert s.hub.config.zones == s.config.zones
+    let steps: [(i32, u32); 7] = [(5, 55u32), (100, 100u32), (5, 100u32), (-5, 95u32), (-2_000_000_000, 0u32), (-5, 0u32), (2_000_000_000, 100u32)]
+    for (delta, want) in steps {
+        apply_hub_msg_pure(mut s, .ZonesStepHighlightOpacity(delta))
+        assert s.config.zones.highlight_opacity == want
+    }
 }
 
 // ---------------------------------------------------------------------------

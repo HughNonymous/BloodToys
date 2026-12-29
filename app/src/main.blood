@@ -812,6 +812,82 @@ priv fn run_win_bench() -> u8
     0u8
 }
 
+priv const WIN_INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const WIN_ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFFu32
+priv const WIN_STD_INPUT_HANDLE: i32 = -10i32
+priv const WIN_STD_OUTPUT_HANDLE: i32 = -11i32
+priv const WIN_STD_ERROR_HANDLE: i32 = -12i32
+
+priv service AppConsoleHost {
+    fn get_std_handle(std_handle: i32) -> u64
+    fn set_std_handle(std_handle: i32, handle: u64)
+    fn attach_console(pid: u32) -> bool
+}
+
+priv layer AppConsoleHost.Live: AppConsoleHost needs { AppWinHostSys } {
+    fn get_std_handle(std_handle: i32) -> u64 {
+        if !(std.os.target() is .Windows) { return 1u64 }
+        match AppWinHostSys.get_std_handle(std_handle) {
+            .Some(p) => p.addr
+            .None => 0u64
+        }
+    }
+    fn set_std_handle(std_handle: i32, handle: u64) {
+        if !(std.os.target() is .Windows) { return }
+        let ptr: Option<AppWinPtr> = if handle == 0u64 { .None } else { .Some(AppWinPtr { addr: handle }) }
+        let _ = AppWinHostSys.set_std_handle(std_handle, ptr)
+    }
+    fn attach_console(pid: u32) -> bool {
+        if !(std.os.target() is .Windows) { return false }
+        AppWinHostSys.attach_console(pid) != 0i32
+    }
+}
+
+priv fn win_std_handle_valid(addr: u64) -> bool {
+    addr != 0u64 && addr != WIN_INVALID_HANDLE
+}
+
+priv fn attach_parent_console_with(
+    stderr_only: bool,
+    get_h: (i32) -> u64 from { get_h },
+    set_h: (i32, u64) -> () from { set_h },
+    attach: (u32) -> bool from { attach },
+) {
+    let orig_err = get_h(WIN_STD_ERROR_HANDLE)
+    let has_err = win_std_handle_valid(orig_err)
+    if stderr_only && has_err {
+        return
+    }
+    let orig_out = get_h(WIN_STD_OUTPUT_HANDLE)
+    let has_out = win_std_handle_valid(orig_out)
+    if has_out && has_err {
+        return
+    }
+    let orig_in = get_h(WIN_STD_INPUT_HANDLE)
+    if attach(WIN_ATTACH_PARENT_PROCESS) {
+        if win_std_handle_valid(orig_in) {
+            set_h(WIN_STD_INPUT_HANDLE, orig_in)
+        }
+        if has_out {
+            set_h(WIN_STD_OUTPUT_HANDLE, orig_out)
+        }
+        if has_err {
+            set_h(WIN_STD_ERROR_HANDLE, orig_err)
+        }
+    }
+}
+
+/// Attaches a `/SUBSYSTEM:WINDOWS` CLI invocation to the parent console only when stdio streams
+/// are not already redirected, restoring any redirected handles after `AttachConsole`.
+priv fn attach_parent_console_for_cli(stderr_only: bool) needs { AppConsoleHost } {
+    attach_parent_console_with(
+        stderr_only,
+        |h| AppConsoleHost.get_std_handle(h),
+        |h, v| AppConsoleHost.set_std_handle(h, v),
+        |pid| AppConsoleHost.attach_console(pid),
+    )
+}
+
 /// Main executable entry point (`blood build bloodtoys.app.main -o bloodtoys.exe`).
 pub fn main() -> u8 {
     provide { std.Unsafe } {
@@ -821,15 +897,18 @@ pub fn main() -> u8 {
             std.os.Libc,
             ui.WindowHost,
             AppWinHostSys,
+            AppConsoleHost = AppConsoleHost.Live,
             bloodtoys.win32.Win32Sys,
             bloodtoys.win32.WinUserDynSys,
         } {
             let args = std.os.args()
             match parse_cli_args(args.view_of()) {
                 .PrintVersion => {
-                    if write_stdout_line("bloodtoys 0.1.0") { 0u8 } else { 1u8 }
+                    attach_parent_console_for_cli(false)
+                    if write_stdout_line("bloodtoys ${APP_VERSION}") { 0u8 } else { 1u8 }
                 }
                 .CheckWiring => {
+                    attach_parent_console_for_cli(false)
                     if workspace_wired_ok() {
                         let _ = write_stdout_line("ok: wiring")
                         0u8
@@ -838,25 +917,37 @@ pub fn main() -> u8 {
                     }
                 }
                 .HeadlessSmoke { out_path } => {
+                    attach_parent_console_for_cli(true)
                     if !workspace_wired_ok() {
                         return 4u8
                     }
                     run_headless_smoke(out_path)
                 }
                 .DumpShots { out_dir } => {
+                    attach_parent_console_for_cli(false)
                     let code = dump_all_showcase_shots(out_dir)
                     if code == 0u8 {
-                        let _ = write_stdout_line("ok: rendered 15 showcase PNGs")
+                        let _ = write_stdout_line("ok: rendered 19 showcase PNGs")
                     } else {
-                        write_stderr_line("error: failed to render all 15 showcase PNGs (code ${code})")
+                        write_stderr_line("error: failed to render all 19 showcase PNGs (code ${code})")
                     }
                     code
                 }
-                .SmokeSelfTest => run_smoke_self_test()
-                .NativeSelfTest => run_native_self_test()
-                .RunWinBench => run_win_bench()
+                .SmokeSelfTest => {
+                    attach_parent_console_for_cli(false)
+                    run_smoke_self_test()
+                }
+                .NativeSelfTest => {
+                    attach_parent_console_for_cli(false)
+                    run_native_self_test()
+                }
+                .RunWinBench => {
+                    attach_parent_console_for_cli(false)
+                    run_win_bench()
+                }
                 .RunDesktop(opts) => run_desktop_app(opts)
                 .BadArgs(msg) => {
+                    attach_parent_console_for_cli(true)
                     write_stderr_line(msg)
                     2u8
                 }

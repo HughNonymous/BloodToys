@@ -30,6 +30,12 @@ Package {
             "ui_win_hwnd_for_host",
             "blood_win_set_titlebar",
             "blood_win_system_appearance",
+            "AttachConsole",
+            "GetStdHandle",
+            "SetStdHandle",
         ]
+        windows: Link {
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
     }
 }

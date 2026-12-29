@@ -3,7 +3,7 @@ namespace bloodtoys.app
 
 /// Lays out one frame of `draw` without a GPU.
 priv fn view_scene<S, Msg: std.Storable>(state: S, size: ui.Size, draw: |S, mut ui.View<Msg>| -> ()) -> ui.Scene<Msg> {
-    let scene = ui.Scene.open<Msg>(1024u64, size.w, size.h)
+    let scene = ui.Scene.open<Msg>(2048u64, size.w, size.h)
     let sh = ui.FakeShell {}
     let kind = scene.step_with(state, mut sh, ui.OutlineText {}, draw)
     assert !(kind is ui.engine.FrameKind.Idle)
@@ -70,7 +70,7 @@ test "the zones overlay lights the hovered zone and names its size" {
         ("overlay/target/badge/pill/size", "2026 × 2045, text"),
         ("overlay/hud/pill/body/line/name", "1 Big + 2 Small, text"),
         ("overlay/hud/pill/body/line/area", "3840 × 2160 • 125%, text"),
-        ("overlay/hud/pill/body/line/hint", "Drop to snap  •  Hold Ctrl to span, text"),
+        ("overlay/hud/pill/body/line/hint", "Drop to snap  •  Ctrl or middle-click to span  •  Esc to cancel, text"),
     ])
     assert diff == ""
     // The lit area is the zone at a third of its size, on whole pixels, and the zone is not drawn twice.
@@ -128,6 +128,54 @@ test "selection labels count a wide span instead of listing it" {
     assert selection_label(bloodtoys.zones.span_indices(zones, [0u64, 1u64, 2u64, 3u64, 4u64])) == ("5 zones", "500 × 50")
 }
 
+test "the overlay can hide its numbers but still names a span" {
+    let s = zones_overlay_span_showcase()
+    let scene = view_scene(s, ZONES_OVERLAY_SHOWCASE_SIZE, draw_zones_overlay)
+    assert view_lint(scene, true) == ""
+    assert scene.rect_of(view_id("overlay/zones/#2/zone")) is .Some(_) && scene.rect_of(view_id("overlay/zones/#2/zone/n")) is .None
+    assert scene.a11y.speak(view_id("overlay/target/badge/pill/who")) == "Zones 1 + 2, text"
+    assert scene.a11y.speak(view_id("overlay/target/badge/pill/size")) == spoken("3808 × 1056, text")
+    s.show_zone_numbers = true
+    s.span_hint = "Release to drop"
+    let numbered = view_scene(s, ZONES_OVERLAY_SHOWCASE_SIZE, draw_zones_overlay)
+    assert numbered.a11y.speak(view_id("overlay/hud/pill/body/line/hint")) == "Release to drop, text"
+    assert numbered.rect_of(view_id("overlay/zones/#2/zone/n")) is .Some(_)
+    // Turning the numbers off moves nothing.
+    assert numbered.rect_of(view_id("overlay/zones/#2/zone")) == scene.rect_of(view_id("overlay/zones/#2/zone"))
+}
+
+test "the highlight takes the color and strength it is given" {
+    let th = bloodtoys.ui_kit.Theme.dark(1250u64)
+    let s = zones_overlay_showcase()
+    assert highlight_ink(s, th) == ui.Color.from_rgb(0x0078D7u32, 1.0)
+    for hex in ["#8B5CF6", "8b5cf6", "#8B5CF6FF", " #8b5cf6 "] {
+        s.highlight_color_hex = hex.clone()
+        assert highlight_ink(s, th) == ui.Color.from_rgb(0x8B5CF6u32, 1.0)
+    }
+    for hex in ["", "#12", "blue", "#GGGGGG", "#1234567"] {
+        s.highlight_color_hex = hex.clone()
+        assert highlight_ink(s, th) == th.pal.accent_ice
+    }
+    // More opacity always hides more of the desktop, and it stops at 100.
+    let ink = ui.Color.from_rgb(0x0078D7u32, 1.0)
+    let last: f32 = -1.0
+    for step in 0u32..=20u32 {
+        let (top, bottom) = highlight_fill(ink, th.pal.bg_void, step * 5u32)
+        assert top.a > last && top.a == bottom.a && top.b >= bottom.b
+        last = top.a
+    }
+    assert last == 1.0 && highlight_fill(ink, th.pal.bg_void, 0u32).0.a == 0.0
+    assert highlight_fill(ink, th.pal.bg_void, 4_000_000_000u32) == highlight_fill(ink, th.pal.bg_void, 100u32)
+    // The size stays readable at both ends.
+    for opacity in [0u32, 50u32, 100u32, 900u32] {
+        s.highlight_opacity = opacity
+        for hex in ["#0078D7", "#FFFFFF", "#000000"] {
+            s.highlight_color_hex = hex.clone()
+            assert view_lint(view_scene(s, ZONES_OVERLAY_SHOWCASE_SIZE, draw_zones_overlay), true) == ""
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Zone editor
 // ---------------------------------------------------------------------------
@@ -141,7 +189,7 @@ priv fn sample_import() -> ZoneEditorState {
 }
 
 priv fn on_editor(mut s: ZoneEditorState, move msg: ZoneEditorMsg, move cmds: ui.Cmds<ZoneEditorMsg>) -> ui.Cmds<ZoneEditorMsg> {
-    apply_zone_editor(mut s, msg)
+    apply_zone_editor(mut s, move msg)
     cmds
 }
 
@@ -157,9 +205,9 @@ test "the zone editor is clean and says what every control does" {
         ("$main/gallery/list/#0/action", "1 Big + 2 Small, button, 3 zones"),
         ("$main/gallery/list/#3/action", "Priority Grid, button, 3 zones, selected"),
         ("$main/gallery/list/#5/action", "Focus, button, 1 zone"),
-        ("$main/work/sheet/workspace/strip/heading/name", "Priority Grid, heading"),
-        ("$main/work/sheet/workspace/stage/monitor/#0/zone/action", "Zone 1, button, 944 × 2128"),
-        ("$main/work/sheet/workspace/stage/monitor/#1/zone/action", "Zone 2, button, 1888 × 2128, selected"),
+        ("$main/work/sheet/workspace/strip/heading/line/name", "Priority Grid, heading"),
+        ("$main/work/sheet/workspace/stage/monitor/#0/zone/press/action", "Zone 1, button, 944 × 2128"),
+        ("$main/work/sheet/workspace/stage/monitor/#1/zone/press/action", "Zone 2, button, 1888 × 2128, selected"),
         ("$main/work/sheet/workspace/bar/body/edit/split_h/action", "Split horizontal, button"),
         ("$main/work/sheet/workspace/bar/body/edit/split_v/action", "Split vertical, button"),
         ("$main/work/sheet/workspace/bar/body/edit/merge/action", "Merge, button"),
@@ -167,7 +215,7 @@ test "the zone editor is clean and says what every control does" {
         ("$main/work/sheet/workspace/bar/body/settings/spacing/value/num", "16, text"),
         ("$main/work/sheet/workspace/bar/body/settings/reach/dec/action", "Decrease sensitivity, button"),
         ("$main/work/sheet/workspace/bar/body/settings/reach/value/num", "20, text"),
-        ("$main/work/sheet/workspace/bar/body/settings/show/action", "Show spacing, switch, checked"),
+        ("$main/work/sheet/workspace/bar/body/settings/show/toggle/action", "Show spacing, switch, checked"),
     ])
     assert diff == ""
 }
@@ -273,7 +321,7 @@ test "clicks in the editor edit the draft" {
     assert bloodtoys.zones.zone_count(app.draft) == 4u64 && app.edited
     scene.input_with(mut app, .Activate { id: view_id("$work/bar/body/settings/spacing/inc/action") }, draw_zone_editor_view, on_editor)
     assert grid_spacing(app.draft) == .Some((20, true))
-    scene.input_with(mut app, .Activate { id: view_id("$work/bar/body/settings/show/action") }, draw_zone_editor_view, on_editor)
+    scene.input_with(mut app, .Activate { id: view_id("$work/bar/body/settings/show/toggle/action") }, draw_zone_editor_view, on_editor)
     assert grid_spacing(app.draft) == .Some((20, false))
     scene.input_with(mut app, .Activate { id: view_id("$work/bar/body/settings/reach/dec/action") }, draw_zone_editor_view, on_editor)
     assert app.draft.sensitivity_radius == 15
@@ -284,9 +332,10 @@ test "clicks in the editor edit the draft" {
     scene.input_with(mut app, .Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw_zone_editor_view, on_editor)
     assert app.active_zone == 0u64
 
-    // The gallery still holds the original.
+    // Clicking the already-selected card preserves the draft, while the gallery keeps the original.
     scene.input_with(mut app, .Activate { id: view_id("editor/body/main/gallery/list/#3/action") }, draw_zone_editor_view, on_editor)
-    assert bloodtoys.zones.zone_count(app.draft) == 3u64 && !app.edited
+    assert bloodtoys.zones.zone_count(app.draft) == 4u64 && app.edited
+    assert bloodtoys.zones.zone_count(app.layouts[3u64]) == 3u64
 }
 
 test "editor messages merge, refuse and recover" {
@@ -303,8 +352,10 @@ test "editor messages merge, refuse and recover" {
     apply_zone_editor(mut s, .DismissError)
     assert s.error == ""
 
-    // Canvas layouts have no spacing to change.
+    // Canvas layouts have no spacing to change (confirming discard of the edited grid first).
     apply_zone_editor(mut s, .PickLayout { ix: 0u64 })
+    assert s.pending_discard == .Some(.PickLayout { ix: 0u64 })
+    apply_zone_editor(mut s, .ConfirmDiscard)
     apply_zone_editor(mut s, .SetSpacing { px: 8 })
     assert s.error == "This layout has fixed gaps. Pick a grid layout to change them." && !s.edited
 
@@ -315,6 +366,709 @@ test "editor messages merge, refuse and recover" {
     apply_zone_editor(mut s, .Apply)
     apply_zone_editor(mut s, .Close)
     assert s == same
+}
+
+// Pointer and keyboard work in the editor
+
+/// The editor in a window, driven the way a user drives it.
+priv struct EditorBench {
+    app: ZoneEditorState
+    scene: ui.Scene<ZoneEditorMsg>
+}
+
+priv const WORKSPACE: str = "editor/body/main/work/sheet/workspace"
+priv const STAGE: str = "editor/body/main/work/sheet/workspace/stage/monitor"
+
+priv fn bench(s: ZoneEditorState) -> EditorBench {
+    EditorBench { app: s.clone(), scene: view_scene(s, ZONE_EDITOR_SIZE, draw_zone_editor_view) }
+}
+
+/// Sends one input, then draws the frame it asks for.
+priv fn send(mut b: EditorBench, input: ui.Input) {
+    b.scene.input_with(mut b.app, input, draw_zone_editor_view, on_editor)
+    redraw(mut b)
+}
+
+/// Draws the editor again after its state changed without an input.
+priv fn redraw(mut b: EditorBench) {
+    let sh = ui.FakeShell {}
+    b.scene.invalidate()
+    let _ = b.scene.step_with(b.app, mut sh, ui.OutlineText {}, draw_zone_editor_view)
+}
+
+/// Changes the editor from outside its window, as the host does.
+priv fn tell(mut b: EditorBench, move msg: ZoneEditorMsg) {
+    apply_zone_editor(mut b.app, move msg)
+    redraw(mut b)
+}
+
+priv fn press_key(mut b: EditorBench, key: ui.KeyIn, mods: ui.Mods) { send(mut b, .Key { key, mods }) }
+
+priv fn activate(mut b: EditorBench, path: str) { send(mut b, .Activate { id: view_id(path) }) }
+
+/// Middle of the control at `path`, which has to be on screen.
+priv fn middle_of(b: EditorBench, path: str) -> (f32, f32) {
+    let .Some(r) = b.scene.rect_of(view_id(path)) else { assert false; return (0.0, 0.0) }
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+/// How many steps `Undo` can take back.
+priv fn undo_steps(s: ZoneEditorState) -> u64 {
+    let probe = s.clone()
+    let steps = 0u64
+    while probe.history.can_undo() {
+        apply_zone_editor(mut probe, .Undo)
+        steps += 1u64
+    }
+    steps
+}
+
+/// Zones of the draft on its work area.
+priv fn draft_zones(s: ZoneEditorState) -> Vec<bloodtoys.zones.Rect> { bloodtoys.zones.resolve_zones(s.draft, s.work_area) }
+
+/// Points on the picture to a pixel of the monitor, across and down.
+priv fn picture_scale(b: EditorBench) -> (f32, f32) {
+    let .Some(frame) = b.scene.rect_of(view_id(STAGE)) else { assert false; return (1.0, 1.0) }
+    ((frame.w - 16.0) / b.app.monitor.w.to_f32(), (frame.h - 16.0) / b.app.monitor.h.to_f32())
+}
+
+test "dragging a divider follows the pointer and is one undo step" {
+    let b = bench(zone_editor_showcase())
+    let start = b.app.draft.clone()
+    let (x, y) = middle_of(b, "$STAGE/dividers/c0.0/seam/action")
+    let before = draft_zones(b.app)
+    send(mut b, .Down { x, y })
+    assert b.app.dragging == .Some(ZoneEditorDrag.Divider { axis: .Vertical, index: 0u64 }) && b.app.drag_baseline == .Some(start.clone())
+    assert b.app.draft == start && undo_steps(b.app) == 0u64
+
+    // A hand that shakes moves nothing.
+    send(mut b, .Move { x: x + 1.5, y: y - 2.0 })
+    assert b.app.draft == start
+
+    // Many small moves add up to the last position, not to their sum.
+    for i in 1u64..=40u64 { send(mut b, .Move { x: x + i.to_f32(), y: y + 9.0 }) }
+    let moved = draft_zones(b.app)
+    let want = 40.0 / picture_scale(b).0
+    assert ((moved[0u64].w - before[0u64].w).to_f32() - want).abs() <= want * 0.02 + 2.0
+    assert moved[2u64] == before[2u64] && undo_steps(b.app) == 0u64
+    // The line stays under the pointer.
+    let (line, _) = middle_of(b, "$STAGE/dividers/c0.0/seam/action")
+    assert (line - x - 40.0).abs() <= 1.5
+
+    send(mut b, .Up { x: x + 40.0, y })
+    assert b.app.dragging is .None && b.app.drag_baseline is .None && b.app.edited
+    assert draft_zones(b.app)[0u64] == moved[0u64] && undo_steps(b.app) == 1u64
+    tell(mut b, .Undo)
+    assert b.app.draft == start && !b.app.edited
+}
+
+test "a divider drag that ends where it began, or is given up, leaves no trace" {
+    let b = bench(zone_editor_showcase())
+    let start = b.app.draft.clone()
+    let (x, y) = middle_of(b, "$STAGE/dividers/c1.0/seam/action")
+    send(mut b, .Down { x, y })
+    send(mut b, .Move { x: x - 60.0, y })
+    assert b.app.draft != start
+    send(mut b, .Move { x, y })
+    send(mut b, .Up { x, y })
+    assert b.app.draft == start && !b.app.edited && undo_steps(b.app) == 0u64
+
+    // Esc gives the drag up, and the window stays open.
+    send(mut b, .Down { x, y })
+    send(mut b, .Move { x: x - 60.0, y })
+    press_key(mut b, .Escape, ui.Mods {})
+    assert b.app.draft == start && b.app.dragging is .None && undo_steps(b.app) == 0u64
+    // What the pointer does until it lets go no longer counts.
+    send(mut b, .Move { x: x - 90.0, y })
+    send(mut b, .Up { x: x - 90.0, y })
+    assert b.app.draft == start && undo_steps(b.app) == 0u64
+
+    // So does losing the pointer to another window.
+    send(mut b, .Down { x, y })
+    send(mut b, .Move { x: x + 30.0, y })
+    send(mut b, .Cancel)
+    assert b.app.draft == start && b.app.drag_baseline is .None && !b.app.edited
+}
+
+test "dividers take the keyboard and never cover the zones they part" {
+    let b = bench(zone_editor_grid_showcase())
+    let seam = "$STAGE/dividers/c0.0/seam/action"
+    assert b.scene.a11y.speak(view_id(seam)) == "Divider between columns 1 and 2, button, 23%"
+    let was = draft_zones(b.app)[0u64]
+    send(mut b, .Focus { id: view_id(seam) })
+    press_key(mut b, .Right, ui.Mods {})
+    assert draft_zones(b.app)[0u64].w > was.w && undo_steps(b.app) == undo_steps(zone_editor_grid_showcase()) + 1u64
+    press_key(mut b, .Left, ui.Mods {})
+    assert draft_zones(b.app)[0u64].w == was.w
+    // Pressing it evens out the two tracks.
+    activate(mut b, seam)
+    let even = draft_zones(b.app)
+    assert (even[0u64].w - even[1u64].w).abs() <= 2
+
+    // The merged zone runs through the middle, so the row divider comes in two pieces.
+    for path in ["$STAGE/dividers/r0.0.0/seam/action", "$STAGE/dividers/r0.1.0/seam/action"] {
+        assert b.scene.a11y.speak(view_id(path)) == "Divider between rows 1 and 2, button, 50%"
+    }
+    // A zone and the dividers around it share no point.
+    for size in [ZONE_EDITOR_MIN_SIZE, ZONE_EDITOR_SIZE, ui.Size { w: 1600.0, h: 1000.0 }] {
+        let scene = view_scene(b.app, size, draw_zone_editor_view)
+        assert view_lint(scene, true) == ""
+        for i in 0u64..5u64 {
+            let .Some(zone) = scene.rect_of(view_id("$STAGE/#$i/zone/press/action")) else { assert false; return }
+            assert zone.w >= 24.0 && zone.h >= 24.0
+            for key in ["c0.0", "c0.1", "c1.0", "c1.1", "r0.0.0", "r0.1.0"] {
+                let .Some(d) = scene.rect_of(view_id("$STAGE/dividers/$key/seam/action")) else { continue }
+                let across = std.num.min<f32>(zone.right(), d.right()) - std.num.max<f32>(zone.x, d.x)
+                let down = std.num.min<f32>(zone.bottom(), d.bottom()) - std.num.max<f32>(zone.y, d.y)
+                assert across <= 0.05 || down <= 0.05
+            }
+        }
+    }
+}
+
+test "every divider sits in the middle of its gap, with a grip beside each zone" {
+    let s = zone_editor_showcase()
+    apply_zone_editor(mut s, .OpenCreate)
+    apply_zone_editor(mut s, .CreateRows { count: 6u32 })
+    apply_zone_editor(mut s, .CreateColumns { count: 6u32 })
+    apply_zone_editor(mut s, .ConfirmCreate)
+    for size in [ZONE_EDITOR_MIN_SIZE, ZONE_EDITOR_SIZE, ui.Size { w: 1600.0, h: 1000.0 }] {
+        let scene = view_scene(s, size, draw_zone_editor_view)
+        for i in 0u64..5u64 {
+            for j in 0u64..6u64 {
+                // Column divider `i` beside row `j`, and row divider `i` below column `j`.
+                let .Some(a) = scene.rect_of(view_id("$STAGE/#${j * 6u64 + i}/zone")) else { assert false; return }
+                let .Some(b) = scene.rect_of(view_id("$STAGE/#${j * 6u64 + i + 1u64}/zone")) else { assert false; return }
+                let .Some(g) = scene.rect_of(view_id("$STAGE/dividers/c$i.0/seam/grips/#$j/mark")) else { assert false; return }
+                assert (g.x + g.w * 0.5 - (a.right() + b.x) * 0.5).abs() <= 1.0 && (g.y + g.h * 0.5 - (a.y + a.h * 0.5)).abs() <= 1.5
+                let .Some(c) = scene.rect_of(view_id("$STAGE/#${i * 6u64 + j}/zone")) else { assert false; return }
+                let .Some(d) = scene.rect_of(view_id("$STAGE/#${i * 6u64 + j + 6u64}/zone")) else { assert false; return }
+                let .Some(h) = scene.rect_of(view_id("$STAGE/dividers/r$i.0.$j/seam/grips/#0/mark")) else { assert false; return }
+                assert (h.y + h.h * 0.5 - (c.bottom() + d.y) * 0.5).abs() <= 1.0 && (h.x + h.w * 0.5 - (c.x + c.w * 0.5)).abs() <= 1.5
+            }
+            // A lit divider is as long as the zones it parts.
+            let .Some(top) = scene.rect_of(view_id("$STAGE/#$i/zone")) else { assert false; return }
+            let .Some(low) = scene.rect_of(view_id("$STAGE/#${30u64 + i}/zone")) else { assert false; return }
+            let .Some(line) = scene.rect_of(view_id("$STAGE/dividers/c$i.0/seam/line/mark")) else { assert false; return }
+            assert (line.y - top.y).abs() <= 1.0 && (line.bottom() - low.bottom()).abs() <= 1.0
+        }
+    }
+}
+
+test "every size of grid keeps its dividers and zones apart" {
+    let s = zone_editor_showcase()
+    let report = ""
+    for rows in 1u32..=6u32 {
+        for cols in 1u32..=6u32 {
+            apply_zone_editor(mut s, .OpenCreate)
+            apply_zone_editor(mut s, .CreateRows { count: rows })
+            apply_zone_editor(mut s, .CreateColumns { count: cols })
+            apply_zone_editor(mut s, .ConfirmCreate)
+            assert s.error == "" && bloodtoys.zones.zone_count(s.draft) == (rows * cols).to_u64()
+            report.push(view_lint(view_scene(s, ZONE_EDITOR_SIZE, draw_zone_editor_view), true))
+        }
+    }
+    assert report == ""
+}
+
+test "dragging a canvas zone moves it and is one undo step" {
+    let b = bench(zone_editor_canvas_showcase())
+    // Zone 1 is not the active one; pressing it selects it.
+    let start = b.app.draft.clone()
+    let steps = undo_steps(b.app)
+    let before = draft_zones(b.app)
+    tell(mut b, .SnapToEdges { on: false })
+    let (x, y) = middle_of(b, "$STAGE/#2/zone/action")
+    send(mut b, .Down { x, y })
+    assert b.app.active_zone == 2u64 && b.app.dragging == .Some(ZoneEditorDrag.Zone { handle: .Move }) && b.app.draft == start
+    for i in 1u64..=30u64 { send(mut b, .Move { x: x - i.to_f32(), y: y - i.to_f32() * 0.5 }) }
+    let (kx, ky) = picture_scale(b)
+    let moved = draft_zones(b.app)
+    assert ((before[2u64].x - moved[2u64].x).to_f32() - 30.0 / kx).abs() <= 1.5
+    assert ((before[2u64].y - moved[2u64].y).to_f32() - 15.0 / ky).abs() <= 1.5
+    assert moved[2u64].w == before[2u64].w && moved[2u64].h == before[2u64].h
+    assert moved[0u64] == before[0u64] && moved[1u64] == before[1u64]
+    send(mut b, .Up { x: x - 30.0, y: y - 15.0 })
+    assert b.app.edited && b.app.drag_baseline is .None && undo_steps(b.app) == steps + 1u64
+    press_key(mut b, .Char { ch: 'z' }, ui.Mods { ctrl: true })
+    assert b.app.draft == start
+
+    // A click only selects.
+    let (cx, cy) = middle_of(b, "$STAGE/#0/zone/action")
+    send(mut b, .Down { x: cx, y: cy })
+    send(mut b, .Up { x: cx + 1.0, y: cy })
+    assert b.app.active_zone == 0u64 && b.app.draft == start && undo_steps(b.app) == steps
+
+    // Losing the pointer puts the zone back.
+    send(mut b, .Down { x: cx, y: cy })
+    send(mut b, .Move { x: cx + 25.0, y: cy + 25.0 })
+    assert b.app.draft != start
+    send(mut b, .Cancel)
+    assert b.app.draft == start && undo_steps(b.app) == steps
+}
+
+test "each of the eight handles moves only its own edges" {
+    let area = bloodtoys.zones.Rect.new(0, 0, 3840, 2160)
+    let s = new_zone_editor([], area, area, 1250u32)
+    apply_zone_editor(mut s, .OpenCreate)
+    apply_zone_editor(mut s, .CreateKind { canvas: true })
+    apply_zone_editor(mut s, .ConfirmCreate)
+    apply_zone_editor(mut s, .SnapToEdges { on: false })
+    let was = draft_zones(s)[0u64]
+    for k in 0u64..HANDLES.len() {
+        let (handle, name, row, col) = HANDLES[k]
+        let b = bench(s)
+        let path = "$STAGE/handles/#$k/handle/action"
+        assert b.scene.a11y.speak(view_id(path)) == "Resize zone 1, $name, button"
+        let (x, y) = middle_of(b, path)
+        send(mut b, .Down { x, y })
+        assert b.app.dragging == .Some(ZoneEditorDrag.Zone { handle })
+        send(mut b, .Move { x: x + 7.0, y: y + 5.0 })
+        send(mut b, .Move { x: x + 20.0, y: y + 12.0 })
+        send(mut b, .Up { x: x + 20.0, y: y + 12.0 })
+        let now = draft_zones(b.app)[0u64]
+        assert (now.x != was.x) == (col == 0u64) && (now.x + now.w != was.x + was.w) == (col == 2u64)
+        assert (now.y != was.y) == (row == 0u64) && (now.y + now.h != was.y + was.h) == (row == 2u64)
+        assert undo_steps(b.app) == 1u64
+        tell(mut b, .Undo)
+        assert b.app.draft == s.draft
+
+        // Esc during the drag reverts it too.
+        send(mut b, .Down { x, y })
+        send(mut b, .Move { x: x - 15.0, y: y - 15.0 })
+        press_key(mut b, .Escape, ui.Mods {})
+        assert b.app.draft == s.draft && undo_steps(b.app) == 0u64
+    }
+}
+
+test "handles keep apart around the smallest zone, also in a corner of the screen" {
+    let area = bloodtoys.zones.Rect.new(0, 0, 3840, 2160)
+    let least = bloodtoys.zones.MIN_CANVAS_ZONE_PX
+    let corners: [(i32, i32); 5] = [(0, 0), (3840 - least, 0), (0, 2160 - least), (3840 - least, 2160 - least), (1900, 1000)]
+    for (x, y) in corners {
+        let layout = bloodtoys.zones.preset_focus()
+        layout.id = "tiny"
+        layout.kind = bloodtoys.zones.LayoutKind.Canvas { ref_width: 3840, ref_height: 2160, zones: [bloodtoys.zones.Rect.new(x, y, least, least)] }
+        let s = new_zone_editor([layout], area, area, 1250u32)
+        apply_zone_editor(mut s, .PickLayout { ix: s.first_imported })
+        for size in [ZONE_EDITOR_MIN_SIZE, ZONE_EDITOR_SIZE] {
+            let scene = view_scene(s, size, draw_zone_editor_view)
+            assert view_lint(scene, true) == ""
+            let .Some(frame) = scene.rect_of(view_id(STAGE)) else { assert false; return }
+            let .Some(body) = scene.rect_of(view_id("$STAGE/#0/zone/action")) else { assert false; return }
+            let boxes: Vec<ui.Rect> = []
+            for k in 0u64..8u64 {
+                let .Some(r) = scene.rect_of(view_id("$STAGE/handles/#$k/handle/action")) else { assert false; return }
+                assert r.w > 23.9 && r.h > 23.9
+                assert r.x >= frame.x - 0.1 && r.y >= frame.y - 0.1 && r.right() <= frame.right() + 0.1 && r.bottom() <= frame.bottom() + 0.1
+                for o in boxes { assert r.right() <= o.x + 0.1 || o.right() <= r.x + 0.1 || r.bottom() <= o.y + 0.1 || o.bottom() <= r.y + 0.1 }
+                boxes.push(r)
+            }
+            // What the handles leave in the middle still moves the zone.
+            let (north, west) = (boxes[1u64], boxes[7u64])
+            assert north.w > 23.9 && west.h > 23.9 && body.right() >= north.right() - 0.1 && body.bottom() >= west.bottom() - 0.1
+        }
+    }
+}
+
+test "canvas tools add, copy, delete, raise and place zones" {
+    let b = bench(zone_editor_canvas_showcase())
+    let bar = "$WORKSPACE/bar/body"
+    let want = view_speech(b.scene, [
+        ("$bar/edit/add/action", "Add zone, button"),
+        ("$bar/edit/copy/action", "Duplicate zone, button"),
+        ("$bar/edit/delete/action", "Delete zone, button"),
+        ("$bar/edit/raise/action", "Bring to front, button"),
+        ("$bar/edit/edges/toggle/action", "Snap to edges, switch, checked"),
+        ("$bar/edit/grid/toggle/action", "16 px grid, switch"),
+        ("$bar/place/x/inc/action", "Increase left position, button"),
+        ("$bar/place/y/dec/action", "Decrease top position, button"),
+        ("$bar/place/w/inc/action", "Increase width, button"),
+        ("$bar/place/h/dec/action", "Decrease height, button"),
+        ("$STAGE/#1/zone/action", "Zone 2, button, 1630 × 911, selected"),
+    ])
+    assert want == ""
+
+    let steps = undo_steps(b.app)
+    let was = draft_zones(b.app)
+    activate(mut b, "$bar/place/x/dec/action")
+    activate(mut b, "$bar/place/y/inc/action")
+    activate(mut b, "$bar/place/w/dec/action")
+    activate(mut b, "$bar/place/h/inc/action")
+    let now = draft_zones(b.app)[1u64]
+    assert now == bloodtoys.zones.Rect.new(was[1u64].x - 8, was[1u64].y + 8, was[1u64].w - 8, was[1u64].h + 8)
+    assert undo_steps(b.app) == steps + 4u64
+
+    activate(mut b, "$bar/edit/raise/action")
+    assert b.app.active_zone == 2u64 && draft_zones(b.app)[2u64] == now
+    activate(mut b, "$bar/edit/copy/action")
+    assert bloodtoys.zones.zone_count(b.app.draft) == 4u64 && b.app.active_zone == 3u64
+    activate(mut b, "$bar/edit/add/action")
+    assert bloodtoys.zones.zone_count(b.app.draft) == 5u64 && b.app.active_zone == 4u64
+    activate(mut b, "$bar/edit/delete/action")
+    assert bloodtoys.zones.zone_count(b.app.draft) == 4u64 && b.app.active_zone == 3u64
+    press_key(mut b, .Delete, ui.Mods {})
+    assert bloodtoys.zones.zone_count(b.app.draft) == 3u64
+    assert undo_steps(b.app) == steps + 9u64
+    for _ in 0u64..9u64 { press_key(mut b, .Char { ch: 'z' }, ui.Mods { ctrl: true }) }
+    assert draft_zones(b.app) == was
+
+    // On the grid, every step lands on a multiple of 16.
+    activate(mut b, "$bar/edit/grid/toggle/action")
+    assert b.app.grid_step_px == CANVAS_GRID_STEP
+    activate(mut b, "$bar/place/x/inc/action")
+    assert draft_zones(b.app)[b.app.active_zone].x % 16 == 0
+
+    // The last zone stays.
+    press_key(mut b, .Delete, ui.Mods {})
+    press_key(mut b, .Delete, ui.Mods {})
+    press_key(mut b, .Delete, ui.Mods {})
+    assert bloodtoys.zones.zone_count(b.app.draft) == 1u64
+    assert b.scene.a11y.speak(view_id("$bar/edit/delete/action")) == "Delete zone, button, dimmed"
+}
+
+test "arrow keys nudge a canvas zone and its handles" {
+    let b = bench(zone_editor_canvas_showcase())
+    let was = draft_zones(b.app)[1u64]
+    send(mut b, .Focus { id: view_id("$STAGE/#1/zone/action") })
+    press_key(mut b, .Left, ui.Mods {})
+    press_key(mut b, .Down, ui.Mods {})
+    assert draft_zones(b.app)[1u64] == bloodtoys.zones.Rect.new(was.x - 8, was.y + 8, was.w, was.h)
+    send(mut b, .Focus { id: view_id("$STAGE/handles/#3/handle/action") })
+    press_key(mut b, .Left, ui.Mods {})
+    // The right edge has no way up or down.
+    press_key(mut b, .Up, ui.Mods {})
+    assert draft_zones(b.app)[1u64] == bloodtoys.zones.Rect.new(was.x - 8, was.y + 8, was.w - 8, was.h)
+}
+
+test "undo and redo walk through edits and drags" {
+    let b = bench(zone_editor_showcase())
+    let line = "$WORKSPACE/strip/heading/line/tools"
+    assert b.scene.a11y.speak(view_id("$line/undo/action")) == "Undo, button, dimmed"
+    assert b.scene.a11y.speak(view_id("$line/redo/action")) == "Redo, button, dimmed"
+    let states: Vec<bloodtoys.zones.ZoneLayout> = [b.app.draft.clone()]
+    activate(mut b, "$WORKSPACE/bar/body/edit/split_h/action")
+    states.push(b.app.draft.clone())
+    let (x, y) = middle_of(b, "$STAGE/dividers/c0.0/seam/action")
+    send(mut b, .Down { x, y })
+    send(mut b, .Move { x: x + 30.0, y })
+    send(mut b, .Up { x: x + 30.0, y })
+    states.push(b.app.draft.clone())
+    activate(mut b, "$WORKSPACE/bar/body/settings/spacing/inc/action")
+    states.push(b.app.draft.clone())
+    for i in 1u64..4u64 { assert states[i] != states[i - 1u64] }
+
+    let ctrl = ui.Mods { ctrl: true }
+    press_key(mut b, .Char { ch: 'z' }, ctrl)
+    assert b.app.draft == states[2u64]
+    assert b.scene.a11y.speak(view_id("$line/redo/action")) == "Redo, button"
+    activate(mut b, "$line/undo/action")
+    assert b.app.draft == states[1u64]
+    press_key(mut b, .Char { ch: 'z' }, ctrl)
+    assert b.app.draft == states[0u64] && !b.app.edited
+    press_key(mut b, .Char { ch: 'z' }, ctrl)
+    assert b.app.draft == states[0u64]
+    press_key(mut b, .Char { ch: 'y' }, ctrl)
+    assert b.app.draft == states[1u64] && b.app.edited
+    press_key(mut b, .Char { ch: 'z' }, ui.Mods { ctrl: true, shift: true })
+    assert b.app.draft == states[2u64]
+    activate(mut b, "$line/redo/action")
+    assert b.app.draft == states[3u64] && !b.app.history.can_redo()
+
+    // A new edit after undoing drops what could be redone.
+    activate(mut b, "$line/undo/action")
+    activate(mut b, "$WORKSPACE/bar/body/settings/reach/inc/action")
+    assert !b.app.history.can_redo() && undo_steps(b.app) == 3u64
+
+    // Clicking the already-selected layout card is a no-op and preserves unsaved edits & history.
+    let edited_draft = b.app.draft.clone()
+    tell(mut b, .PickLayout { ix: b.app.picked })
+    assert b.app.pending_discard.is_none() && b.app.draft == edited_draft && undo_steps(b.app) == 3u64
+
+    // Picking another layout while edited prompts first; confirming starts over with <= 64 steps.
+    tell(mut b, .PickLayout { ix: 2u64 })
+    assert b.app.pending_discard == .Some(.PickLayout { ix: 2u64 }) && b.app.draft == edited_draft
+    tell(mut b, .CancelDiscard)
+    assert b.app.pending_discard.is_none() && b.app.draft == edited_draft
+    tell(mut b, .PickLayout { ix: 2u64 })
+    tell(mut b, .ConfirmDiscard)
+    assert b.app.picked == 2u64 && !b.app.history.can_undo() && !b.app.history.can_redo()
+    for i in 0i32..100i32 { tell(mut b, .SetSensitivity { px: 21 + i }) }
+    assert undo_steps(b.app) >= 60u64 && undo_steps(b.app) <= 64u64
+}
+
+test "the create dialog makes a grid" {
+    let b = bench(zone_editor_showcase())
+    activate(mut b, "editor/body/main/gallery/head/new/action")
+    assert b.app.creating == .Some(CreateLayoutDraft { name: "Custom layout 1" })
+    let card = "editor/create/dialog/card/body"
+    assert view_lint(b.scene, true) == ""
+    let said = view_speech(b.scene, [
+        ("$card/title", "Create layout, heading"),
+        ("$card/kinds/grid/action", "Grid, button, Zones fill the screen and share edges, selected"),
+        ("$card/kinds/canvas/action", "Canvas, button, Zones go anywhere and can overlap"),
+        ("$card/shape/tracks/rows/step/inc/action", "Increase rows, button"),
+        ("$card/shape/tracks/cols/step/dec/action", "Decrease columns, button"),
+        ("$card/buttons/cancel/action", "Cancel, button"),
+        ("$card/buttons/make/action", "Create layout, button"),
+    ])
+    assert said == ""
+
+    // The editor behind the dialog is out of reach.
+    press_key(mut b, .Char { ch: 'z' }, ui.Mods { ctrl: true })
+    let (x, y) = middle_of(b, "$WORKSPACE/bar/body/edit/split_v/action")
+    send(mut b, .Down { x, y })
+    send(mut b, .Up { x, y })
+    assert b.app.draft == zone_editor_showcase().draft && b.app.creating is .Some(_)
+
+    for _ in 0u64..9u64 { activate(mut b, "$card/shape/tracks/rows/step/inc/action") }
+    for _ in 0u64..9u64 { activate(mut b, "$card/shape/tracks/cols/step/dec/action") }
+    assert b.app.creating is .Some(c) && c.rows == CREATE_MAX_TRACKS && c.cols == 1u32
+    assert b.scene.a11y.speak(view_id("$card/shape/tracks/rows/step/inc/action")) == "Increase rows, button, dimmed"
+    assert b.scene.a11y.speak(view_id("$card/shape/tracks/cols/step/dec/action")) == "Decrease columns, button, dimmed"
+    tell(mut b, .CreateRows { count: 2u32 })
+    tell(mut b, .CreateColumns { count: 4u32 })
+
+    // An empty name can't be created.
+    let .Some(field) = zone_editor_focus(b.app, .OpenCreate, ui.Id.root()) else { assert false; return }
+    assert b.scene.rect_of(field) is .Some(_)
+    tell(mut b, .CreateName { text: "   " })
+    tell(mut b, .ConfirmCreate)
+    assert b.app.creating is .Some(_) && b.app.layouts.len() == 6u64
+    tell(mut b, .CreateName { text: "" })
+    send(mut b, .Focus { id: field })
+    send(mut b, .Commit { text: "Mixing desk" })
+    assert b.app.creating is .Some(c) && c.name == "Mixing desk"
+    press_key(mut b, .Enter, ui.Mods {})
+    assert b.app.creating is .None && b.app.layouts.len() == 7u64 && b.app.picked == 6u64
+    assert b.app.draft.name == "Mixing desk" && bloodtoys.zones.zone_count(b.app.draft) == 8u64
+    assert b.app.layouts[6u64] == b.app.draft && !b.app.edited && !b.app.history.can_undo()
+    assert picked_is_custom(b.app) && b.app.draft.id.starts_with(CUSTOM_ID_PREFIX)
+    let .Some(made) = zone_editor_focus(b.app, .ConfirmCreate, ui.Id.root()) else { assert false; return }
+    assert b.scene.a11y.speak(made) == "Mixing desk, button, 8 zones, selected"
+}
+
+test "the create dialog makes a canvas, and Esc leaves everything as it was" {
+    let b = bench(zone_editor_showcase())
+    let before = b.app.clone()
+    activate(mut b, "editor/body/main/gallery/head/new/action")
+    press_key(mut b, .Escape, ui.Mods {})
+    assert b.app == before
+
+    activate(mut b, "editor/body/main/gallery/head/new/action")
+    let card = "editor/create/dialog/card/body"
+    activate(mut b, "$card/kinds/canvas/action")
+    assert view_lint(b.scene, true) == "" && b.scene.rect_of(view_id("$card/shape/tracks")) is .None
+    activate(mut b, "$card/buttons/cancel/action")
+    assert b.app == before
+    activate(mut b, "editor/body/main/gallery/head/new/action")
+    activate(mut b, "$card/kinds/canvas/action")
+    activate(mut b, "$card/buttons/make/action")
+    assert is_canvas(b.app.draft) && bloodtoys.zones.zone_count(b.app.draft) == 1u64 && b.app.draft.name == "Custom layout 1"
+
+    // Enter on a focused Canvas card switches to Canvas (never creates a Grid!).
+    let made = b.app.clone()
+    tell(mut b, .OpenCreate)
+    send(mut b, .Focus { id: view_id("$card/kinds/canvas/action") })
+    press_key(mut b, .Enter, ui.Mods {})
+    assert b.app.creating is .Some(c_canv) && c_canv.canvas && b.app.layouts.len() == made.layouts.len()
+
+    // Enter on a focused Grid card switches back to Grid, and Enter on Rows '+' increments rows.
+    send(mut b, .Focus { id: view_id("$card/kinds/grid/action") })
+    press_key(mut b, .Enter, ui.Mods {})
+    assert b.app.creating is .Some(c_grid) && !c_grid.canvas
+    send(mut b, .Focus { id: view_id("$card/shape/tracks/rows/step/inc/action") })
+    press_key(mut b, .Enter, ui.Mods {})
+    assert b.app.creating is .Some(c_rows) && c_rows.rows == 3u32 && b.app.layouts.len() == made.layouts.len()
+
+    // Enter on a focused Cancel cancels, and Enter in the Name input creates.
+    send(mut b, .Focus { id: view_id("$card/buttons/cancel/action") })
+    press_key(mut b, .Enter, ui.Mods {})
+    assert b.app == made
+    tell(mut b, .OpenCreate)
+    let .Some(create_input) = zone_editor_focus(b.app, .OpenCreate, ui.Id.root()) else { assert false; return }
+    send(mut b, .Focus { id: create_input })
+    press_key(mut b, .Enter, ui.Mods {})
+    assert b.app.creating is .None && b.app.layouts.len() == 8u64
+    tell(mut b, .DeleteLayout { id: b.app.draft.id.clone() })
+
+    // The next name and id are free ones.
+    let first = b.app.draft.id.clone()
+    tell(mut b, .OpenCreate)
+    assert b.app.creating is .Some(c) && c.name == "Custom layout 2"
+    tell(mut b, .ConfirmCreate)
+    assert b.app.draft.id != first && b.app.layouts.len() == 8u64
+    // A name longer than the limit is cut, never refused.
+    tell(mut b, .OpenCreate)
+    let long = ""
+    for _ in 0u64..60u64 { long.push("çé") }
+    tell(mut b, .CreateName { text: long })
+    tell(mut b, .ConfirmCreate)
+    assert b.app.error == "" && b.app.draft.name.len() <= bloodtoys.zones.MAX_LAYOUT_NAME_LEN && b.app.draft.name.starts_with("çé")
+}
+
+test "custom layouts can be renamed, copied and deleted" {
+    let b = bench(sample_import())
+    let tools = "$WORKSPACE/strip/heading/line/tools"
+    // Templates only copy.
+    assert view_speech(b.scene, [
+        ("$tools/rename/action", "Rename layout, button, dimmed"),
+        ("$tools/copy/action", "Duplicate layout, button"),
+        ("$tools/delete/action", "Delete layout, button, dimmed"),
+    ]) == ""
+    activate(mut b, "$WORKSPACE/bar/body/edit/add/action")
+    activate(mut b, "$tools/copy/action")
+    assert b.app.picked == 7u64 && b.app.draft.name == "1 Big + 2 Small copy" && bloodtoys.zones.zone_count(b.app.draft) == 4u64
+    assert !b.app.edited && b.app.layouts[0u64] == bloodtoys.zones.preset_big_left_two_small()
+
+    // Rename in place: Esc keeps the old name, Enter takes the new one at once.
+    activate(mut b, "$tools/rename/action")
+    assert b.app.renaming == .Some("1 Big + 2 Small copy") && view_lint(b.scene, true) == ""
+    let .Some(field) = zone_editor_focus(b.app, .StartRename, ui.Id.root()) else { assert false; return }
+    assert b.scene.rect_of(field) is .Some(_)
+    tell(mut b, .RenameText { text: "Nope" })
+    press_key(mut b, .Escape, ui.Mods {})
+    assert b.app.renaming is .None && b.app.draft.name == "1 Big + 2 Small copy"
+    activate(mut b, "$tools/rename/action")
+    tell(mut b, .RenameText { text: "" })
+    send(mut b, .Focus { id: field })
+    // While typing, Delete is for the text.
+    press_key(mut b, .Delete, ui.Mods {})
+    assert bloodtoys.zones.zone_count(b.app.draft) == 4u64
+    send(mut b, .Commit { text: "Edit bay" })
+    press_key(mut b, .Enter, ui.Mods {})
+    assert b.app.draft.name == "Edit bay" && b.app.layouts[7u64].name == "Edit bay" && !b.app.edited && b.app.renaming is .None
+    tell(mut b, .Undo)
+    assert b.app.draft.name == "1 Big + 2 Small copy" && b.app.layouts[7u64].name == "1 Big + 2 Small copy"
+    tell(mut b, .Redo)
+    // A blank name keeps the old one.
+    tell(mut b, .StartRename)
+    tell(mut b, .RenameText { text: "  " })
+    tell(mut b, .CommitRename)
+    assert b.app.draft.name == "Edit bay" && b.app.error == ""
+
+    // Deleting asks first.
+    send(mut b, .Tick { now_ns: 1u64 })
+    activate(mut b, "$tools/delete/action")
+    let card = "editor/confirm/dialog/card/body"
+    assert b.app.confirm_delete && b.app.layouts.len() == 8u64 && view_lint(b.scene, true) == ""
+    assert b.scene.a11y.speak(view_id("$card/title")) == "Delete this layout?, heading"
+    press_key(mut b, .Escape, ui.Mods {})
+    assert !b.app.confirm_delete && b.app.layouts.len() == 8u64
+    activate(mut b, "$tools/delete/action")
+    activate(mut b, "$card/buttons/delete/action")
+    assert b.app.layouts.len() == 7u64 && !b.app.confirm_delete && b.app.picked == 6u64
+
+    // Templates and unknown ids are safe from a stray message.
+    let templates = b.app.layouts.clone()
+    tell(mut b, .DeleteLayout { id: templates[0u64].id.clone() })
+    assert b.app.layouts == templates && b.app.error == "Templates can't be deleted."
+    tell(mut b, .DismissError)
+    tell(mut b, .DeleteLayout { id: "no such layout" })
+    assert b.app.layouts == templates && b.app.error == ""
+    tell(mut b, .PickLayout { ix: 0u64 })
+    tell(mut b, .AskDelete)
+    assert !b.app.confirm_delete
+}
+
+test "the monitor selector edits for one screen at a time" {
+    let b = bench(zone_editor_grid_showcase())
+    let items = "$WORKSPACE/monitors/bar/items"
+    assert b.scene.a11y.speak(view_id("$items/Display 1")) == "Display 1, button, selected"
+    activate(mut b, "$items/Display 2")
+    // Unsaved edits come along to the other screen.
+    assert b.app.selected_monitor == 1u64 && b.app.work_area == b.app.monitors[1u64].work_area && b.app.draft.name == "Streaming desk"
+    assert b.scene.a11y.speak(view_id("editor/body/header/monitor/txt")) == spoken("2560 × 1440 • 100%, text")
+    assert view_lint(b.scene, true) == ""
+    // Without edits the screen's own layout opens.
+    tell(mut b, .PickLayout { ix: 0u64 })
+    tell(mut b, .ConfirmDiscard)
+    tell(mut b, .SelectMonitor { ix: 0u64 })
+    assert b.app.draft.id == b.app.monitors[0u64].active_layout_id
+    tell(mut b, .SelectMonitor { ix: 9u64 })
+    assert b.app.selected_monitor == 0u64
+    // A single monitor needs no selector.
+    let alone = view_scene(zone_editor_showcase(), ZONE_EDITOR_SIZE, draw_zone_editor_view)
+    assert alone.rect_of(view_id("$WORKSPACE/monitors")) is .None
+
+    // Two screens with one name still get a segment each.
+    let twins = zone_editor_grid_showcase()
+    twins.monitors[1u64].label = "Display 1"
+    let scene = view_scene(twins, ZONE_EDITOR_MIN_SIZE, draw_zone_editor_view)
+    assert view_lint(scene, true) == "" && scene.rect_of(view_id("$items/Display 1 (2)")) is .Some(_)
+}
+
+test "every editor state is clean at every size" {
+    let refused = zone_editor_grid_showcase()
+    refused.error = "Zones 1 and 4 don't form a rectangle together."
+    let renaming = zone_editor_grid_showcase()
+    apply_zone_editor(mut renaming, .StartRename)
+    let deleting = zone_editor_grid_showcase()
+    apply_zone_editor(mut deleting, .AskDelete)
+    let discarding = zone_editor_grid_showcase()
+    apply_zone_editor(mut discarding, .PickLayout { ix: 0u64 })
+    let canvas = zone_editor_create_showcase()
+    apply_zone_editor(mut canvas, .CreateKind { canvas: true })
+    let crowded = zone_editor_canvas_showcase()
+    for _ in 0u64..12u64 { apply_zone_editor(mut crowded, .AddZone) }
+    let report = ""
+    for s in [zone_editor_showcase(), zone_editor_grid_showcase(), zone_editor_canvas_showcase(), zone_editor_create_showcase(), refused, renaming, deleting, discarding, canvas, crowded] {
+        for size in [ZONE_EDITOR_MIN_SIZE, ZONE_EDITOR_SIZE, ui.Size { w: 1600.0, h: 1000.0 }] {
+            report.push(view_lint(view_scene(s, size, draw_zone_editor_view), true))
+        }
+    }
+    assert report == ""
+}
+
+priv fn check_zone_editor_scoped_focus(s: ZoneEditorState, msg: ZoneEditorMsg) -> bool {
+    let root = ui.Id.root().child(WinId.ZoneEditor.scope_key())
+    let .Some(target) = zone_editor_focus(s, msg, root) else { return false }
+    let scene = ui.Scene.open<ZoneEditorMsg>(1024u64, ZONE_EDITOR_SIZE.w, ZONE_EDITOR_SIZE.h)
+    let fake = ui.FakeShell {}
+    let _ = scene.step_with(s, mut fake, ui.OutlineText {}, |st, mut v| {
+        v.col(WinId.ZoneEditor.scope_key(), ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_zone_editor_view(st, mut v)
+        }
+    })
+    scene.rect_of(target).is_some()
+}
+
+test "zone_editor_focus targets real widgets inside the WinId.ZoneEditor scope for all dialogs" {
+    let s_create = zone_editor_grid_showcase()
+    apply_zone_editor(mut s_create, .OpenCreate)
+    assert check_zone_editor_scoped_focus(s_create, .OpenCreate)
+
+    let s_del = zone_editor_grid_showcase()
+    apply_zone_editor(mut s_del, .AskDelete)
+    assert check_zone_editor_scoped_focus(s_del, .AskDelete)
+
+    let s_disc = zone_editor_grid_showcase()
+    apply_zone_editor(mut s_disc, .PickLayout { ix: 0u64 })
+    assert check_zone_editor_scoped_focus(s_disc, .PickLayout { ix: 0u64 })
+
+    let s_after = zone_editor_grid_showcase()
+    assert check_zone_editor_scoped_focus(s_after, .CancelCreate)
+    assert check_zone_editor_scoped_focus(s_after, .CancelDelete)
+    assert check_zone_editor_scoped_focus(s_after, .CancelDiscard)
+    assert check_zone_editor_scoped_focus(s_after, .DeleteLayout { id: "deleted" })
+}
+
+test "messages out of turn do nothing" {
+    let s = zone_editor_showcase()
+    let same = s.clone()
+    let strays: [ZoneEditorMsg; 14] = [
+        .Undo, .Redo, .CancelDrag, .DismissError, .CreateName { text: "x" }, .CreateKind { canvas: true }, .CreateRows { count: 3u32 }, .ConfirmCreate,
+        .CancelCreate, .RenameText { text: "x" }, .CommitRename, .CancelDelete
+        .DragDivider { phase: .Move, axis: .Vertical, index: 0u64, delta_bp: 500 }, .DragZone { phase: .End, ix: 0u64, handle: .Move, dx: 5, dy: 5 }
+    ]
+    for m in strays { apply_zone_editor(mut s, m.clone()) }
+    assert s == same
+    // Another edit in the middle of a drag starts from where the drag began.
+    apply_zone_editor(mut s, .DragDivider { phase: .Start, axis: .Vertical, index: 0u64, delta_bp: 0 })
+    apply_zone_editor(mut s, .DragDivider { phase: .Move, axis: .Vertical, index: 0u64, delta_bp: 900 })
+    apply_zone_editor(mut s, .SetSensitivity { px: 30 })
+    same.draft.sensitivity_radius = 30
+    assert s.draft == same.draft && s.drag_baseline is .None && undo_steps(s) == 1u64
 }
 
 // ---------------------------------------------------------------------------
