@@ -17,6 +17,9 @@ test "repr(C) Win32 structs match Win64 x86_64 SDK sizes and alignments" {
     assert std.mem.size_of<WinMonitorInfo>() == 40u64
     assert std.mem.align_of<WinMonitorInfo>() == 4u64
 
+    assert std.mem.size_of<WinMonitorInfoExW>() == 104u64
+    assert std.mem.align_of<WinMonitorInfoExW>() == 4u64
+
     assert std.mem.size_of<WindowCompositionAttribData>() == 24u64
     assert std.mem.align_of<WindowCompositionAttribData>() == 8u64
 
@@ -201,6 +204,14 @@ test "read-only live Windows probes: monitors, cursor, WCA proc, screen capture,
                 assert monitors[0u64].full_bounds.h >= monitors[0u64].work_area.h
                 assert monitors[0u64].scale_milli >= 500u32 && monitors[0u64].scale_milli <= 4000u32
 
+                // Persistent GDI monitor device identity via MONITORINFOEXW (cbSize = 104).
+                let primary_dev = get_monitor_device_name(monitors[0u64].monitor_id)
+                assert !primary_dev.is_empty()
+                let primary_key = monitor_stable_key(monitors[0u64])
+                assert primary_key.starts_with("dev:")
+                assert primary_key == monitor_stable_key_for_device(monitors[0u64], primary_dev)
+                assert get_monitor_device_name(0u64).is_empty()
+
                 // Real process working set RAM probe via K32GetProcessMemoryInfo.
                 let ram_mb = try_current_process_working_set_mb()
                 assert ram_mb.is_some()
@@ -292,6 +303,7 @@ test "read-only live Windows probes: monitors, cursor, WCA proc, screen capture,
                 assert (accent & 0xFFu32) != 0u32
             } else {
                 assert list_monitors().is_empty()
+                assert get_monitor_device_name(0x1001u64).is_empty()
                 assert !has_set_window_composition_attribute()
                 assert capture_screen_patch(0, 0, 15, 15).is_none()
             }
@@ -2239,7 +2251,6 @@ test "ring queue wrap-around, overflow flag, and single destroy-epoch recording"
     ]
 }
 
-@derive(Copy)
 priv struct MockSnapState {
     own_pid: u32 = 900u32
     shell_hwnd: u64 = 0x9999u64
@@ -2247,7 +2258,24 @@ priv struct MockSnapState {
     target_gen: u64 = 777u64
     is_shell_class: bool = false
     is_hung: bool = false
+    focus_ok: bool = true
+    cur_rect: Option<bloodtoys.zones.Rect> = .Some(bloodtoys.zones.Rect {
+        x: 0i32
+        y: 0i32
+        w: 960i32
+        h: 1080i32
+    })
+    work_area: Option<bloodtoys.zones.Rect> = .Some(bloodtoys.zones.Rect {
+        x: 0i32
+        y: 0i32
+        w: 1920i32
+        h: 1040i32
+    })
     snap_calls: u64 = 0u64
+    focus_calls: u64 = 0u64
+    restore_calls: u64 = 0u64
+    last_restore_rect: Option<bloodtoys.zones.Rect> = .None
+    last_restore_flags: u32 = 0u32
 }
 
 priv layer MockSnapOps(box_id: u64): SnapWinOps {
@@ -2279,9 +2307,33 @@ priv layer MockSnapOps(box_id: u64): SnapWinOps {
     fn is_hung(_hwnd: u64) -> bool {
         std.hot.with_box<MockSnapState, bool>(box_id, |st| st.is_hung)
     }
+    fn get_window_rect(_hwnd: u64) -> Option<bloodtoys.zones.Rect> {
+        std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(box_id, |st| st.cur_rect)
+    }
+    fn monitor_work_area_for_point(_x: i32, _y: i32) -> Option<bloodtoys.zones.Rect> {
+        std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(box_id, |st| st.work_area)
+    }
     fn apply_zone_snap_raw(_hwnd: u64, _target_zone: bloodtoys.zones.Rect) -> bool {
         std.hot.with_box_mut<MockSnapState, bool>(box_id, |mut st| {
             st.snap_calls += 1u64
+            true
+        })
+    }
+    fn focus_window_raw(_hwnd: u64) -> bool {
+        std.hot.with_box_mut<MockSnapState, bool>(box_id, |mut st| {
+            st.focus_calls += 1u64
+            st.focus_ok
+        })
+    }
+    fn apply_window_rect_async_raw(
+        _hwnd: u64,
+        target: bloodtoys.zones.Rect,
+        flags: u32,
+    ) -> bool {
+        std.hot.with_box_mut<MockSnapState, bool>(box_id, |mut st| {
+            st.restore_calls += 1u64
+            st.last_restore_rect = .Some(target)
+            st.last_restore_flags = flags
             true
         })
     }
@@ -4229,4 +4281,558 @@ test "write_file_create_new_with_ops propagates temp disposition and close failu
         write_file_create_new_with_ops("C:\\Out\\b.png", [1u8, 2u8], { => false })
     }
     assert r2 is .IoError(_)
+}
+
+test "FancyZones input VK constants, mouse/Escape helpers, and try_get_window_outer_rect guards" {
+    assert VK_MBUTTON == 0x04i32
+    assert VK_CONTROL == 0x11i32
+    assert VK_RBUTTON == 0x02i32
+    assert VK_SHIFT == 0x10i32
+    assert VK_ESCAPE == 0x1Bi32
+
+    provide { Win32Sys } {
+        assert try_get_window_outer_rect(0u64).is_none()
+        if std.os.target() is .Windows {
+            let _ctrl = is_ctrl_down()
+            let _rbtn = is_rbutton_down()
+            let _mbtn = is_mbutton_down()
+            let _esc = is_escape_down()
+
+            let hw = create_hidden_message_window("bt_test_outer_rect_probe")
+            assert hw != 0u64
+            defer { let _ = destroy_hidden_message_window(hw) }
+            assert try_get_window_outer_rect(hw).is_some()
+        } else {
+            assert !is_shift_down()
+            assert !is_ctrl_down()
+            assert !is_rbutton_down()
+            assert !is_mbutton_down()
+            assert !is_escape_down()
+            assert !focus_window_checked(0x2000u64, 500u32, 777u64)
+            assert !restore_window_size_checked(0x2000u64, 500u32, 777u64, 800i32, 600i32, 400i32, 20i32)
+        }
+    }
+}
+
+test "focus_window_checked and restore_window_size_checked enforce shell/identity/dimension guards" {
+    let s_box = std.hot.box_new<MockSnapState>(MockSnapState {})
+    defer std.hot.box_drop<MockSnapState>(s_box)
+
+    provide { SnapWinOps = MockSnapOps(s_box) } {
+        // --- focus_window_checked_with_ops rejections ---
+        assert !focus_window_checked_with_ops(0u64, 500u32, 777u64)
+        assert !focus_window_checked_with_ops(0x2000u64, 0u32, 777u64)
+        assert !focus_window_checked_with_ops(0x2000u64, 500u32, 0u64)
+        // Own-process PID rejected.
+        assert !focus_window_checked_with_ops(0x2000u64, 900u32, 777u64)
+        // GetShellWindow() rejected.
+        assert !focus_window_checked_with_ops(0x9999u64, 500u32, 777u64)
+        // Protected shell class rejected.
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_shell_class = true })
+        assert !focus_window_checked_with_ops(0x2000u64, 500u32, 777u64)
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_shell_class = false })
+        // Hung window rejected.
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_hung = true })
+        assert !focus_window_checked_with_ops(0x2000u64, 500u32, 777u64)
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_hung = false })
+        // PID / generation mismatch rejected.
+        assert !focus_window_checked_with_ops(0x2000u64, 501u32, 777u64)
+        assert !focus_window_checked_with_ops(0x2000u64, 500u32, 778u64)
+        assert std.hot.with_box<MockSnapState, u64>(s_box, |st| st.focus_calls) == 0u64
+
+        // Valid external window succeeds.
+        assert focus_window_checked_with_ops(0x2000u64, 500u32, 777u64)
+        assert std.hot.with_box<MockSnapState, u64>(s_box, |st| st.focus_calls) == 1u64
+
+        // --- restore_window_size_checked_with_ops rejections ---
+        assert !restore_window_size_checked_with_ops(0u64, 500u32, 777u64, 800i32, 600i32, 480i32, 16i32)
+        assert !restore_window_size_checked_with_ops(0x2000u64, 0u32, 777u64, 800i32, 600i32, 480i32, 16i32)
+        assert !restore_window_size_checked_with_ops(0x2000u64, 500u32, 0u64, 800i32, 600i32, 480i32, 16i32)
+        // Invalid non-positive dimensions rejected before mutation.
+        assert !restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 0i32, 600i32, 480i32, 16i32)
+        assert !restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, -50i32, 600i32, 480i32, 16i32)
+        assert !restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, 0i32, 480i32, 16i32)
+        assert !restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, -20i32, 480i32, 16i32)
+        // Own-process PID, GetShellWindow(), protected shell class, hung, and mismatched identity rejected.
+        assert !restore_window_size_checked_with_ops(0x2000u64, 900u32, 777u64, 800i32, 600i32, 480i32, 16i32)
+        assert !restore_window_size_checked_with_ops(0x9999u64, 500u32, 777u64, 800i32, 600i32, 480i32, 16i32)
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_shell_class = true })
+        assert !restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, 600i32, 480i32, 16i32)
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_shell_class = false })
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_hung = true })
+        assert !restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, 600i32, 480i32, 16i32)
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.is_hung = false })
+        assert !restore_window_size_checked_with_ops(0x2000u64, 501u32, 777u64, 800i32, 600i32, 480i32, 16i32)
+        assert !restore_window_size_checked_with_ops(0x2000u64, 500u32, 778u64, 800i32, 600i32, 480i32, 16i32)
+        assert std.hot.with_box<MockSnapState, u64>(s_box, |st| st.restore_calls) == 0u64
+
+        // Valid restore from (0, 0, 960, 1080) to 800x600 at cursor (480, 16) keeps titlebar under
+        // cursor and uses non-blocking SWP_ASYNCWINDOWPOS.
+        assert restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, 600i32, 480i32, 16i32)
+        let r1 = std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(s_box, |st| st.last_restore_rect)
+        assert r1 == .Some(bloodtoys.zones.Rect.new(80i32, 0i32, 800i32, 600i32))
+        let flags1 = std.hot.with_box<MockSnapState, u32>(s_box, |st| st.last_restore_flags)
+        assert (flags1 & SWP_ASYNCWINDOWPOS) != 0u32
+        assert flags1 == (SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)
+
+        // Off-screen current rect (`cr.y = -500`) MUST be clamped strictly onto the cursor monitor's
+        // work area `[0, 1040 - 600]` so the titlebar is never stranded above the display!
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| {
+            st.cur_rect = .Some(bloodtoys.zones.Rect.new(0i32, -500i32, 960i32, 1080i32))
+            st.work_area = .Some(bloodtoys.zones.Rect.new(0i32, 0i32, 1920i32, 1040i32))
+        })
+        assert restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, 600i32, 480i32, 20i32)
+        let r_offscreen = std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(s_box, |st| st.last_restore_rect)
+        assert r_offscreen == .Some(bloodtoys.zones.Rect.new(80i32, 4i32, 800i32, 600i32))
+
+        // Extreme off-screen cursors (top/bottom/left/right) clamp strictly inside work_area.
+        assert restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, 600i32, -400i32, -300i32)
+        let r_clamp_tl = std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(s_box, |st| st.last_restore_rect)
+        assert r_clamp_tl == .Some(bloodtoys.zones.Rect.new(0i32, 0i32, 800i32, 600i32))
+
+        assert restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, 600i32, 5000i32, 5000i32)
+        let r_clamp_br = std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(s_box, |st| st.last_restore_rect)
+        assert r_clamp_br == .Some(bloodtoys.zones.Rect.new(1120i32, 440i32, 800i32, 600i32))
+
+        // Tiny positive dimensions clamp cleanly to >= 160x120 and keep cursor horizontally inside work_area.
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| {
+            st.cur_rect = .Some(bloodtoys.zones.Rect.new(0i32, 0i32, 960i32, 1080i32))
+            st.work_area = .Some(bloodtoys.zones.Rect.new(0i32, 0i32, 1920i32, 1040i32))
+        })
+        assert restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 60i32, 50i32, 10i32, 16i32)
+        let r2 = std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(s_box, |st| st.last_restore_rect)
+        if r2 is .Some(rect) {
+            assert rect.w == 160i32 && rect.h == 120i32
+            assert rect.x >= 0i32 && rect.right() <= 1920i32
+            assert rect.y >= 0i32 && rect.bottom() <= 1040i32
+            assert 10i32 >= rect.x && 10i32 <= rect.right()
+        } else {
+            assert false
+        }
+
+        // Negative multi-monitor coordinates preserve anchor while clamping strictly to that monitor's work area.
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| {
+            st.cur_rect = .Some(bloodtoys.zones.Rect.new(-1920i32, -1080i32, 960i32, 1040i32))
+            st.work_area = .Some(bloodtoys.zones.Rect.new(-1920i32, -1080i32, 1920i32, 1040i32))
+        })
+        assert restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, 600i32, -1440i32, -1060i32)
+        let r3 = std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(s_box, |st| st.last_restore_rect)
+        assert r3 == .Some(bloodtoys.zones.Rect.new(-1840i32, -1080i32, 800i32, 600i32))
+
+        // Stranded `cr.y = -1500` above a negative monitor clamps back into `[-1080, -640]`.
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| {
+            st.cur_rect = .Some(bloodtoys.zones.Rect.new(-1920i32, -1500i32, 960i32, 1040i32))
+        })
+        assert restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, 600i32, -1440i32, -1050i32)
+        let r3_clamped = std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(s_box, |st| st.last_restore_rect)
+        assert r3_clamped == .Some(bloodtoys.zones.Rect.new(-1840i32, -1066i32, 800i32, 600i32))
+
+        // Absent current rect centers horizontally on anchor cursor X inside work_area.
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| {
+            st.cur_rect = .None
+            st.work_area = .Some(bloodtoys.zones.Rect.new(0i32, 0i32, 1920i32, 1040i32))
+        })
+        assert restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 600i32, 400i32, 500i32, 100i32)
+        let r4 = std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(s_box, |st| st.last_restore_rect)
+        assert r4 == .Some(bloodtoys.zones.Rect.new(200i32, 84i32, 600i32, 400i32))
+
+        // Oversized positive dimensions clamp strictly to work_area size (<= 1920x1040).
+        assert restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 20_000i32, 20_000i32, 500i32, 100i32)
+        let r5 = std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(s_box, |st| st.last_restore_rect)
+        assert r5 == .Some(bloodtoys.zones.Rect.new(0i32, 0i32, 1920i32, 1040i32))
+
+        // On a giant work area (> MAX_RESTORE_WINDOW_DIM), dimensions still cap at MAX_RESTORE_WINDOW_DIM.
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| {
+            st.work_area = .Some(bloodtoys.zones.Rect.new(0i32, 0i32, 20_000i32, 20_000i32))
+        })
+        assert restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 20_000i32, 20_000i32, 500i32, 100i32)
+        let r5_max = std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(s_box, |st| st.last_restore_rect)
+        if r5_max is .Some(rect) {
+            assert rect.w == MAX_RESTORE_WINDOW_DIM && rect.h == MAX_RESTORE_WINDOW_DIM
+            assert rect.x >= 0i32 && rect.right() <= 20_000i32
+            assert rect.y >= 0i32 && rect.bottom() <= 20_000i32
+        } else {
+            assert false
+        }
+
+        // Tiny work area (< 160x120) respects min(160, work_area.w) x min(120, work_area.h) without trapping.
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| {
+            st.work_area = .Some(bloodtoys.zones.Rect.new(10i32, 20i32, 100i32, 80i32))
+        })
+        assert restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 400i32, 300i32, 50i32, 50i32)
+        let r_tiny = std.hot.with_box<MockSnapState, Option<bloodtoys.zones.Rect>>(s_box, |st| st.last_restore_rect)
+        assert r_tiny == .Some(bloodtoys.zones.Rect.new(10i32, 20i32, 100i32, 80i32))
+
+        // Missing (`.None`) or empty work area MUST fail closed without calling SetWindowPos!
+        let calls_before_none = std.hot.with_box<MockSnapState, u64>(s_box, |st| st.restore_calls)
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| { st.work_area = .None })
+        assert !restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, 600i32, 480i32, 16i32)
+        std.hot.with_box_mut<MockSnapState, ()>(s_box, |mut st| {
+            st.work_area = .Some(bloodtoys.zones.Rect.new(0i32, 0i32, 0i32, 0i32))
+        })
+        assert !restore_window_size_checked_with_ops(0x2000u64, 500u32, 777u64, 800i32, 600i32, 480i32, 16i32)
+        assert std.hot.with_box<MockSnapState, u64>(s_box, |st| st.restore_calls) == calls_before_none
+    }
+
+    // Live safety guard check: zero inputs and Shell_TrayWnd are always rejected.
+    provide { Win32Sys } {
+        assert !focus_window_checked(0u64, 500u32, 777u64)
+        assert !focus_window_checked(0x2000u64, 0u32, 777u64)
+        assert !focus_window_checked(0x2000u64, 500u32, 0u64)
+        assert !restore_window_size_checked(0u64, 500u32, 777u64, 800i32, 600i32, 400i32, 20i32)
+        assert !restore_window_size_checked(0x2000u64, 0u32, 777u64, 800i32, 600i32, 400i32, 20i32)
+        assert !restore_window_size_checked(0x2000u64, 500u32, 0u64, 800i32, 600i32, 400i32, 20i32)
+        assert !restore_window_size_checked(0x2000u64, 500u32, 777u64, 0i32, 600i32, 400i32, 20i32)
+        if std.os.target() is .Windows {
+            let trays = enumerate_taskbar_trays()
+            if !trays.is_empty() {
+                let tray = trays[0u64]
+                assert !focus_window_checked(tray.tray_hwnd, tray.tray_pid, 12345u64)
+                assert !restore_window_size_checked(
+                    tray.tray_hwnd,
+                    tray.tray_pid,
+                    12345u64,
+                    800i32,
+                    600i32,
+                    400i32,
+                    20i32,
+                )
+            }
+        }
+    }
+}
+
+test "monitor_stable_key_for_device and monitor_stable_key stay stable across resolution, work-area, and DPI changes" {
+    let prim_a = MonitorWorkArea {
+        monitor_id: 0u64
+        full_bounds: bloodtoys.zones.Rect.new(0i32, 0i32, 2560i32, 1440i32)
+        work_area: bloodtoys.zones.Rect.new(0i32, 0i32, 2560i32, 1392i32)
+        is_primary: true
+        scale_milli: 1000u32
+    }
+    let prim_resized_dpi = MonitorWorkArea {
+        monitor_id: 0u64
+        full_bounds: bloodtoys.zones.Rect.new(1920i32, 0i32, 3840i32, 2160i32)
+        work_area: bloodtoys.zones.Rect.new(1920i32, 0i32, 3840i32, 2100i32)
+        is_primary: false
+        scale_milli: 1500u32
+    }
+    let prim_same_geom = MonitorWorkArea {
+        monitor_id: 0u64
+        full_bounds: bloodtoys.zones.Rect.new(0i32, 0i32, 2560i32, 1440i32)
+        work_area: bloodtoys.zones.Rect.new(0i32, 0i32, 2560i32, 1440i32)
+        is_primary: true
+        scale_milli: 1500u32
+    }
+    let left_sec = MonitorWorkArea {
+        monitor_id: 0u64
+        full_bounds: bloodtoys.zones.Rect.new(-1920i32, 0i32, 1920i32, 1080i32)
+        work_area: bloodtoys.zones.Rect.new(-1920i32, 0i32, 1920i32, 1040i32)
+        is_primary: false
+        scale_milli: 1000u32
+    }
+    let right_sec = MonitorWorkArea {
+        monitor_id: 0u64
+        full_bounds: bloodtoys.zones.Rect.new(2560i32, 0i32, 1920i32, 1080i32)
+        work_area: bloodtoys.zones.Rect.new(2560i32, 0i32, 1920i32, 1040i32)
+        is_primary: false
+        scale_milli: 1250u32
+    }
+
+    // 1. Device-backed stable keys survive resolution, position, primary-role, work-area, DPI, and casing changes.
+    assert monitor_stable_key_for_device(prim_a, "\\\\.\\DISPLAY1") == "dev:\\\\.\\DISPLAY1"
+    assert monitor_stable_key_for_device(prim_a, "\\\\.\\DISPLAY1")
+        == monitor_stable_key_for_device(prim_resized_dpi, "  \\\\.\\display1  ")
+    assert monitor_stable_key_for_device(prim_a, "\\\\.\\DISPLAY1")
+        != monitor_stable_key_for_device(left_sec, "\\\\.\\DISPLAY2")
+
+    // 2. Empty, whitespace-only, or control-char device names fall back cleanly to geometry keys.
+    assert monitor_stable_key_for_device(prim_a, "") == "primary:0,0:2560x1440"
+    assert monitor_stable_key_for_device(prim_a, "   ") == "primary:0,0:2560x1440"
+    assert monitor_stable_key_for_device(prim_a, "bad\nname") == "primary:0,0:2560x1440"
+    assert monitor_stable_key_for_device(prim_a, "") == monitor_stable_key_for_device(prim_same_geom, "")
+    assert monitor_stable_key_for_device(left_sec, "") == "display:-1920,0:1920x1080"
+    assert monitor_stable_key_for_device(right_sec, "") == "display:2560,0:1920x1080"
+
+    // 3. Live wrapper falls back cleanly on zero handle and resolves real device name on Windows.
+    provide { Win32Sys } {
+        assert monitor_stable_key(prim_a) == "primary:0,0:2560x1440"
+        assert monitor_stable_key(prim_a) == monitor_stable_key(prim_same_geom)
+        assert monitor_stable_key(left_sec) == "display:-1920,0:1920x1080"
+        assert monitor_stable_key(right_sec) == "display:2560,0:1920x1080"
+        assert monitor_stable_key(prim_a) != monitor_stable_key(left_sec)
+        assert monitor_stable_key(left_sec) != monitor_stable_key(right_sec)
+        if std.os.target() is .Windows {
+            let live_mons = list_monitors()
+            assert !live_mons.is_empty()
+            let dev = get_monitor_device_name(live_mons[0u64].monitor_id)
+            assert !dev.is_empty()
+            assert monitor_stable_key(live_mons[0u64]) == monitor_stable_key_for_device(live_mons[0u64], dev)
+        }
+    }
+}
+
+test "read_fancyzones_settings_json reads temp LOCALAPPDATA read-only and enforces 512 KiB limit" {
+    provide { std.sys.Host } {
+        // 1. Missing or empty LOCALAPPDATA returns Err.
+        let env_missing = std.sys.EnvMap.empty()
+        let res_missing = provide { std.sys.Env = std.sys.Env.Fixed(move env_missing) } {
+            read_fancyzones_settings_json()
+        }
+        assert res_missing.is_err()
+
+        let env_empty = std.sys.EnvMap.empty().set("LOCALAPPDATA", "   ")?
+        let res_empty = provide { std.sys.Env = std.sys.Env.Fixed(move env_empty) } {
+            read_fancyzones_settings_json()
+        }
+        assert res_empty.is_err()
+
+        // 2. Temp LOCALAPPDATA dir without settings.json returns Err.
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let env_no_file = std.sys.EnvMap.empty().set("LOCALAPPDATA", tmp.path())?
+        let res_no_file = provide { std.sys.Env = std.sys.Env.Fixed(move env_no_file) } {
+            read_fancyzones_settings_json()
+        }
+        assert res_no_file.is_err()
+
+        // 3. Valid PowerToys FancyZones settings.json is read verbatim.
+        let fz_dir = join_os_path(
+            join_os_path(join_os_path(tmp.path(), "Microsoft"), "PowerToys"),
+            "FancyZones",
+        )
+        std.sys.Fs.make_dir_all(fz_dir)?
+        let settings_path = join_os_path(fz_dir, "settings.json")
+        let sample_json = "{\"name\":\"FancyZones\",\"properties\":{\"fancyzones_shiftDrag\":{\"value\":true},\"fancyzones_mouseSwitch\":{\"value\":true}}}"
+        std.sys.Fs.write(settings_path, std.bytes.of_str(sample_json))?
+
+        let env_ok = std.sys.EnvMap.empty().set("LOCALAPPDATA", tmp.path())?
+        let res_ok = provide { std.sys.Env = std.sys.Env.Fixed(move env_ok) } {
+            read_fancyzones_settings_json()
+        }
+        if res_ok is .Ok(text) {
+            assert text == sample_json
+        } else {
+            assert false
+        }
+
+        let env_snap = std.sys.EnvMap.empty().set("LOCALAPPDATA", tmp.path())?
+        let snap = provide { std.sys.Env = std.sys.Env.Fixed(move env_snap) } {
+            discover_powertoys_imports()
+        }
+        assert snap.fancyzones_settings_json == .Some(sample_json.clone())
+
+        // 4. Oversized settings.json (> 512 KiB) is rejected cleanly.
+        let oversized = Vec.filled<u8>(FANCYZONES_SETTINGS_MAX_BYTES + 1u64, 65u8)
+        std.sys.Fs.write(settings_path, oversized)?
+        let env_big = std.sys.EnvMap.empty().set("LOCALAPPDATA", tmp.path())?
+        let res_big = provide { std.sys.Env = std.sys.Env.Fixed(move env_big) } {
+            read_fancyzones_settings_json()
+        }
+        assert res_big.is_err()
+    }
+}
+
+test "read_fancyzones_settings_json and discover_powertoys_imports refuse file and parent-dir symlinks" {
+    // 1. Deterministic cross-platform MemFs verification (runs on both Windows and Linux).
+    provide { std.sys.MemFs } {
+        let secret_json = "{\"name\":\"Secret\",\"properties\":{}}"
+        let real_json = "{\"name\":\"FancyZones\",\"properties\":{\"fancyzones_shiftDrag\":{\"value\":true}}}"
+        let custom_json = "{\"custom-layouts\":[]}"
+        let applied_json = "{\"applied-layouts\":[]}"
+
+        std.sys.Fs.make_dir_all("/secret/fz")?
+        std.sys.Fs.write("/secret/outside.json", std.bytes.of_str(secret_json))?
+        std.sys.Fs.write("/secret/fz/settings.json", std.bytes.of_str(secret_json))?
+        std.sys.Fs.write("/secret/fz/custom-layouts.json", std.bytes.of_str(custom_json))?
+        std.sys.Fs.write("/secret/fz/applied-layouts.json", std.bytes.of_str(applied_json))?
+
+        // Valid regular directory tree reads cleanly.
+        std.sys.Fs.make_dir_all("/good/Microsoft/PowerToys/FancyZones")?
+        std.sys.Fs.write("/good/Microsoft/PowerToys/FancyZones/settings.json", std.bytes.of_str(real_json))?
+        std.sys.Fs.write("/good/Microsoft/PowerToys/FancyZones/custom-layouts.json", std.bytes.of_str(custom_json))?
+        std.sys.Fs.write("/good/Microsoft/PowerToys/FancyZones/applied-layouts.json", std.bytes.of_str(applied_json))?
+
+        let env_good = std.sys.EnvMap.empty().set("LOCALAPPDATA", "/good")?
+        let res_good = provide { std.sys.Env = std.sys.Env.Fixed(move env_good) } {
+            read_fancyzones_settings_json()
+        }
+        if res_good is .Ok(text) {
+            assert text == real_json
+        } else {
+            assert false
+        }
+
+        let env_good_snap = std.sys.EnvMap.empty().set("LOCALAPPDATA", "/good")?
+        let snap_good = provide { std.sys.Env = std.sys.Env.Fixed(move env_good_snap) } {
+            discover_powertoys_imports()
+        }
+        assert snap_good.fancyzones_settings_json == .Some(real_json.clone())
+        assert snap_good.fancyzones_custom_layouts_json == .Some(custom_json.clone())
+        assert snap_good.fancyzones_applied_layouts_json == .Some(applied_json.clone())
+
+        // 1a. Target file symlinks MUST be refused by both read_fancyzones_settings_json and discover_powertoys_imports.
+        std.sys.Fs.make_dir_all("/sym_file/Microsoft/PowerToys/FancyZones")?
+        std.sys.Fs.symlink("/secret/outside.json", "/sym_file/Microsoft/PowerToys/FancyZones/settings.json")?
+        std.sys.Fs.symlink("/secret/outside.json", "/sym_file/Microsoft/PowerToys/FancyZones/custom-layouts.json")?
+        std.sys.Fs.symlink("/secret/outside.json", "/sym_file/Microsoft/PowerToys/FancyZones/applied-layouts.json")?
+
+        let env_sym_file = std.sys.EnvMap.empty().set("LOCALAPPDATA", "/sym_file")?
+        let res_sym_file = provide { std.sys.Env = std.sys.Env.Fixed(move env_sym_file) } {
+            read_fancyzones_settings_json()
+        }
+        assert res_sym_file.is_err()
+
+        let env_sym_file_snap = std.sys.EnvMap.empty().set("LOCALAPPDATA", "/sym_file")?
+        let snap_sym_file = provide { std.sys.Env = std.sys.Env.Fixed(move env_sym_file_snap) } {
+            discover_powertoys_imports()
+        }
+        assert snap_sym_file.fancyzones_settings_json.is_none()
+        assert snap_sym_file.fancyzones_custom_layouts_json.is_none()
+        assert snap_sym_file.fancyzones_applied_layouts_json.is_none()
+
+        // 1b. Symlinked parent directory (`FancyZones` -> `/secret/fz`) MUST be refused.
+        std.sys.Fs.make_dir_all("/sym_parent/Microsoft/PowerToys")?
+        std.sys.Fs.symlink("/secret/fz", "/sym_parent/Microsoft/PowerToys/FancyZones")?
+
+        let env_sym_parent = std.sys.EnvMap.empty().set("LOCALAPPDATA", "/sym_parent")?
+        let res_sym_parent = provide { std.sys.Env = std.sys.Env.Fixed(move env_sym_parent) } {
+            read_fancyzones_settings_json()
+        }
+        assert res_sym_parent.is_err()
+
+        let env_sym_parent_snap = std.sys.EnvMap.empty().set("LOCALAPPDATA", "/sym_parent")?
+        let snap_sym_parent = provide { std.sys.Env = std.sys.Env.Fixed(move env_sym_parent_snap) } {
+            discover_powertoys_imports()
+        }
+        assert snap_sym_parent.fancyzones_settings_json.is_none()
+        assert snap_sym_parent.fancyzones_custom_layouts_json.is_none()
+        assert snap_sym_parent.fancyzones_applied_layouts_json.is_none()
+
+        // 1c. Symlinked ancestor directory (`PowerToys`) MUST be refused.
+        std.sys.Fs.make_dir_all("/sym_anc/Microsoft")?
+        std.sys.Fs.symlink("/good/Microsoft/PowerToys", "/sym_anc/Microsoft/PowerToys")?
+        let env_sym_anc = std.sys.EnvMap.empty().set("LOCALAPPDATA", "/sym_anc")?
+        let res_sym_anc = provide { std.sys.Env = std.sys.Env.Fixed(move env_sym_anc) } {
+            read_fancyzones_settings_json()
+        }
+        assert res_sym_anc.is_err()
+
+        // 1d. Symlinked LOCALAPPDATA root (with or without trailing slash) MUST be refused.
+        std.sys.Fs.symlink("/good", "/sym_root")?
+        let env_sym_root = std.sys.EnvMap.empty().set("LOCALAPPDATA", "/sym_root")?
+        let res_sym_root = provide { std.sys.Env = std.sys.Env.Fixed(move env_sym_root) } {
+            read_fancyzones_settings_json()
+        }
+        assert res_sym_root.is_err()
+
+        let env_sym_root_slash = std.sys.EnvMap.empty().set("LOCALAPPDATA", "/sym_root/")?
+        let res_sym_root_slash = provide { std.sys.Env = std.sys.Env.Fixed(move env_sym_root_slash) } {
+            read_fancyzones_settings_json()
+        }
+        assert res_sym_root_slash.is_err()
+    }
+
+    // 2. Real OS POSIX symlink verification (runs natively on Linux / macOS test hosts).
+    provide { std.sys.Host } {
+        if !(std.os.target() is .Windows) {
+            let tmp = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move tmp)
+
+            let outside_dir = join_os_path(tmp.path(), "outside")
+            std.sys.Fs.make_dir_all(outside_dir)?
+            let outside_file = join_os_path(outside_dir, "settings.json")
+            std.sys.Fs.write(outside_file, std.bytes.of_str("{\"name\":\"Outside\"}"))?
+
+            // Target file symlink on real OS filesystem.
+            let root_file = join_os_path(tmp.path(), "root_file")
+            let fz_dir = join_os_path(
+                join_os_path(join_os_path(root_file, "Microsoft"), "PowerToys"),
+                "FancyZones",
+            )
+            std.sys.Fs.make_dir_all(fz_dir)?
+            std.sys.Fs.symlink(outside_file, join_os_path(fz_dir, "settings.json"))?
+            let env_os_file = std.sys.EnvMap.empty().set("LOCALAPPDATA", root_file)?
+            let res_os_file = provide { std.sys.Env = std.sys.Env.Fixed(move env_os_file) } {
+                read_fancyzones_settings_json()
+            }
+            assert res_os_file.is_err()
+
+            // Parent directory symlink on real OS filesystem.
+            let root_dir = join_os_path(tmp.path(), "root_dir")
+            let pt_dir = join_os_path(join_os_path(root_dir, "Microsoft"), "PowerToys")
+            std.sys.Fs.make_dir_all(pt_dir)?
+            std.sys.Fs.symlink(outside_dir, join_os_path(pt_dir, "FancyZones"))?
+            let env_os_dir = std.sys.EnvMap.empty().set("LOCALAPPDATA", root_dir)?
+            let res_os_dir = provide { std.sys.Env = std.sys.Env.Fixed(move env_os_dir) } {
+                read_fancyzones_settings_json()
+            }
+            assert res_os_dir.is_err()
+        }
+    }
+}
+
+test "extract_monitor_pnp_id parses Windows monitor DeviceIDs and HotkeyModuleMask gates snap arrows" {
+    assert extract_monitor_pnp_id("MONITOR\\MON4800\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0001") == "MON4800"
+    assert extract_monitor_pnp_id("\\\\?\\DISPLAY#DISP153#5&1234abcd&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}") == "DISP153"
+    assert extract_monitor_pnp_id("  monitor\\SAM70FF\\0002  ") == "SAM70FF"
+    assert extract_monitor_pnp_id("garbage#ABC#tail") == ""
+    assert extract_monitor_pnp_id("USB\\ABC\\0001") == ""
+    assert extract_monitor_pnp_id("MONITOR\\UNCLOSED") == ""
+    assert extract_monitor_pnp_id("\\\\?\\DISPLAY#UNCLOSED") == ""
+    assert extract_monitor_pnp_id("") == ""
+    assert extract_monitor_pnp_id("   ") == ""
+    assert extract_monitor_pnp_id("NO_DELIMITERS") == ""
+    assert extract_monitor_pnp_id("MONITOR\\\\empty") == ""
+    assert extract_monitor_pnp_id("\\\\?\\DISPLAY##empty") == ""
+    assert extract_monitor_pnp_id("MONITOR\\BAD\nID\\0001") == ""
+
+    assert extract_monitor_instance_id("\\\\?\\DISPLAY#MON4800#5&1234abcd&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}") == "5&1234abcd&0&UID4352"
+    assert extract_monitor_instance_id("MONITOR\\MON4800\\0001") == ""
+    assert extract_monitor_instance_id("\\\\?\\DISPLAY#MON4800#UNCLOSED") == ""
+    assert extract_monitor_instance_id("garbage#MON4800#5&1234#tail") == ""
+
+    provide { Win32Sys } {
+        assert get_monitor_hardware_id(0u64) == ""
+        assert get_monitor_instance_id(0u64) == ""
+    }
+
+    // focus_window_checked_status distinguishes FocusDenied (hung / SetForegroundWindow rejected) from DeadOrRecycled.
+    let bh = std.hot.box_new<MockSnapState>(MockSnapState { is_hung: true })
+    defer { let _ = std.hot.box_drop<MockSnapState>(bh) }
+    assert provide { SnapWinOps = MockSnapOps(bh) } {
+        focus_window_checked_status_with_ops(1001u64, 500u32, 777u64)
+    } == FocusWindowOutcome.FocusDenied
+
+    let bd = std.hot.box_new<MockSnapState>(MockSnapState { focus_ok: false })
+    defer { let _ = std.hot.box_drop<MockSnapState>(bd) }
+    assert provide { SnapWinOps = MockSnapOps(bd) } {
+        focus_window_checked_status_with_ops(1001u64, 500u32, 777u64)
+    } == FocusWindowOutcome.FocusDenied
+
+    let br = std.hot.box_new<MockSnapState>(MockSnapState { target_pid: 999u32 })
+    defer { let _ = std.hot.box_drop<MockSnapState>(br) }
+    assert provide { SnapWinOps = MockSnapOps(br) } {
+        focus_window_checked_status_with_ops(1001u64, 500u32, 777u64)
+    } == FocusWindowOutcome.DeadOrRecycled
+
+    // zones_snap_arrows == false omits SNAP_LEFT and SNAP_RIGHT while keeping editor & PgUp/PgDn.
+    let cfg = bloodtoys.utilities.HotkeyConfig.for_preset(.Standard)
+    let mask_no_arrows = HotkeyModuleMask { zones: true, zones_snap_arrows: false }
+    let desired = collect_enabled_hotkeys(cfg, false, mask_no_arrows)
+    let has_editor = false
+    let has_left = false
+    let has_right = false
+    let has_next = false
+    let has_prev = false
+    for d in desired {
+        if d.id == HOTKEY_ID_ZONE_EDITOR { has_editor = true }
+        if d.id == HOTKEY_ID_SNAP_LEFT { has_left = true }
+        if d.id == HOTKEY_ID_SNAP_RIGHT { has_right = true }
+        if d.id == HOTKEY_ID_SNAP_NEXT { has_next = true }
+        if d.id == HOTKEY_ID_SNAP_PREV { has_prev = true }
+    }
+    assert has_editor && has_next && has_prev
+    assert !has_left && !has_right
 }

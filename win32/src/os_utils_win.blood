@@ -21,6 +21,7 @@ pub const HOTKEY_ID_PEEK: i32 = 12i32
 pub struct PowerToysImportSnapshot {
     pub fancyzones_custom_layouts_json: Option<str> = .None
     pub fancyzones_applied_layouts_json: Option<str> = .None
+    pub fancyzones_settings_json: Option<str> = .None
     pub aot_settings_json: Option<str> = .None
     pub color_picker_settings_json: Option<str> = .None
     pub color_picker_history_json: Option<str> = .None
@@ -144,6 +145,7 @@ pub struct UnresolvedRemoval {
 pub struct HotkeyModuleMask {
     pub palette: bool = true
     pub zones: bool = true
+    pub zones_snap_arrows: bool = true
     pub aot: bool = true
     pub color_picker: bool = true
     pub peek: bool = true
@@ -155,6 +157,7 @@ pub fn HotkeyModuleMask.from_modules(m: bloodtoys.utilities.ModulesConfig) -> Ho
     HotkeyModuleMask {
         palette: m.launcher
         zones: m.zones
+        zones_snap_arrows: m.zones
         aot: m.always_on_top
         color_picker: m.color_picker
         peek: m.peek
@@ -550,8 +553,10 @@ priv fn collect_enabled_hotkeys(
     }
     if mask.zones {
         out.push(DesiredHotkey { id: HOTKEY_ID_ZONE_EDITOR, binding: eff.zone_editor })
-        out.push(DesiredHotkey { id: HOTKEY_ID_SNAP_LEFT, binding: eff.snap_left })
-        out.push(DesiredHotkey { id: HOTKEY_ID_SNAP_RIGHT, binding: eff.snap_right })
+        if mask.zones_snap_arrows {
+            out.push(DesiredHotkey { id: HOTKEY_ID_SNAP_LEFT, binding: eff.snap_left })
+            out.push(DesiredHotkey { id: HOTKEY_ID_SNAP_RIGHT, binding: eff.snap_right })
+        }
         out.push(DesiredHotkey { id: HOTKEY_ID_SNAP_NEXT, binding: eff.snap_next })
         out.push(DesiredHotkey { id: HOTKEY_ID_SNAP_PREV, binding: eff.snap_prev })
     }
@@ -1975,43 +1980,203 @@ pub fn verify_create_new_failed_write_cleanup(path: str) -> bool needs { Win32Sy
     check_failed_write_cleanup_stages(outcome, probe, absent_ok)
 }
 
-/// Strictly read-only discovery of PowerToys and TranslucentTB JSON configs for one-click import.
-/// Never modifies or writes to PowerToys or TranslucentTB directories.
+/// Maximum bytes read from `%LOCALAPPDATA%\Microsoft\PowerToys\FancyZones\settings.json` (512 KiB).
+priv const FANCYZONES_SETTINGS_MAX_BYTES: u64 = 524_288u64
+
+/// Joins `base` and a single child segment using `\` on Windows and `/` on POSIX so
+/// read-only PowerToys file helpers work identically in cross-platform tests.
+priv fn join_os_path(base: str, child: str) -> str {
+    if base.is_empty() {
+        return child.clone()
+    }
+    if child.is_empty() {
+        return base.clone()
+    }
+    let last = base.byte(base.len() - 1u64)
+    if last == '\\' || last == '/' {
+        "${base}${child}"
+    } else if std.os.target() is .Windows {
+        "${base}\\${child}"
+    } else {
+        "${base}/${child}"
+    }
+}
+
+/// Strips trailing path separators from `path` while preserving root `"/"` and Windows drive
+/// roots (`"C:\\"` / `"C:/"`), so `Fs.lstat` inspects the directory entry itself rather than
+/// following a trailing-slash symlink.
+priv fn strip_non_root_trailing_seps(path: str) -> str {
+    let bytes: [u8] = path
+    let end = bytes.len()
+    while end > 1u64 && (bytes[end - 1u64] == '\\' || bytes[end - 1u64] == '/') {
+        if end == 3u64 && std.text.is_ascii_alpha(bytes[0u64]) && bytes[1u64] == ':' {
+            break
+        }
+        end -= 1u64
+    }
+    if end == bytes.len() {
+        return path.clone()
+    }
+    let prefix: view str = path[0u64..end]
+    prefix.to_owned()
+}
+
+/// Strictly read-only, symlink/reparse-refusing bounded UTF-8 file reader rooted at `base`.
+/// Verifies via `Fs.lstat` that `base` itself and every relative parent directory component in
+/// `parent_dirs` are real non-symlink directories (`FileKind.Dir`), verifies the target entry is
+/// a regular file (`FileKind.File`, never `FileKind.Symlink`), and reads up to `max_bytes` via
+/// `Fs.read_regular_bounded_nofollow` (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`).
+priv fn read_regular_text_under_base_nofollow(
+    base: str,
+    parent_dirs: [str],
+    leaf_file: str,
+    max_bytes: u64,
+    label: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let trimmed = base.trim()
+    if trimmed.is_empty() {
+        return .Err("Base directory is empty while reading ${label}.")
+    }
+    let base_bytes: [u8] = trimmed
+    for i in 0u64..base_bytes.len() {
+        if base_bytes[i] == 0u8 {
+            return .Err("Refused invalid NUL byte in base path while reading ${label}.")
+        }
+    }
+    let cur = strip_non_root_trailing_seps(trimmed)
+    let res: Result<str, str> = try {
+        let base_st = std.sys.Fs.lstat(cur)?
+        if base_st.kind is std.sys.FileKind.Symlink {
+            return .Err("Refused symbolic link or reparse point while reading ${label}.")
+        }
+        if !(base_st.kind is std.sys.FileKind.Dir) {
+            return .Err("Expected directory while reading ${label}.")
+        }
+        for seg in parent_dirs {
+            cur = join_os_path(cur, seg)
+            let dir_st = std.sys.Fs.lstat(cur)?
+            if dir_st.kind is std.sys.FileKind.Symlink {
+                return .Err("Refused symbolic link or reparse point while reading ${label}.")
+            }
+            if !(dir_st.kind is std.sys.FileKind.Dir) {
+                return .Err("Expected directory while reading ${label}.")
+            }
+        }
+        let target = join_os_path(cur, leaf_file)
+        let leaf_st = std.sys.Fs.lstat(target)?
+        if leaf_st.kind is std.sys.FileKind.Symlink {
+            return .Err("Refused symbolic link or reparse point while reading ${label}.")
+        }
+        if !(leaf_st.kind is std.sys.FileKind.File) {
+            return .Err("Expected regular file while reading ${label}.")
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(target, max_bytes)?
+        .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            .Err("Could not read ${label} (${kind}).")
+        }
+    }
+    res
+}
+
+/// Optional wrapper around `read_regular_text_under_base_nofollow` for read-only config discovery.
+priv fn read_text_under_base_nofollow_opt(
+    base: str,
+    parent_dirs: [str],
+    leaf_file: str,
+    max_bytes: u64,
+    label: str,
+) -> Option<str> needs { std.sys.Fs } {
+    match read_regular_text_under_base_nofollow(base, parent_dirs, leaf_file, max_bytes, label) {
+        .Ok(text) => .Some(move text)
+        .Err(_) => .None
+    }
+}
+
+/// Strictly read-only, symlink/reparse-safe reader for
+/// `%LOCALAPPDATA%\Microsoft\PowerToys\FancyZones\settings.json` bounded to 512 KiB
+/// (`524_288` bytes). Refuses symbolic links/reparse points on the target file and every parent
+/// directory component; never creates or writes to PowerToys directories.
+pub fn read_fancyzones_settings_json() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(local_app) = std.sys.Env.var("LOCALAPPDATA") else {
+        return .Err("LOCALAPPDATA environment variable is not set.")
+    }
+    let trimmed = local_app.trim()
+    if trimmed.is_empty() {
+        return .Err("LOCALAPPDATA environment variable is empty.")
+    }
+    read_regular_text_under_base_nofollow(
+        trimmed,
+        ["Microsoft", "PowerToys", "FancyZones"],
+        "settings.json",
+        FANCYZONES_SETTINGS_MAX_BYTES,
+        "PowerToys FancyZones settings.json",
+    )
+}
+
+/// Strictly read-only, symlink/reparse-safe discovery of PowerToys and TranslucentTB JSON configs
+/// for one-click import. Never modifies or writes to PowerToys or TranslucentTB directories.
 pub fn discover_powertoys_imports() -> PowerToysImportSnapshot needs { std.sys.Env, std.sys.Fs } {
     let snap = PowerToysImportSnapshot {}
-    let max_cfg: u64 = 4_194_304u64
-    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) && !local_app.is_empty() {
-        let pt_root = join_win_path(local_app, "Microsoft\\PowerToys")
-        snap.fancyzones_custom_layouts_json = read_text_file_bounded_opt(
-            join_win_path(pt_root, "FancyZones\\custom-layouts.json"),
-            max_cfg,
-        )
-        snap.fancyzones_applied_layouts_json = read_text_file_bounded_opt(
-            join_win_path(pt_root, "FancyZones\\applied-layouts.json"),
-            max_cfg,
-        )
-        snap.aot_settings_json = read_text_file_bounded_opt(
-            join_win_path(pt_root, "AlwaysOnTop\\settings.json"),
-            max_cfg,
-        )
-        snap.color_picker_settings_json = read_text_file_bounded_opt(
-            join_win_path(pt_root, "ColorPicker\\settings.json"),
-            max_cfg,
-        )
-        snap.color_picker_history_json = read_text_file_bounded_opt(
-            join_win_path(pt_root, "ColorPicker\\colorHistory.json"),
-            max_cfg,
-        )
-        let ttb_msix = join_win_path(
+    let max_cfg: u64 = FANCYZONES_SETTINGS_MAX_BYTES
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) && !local_app.trim().is_empty() {
+        snap.fancyzones_custom_layouts_json = read_text_under_base_nofollow_opt(
             local_app,
-            "Packages\\28017CharlesMilette.TranslucentTB_v826wp6bftszj\\RoamingState\\settings.json",
+            ["Microsoft", "PowerToys", "FancyZones"],
+            "custom-layouts.json",
+            max_cfg,
+            "PowerToys FancyZones custom-layouts.json",
         )
-        snap.translucent_tb_settings_json = read_text_file_bounded_opt(ttb_msix, max_cfg)
+        snap.fancyzones_applied_layouts_json = read_text_under_base_nofollow_opt(
+            local_app,
+            ["Microsoft", "PowerToys", "FancyZones"],
+            "applied-layouts.json",
+            max_cfg,
+            "PowerToys FancyZones applied-layouts.json",
+        )
+        snap.fancyzones_settings_json = match read_fancyzones_settings_json() {
+            .Ok(text) => .Some(move text)
+            .Err(_) => .None
+        }
+        snap.aot_settings_json = read_text_under_base_nofollow_opt(
+            local_app,
+            ["Microsoft", "PowerToys", "AlwaysOnTop"],
+            "settings.json",
+            max_cfg,
+            "PowerToys AlwaysOnTop settings.json",
+        )
+        snap.color_picker_settings_json = read_text_under_base_nofollow_opt(
+            local_app,
+            ["Microsoft", "PowerToys", "ColorPicker"],
+            "settings.json",
+            max_cfg,
+            "PowerToys ColorPicker settings.json",
+        )
+        snap.color_picker_history_json = read_text_under_base_nofollow_opt(
+            local_app,
+            ["Microsoft", "PowerToys", "ColorPicker"],
+            "colorHistory.json",
+            max_cfg,
+            "PowerToys ColorPicker colorHistory.json",
+        )
+        snap.translucent_tb_settings_json = read_text_under_base_nofollow_opt(
+            local_app,
+            ["Packages", "28017CharlesMilette.TranslucentTB_v826wp6bftszj", "RoamingState"],
+            "settings.json",
+            max_cfg,
+            "TranslucentTB MSIX settings.json",
+        )
     }
     if snap.translucent_tb_settings_json.is_none() {
-        if std.sys.Env.var("APPDATA") is .Some(roaming) && !roaming.is_empty() {
-            let ttb_roaming = join_win_path(roaming, "TranslucentTB\\settings.json")
-            snap.translucent_tb_settings_json = read_text_file_bounded_opt(ttb_roaming, max_cfg)
+        if std.sys.Env.var("APPDATA") is .Some(roaming) && !roaming.trim().is_empty() {
+            snap.translucent_tb_settings_json = read_text_under_base_nofollow_opt(
+                roaming,
+                ["TranslucentTB"],
+                "settings.json",
+                max_cfg,
+                "TranslucentTB settings.json",
+            )
         }
     }
     snap

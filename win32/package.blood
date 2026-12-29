@@ -24,6 +24,7 @@ Package {
             "EnumWindows",
             "EnumThreadWindows",
             "EnumDisplayMonitors",
+            "EnumDisplayDevicesW",
             "EnumDisplaySettingsW",
             "GetMonitorInfoW",
             "GetDpiForMonitor",

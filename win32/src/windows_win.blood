@@ -11,6 +11,204 @@ pub struct MonitorWorkArea {
     pub scale_milli: u32 = 1000u32
 }
 
+/// Queries the persistent Win32 GDI display device name (for example `\\.\DISPLAY1`) for
+/// `hmon` via `GetMonitorInfoW` (`MONITORINFOEXW`, `cbSize = 104`).
+/// Returns `""` on non-Windows targets, zero handles, or query failure.
+pub fn get_monitor_device_name(hmon: u64) -> str needs { Win32Sys } {
+    if hmon == 0u64 || !(std.os.target() is .Windows) {
+        return ""
+    }
+    let info = WinMonitorInfoExW { cb_size: 104u32 }
+    if Win32Sys.get_monitor_info_ex_w(hmon, mut info) == 0i32 {
+        return ""
+    }
+    from_wide_nul(info.sz_device).trim()
+}
+
+priv const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1u32
+
+priv fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if sb.len() < pb.len() {
+        return false
+    }
+    for i in 0u64..pb.len() {
+        let a = sb[i]
+        let b = pb[i]
+        let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+/// Pure parser extracting the monitor PnP hardware ID (such as `"MON4800"` or `"DISP153"`) from a
+/// Windows `DISPLAY_DEVICEW.DeviceID` string. Strictly enforces exact `"\\\\?\\DISPLAY#<PNP>#..."`
+/// or `"MONITOR\\<PNP>\\..."` prefix AND closing delimiter so malformed strings never match.
+pub fn extract_monitor_pnp_id(device_id: str) -> str {
+    let trimmed = device_id.trim()
+    if !is_clean_monitor_device_name(trimmed) {
+        return ""
+    }
+    let bytes: [u8] = trimmed
+    let n = bytes.len()
+    // Format 1: `\\?\DISPLAY#<PNP>#...`
+    if starts_with_ascii_ci(trimmed, "\\\\?\\DISPLAY#") {
+        let start: u64 = 12u64
+        for j in start..n {
+            if bytes[j] == '#' {
+                if j > start {
+                    let tok: view str = trimmed[start..j]
+                    let clean = tok.to_owned().trim()
+                    if is_clean_monitor_device_name(clean) {
+                        return clean
+                    }
+                }
+                return ""
+            }
+        }
+        return ""
+    }
+    // Format 2: `MONITOR\<PNP>\{...}`
+    if starts_with_ascii_ci(trimmed, "MONITOR\\") {
+        let start: u64 = 8u64
+        for j in start..n {
+            if bytes[j] == '\\' {
+                if j > start {
+                    let tok: view str = trimmed[start..j]
+                    let clean = tok.to_owned().trim()
+                    if is_clean_monitor_device_name(clean) {
+                        return clean
+                    }
+                }
+                return ""
+            }
+        }
+    }
+    ""
+}
+
+/// Pure parser extracting the unique monitor instance token (such as `"5&1234abcd&0&UID4352"`)
+/// from a Windows `DISPLAY_DEVICEW.DeviceID` interface string `"\\\\?\\DISPLAY#<PNP>#<INSTANCE>#..."`.
+/// Returns `""` when the interface prefix or delimiters are missing.
+pub fn extract_monitor_instance_id(device_id: str) -> str {
+    let trimmed = device_id.trim()
+    if !is_clean_monitor_device_name(trimmed) || !starts_with_ascii_ci(trimmed, "\\\\?\\DISPLAY#") {
+        return ""
+    }
+    let bytes: [u8] = trimmed
+    let n = bytes.len()
+    let second_hash: Option<u64> = .None
+    for i in 12u64..n {
+        if bytes[i] == '#' {
+            second_hash = .Some(i)
+            break
+        }
+    }
+    let .Some(h1) = second_hash else { return "" }
+    let start = h1 + 1u64
+    for j in start..n {
+        if bytes[j] == '#' {
+            if j > start {
+                let tok: view str = trimmed[start..j]
+                let clean = tok.to_owned().trim()
+                if is_clean_monitor_device_name(clean) {
+                    return clean
+                }
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+/// Queries the monitor PnP hardware ID (such as `"MON4800"`) for `hmon` via
+/// `GetMonitorInfoW` + `EnumDisplayDevicesW(szDevice, 0, &dd, 0)` so PowerToys
+/// `applied-layouts.json` bindings can match the real physical display cleanly.
+/// Returns `""` on non-Windows targets, zero handles, or query failure.
+pub fn get_monitor_hardware_id(hmon: u64) -> str needs { Win32Sys } {
+    if hmon == 0u64 || !(std.os.target() is .Windows) {
+        return ""
+    }
+    let dev = get_monitor_device_name(hmon)
+    if dev.is_empty() {
+        return ""
+    }
+    let wide = to_wide_nul(dev)
+    let dd = WinDisplayDeviceW { cb: 840u32 }
+    if Win32Sys.enum_display_devices_w(.Some(wide.view_of()), 0u32, mut dd, 0u32) == 0i32 {
+        return ""
+    }
+    extract_monitor_pnp_id(from_wide_nul(dd.device_id))
+}
+
+/// Queries the unique per-display monitor instance ID (such as `"5&1234abcd&0&UID4352"`) via
+/// `EnumDisplayDevicesW(szDevice, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME)` so identical-model
+/// multi-monitor setups match their own PowerToys `applied-layouts.json` entries unambiguously.
+pub fn get_monitor_instance_id(hmon: u64) -> str needs { Win32Sys } {
+    if hmon == 0u64 || !(std.os.target() is .Windows) {
+        return ""
+    }
+    let dev = get_monitor_device_name(hmon)
+    if dev.is_empty() {
+        return ""
+    }
+    let wide = to_wide_nul(dev)
+    let dd = WinDisplayDeviceW { cb: 840u32 }
+    if Win32Sys.enum_display_devices_w(
+        .Some(wide.view_of()),
+        0u32,
+        mut dd,
+        EDD_GET_DEVICE_INTERFACE_NAME,
+    ) == 0i32 {
+        return ""
+    }
+    extract_monitor_instance_id(from_wide_nul(dd.device_id))
+}
+
+/// Returns `true` when `s` is non-empty and free of ASCII control characters (including NUL/LF).
+priv fn is_clean_monitor_device_name(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let bytes: [u8] = s
+    for i in 0u64..bytes.len() {
+        if bytes[i] < 32u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns a pure, deterministic monitor key for `mon` given an observed GDI `device_name`.
+/// Prefers the normalized persistent device identity (`"dev:\\\\.\\DISPLAY1"`) when
+/// `device_name` is non-empty and free of control characters so per-monitor FancyZones layout
+/// bindings survive resolution, position, work-area, and DPI changes.
+/// Falls back to `"primary:x,y:wxh"` / `"display:x,y:wxh"` only when `device_name` is empty.
+pub fn monitor_stable_key_for_device(mon: MonitorWorkArea, device_name: str) -> str {
+    let trimmed = device_name.trim()
+    if is_clean_monitor_device_name(trimmed) {
+        let norm = std.text.ascii_upper_str(trimmed)
+        return "dev:${norm}"
+    }
+    let role = if mon.is_primary { "primary" } else { "display" }
+    let b = mon.full_bounds
+    "${role}:${b.x},${b.y}:${b.w}x${b.h}"
+}
+
+/// Returns a persistent stable monitor key for `mon`.
+/// Queries `MONITORINFOEXW.szDevice` via `get_monitor_device_name(mon.monitor_id)` on Windows
+/// so per-monitor FancyZones layout bindings stay stable across resolution, position, work-area,
+/// and DPI changes, falling back to `"primary:x,y:wxh"` / `"display:x,y:wxh"` when no live
+/// device name is available.
+pub fn monitor_stable_key(mon: MonitorWorkArea) -> str needs { Win32Sys } {
+    let dev = get_monitor_device_name(mon.monitor_id)
+    monitor_stable_key_for_device(mon, dev)
+}
+
 /// HWND paired with its owning Win32 process ID and observed lifetime generation token
 /// to guard against Windows HWND and PID recycling.
 @derive(Copy, Eq, Show)
@@ -2713,6 +2911,13 @@ pub fn get_window_rect(hwnd: u64) -> Option<bloodtoys.zones.Rect> needs { Win32S
     }
 }
 
+/// Reads the outer `GetWindowRect` bounds of `hwnd` in physical pixels so callers can snapshot
+/// a window's exact original size before snapping. Returns `.None` on `hwnd == 0`, invalid
+/// windows, or non-Windows targets.
+pub fn try_get_window_outer_rect(hwnd: u64) -> Option<bloodtoys.zones.Rect> needs { Win32Sys } {
+    get_window_rect(hwnd)
+}
+
 /// Reads the visible `DWMWA_EXTENDED_FRAME_BOUNDS` of `hwnd`, falling back to `GetWindowRect`.
 pub fn get_window_extended_bounds(hwnd: u64) -> Option<bloodtoys.zones.Rect> needs { Win32Sys } {
     if hwnd == 0u64 {
@@ -2838,7 +3043,17 @@ pub fn window_summaries_to_launcher_entries(
     out
 }
 
-/// Internal mockable Win32 boundary for centralized shell-safe FancyZones snapping.
+/// Minimum and maximum outer dimensions enforced when restoring a previously snapped window's size.
+priv const MIN_RESTORE_WINDOW_W: i32 = 160i32
+priv const MIN_RESTORE_WINDOW_H: i32 = 120i32
+priv const MAX_RESTORE_WINDOW_DIM: i32 = 16_384i32
+
+/// Non-blocking `SetWindowPos` flags used by `restore_window_size_checked` so a foreign window
+/// that hangs after `IsHungAppWindow` can never stall BloodToys' UI thread.
+priv const RESTORE_WINDOW_SWP_FLAGS: u32 = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+
+/// Internal mockable Win32 boundary for centralized shell-safe FancyZones snapping, checked focus,
+/// and checked `restore_size` placement.
 priv service SnapWinOps {
     fn current_process_id() -> u32
     fn get_shell_window() -> u64
@@ -2846,7 +3061,39 @@ priv service SnapWinOps {
     fn get_window_class(hwnd: u64) -> str
     fn try_observe_generation(hwnd: u64, expected_pid: u32) -> Option<u64>
     fn is_hung(hwnd: u64) -> bool
+    fn get_window_rect(hwnd: u64) -> Option<bloodtoys.zones.Rect>
+    fn monitor_work_area_for_point(x: i32, y: i32) -> Option<bloodtoys.zones.Rect>
     fn apply_zone_snap_raw(hwnd: u64, target_zone: bloodtoys.zones.Rect) -> bool
+    fn focus_window_raw(hwnd: u64) -> bool
+    fn apply_window_rect_async_raw(
+        hwnd: u64,
+        target: bloodtoys.zones.Rect,
+        flags: u32,
+    ) -> bool
+}
+
+/// Resolves the physical-pixel work area of the nearest display monitor for `(x, y)` via
+/// `MonitorFromPoint` + `GetMonitorInfoW`, returning `.None` on non-Windows or any query failure.
+priv fn monitor_work_area_for_point_live(
+    x: i32,
+    y: i32,
+) -> Option<bloodtoys.zones.Rect> needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    let hmon = Win32Sys.monitor_from_point(WinPoint { x, y }, MONITOR_DEFAULTTONEAREST)
+    if hmon == 0u64 {
+        return .None
+    }
+    let info = WinMonitorInfo { cb_size: 40u32 }
+    if Win32Sys.get_monitor_info_w(hmon, mut info) == 0i32 {
+        return .None
+    }
+    let work = win_rect_to_zone_rect(info.rc_work)
+    if work.is_empty() {
+        return .None
+    }
+    .Some(work)
 }
 
 /// Private raw DWM-compensated window placement helper — reachable ONLY through
@@ -2878,6 +3125,33 @@ priv fn apply_zone_snap_raw(hwnd: u64, target_zone: bloodtoys.zones.Rect) -> boo
     ) != 0
 }
 
+/// Private non-blocking outer-rect placement helper — reachable ONLY through
+/// `restore_window_size_checked` after full shell/own-process/hung/identity verification.
+/// Unconditionally includes `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS` so a suddenly
+/// hung foreign window can never stall BloodToys' UI thread.
+priv fn apply_window_rect_async_raw(
+    hwnd: u64,
+    target: bloodtoys.zones.Rect,
+    flags: u32,
+) -> bool needs { Win32Sys } {
+    if hwnd == 0u64 || target.is_empty() || !(std.os.target() is .Windows) {
+        return false
+    }
+    if Win32Sys.is_window(hwnd) == 0 {
+        return false
+    }
+    let safe_flags = flags | RESTORE_WINDOW_SWP_FLAGS
+    Win32Sys.set_window_pos(
+        hwnd,
+        0u64,
+        target.x,
+        target.y,
+        target.w,
+        target.h,
+        safe_flags,
+    ) != 0
+}
+
 priv layer LiveSnapWinOps: SnapWinOps needs { Win32Sys } {
     fn current_process_id() -> u32 {
         if std.os.target() is .Windows { Win32Sys.get_current_process_id() } else { 0u32 }
@@ -2893,21 +3167,35 @@ priv layer LiveSnapWinOps: SnapWinOps needs { Win32Sys } {
         try_observe_window_generation(hwnd, expected_pid)
     }
     fn is_hung(hwnd: u64) -> bool { is_hung_app_window(hwnd) }
+    fn get_window_rect(hwnd: u64) -> Option<bloodtoys.zones.Rect> { get_window_rect(hwnd) }
+    fn monitor_work_area_for_point(x: i32, y: i32) -> Option<bloodtoys.zones.Rect> {
+        monitor_work_area_for_point_live(x, y)
+    }
     fn apply_zone_snap_raw(hwnd: u64, target_zone: bloodtoys.zones.Rect) -> bool {
         apply_zone_snap_raw(hwnd, target_zone)
     }
+    fn focus_window_raw(hwnd: u64) -> bool {
+        focus_window(hwnd)
+    }
+    fn apply_window_rect_async_raw(
+        hwnd: u64,
+        target: bloodtoys.zones.Rect,
+        flags: u32,
+    ) -> bool {
+        apply_window_rect_async_raw(hwnd, target, flags)
+    }
 }
 
-/// Centralized snap authorization guard rejecting zero HWND/PID/generation, own-process PID,
-/// `GetShellWindow()`, protected shell classes, identity/generation mismatches, hung windows,
-/// and empty target zones.
-priv fn snap_window_to_zone_checked_with_ops(
+/// Shared non-cached live authorization check for external user windows before snapping,
+/// focusing, or restoring size. Unconditionally rejects zero HWND/PID/generation, own-process
+/// PID, `GetShellWindow()`, empty or protected shell classes, identity/generation mismatches,
+/// and hung windows.
+priv fn verify_snap_target_live(
     hwnd: u64,
     expected_pid: u32,
     expected_gen: u64,
-    target_zone: bloodtoys.zones.Rect,
 ) -> bool needs { SnapWinOps } {
-    if hwnd == 0u64 || expected_pid == 0u32 || expected_gen == 0u64 || target_zone.is_empty() {
+    if hwnd == 0u64 || expected_pid == 0u32 || expected_gen == 0u64 {
         return false
     }
     let own_pid = SnapWinOps.current_process_id()
@@ -2932,10 +3220,196 @@ priv fn snap_window_to_zone_checked_with_ops(
         }
         .None => return false
     }
-    if SnapWinOps.is_hung(hwnd) {
+    !SnapWinOps.is_hung(hwnd)
+}
+
+/// Centralized snap authorization guard rejecting zero HWND/PID/generation, own-process PID,
+/// `GetShellWindow()`, protected shell classes, identity/generation mismatches, hung windows,
+/// and empty target zones.
+priv fn snap_window_to_zone_checked_with_ops(
+    hwnd: u64,
+    expected_pid: u32,
+    expected_gen: u64,
+    target_zone: bloodtoys.zones.Rect,
+) -> bool needs { SnapWinOps } {
+    if target_zone.is_empty() || !verify_snap_target_live(hwnd, expected_pid, expected_gen) {
         return false
     }
     SnapWinOps.apply_zone_snap_raw(hwnd, target_zone)
+}
+
+/// Pure restored-size geometry helper for `restore_window_size_checked`.
+/// Rejects non-positive `(orig_w, orig_h)` or empty `work_area`, clamps restored dimensions
+/// strictly to `min(160, work_area.w)..=min(16384, work_area.w)` x
+/// `min(120, work_area.h)..=min(16384, work_area.h)`, and clamps `(x, y)` strictly inside
+/// `[work_area.x, work_area.x + work_area.w - w]` x
+/// `[work_area.y, work_area.y + work_area.h - h]` so the titlebar stays reachable and can
+/// never be stranded off-screen.
+priv fn compute_restored_window_rect(
+    cur_rect: Option<bloodtoys.zones.Rect>,
+    work_area: bloodtoys.zones.Rect,
+    orig_w: i32,
+    orig_h: i32,
+    anchor_cursor_x: i32,
+    anchor_cursor_y: i32,
+) -> Option<bloodtoys.zones.Rect> {
+    if orig_w <= 0i32 || orig_h <= 0i32 || work_area.is_empty() {
+        return .None
+    }
+    let max_w = std.num.min<i32>(MAX_RESTORE_WINDOW_DIM, work_area.w)
+    let max_h = std.num.min<i32>(MAX_RESTORE_WINDOW_DIM, work_area.h)
+    let min_w = std.num.min<i32>(MIN_RESTORE_WINDOW_W, max_w)
+    let min_h = std.num.min<i32>(MIN_RESTORE_WINDOW_H, max_h)
+    let w = std.num.clamp<i32>(orig_w, min_w, max_w)
+    let h = std.num.clamp<i32>(orig_h, min_h, max_h)
+
+    let wa_x = work_area.x.to_i64()
+    let wa_y = work_area.y.to_i64()
+    let wa_w = work_area.w.to_i64()
+    let wa_h = work_area.h.to_i64()
+    let w64 = w.to_i64()
+    let h64 = h.to_i64()
+    let max_x = wa_x + wa_w - w64
+    let max_y = wa_y + wa_h - h64
+    let cx = anchor_cursor_x.to_i64()
+    let cy = anchor_cursor_y.to_i64()
+
+    let raw_x: i64 = if cur_rect is .Some(cr)
+        && cr.w > 0i32
+        && cx >= cr.x.to_i64()
+        && cx <= cr.x.to_i64() + cr.w.to_i64()
+    {
+        let cr_w = cr.w.to_i64()
+        let dx = cx - cr.x.to_i64()
+        let raw_off = (dx * w64 + cr_w / 2i64) / cr_w
+        let margin = std.num.min<i64>(32i64, w64 / 4i64)
+        let clamped_off = std.num.clamp<i64>(raw_off, margin, w64 - margin)
+        cx - clamped_off
+    } else {
+        cx - w64 / 2i64
+    }
+    let new_x = sat_i32_win(std.num.clamp<i64>(raw_x, wa_x, max_x))
+
+    let raw_y: i64 = if cur_rect is .Some(cr)
+        && cr.y.to_i64() >= wa_y
+        && cy >= cr.y.to_i64()
+        && cy < cr.y.to_i64() + h64
+    {
+        cr.y.to_i64()
+    } else {
+        cy - 16i64
+    }
+    let new_y = sat_i32_win(std.num.clamp<i64>(raw_y, wa_y, max_y))
+
+    .Some(bloodtoys.zones.Rect.new(new_x, new_y, w, h))
+}
+
+/// Outcome of a verified focus attempt so callers distinguish genuinely dead/recycled windows
+/// (safe to prune from `ZoneWindowStack`) from transient foreground denials or hung windows.
+@derive(Copy, Eq, Show)
+pub enum FocusWindowOutcome {
+    Focused
+    DeadOrRecycled
+    FocusDenied
+}
+
+/// Centralized shell-safe, identity-verified focus helper distinguishing dead/recycled windows
+/// from transient `SetForegroundWindow` denials or temporarily hung targets via `SnapWinOps`.
+priv fn focus_window_checked_status_with_ops(
+    hwnd: u64,
+    expected_pid: u32,
+    expected_generation: u64,
+) -> FocusWindowOutcome needs { SnapWinOps } {
+    if hwnd == 0u64 || expected_pid == 0u32 || expected_generation == 0u64 {
+        return .DeadOrRecycled
+    }
+    let own_pid = SnapWinOps.current_process_id()
+    if own_pid != 0u32 && expected_pid == own_pid {
+        return .DeadOrRecycled
+    }
+    match SnapWinOps.classify_identity(hwnd, expected_pid) {
+        .Matches => {}
+        .Destroyed | .Recycled => return .DeadOrRecycled
+        .Unknown => return .FocusDenied
+    }
+    if hwnd == SnapWinOps.get_shell_window() {
+        return .DeadOrRecycled
+    }
+    let cls = SnapWinOps.get_window_class(hwnd)
+    if cls.is_empty() {
+        return .FocusDenied
+    }
+    if is_shell_chrome_class(cls) {
+        return .DeadOrRecycled
+    }
+    match SnapWinOps.try_observe_generation(hwnd, expected_pid) {
+        .Some(live_gen) => {
+            if live_gen == 0u64 {
+                return .FocusDenied
+            }
+            if live_gen != expected_generation {
+                return .DeadOrRecycled
+            }
+        }
+        .None => return .FocusDenied
+    }
+    if SnapWinOps.is_hung(hwnd) {
+        return .FocusDenied
+    }
+    if SnapWinOps.focus_window_raw(hwnd) {
+        .Focused
+    } else {
+        .FocusDenied
+    }
+}
+
+/// Centralized shell-safe, identity-verified focus helper used by FancyZones stacked-window
+/// cycling via `SnapWinOps`.
+priv fn focus_window_checked_with_ops(
+    hwnd: u64,
+    expected_pid: u32,
+    expected_generation: u64,
+) -> bool needs { SnapWinOps } {
+    focus_window_checked_status_with_ops(hwnd, expected_pid, expected_generation) is .Focused
+}
+
+/// Centralized shell-safe, identity-verified window size restore helper used when `restore_size`
+/// unsnaps a window during drag via `SnapWinOps`.
+/// Fails closed if the cursor monitor's work area cannot be resolved, clamps restored bounds
+/// strictly onto that work area, and uses `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS`.
+priv fn restore_window_size_checked_with_ops(
+    hwnd: u64,
+    expected_pid: u32,
+    expected_generation: u64,
+    orig_w: i32,
+    orig_h: i32,
+    anchor_cursor_x: i32,
+    anchor_cursor_y: i32,
+) -> bool needs { SnapWinOps } {
+    if orig_w <= 0i32 || orig_h <= 0i32 {
+        return false
+    }
+    if !verify_snap_target_live(hwnd, expected_pid, expected_generation) {
+        return false
+    }
+    let .Some(work_area) = SnapWinOps.monitor_work_area_for_point(
+        anchor_cursor_x,
+        anchor_cursor_y,
+    ) else {
+        return false
+    }
+    let cur_rect = SnapWinOps.get_window_rect(hwnd)
+    let .Some(target) = compute_restored_window_rect(
+        cur_rect,
+        work_area,
+        orig_w,
+        orig_h,
+        anchor_cursor_x,
+        anchor_cursor_y,
+    ) else {
+        return false
+    }
+    SnapWinOps.apply_window_rect_async_raw(hwnd, target, RESTORE_WINDOW_SWP_FLAGS)
 }
 
 /// Captures a verified external user `WindowIdentity` (`hwnd`, non-zero `pid`, non-zero
@@ -2981,6 +3455,62 @@ pub fn snap_window_to_zone_checked(
     }
     provide { SnapWinOps = LiveSnapWinOps } {
         snap_window_to_zone_checked_with_ops(hwnd, expected_pid, expected_gen, target_zone)
+    }
+}
+
+/// Focuses an external user window after strictly verifying non-cached live identity (`hwnd`,
+/// non-zero `expected_pid`, non-zero `expected_generation`), shell-window protection, and
+/// hung-window status. Restores if iconic (`ShowWindowAsync(SW_RESTORE)`), then calls
+/// `BringWindowToTop` + `SetForegroundWindow`.
+pub fn focus_window_checked_status(
+    hwnd: u64,
+    expected_pid: u32,
+    expected_generation: u64,
+) -> FocusWindowOutcome needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return .FocusDenied
+    }
+    provide { SnapWinOps = LiveSnapWinOps } {
+        focus_window_checked_status_with_ops(hwnd, expected_pid, expected_generation)
+    }
+}
+
+pub fn focus_window_checked(
+    hwnd: u64,
+    expected_pid: u32,
+    expected_generation: u64,
+) -> bool needs { Win32Sys } {
+    focus_window_checked_status(hwnd, expected_pid, expected_generation) is .Focused
+}
+
+/// Restores a previously snapped external window's original dimensions non-blockingly via
+/// `SetWindowPos` (`SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS`) after verifying live
+/// identity, generation, shell protection, and hung status. Resolves the cursor monitor's work
+/// area via `MonitorFromPoint` + `GetMonitorInfoW` (failing closed if unavailable), rejects
+/// non-positive `(orig_w, orig_h)`, and clamps both size and `(x, y)` strictly onto the cursor
+/// monitor's work area so the titlebar stays reachable and never strands off-screen.
+pub fn restore_window_size_checked(
+    hwnd: u64,
+    expected_pid: u32,
+    expected_generation: u64,
+    orig_w: i32,
+    orig_h: i32,
+    anchor_cursor_x: i32,
+    anchor_cursor_y: i32,
+) -> bool needs { Win32Sys } {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    provide { SnapWinOps = LiveSnapWinOps } {
+        restore_window_size_checked_with_ops(
+            hwnd,
+            expected_pid,
+            expected_generation,
+            orig_w,
+            orig_h,
+            anchor_cursor_x,
+            anchor_cursor_y,
+        )
     }
 }
 
@@ -3549,6 +4079,26 @@ pub fn is_shift_down() -> bool needs { Win32Sys } {
     is_vk_down(VK_SHIFT)
 }
 
+/// Returns `true` if either Control key is currently held down (`GetAsyncKeyState(VK_CONTROL)`).
+pub fn is_ctrl_down() -> bool needs { Win32Sys } {
+    is_vk_down(VK_CONTROL)
+}
+
+/// Returns `true` if the right mouse button is currently held down (`GetAsyncKeyState(VK_RBUTTON)`).
+pub fn is_rbutton_down() -> bool needs { Win32Sys } {
+    is_vk_down(VK_RBUTTON)
+}
+
+/// Returns `true` if the middle mouse button is currently held down (`GetAsyncKeyState(VK_MBUTTON)`).
+pub fn is_mbutton_down() -> bool needs { Win32Sys } {
+    is_vk_down(VK_MBUTTON)
+}
+
+/// Returns `true` if the Escape key is currently held down (`GetAsyncKeyState(VK_ESCAPE)`).
+pub fn is_escape_down() -> bool needs { Win32Sys } {
+    is_vk_down(VK_ESCAPE)
+}
+
 /// Returns the foreground window HWND and its visible frame bounds (or outer rect fallback).
 pub fn get_foreground_window_rect() -> Option<(u64, bloodtoys.zones.Rect)> needs { Win32Sys } {
     if std.os.target() is .Windows {
@@ -3580,9 +4130,14 @@ pub fn get_system_accent_rgba() -> u32 needs { Win32Sys } {
     }
 }
 
+/// Clamps an `i64` into the valid `i32` range without wrapping or trapping.
+priv fn sat_i32_win(v: i64) -> i32 {
+    std.num.clamp<i64>(v, -2_147_483_648i64, 2_147_483_647i64).to_i32()
+}
+
 /// Saturating `i32` addition for computing `right`/`bottom` virtual desktop bounds safely.
 priv fn sat_add_i32_win(a: i32, b: i32) -> i32 {
-    std.num.clamp<i64>(a.to_i64() + b.to_i64(), -2_147_483_648i64, 2_147_483_647i64).to_i32()
+    sat_i32_win(a.to_i64() + b.to_i64())
 }
 
 /// Pure helper converting `GetSystemMetrics` virtual-screen values into a `WinRect`, falling back

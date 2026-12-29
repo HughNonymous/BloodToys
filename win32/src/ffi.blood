@@ -118,8 +118,10 @@ pub const CAPTUREBLT: u32 = 0x4000_0000u32
 // --- Input, Clipboard, Memory, Process, Power & Registry constants ---
 pub const VK_LBUTTON: i32 = 0x01i32
 pub const VK_RBUTTON: i32 = 0x02i32
+pub const VK_MBUTTON: i32 = 0x04i32
 pub const VK_RETURN: i32 = 0x0Di32
 pub const VK_SHIFT: i32 = 0x10i32
+pub const VK_CONTROL: i32 = 0x11i32
 pub const VK_ESCAPE: i32 = 0x1Bi32
 pub const CF_UNICODETEXT: u32 = 13u32
 pub const GMEM_MOVEABLE: u32 = 0x0002u32
@@ -188,6 +190,29 @@ pub struct WinMonitorInfo {
     pub rc_monitor: WinRect = WinRect {}
     pub rc_work: WinRect = WinRect {}
     pub dw_flags: u32 = 0u32
+}
+
+/// Win32 `MONITORINFOEXW` (104 bytes, align 4; `CCHDEVICENAME = 32` per Windows SDK `winuser.h`).
+@repr(C)
+@derive(Eq, Show)
+pub struct WinMonitorInfoExW {
+    pub cb_size: u32 = 104u32
+    pub rc_monitor: WinRect = WinRect {}
+    pub rc_work: WinRect = WinRect {}
+    pub dw_flags: u32 = 0u32
+    pub sz_device: [u16; 32] = [0u16; 32]
+}
+
+/// Win32 `DISPLAY_DEVICEW` (840 bytes, align 4 per Windows SDK `wingdi.h`).
+@repr(C)
+@derive(Eq, Show)
+pub struct WinDisplayDeviceW {
+    pub cb: u32 = 840u32
+    pub device_name: [u16; 32] = [0u16; 32]
+    pub device_string: [u16; 128] = [0u16; 128]
+    pub state_flags: u32 = 0u32
+    pub device_id: [u16; 128] = [0u16; 128]
+    pub device_key: [u16; 128] = [0u16; 128]
 }
 
 /// Win32 `ACCENT_POLICY` (16 bytes, align 4).
@@ -455,12 +480,19 @@ pub shareable extern service Win32Sys {
         cb: (u64, u64, Option<WinRect>, std.ffi.Ctx) -> i32,
         ctx: std.ffi.Ctx,
     ) -> i32 = "EnumDisplayMonitors"
+    fn enum_display_devices_w(
+        @ptr device: Option<[u16]>,
+        dev_num: u32,
+        mut display_device: WinDisplayDeviceW,
+        flags: u32,
+    ) -> i32 = "EnumDisplayDevicesW"
     fn enum_display_settings_w(
         @ptr device_name: Option<[u16]>,
         mode_num: u32,
         mut dev_mode: DevModeW,
     ) -> i32 = "EnumDisplaySettingsW"
     fn get_monitor_info_w(hmon: u64, mut info: WinMonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn get_monitor_info_ex_w(hmon: u64, mut info: WinMonitorInfoExW) -> i32 = "GetMonitorInfoW"
     fn get_dpi_for_monitor(hmon: u64, dpi_type: u32, mut dpi_x: u32, mut dpi_y: u32) -> i32 = "GetDpiForMonitor"
     fn get_dpi_for_window(hwnd: u64) -> u32 = "GetDpiForWindow"
     fn monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
